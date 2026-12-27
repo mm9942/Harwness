@@ -241,11 +241,14 @@ impl AssistantMemoryProvider for Fleet {
             device_grant: context.device_grant,
             deadline: reply.expires_at,
             pending: match &reply.result {
-                ResultView::RescanPending { proof } => Some(Pending {
-                    reviews: Arc::clone(&self.scans),
-                    proof: *proof,
-                    sharing: reply.sharing_revision,
-                }),
+                ResultView::RescanPreview { proof, .. } | ResultView::RescanPending { proof } => {
+                    Some(Pending {
+                        preview: matches!(&reply.result, ResultView::RescanPreview { .. }),
+                        reviews: Arc::clone(&self.scans),
+                        proof: *proof,
+                        sharing: reply.sharing_revision,
+                    })
+                }
                 _ => None,
             },
         };
@@ -254,6 +257,8 @@ impl AssistantMemoryProvider for Fleet {
 }
 
 pub(super) struct Snapshot {
+    /// External chat evidence for just the drafts in this frame.
+    pub(super) reviewed: Vec<learning::ReviewSource>,
     pub(super) scope: ContentDigest,
     pub(super) projects: Vec<project::Project>,
     /// State of the store shared between assistants, if the reply shows it.
@@ -380,7 +385,7 @@ fn dispatch(
         let (source, _) = scans.ok_or(HostError::Revoked)?;
         chat_sources::require_current(source, context, origin)
     };
-    let review = candidates::ReviewGuard::new(&check_source);
+    let mut review = candidates::ReviewGuard::new(&check_source);
     let (result, commit) = if request.action.requires_rescan() {
         let (source, scans) = scans.ok_or(HostError::Revoked)?;
         if partial {
@@ -411,7 +416,7 @@ fn dispatch(
         )?
     } else {
         (
-            enrollment.project(&state, context, &request.action, &mut deadline)?,
+            enrollment.project(&state, context, &request.action, &mut deadline, &mut review)?,
             false,
         )
     };
@@ -433,6 +438,7 @@ fn dispatch(
         });
     }
     let snapshot = Snapshot {
+        reviewed: std::mem::take(&mut review.shown),
         scope: digest(&state)?,
         projects: enrollment.projects,
         shared: None,
@@ -465,6 +471,7 @@ struct Witness {
 }
 
 struct Pending {
+    preview: bool,
     reviews: Arc<rescan::Reviews>,
     proof: ContentDigest,
     sharing: NonZeroU64,
@@ -506,7 +513,10 @@ impl AssistantNotebookWitness for Witness {
             &namespace,
             &self.snapshot,
             self.deadline,
-            || current(&self.source, &self.record, &self.member),
+            || {
+                current(&self.source, &self.record, &self.member)?;
+                chat_sources::require_page(&self.source, &context, &self.snapshot.reviewed)
+            },
             transmit,
             self.pending.as_ref().map(|pending| (pending, &self.source)),
         )
@@ -541,6 +551,9 @@ fn release_with_pending(
     transmit: &mut dyn FnMut() -> Result<(), PortError>,
     pending: Option<(&Pending, &Source)>,
 ) -> Result<Poll<()>, PortError> {
+    if Timestamp::now() >= deadline {
+        return Err(PortError::Revoked);
+    }
     let mut store = match store::Store::existing(context.instance, namespace, false) {
         Ok(store) => store,
         Err(HostError::Busy(_)) if pending.is_some() && Timestamp::now() < deadline => {
@@ -549,7 +562,9 @@ fn release_with_pending(
         Err(_) => return Err(PortError::Revoked),
     };
     let state = store.read().map_err(|_| PortError::Revoked)?;
-    if pending.is_none() && digest(&state).map_err(|_| PortError::Revoked)? != snapshot.scope {
+    if pending.is_none_or(|(ticket, _)| ticket.preview)
+        && digest(&state).map_err(|_| PortError::Revoked)? != snapshot.scope
+    {
         return Err(PortError::Revoked);
     }
     recheck().map_err(|_| PortError::Revoked)?;
@@ -592,16 +607,14 @@ fn release_with_pending(
         transmit()
     };
     if let Some((pending, source)) = pending {
-        pending
-            .reviews
-            .deliver_pending(
-                source,
-                context,
-                &state,
-                (pending.proof, pending.sharing),
-                &mut publish,
-            )
-            .map(Poll::Ready)
+        pending.reviews.deliver_ticket(
+            source,
+            context,
+            &state,
+            (pending.proof, pending.sharing),
+            pending.preview,
+            &mut publish,
+        )
     } else {
         publish().map(Poll::Ready)
     }
@@ -638,12 +651,14 @@ mod delivery_tests {
             directory: Arc::new(context.instance.try_clone()?),
         };
         let snapshot = Snapshot {
+            reviewed: Vec::new(),
             scope: digest(&fixture.state()?)?,
             projects: Vec::new(),
             shared: None,
             expiry: Timestamp::MAX,
         };
         let pending = Pending {
+            preview: false,
             reviews: Arc::default(),
             proof: ContentDigest::of(b"test proof without a ticket"),
             sharing: NonZeroU64::MIN,

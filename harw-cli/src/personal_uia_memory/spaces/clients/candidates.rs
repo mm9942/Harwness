@@ -35,6 +35,8 @@ struct Step<'a> {
 pub(super) struct ReviewGuard<'a> {
     check: &'a dyn Fn(&ReviewSource) -> Result<(), HostError>,
     checked: std::cell::OnceCell<ReviewSource>,
+    /// Only the page going on the wire, never other candidates or their text.
+    pub(super) shown: Vec<ReviewSource>,
 }
 
 impl<'a> ReviewGuard<'a> {
@@ -42,6 +44,7 @@ impl<'a> ReviewGuard<'a> {
         Self {
             check,
             checked: std::cell::OnceCell::new(),
+            shown: Vec::new(),
         }
     }
 
@@ -163,6 +166,7 @@ impl Enrollment {
         context: &Context<'_>,
         action: &CandidateRequest,
         deadline: &mut Timestamp,
+        review: &mut ReviewGuard<'_>,
     ) -> Result<ResultView, HostError> {
         let CandidateRequest::List { offset } = action else {
             return Err(unavailable());
@@ -187,11 +191,21 @@ impl Enrollment {
         waiting.sort_unstable_by(|a, b| b.created.cmp(&a.created).then(a.id.cmp(&b.id)));
         let offset = usize::from(*offset);
         let mut rows = Vec::with_capacity(ASSISTANT_MEMORY_CANDIDATE_PAGE);
-        for row in waiting
-            .iter()
-            .skip(offset)
-            .take(ASSISTANT_MEMORY_CANDIDATE_PAGE)
-        {
+        // The source may have opted out, moved into a project or stopped
+        // belonging to this device after staging. Filter before pagination
+        // so hidden texts cannot consume a page or leak through its offsets.
+        let check = review.check;
+        let mut visible = waiting
+            .into_iter()
+            .filter(|row| match &row.origin {
+                Origin::ChatReview { source } => check(source).is_ok(),
+                _ => true,
+            })
+            .skip(offset);
+        for row in visible.by_ref().take(ASSISTANT_MEMORY_CANDIDATE_PAGE) {
+            if let Origin::ChatReview { source } = &row.origin {
+                review.shown.push(source.clone());
+            }
             let expires_at = learning::waits_until(row.created).ok_or_else(unavailable)?;
             *deadline = (*deadline).min(expires_at);
             rows.push(Row {
@@ -206,7 +220,9 @@ impl Enrollment {
             });
         }
         let next = offset + rows.len();
-        let next_offset = (next < waiting.len())
+        let next_offset = visible
+            .next()
+            .is_some()
             .then(|| u16::try_from(next).map_err(|_| unavailable()))
             .transpose()?;
         Ok(ResultView::Candidates {

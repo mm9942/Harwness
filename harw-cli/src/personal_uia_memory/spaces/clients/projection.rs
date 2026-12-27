@@ -369,6 +369,7 @@ impl Enrollment {
         context: &Context<'_>,
         action: &Request,
         deadline: &mut Timestamp,
+        review: &mut candidates::ReviewGuard<'_>,
     ) -> Result<ResultView, HostError> {
         if !self.access.admits(action) {
             return Err(HostError::Revoked);
@@ -380,7 +381,7 @@ impl Enrollment {
             } => self.profile_view(state, context, deadline),
             Request::Settings { action } => self.view_settings(state, context, action, deadline),
             Request::Candidates { action } => {
-                self.view_candidates(state, context, action, deadline)
+                self.view_candidates(state, context, action, deadline, review)
             }
             Request::Search { query, offset } => {
                 self.search(state, context, query, *offset, deadline)

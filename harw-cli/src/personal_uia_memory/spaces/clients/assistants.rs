@@ -165,6 +165,7 @@ impl Enrollment {
         let reply = self.reply(own, request, deadline, false, result);
         reply.validate_for(request).map_err(|_| unavailable())?;
         let snapshot = Snapshot {
+            reviewed: Vec::new(),
             scope,
             projects: Vec::new(),
             shared: Some(digest(&state)?),
