@@ -55,15 +55,22 @@ pub struct Link {
     pub destination: PieceRef,
     pub graph_revision: u64,
     pub approved_prior: bool,
+    pub source_opted_in: bool,
+    pub expires_at: u64,
+    pub operation: JobRef,
     pub confirmed_read: bool,
 }
 
+/// Permission narrows access to one subject and sense extracted for this stage.
 pub struct Grant<'a> {
     pub plan: &'a JobPlan,
     pub job: JobRef,
     pub evidence: Evidence,
     pub scope: &'a Scope,
     pub opted_in: bool,
+    pub subject: u64,
+    pub sense: u64,
+    pub target: PieceRef,
     pub graph_revision: u64,
     pub expires_at: u64,
 }
@@ -161,7 +168,7 @@ pub struct Memory<'a, S> {
 
 impl Grant<'_> {
     fn check(&self, scope: &Scope, now: u64, piece: PieceRef) -> Result<()> {
-        if !self.opted_in || self.scope != scope || self.job.owner != scope.owner
+        if piece != self.target || !self.opted_in || self.scope != scope || self.job.owner != scope.owner
             || !scope.contains(&piece) || now >= self.expires_at
             || self.graph_revision != self.plan.graph_revision
             || !self.plan.ordered_piece_refs.contains(&piece)
@@ -211,7 +218,7 @@ impl<'a, S: Custody> Memory<'a, S> {
                    review: Review, decision: Decision, original_run: &str) -> Result<Head> {
         let d = decision;
         grant.check(&self.scope, now, d.piece)?;
-        if !grant.plan.retention.curated || d.expires_at <= now
+        if grant.subject != d.subject || grant.sense != d.sense || !grant.plan.retention.curated || d.expires_at <= now
             || d.subject == 0 || d.sense == 0 || !d.fact.valid(d.subject)
             || (d.locked && !matches!(review, Review::UserCorrection))
         { return Err(Error::Denied); }
@@ -255,9 +262,11 @@ impl<'a, S: Custody> Memory<'a, S> {
                   target: PieceRef, subject: u64, sense: u64, frontier: Frontier,
                   link: Option<&Link>) -> Result<Option<Hint>> {
         grant.check(grant.scope, now, target)?;
+        if grant.subject != subject || grant.sense != sense { return Err(Error::Denied); }
         let s = &self.scope;
         if let Some(l) = link {
-            if l.source != *s || l.target != *grant.scope || !l.target.valid()
+            if !l.source_opted_in || now >= l.expires_at || l.operation != grant.job
+                || l.source != *s || l.target != *grant.scope || !l.target.valid()
                 || s.series.is_none() || s.series != l.target.series
                 || s.owner != l.target.owner || s.device != l.target.device
                 || s.profile != l.target.profile || s.target_locale != l.target.target_locale
@@ -284,6 +293,7 @@ impl<'a, S: Custody> Memory<'a, S> {
             } else {
                 let f = if frontier.1 { Frontier::Job { validated: frontier.0, granted: true } }
                     else { Frontier::Reader { confirmed: frontier.0 } };
+                // SDK enforces strict source index < confirmed/validated prefix.
                 if !grant.plan.permits_prior(Purpose::TranslationOnly, &evidence, &target, f)
                     || (evidence.chapter_or_spine_occurrence, evidence.paragraph)
                         >= (target.chapter_or_spine_occurrence, target.paragraph)
@@ -314,5 +324,68 @@ impl<'a, S: Custody> Memory<'a, S> {
                           digest: [0;32] };
         self.store.replace(&self.scope, expected, next, None)?;
         Ok(next)
+    }
+}
+
+/// Owner supplies a private, authenticated database location and a stable random
+/// partition ID per scope incarnation. Only ciphertext and opaque CAS data persist.
+/// The host must retain an independent trusted head for rollback protection.
+pub struct SqliteCustody<'c> {
+    connection: &'c rusqlite::Connection,
+    partition: Digest,
+    scope: Scope,
+}
+
+impl<'c> SqliteCustody<'c> {
+    pub fn attach(connection: &'c rusqlite::Connection, partition: Digest,
+                  scope: Scope) -> Result<Self> {
+        if !scope.valid() || partition == [0;32] { return Err(Error::Invalid); }
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS translation_sealed_v1(
+            partition BLOB PRIMARY KEY NOT NULL CHECK(length(partition)=32),
+            revision INTEGER NOT NULL CHECK(revision>0),
+            digest BLOB NOT NULL CHECK(length(digest)=32),
+            payload BLOB CHECK(length(payload)<=16777216)
+        ) WITHOUT ROWID;").map_err(|_| Error::Custody)?;
+        Ok(Self { connection, partition, scope })
+    }
+}
+
+impl Custody for SqliteCustody<'_> {
+    fn load(&self, scope: &Scope) -> Result<(Head, Option<Vec<u8>>)> {
+        use rusqlite::OptionalExtension;
+        if scope != &self.scope { return Err(Error::Denied); }
+        let row: Option<(u64, Vec<u8>, Option<Vec<u8>>)> = self.connection.query_row(
+            "SELECT revision,digest,payload FROM translation_sealed_v1 WHERE partition=?1",
+            [self.partition.as_slice()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        ).optional().map_err(|_| Error::Custody)?;
+        match row {
+            None => Ok((Head::EMPTY, None)),
+            Some((revision, digest, bytes)) => Ok((Head {
+                revision, digest: digest.try_into().map_err(|_| Error::Custody)?
+            }, bytes)),
+        }
+    }
+
+    fn replace(&mut self, scope: &Scope, expected: Head, next: Head,
+               encrypted: Option<Vec<u8>>) -> Result<()> {
+        use rusqlite::params;
+        if scope != &self.scope { return Err(Error::Denied); }
+        if expected.revision.checked_add(1) != Some(next.revision)
+            || next.revision > i64::MAX as u64
+            || encrypted.as_ref().map_or([0;32], |v| Digest::from(Sha256::digest(v))) != next.digest
+        { return Err(Error::Invalid); }
+        let n = if expected == Head::EMPTY {
+            self.connection.execute(
+                "INSERT INTO translation_sealed_v1(partition,revision,digest,payload)
+                 VALUES(?1,?2,?3,?4) ON CONFLICT(partition) DO NOTHING",
+                params![self.partition.as_slice(),next.revision,next.digest.as_slice(),encrypted])
+        } else {
+            self.connection.execute(
+                "UPDATE translation_sealed_v1 SET revision=?2,digest=?3,payload=?4
+                 WHERE partition=?1 AND revision=?5 AND digest=?6 AND payload IS NOT NULL",
+                params![self.partition.as_slice(),next.revision,next.digest.as_slice(),encrypted,
+                        expected.revision,expected.digest.as_slice()])
+        }.map_err(|_| Error::Custody)?;
+        if n == 1 { Ok(()) } else { Err(Error::Conflict) }
     }
 }
