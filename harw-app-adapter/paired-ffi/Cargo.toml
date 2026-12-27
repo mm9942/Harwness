@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "harw-app-paired-ffi"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+harw-protocol = { path = "../../harw-protocol" }
+harw-types = { path = "../../harw-types" }
+uniffi = { version = "=0.32.2", default-features = false }
