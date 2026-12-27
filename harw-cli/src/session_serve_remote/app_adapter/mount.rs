@@ -280,3 +280,30 @@ impl Issuer {
         binding.ok_or(HostError::Revoked)
     }
 }
+
+use harw_app_adapter_worker::{Authority, ExecutionError, Outcome, Stage};
+
+impl Issuer {
+    /// Called only by the trusted worker with the reviewed binding from
+    /// issuance, never from the remote submit handler. No lock spans inference.
+    pub(crate) fn execute_claim<A: Authority>(
+        &self,
+        member: &VerifiedUserMembership,
+        binding: [u8; 32],
+        claim: &JobClaim,
+        stage: &Stage<'_>,
+        owner: &mut A,
+        caller: &A::Caller,
+        grant: &A::Grant,
+    ) -> Result<Outcome, ExecutionError> {
+        let request = Request::Submit { job: claim.job.id.clone() };
+        let live = || self.0.with_current(member, &request, |job| {
+            if job.binding != binding || stage.admission.ceiling.tokens > job.tokens {
+                return Err(HostError::Revoked);
+            }
+            job.check_claim(&self.0.records, claim)
+        }).map_err(|_| ExecutionError::Revoked);
+        live()?;
+        stage.execute_claim(claim, owner, caller, grant, live)
+    }
+}

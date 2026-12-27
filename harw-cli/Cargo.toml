@@ -35,6 +35,7 @@ linux-agent-channels = ["linux-product", "onion-child-info-broker"]
 # Tor onion ingress of the session listener (embedded arti =0.48.0 via harw-onion/service).
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw
 onion = [
+    "dep:harw-app-adapter-worker",
     "onion-dod-client", "onion-files-client", "dep:harw-tool-remote", "rustix/net",
     "dep:harw-cloud-files",
     "dep:harw-egress", "dep:harw-tool-web", "dep:aws-lc-rs",
@@ -269,6 +270,7 @@ harw-tool-hosts = { path = "../harw-tool-hosts", optional = true }
 harw-cloud-gateway = { path = "../harw-cloud/harw-cloud-gateway", optional = true, features = ["hub-owner-process-proof", "hub-owner-local-host"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+harw-app-adapter-worker = { path = "app-adapter-worker", optional = true }
 harw-cloud-files = { path = "../harw-cloud-files", optional = true }
 harw-egress = { path = "../harw-egress", optional = true }
 harw-tool-web = { path = "../harw-tool-web", optional = true }
