@@ -147,6 +147,7 @@ fn reauthorize<A: RunnerAuthority>(
     let (fresh, runner, live) = resolve(host, caller, grant)?;
     if &fresh != expected
         || live.job.id != claim.job.id
+        || live.job.attempts != claim.job.attempts
         || live.scope != claim.scope
         || live.token != claim.token
         || live.lease.holder != claim.lease.holder
@@ -230,3 +231,8 @@ mod store_test;
 
 pub mod journal;
 pub mod value;
+
+// No production ManagedWorker until the authenticated owner enforces the
+// dispatch fence and durable budget/receipt transaction.
+#[allow(dead_code)]
+mod dispatch;

@@ -14,6 +14,8 @@ struct Fixture {
     a: Admission,
     calls: Rc<Cell<u32>>,
     fault: u8,
+    reservations: usize,
+    commits: usize,
 }
 impl Authority for Fixture {
     type Caller = Peer;
@@ -41,13 +43,30 @@ impl Authority for Fixture {
         Ok(self.a.clone())
     }
     fn reserve(&mut self, _: &Admission) -> Result<(), Error> {
-        panic!("must not reserve")
+        assert!(self.fault >= 10);
+        self.reservations += 1;
+        if self.fault == 12 {
+            self.a.grant_epoch += 1;
+        }
+        Ok(())
     }
-    fn invoke_once(&mut self, _: &Admission) -> Result<VerifiedOutput, Error> {
-        panic!("must not invoke")
+    fn invoke_once(&mut self, a: &Admission) -> Result<VerifiedOutput, Error> {
+        assert_eq!(self.reservations, 1);
+        self.calls.set(self.calls.get() + 1);
+        let mut output = verified_pair(a).1;
+        match self.fault {
+            11 => output.result.actual_resolution_stamp = Some([3; 32]),
+            13 => self.fault = 2,
+            14 => return Err(Error::Unknown),
+            15 => output.actual.micros = 6,
+            _ => {}
+        }
+        Ok(output)
     }
     fn settle(&mut self, _: &Admission, _: &PieceReceipt, _: &VerifiedOutput) -> Result<(), Error> {
-        panic!("must not settle")
+        assert_eq!(self.fault, 10);
+        self.commits += 1;
+        Ok(())
     }
 }
 impl RunnerAuthority for Fixture {
@@ -91,8 +110,13 @@ impl RunnerAuthority for Fixture {
         ))
     }
 }
-#[test]
-fn fenced_entrypoint() {
+impl dispatch::ManagedWorker for Fixture {
+    fn check_assignment(&mut self, pin: &dispatch::Assignment<'_>) -> Result<(), Error> {
+        pin.check(&self.a, &self.claim)
+    }
+}
+
+fn fixture_runner() -> (tempfile::TempDir, FsJobRecordStore, Fixture) {
     let dir = tempfile::tempdir().unwrap();
     let store = FsJobRecordStore::create_ambient(dir.path()).unwrap();
     let now = Timestamp::now();
@@ -142,13 +166,22 @@ fn fenced_entrypoint() {
         .unwrap();
     let a = fixture_admission(claim.token.epoch);
     let peer = a.principal.clone();
-    let mut host = Fixture {
+    let host = Fixture {
         peer,
         a,
         claim,
         calls: Rc::new(Cell::new(0)),
         fault: 0,
+        reservations: 0,
+        commits: 0,
     };
+    (dir, store, host)
+}
+
+#[test]
+fn fenced_entrypoint() {
+    let (_dir, store, mut host) = fixture_runner();
+    let id = host.claim.job.id.clone();
     assert_eq!(
         translate(&mut host, &store, &Peer, &Permit),
         Err(Error::Unsupported)
@@ -235,6 +268,28 @@ fn fenced_entrypoint() {
         ),
         Err(Error::Conflict)
     );
+    // A second logical operation settles only through the authenticated runner.
+    host.a.request.operation_id = 2;
+    host.a.request.budget_reservation.operation_id = 2;
+    host.a.request.budget_reservation.id = 2;
+    let (receipt, output) = verified_pair(&host.a);
+    assert_eq!(
+        journal.record(&mut host, &store, &Peer, &Permit, journal::Mutation::Reserve),
+        Ok(())
+    );
+    let settle = || journal::Mutation::Settle {
+        receipt: &receipt,
+        output: &output,
+    };
+    assert_eq!(journal.record(&mut host, &store, &Peer, &Permit, settle()), Ok(()));
+    assert_eq!(
+        journal.record(&mut host, &store, &Peer, &Permit, settle()),
+        Err(Error::Conflict)
+    );
+    assert!(matches!(
+        journal.recover(&mut host, &store, &Peer, &Permit),
+        Ok(journal::Status::Settled { batch_ref: 73, tokens: 4, micros: 1, .. })
+    ));
     host.claim.token.nonce.push('x');
     assert_eq!(
         translate(&mut host, &store, &Peer, &Permit),
@@ -335,29 +390,25 @@ fn journal_fences_duplicates_and_ambiguous_delivery() {
         assert!(results.contains(&Err(Failure::Occupied)));
     });
     let j = Journal::open(path, &wrapper).unwrap();
-    let r = PieceReceipt {
-        job_ref: a.request.job_ref,
-        piece_ref: a.request.piece_ref,
-        operation_id: 1,
-        attempt_id: 1,
-        claim_epoch: 1,
-        dependency_digest: [1; 32],
-        execution_digest: [1; 32],
-        projection_digest: [1; 32],
-        result_digest: [2; 32],
-        usage: Some(4),
-        charge_state: Charge::Reported,
-        state: State::Committed,
-    };
+    let (r, output) = verified_pair(&a);
+    let mut wrong = verified_pair(&a).1;
+    wrong.result.actual_resolution_stamp = Some([3; 32]);
+    assert_eq!(j.settle(id, &a, &r, &wrong, || Ok(())), Err(Failure::Invalid));
+    wrong.result.actual_resolution_stamp = Some([1; 32]);
+    wrong.actual.tokens += 1;
+    assert_eq!(j.settle(id, &a, &r, &wrong, || Ok(())), Err(Failure::Invalid));
+    wrong.actual.tokens -= 1;
+    wrong.digest = [3; 32];
+    assert_eq!(j.settle(id, &a, &r, &wrong, || Ok(())), Err(Failure::Invalid));
     assert_eq!(
-        j.settle(id, &a, &r, 1, || Err(Failure::Invalid)),
+        j.settle(id, &a, &r, &output, || Err(Failure::Invalid)),
         Err(Failure::Invalid)
     );
     assert!(matches!(j.status(id, &a), Ok(Status::Reserved)));
     let settle = || {
         barrier.wait();
         let other = Journal::open(path, &wrapper).unwrap();
-        other.settle(id, &a, &r, 1, || Ok(()))
+        other.settle(id, &a, &r, &output, || Ok(()))
     };
     std::thread::scope(|scope| {
         let first = scope.spawn(settle);
@@ -397,3 +448,76 @@ fn journal_fences_duplicates_and_ambiguous_delivery() {
     assert!(matches!(reopened.status(unknown, &other), Err(Failure::Uncertain)));
 }
 
+
+fn verified_pair(a: &Admission) -> (PieceReceipt, VerifiedOutput) {
+    let r = PieceReceipt {
+        job_ref: a.request.job_ref,
+        piece_ref: a.request.piece_ref,
+        operation_id: a.request.operation_id,
+        attempt_id: 1,
+        claim_epoch: a.request.claim_epoch,
+        dependency_digest: [1; 32],
+        execution_digest: [1; 32],
+        projection_digest: [1; 32],
+        result_digest: [2; 32],
+        usage: Some(4),
+        charge_state: Charge::Reported,
+        state: State::Committed,
+    };
+    let output = VerifiedOutput {
+        result: StageResult {
+            operation_id: r.operation_id,
+            status: State::Verified,
+            bounded_value: Value::ValidatedBatchRef(73),
+            witnesses: vec![r.piece_ref],
+            actual_resolution_stamp: Some(r.execution_digest),
+            usage: r.usage,
+            charge_state: Charge::Reported,
+        },
+        digest: r.result_digest,
+        actual: Cost { tokens: 4, micros: 1 },
+    };
+    (r, output)
+}
+
+#[test]
+fn managed_dispatch_is_fenced_and_never_replayed() {
+    use journal::{Journal, Status};
+    let wrapper = harw_secrets::LocalHpkeDekWrapper::new(
+        "fixture/operation", 1, harw_secrets::CryptoPolicy::strongest(),
+        secrecy::SecretBox::new(vec![7; 32].into_boxed_slice()),
+    ).unwrap();
+    for fault in 10..=15 {
+        let (_dir, store, mut host) = fixture_runner();
+        let private = tempfile::tempdir().unwrap();
+        let assigned = host.claim.clone();
+        let run = |host: &mut Fixture, claim: &JobClaim| {
+            let journal = Journal::open(private.path(), &wrapper).unwrap();
+            dispatch::run_one(host, &store, &journal, &Peer, &Permit, claim)
+        };
+        let mut stale = assigned.clone();
+        stale.token.nonce.push('x');
+        host.fault = fault;
+        assert!(matches!(run(&mut host, &stale), Err(Error::Stale)));
+        assert_eq!(host.reservations, 0);
+        let original = host.a.clone();
+        for _ in 0..2 {
+            let result = run(&mut host, &assigned);
+            if fault == 10 {
+                assert!(matches!(result, Ok(Status::Settled {
+                    batch_ref: 73, tokens: 4, micros: 1, ..
+                })));
+            } else {
+                assert!(matches!(result, Ok(Status::AckUnknown)));
+            }
+            // Restore the original authorization only for reading after restart.
+            host.a = original.clone();
+            host.fault = fault;
+        }
+        host.a.request.budget_reservation.capacity[0] += 1;
+        assert!(matches!(run(&mut host, &assigned), Ok(Status::AckUnknown)));
+        assert_eq!(host.reservations, 1);
+        assert_eq!(host.calls.get(), if fault == 12 { 0 } else { 1 });
+        assert_eq!(host.commits, if fault == 10 { 1 } else { 0 });
+    }
+}
