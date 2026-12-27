@@ -232,7 +232,9 @@ mod store_test;
 pub mod journal;
 pub mod value;
 
-// No production ManagedWorker until the authenticated owner enforces the
-// dispatch fence and durable budget/receipt transaction.
-#[allow(dead_code)]
 mod dispatch;
+
+// The production guard requires the real projection-only AgentTool ceiling.
+// Tests can exercise the journal contract independently of that dependency.
+#[cfg(any(feature = "agent-bridge", test))]
+pub mod transaction;

@@ -19,6 +19,7 @@ struct Fixture {
     fault: u8,
     reservations: usize,
     commits: usize,
+    ledger: Option<transaction::Readback>,
 }
 impl Authority for Fixture {
     type Caller = Peer;
@@ -197,6 +198,7 @@ fn worker(claim: JobClaim) -> Fixture {
         fault: 0,
         reservations: 0,
         commits: 0,
+        ledger: None,
     }
 }
 
@@ -593,4 +595,144 @@ fn legacy_history_without_allocation_proof_is_preserved_and_blocked() {
     assert!(journal::Journal::provision_fixture(dir.path(), &wrapper).is_err());
     assert_eq!(std::fs::read(old).unwrap().as_slice(), sentinel);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+fn owner_domain() -> journal::JournalDomain {
+    journal::JournalDomain { owner: 1, incarnation: [7; 32], generation: 1 }
+}
+
+// A faultable owner record for guard tests only. The existing Bridge remains
+// the sole caller of Authority::invoke_once.
+impl transaction::OwnerLedger for Fixture {
+    fn readback(&mut self, _: &Peer, _: &Permit, _: &JobClaim, _: &Admission)
+        -> Result<transaction::Readback, Error> {
+        let mut row = self.ledger.clone().unwrap_or_else(|| transaction::Readback {
+            domain: owner_domain(),
+            binding: [8; 32],
+            admission: self.a.clone(),
+            claim: self.claim.clone(),
+            revision: 1,
+            allocation: transaction::Allocation::Available,
+        });
+        match self.fault {
+            32 => row.binding = [9; 32],
+            33 => row.claim.token.nonce.push('x'),
+            39 => row.domain.generation += 1,
+            _ => {}
+        }
+        Ok(row)
+    }
+
+    fn compare_exchange(&mut self, caller: &Peer, grant: &Permit, previous: &transaction::Readback,
+        change: transaction::Change<'_>) -> Result<u64, Error> {
+        use transaction::{Allocation, Change};
+        let mut row = self.readback(caller, grant, &previous.claim, &previous.admission)?;
+        if row.revision != previous.revision || self.fault == 34 {
+            return Err(Error::Conflict);
+        }
+        row.allocation = match (&row.allocation, change) {
+            (Allocation::Available, Change::Reserve) => {
+                self.reservations += 1;
+                Allocation::Reserved
+            }
+            (Allocation::Reserved, Change::Unknown) => Allocation::AckUnknown,
+            (Allocation::Reserved, Change::Settle { receipt, output }) => {
+                let Value::ValidatedBatchRef(batch) = &output.result.bounded_value
+                    else { return Err(Error::Denied); };
+                self.commits += 1;
+                Allocation::Settled {
+                    receipt: *receipt,
+                    batch: if self.fault == 31 { 74 } else { *batch },
+                    actual: output.actual,
+                }
+            }
+            _ => return Err(Error::Conflict),
+        };
+        row.revision += 1;
+        let revision = row.revision;
+        self.ledger = Some(row);
+        if self.fault == 30 { return Err(Error::Unknown); }
+        Ok(revision)
+    }
+}
+
+#[test]
+fn owner_guard_requires_both_records_and_never_dispatches() {
+    use transaction::{Allocation, Transaction};
+    let wrapper = harw_secrets::LocalHpkeDekWrapper::new(
+        "fixture/operation", 1, harw_secrets::CryptoPolicy::strongest(),
+        secrecy::SecretBox::new(vec![7; 32].into_boxed_slice()),
+    ).unwrap();
+    for fault in 29..=39 {
+        let (_dir, store, mut host) = fixture_runner();
+        let private = tempfile::tempdir().unwrap();
+        let path = private.path().join("owner");
+        journal::Journal::provision_owner(&path, &wrapper, owner_domain()).unwrap();
+        let changed = journal::JournalDomain { generation: 2, ..owner_domain() };
+        assert!(journal::Journal::provision_owner(&path, &wrapper, changed).is_err());
+        assert!(journal::Journal::open_owner(&path, &wrapper, changed).is_err());
+        let assigned = host.claim.clone();
+        let a = host.a.clone();
+        let (receipt, output) = verified_pair(&a);
+        host.fault = fault;
+        {
+            let j = journal::Journal::open_owner(&path, &wrapper, owner_domain()).unwrap();
+            let mut tx = Transaction::new(&store, &j, &assigned, &a, [8; 32]).unwrap();
+            let reserved = tx.reserve(&mut host, &Peer, &Permit);
+            match fault {
+                30 | 34 => assert_eq!(reserved, Err(Error::Unknown)),
+                32 | 33 | 39 => {
+                    assert_eq!(reserved, Err(Error::Stale));
+                    assert_eq!(host.reservations, 0);
+                    assert_eq!(host.calls.get(), 0);
+                    continue;
+                }
+                _ => {
+                    reserved.unwrap();
+                    if fault == 35 {
+                        host.a.grant_epoch += 1;
+                        assert_eq!(tx.begin(&mut host, &Peer, &Permit), Err(Error::Stale));
+                        host.a = a.clone();
+                    } else {
+                        tx.begin(&mut host, &Peer, &Permit).unwrap();
+                        match fault {
+                            36 => {
+                                tx.unknown(&mut host, &Peer, &Permit).unwrap();
+                                assert!(matches!(&host.ledger.as_ref().unwrap().allocation,
+                                    Allocation::AckUnknown));
+                            }
+                            37 => assert_eq!(tx.begin(&mut host, &Peer, &Permit), Err(Error::Conflict)),
+                            38 => {
+                                host.ledger.as_mut().unwrap().revision += 1;
+                                assert_eq!(tx.settle(&mut host, &Peer, &Permit, &receipt, &output),
+                                    Err(Error::Unknown));
+                            }
+                            _ => {
+                                let settled = tx.settle(&mut host, &Peer, &Permit, &receipt, &output);
+                                if fault == 31 { assert_eq!(settled, Err(Error::Unknown)); }
+                                else { settled.unwrap(); }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(tx.begin(&mut host, &Peer, &Permit), Err(Error::Conflict));
+        }
+        let j = journal::Journal::open_owner(&path, &wrapper, owner_domain()).unwrap();
+        let mut restarted = Transaction::new(&store, &j, &assigned, &a, [8; 32]).unwrap();
+        host.fault = 0;
+        assert_eq!(restarted.reserve(&mut host, &Peer, &Permit), Err(Error::Unknown));
+        let verified = restarted.verify(&mut host, &Peer, &Permit, &receipt, &output);
+        if fault == 29 {
+            verified.unwrap();
+            host.fault = 1;
+            assert_eq!(restarted.verify(&mut host, &Peer, &Permit, &receipt, &output),
+                Err(Error::Denied));
+        } else {
+            assert!(verified.is_err());
+        }
+        assert_eq!(host.reservations, if fault == 34 { 0 } else { 1 });
+        assert_eq!(host.commits, if matches!(fault, 29 | 31) { 1 } else { 0 });
+        assert_eq!(host.calls.get(), 0);
+    }
 }

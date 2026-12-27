@@ -1,8 +1,11 @@
 //! Private one-piece adapter for an existing managed worker. No job creation,
 //! loop, retry, provider selection or generic operation dispatch.
 use super::*;
+#[cfg(test)]
 use harw_app_adapter::private_job::{Charge, PieceReceipt, State};
+#[cfg(test)]
 use harw_job_store::FsJobRecordStore;
+#[cfg(test)]
 use journal::{Journal, Mutation, Status};
 
 pub(super) struct Assignment<'a> {
@@ -19,6 +22,7 @@ impl Assignment<'_> {
             || self.claim.token != live.token
             || self.claim.lease.holder != live.lease.holder
             || !self.claim.lease.matches_token(&self.claim.token)
+            || !live.lease.matches_token(&live.token)
         {
             return Err(Error::Stale);
         }
@@ -29,6 +33,7 @@ impl Assignment<'_> {
 // The owner must bind Authority to this worker's exact lease. Its reserve,
 // send and settlement implementations must enforce the fence at their own
 // linearization points. No blanket implementation for arbitrary runners.
+#[cfg(test)]
 pub(super) trait ManagedWorker: RunnerAuthority {
     fn check_assignment(&mut self, assignment: &Assignment<'_>) -> Result<(), Error>;
 
@@ -37,6 +42,7 @@ pub(super) trait ManagedWorker: RunnerAuthority {
     fn owner_settlement(&mut self, assignment: &Assignment<'_>) -> Result<Status, Error>;
 }
 
+#[cfg(test)]
 pub(super) fn run_one<A: ManagedWorker>(
     host: &mut A,
     store: &FsJobRecordStore,

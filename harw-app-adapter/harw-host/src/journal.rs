@@ -135,12 +135,25 @@ pub enum Status {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    domain: Option<JournalDomain>,
     key: String,
     binding: Binding,
     status: Status,
 }
 
+/// Opaque incarnation and generation from the authenticated owner checkpoint.
+/// This value identifies a journal. It is never an authorization credential.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JournalDomain {
+    pub owner: u64,
+    pub incarnation: Digest,
+    pub generation: u64,
+}
+
 pub struct Journal<'a> {
+    pub(super) domain: Option<JournalDomain>,
     rows: RecordStore<Row>,
     wrapper: &'a dyn DekWrapper,
 }
@@ -164,13 +177,64 @@ impl<'a> Journal<'a> {
             return Err(Failure::Invalid);
         }
         Ok(Self {
+            domain: None,
             rows: RecordStore::create_ambient(path)?,
             wrapper,
         })
     }
 
-    // Production provisioning awaits the authenticated owner's reconciliation
-    // protocol. Even fixtures must never stamp an existing directory.
+    const OWNER_FORMAT: &'static str = "private-translation-owner-v4";
+
+    fn header(domain: JournalDomain) -> Result<Vec<u8>, Failure> {
+        if domain.owner == 0 || domain.incarnation == [0; 32] || domain.generation == 0 {
+            return Err(Failure::Invalid);
+        }
+        serde_json::to_vec(&(Self::OWNER_FORMAT, domain)).map_err(|_| Failure::Invalid)
+    }
+
+    /// Provision only a fresh child of the owner's private storage directory
+    /// using its dedicated wrapping key. This cannot adopt or reset a journal.
+    /// Publish the new domain in the owner ledger only after reconciliation,
+    /// durable provisioning and successful open. Never retry by deleting rows.
+    pub fn provision_owner(path: &std::path::Path, wrapper: &dyn DekWrapper,
+        domain: JournalDomain) -> Result<(), Failure> {
+        use std::io::Write;
+        let parent = path.parent().filter(|p| p.is_absolute()).ok_or(Failure::Invalid)?;
+        let marker = envelope::seal_v3(wrapper, &CryptoPolicy::strongest(),
+            SecretId::new(), &Self::header(domain)?).map_err(|_| Failure::Uncertain)?;
+        let bytes = serde_json::to_vec(&marker).map_err(|_| Failure::Invalid)?;
+        let mut directory = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+        directory.create(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => Failure::Occupied,
+            _ => Failure::Uncertain,
+        })?;
+        let mut file = std::fs::File::create_new(path.join(Self::OWNER_FORMAT))
+            .map_err(|_| Failure::Uncertain)?;
+        file.write_all(&bytes).and_then(|_| file.sync_all())
+            .and_then(|_| std::fs::File::open(path)?.sync_all())
+            .and_then(|_| std::fs::File::open(parent)?.sync_all())
+            .map_err(|_| Failure::Uncertain)
+    }
+
+    /// No in-place stamp or fallback to the legacy fixture format. Even a
+    /// valid header needs the matching current owner CAS on every transaction.
+    pub fn open_owner(path: &std::path::Path, wrapper: &'a dyn DekWrapper,
+        domain: JournalDomain) -> Result<Self, Failure> {
+        if !path.is_absolute() || path.join(Self::FORMAT).try_exists().map_err(|_| Failure::Invalid)? {
+            return Err(Failure::Invalid);
+        }
+        let bytes = std::fs::read(path.join(Self::OWNER_FORMAT)).map_err(|_| Failure::Invalid)?;
+        let marker: SecretRecord = serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?;
+        let clear = envelope::open_v3(wrapper, &marker).map_err(|_| Failure::Invalid)?;
+        if &clear.expose_secret()[..] != Self::header(domain)?.as_slice() {
+            return Err(Failure::Invalid);
+        }
+        Ok(Self { domain: Some(domain), rows: RecordStore::create_ambient(path)?, wrapper })
+    }
+
+    // Legacy fixtures must never stamp an existing directory.
     #[cfg(test)]
     pub(super) fn provision_fixture(path: &std::path::Path, wrapper: &dyn DekWrapper) -> Result<(), Failure> {
         use std::io::Write;
@@ -204,7 +268,7 @@ impl<'a> Journal<'a> {
         let bytes = envelope::open_v3(self.wrapper, &row.sealed).map_err(|_| Failure::Uncertain)?;
         let entry: Entry =
             serde_json::from_slice(bytes.expose_secret()).map_err(|_| Failure::Invalid)?;
-        if entry.key != id || entry.binding != Binding::new(a)? {
+        if entry.domain != self.domain || entry.key != id || entry.binding != Binding::new(a)? {
             return Err(Failure::Invalid);
         }
         Ok(entry)
@@ -232,6 +296,7 @@ impl<'a> Journal<'a> {
         let allocation = self.seal(
             SecretId::new(),
             &Entry {
+                domain: self.domain,
                 key: Self::allocation_key(a),
                 binding: Binding::new(a)?,
                 status: Status::Reserved,
@@ -240,6 +305,7 @@ impl<'a> Journal<'a> {
         let marker = self.seal(
             SecretId::new(),
             &Entry {
+                domain: self.domain,
                 key: format!("used-{id}"),
                 binding: Binding::new(a)?,
                 status: Status::Reserved,
@@ -248,6 +314,7 @@ impl<'a> Journal<'a> {
         let row = self.seal(
             SecretId::new(),
             &Entry {
+                domain: self.domain,
                 key: id.to_owned(),
                 binding: Binding::new(a)?,
                 status: Status::Reserved,
@@ -338,13 +405,12 @@ impl<'a> Journal<'a> {
 }
 // The work ID must be opaque and the operation stable across attempts.
 // RecordStore validates the full component. No app or model supplies a path.
-fn operation_key(claim: &JobClaim, a: &Admission) -> String {
+pub(super) fn operation_key(claim: &JobClaim, a: &Admission) -> String {
     format!("op-{}-{:016x}", claim.job.id.as_str(), a.request.operation_id)
 }
 
 pub(super) enum Mutation<'a> {
     Reserve,
-    #[cfg(test)]
     AckUnknown,
     Settle {
         receipt: &'a PieceReceipt,
@@ -361,6 +427,7 @@ impl Journal<'_> {
         Err(Error::Unsupported)
     }
 
+    #[cfg(test)]
     pub(super) fn recover_for<A: dispatch::ManagedWorker>(
         &self, host: &mut A, store: &harw_job_store::FsJobRecordStore,
         caller: &A::Caller, grant: &A::Grant,
@@ -406,6 +473,10 @@ impl Journal<'_> {
         expected: Option<&dispatch::Assignment<'_>>,
     ) -> Result<(), Error> {
         let (a, claim) = preflight(host, store, caller, grant)?;
+        #[cfg(not(test))]
+        if expected.is_none() {
+            return Err(Error::Denied);
+        }
         if let Some(pin) = expected {
             pin.check(&a, &claim)?;
         }
@@ -440,8 +511,7 @@ impl Journal<'_> {
         };
         let result = check().and_then(|()| match mutation {
             Mutation::Reserve => self.reserve(id, &a),
-            #[cfg(test)]
-            Mutation::AckUnknown => self.unknown(id, &a),
+            Mutation::AckUnknown => self.transition(id, &a, Status::AckUnknown, check),
             Mutation::Settle { receipt, output } => {
                 self.settle(id, &a, receipt, output, check)
             }
