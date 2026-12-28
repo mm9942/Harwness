@@ -56,6 +56,7 @@ pub use providers::adapter::{AdapterCapability, AdapterManifest, AppAdapterSessi
 pub use providers::analysis::{
     AnalysisFinding, AnalysisInput, AnalysisPartition, AnalysisPermit, AnalysisRequestReview,
     AnalysisResult, AnalysisReview, AnalysisSpan, ContinuityKind, VerificationKind,
+    ExternalAnalysisBatch, ExternalAnalysisReceipt, ExternalAnalysisRoute,
 };
 #[cfg(feature = "app-provider-management")]
 pub use providers::content::{ContentCandidate, ContentFrame, ContentPermit, ContentSource};

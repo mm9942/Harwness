@@ -1,6 +1,6 @@
 //! Embedded, process-local adapter. Registration limits this handle only.
 //! It authenticates neither an Android package nor a remote device.
-use super::analysis::{self, AnalysisInput, AnalysisPartition, AnalysisPermit};
+use super::analysis::{self, AnalysisInput, AnalysisPartition, AnalysisPermit, ExternalAnalysisRoute};
 use super::local_document::{ExternalDocumentReview, HINT_BYTES, LocalDocumentReview};
 use super::content::{ContentFrame, ContentPermit, ContentSource};
 use super::{
@@ -22,6 +22,7 @@ pub enum AdapterCapability {
     ExternalDocument,
     ReviewedSelection,
     AnalyzeContent,
+    ExternalAnalysis,
 }
 
 #[derive(uniffi::Record)]
@@ -70,8 +71,8 @@ fn negotiate(
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
         })
-        || manifest.requested.len() > 7
-        || approved.len() > 7
+        || manifest.requested.len() > 8
+        || approved.len() > 8
         || manifest
             .requested
             .iter()
@@ -211,7 +212,24 @@ impl AppAdapterSession {
         tasks: Vec<AnalysisPartition>,
     ) -> Result<Arc<AnalysisPermit>, MobileError> {
         self.issue(AdapterCapability::AnalyzeContent, |store| {
-            analysis::prepare(store, source_locale, target_locale, input, tasks)
+            analysis::prepare(store, source_locale, target_locale, input, tasks, Vec::new())
+        })
+    }
+
+    /// Explicitly opt into external role handoff. Unlisted roles must have
+    /// exact local pins. Never infer a replacement route after an error.
+    pub fn prepare_external_analysis(
+        &self,
+        source_locale: String,
+        target_locale: String,
+        input: AnalysisInput,
+        tasks: Vec<AnalysisPartition>,
+        routes: Vec<ExternalAnalysisRoute>,
+    ) -> Result<Arc<AnalysisPermit>, MobileError> {
+        self.check(AdapterCapability::AnalyzeContent)?;
+        if routes.is_empty() { return Err(denied()); }
+        self.issue(AdapterCapability::ExternalAnalysis, |store| {
+            analysis::prepare(store, source_locale, target_locale, input, tasks, routes)
         })
     }
 

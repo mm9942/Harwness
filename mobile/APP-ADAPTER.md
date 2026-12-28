@@ -82,10 +82,10 @@ The existing Kotlin wrappers share HarwOperation for cancel and close.
 
 ## Reviewed terminology, continuity and verification
 
-Request and independently grant `AnalyzeContent`. Each auxiliary role must
-have an exact supported local API assignment and a destination-bound key.
-Missing, disabled and external role assignments fail closed. An external
-**translation** assignment is supported by the document handoff below.
+Request and independently grant `AnalyzeContent`. Local roles require exact
+supported API assignments with destination-bound keys. For externally owned
+roles also grant `ExternalAnalysis` and follow the handoff below. Missing,
+disabled and mismatched assignments fail closed without substitution.
 No arbitrary prompt, tool, URL, renderer handle or account field goes into
 a role request. Exclude credentials, URLs and private controls at capture.
 The native text filter rejects common markers but cannot identify every secret.
@@ -98,7 +98,7 @@ The native text filter rejects common markers but cannot identify every secret.
    heading, prose or footnote literals starting at a zero-based frame ordinal.
    Keep inline groups whole. Same-role ranges cannot overlap.
 2. Inspect `permit.review()` including reviewId, source kind, locales, ordered
-   requests (partition, provider, model, endpoint, inputBytes, outputLimit),
+   requests (partition, provider, model, endpoint, account, inputBytes, outputLimit),
    plannedRequests, totalInputBytes, reservedOutputTokens and parallelism.
    At most 8 requests per permit, 12 KiB JSON and 2,048 output tokens each,
    narrowed by model limits. Input bytes exclude fixed instructions and
@@ -107,11 +107,11 @@ The native text filter rejects common markers but cannot identify every secret.
    ceilings. The host must enforce one aggregate workflow limit including
    any later checks. Obtain explicit approval before any send. Review the
    actual candidate and verification recipients again before verification.
-3. Off the UI thread call `permit.executeConfirmed(approvedReview, index, fresh)`
+3. For local API tasks off the UI thread call `permit.executeConfirmed(approvedReview, index, fresh)`
    once per zero-based review index. Reprobe the foreground source each time.
    Use at most the reviewed parallelism (at most two), serializing the same
    endpoint. Each failed execution retires the plan. No retry or repair loop.
-   The review expires after 120 seconds and each call has a 30 second timeout.
+   The review expires after 120 seconds and each local call has a 30 second timeout.
    Cancel on navigation, selection change or authority loss and revoke the
    session, even if a blocking call outlives its coroutine.
 4. Call `permit.finishConfirmed(fresh)` once for ordered AnalysisResult values
@@ -121,6 +121,57 @@ The native text filter rejects common markers but cannot identify every secret.
    half-open UTF-8 byte offsets start/end within that literal. Checks carry
    ordinal, slotId and verdict. Findings are untrusted advice. No writes to
    series memory, automatic correction or renderer effects occur.
+
+### External auxiliary calls (Kotlin UniFFI)
+
+Use `session.prepareExternalAnalysis(sourceLocale, targetLocale, input, tasks, routes)`
+for a plan with any externally owned role. Supply one
+`ExternalAnalysisRoute(role, provider, account, model)` per external role.
+For ChatGPT use `chatgpt-plan` and the opaque account reference from the
+authorized account owner. Never pass raw tokens or identity. Other roles
+in the same plan must have exact local API assignments. The ordinary
+`prepareAnalysis` method stays local only.
+
+The return type is the same `AnalysisPermit`, including the same hint handoff.
+Require the complete approved review including the ordered roles, accounts,
+models, partitions, bytes and output ceilings. An external review row has
+non-null account and empty endpoint. Local rows have null account. Any plan
+including an external role is strictly serial, in review order, even across
+different accounts. Do not start a second plan to bypass its limits.
+
+* Bind a fresh authorized live lease to each exact external row. An
+  ExternalRolePin checks the local profile, role, assignment generation,
+  provider, account reference and model. Kotlin still checks live identity,
+  scope, model eligibility, consent, navigation and foreground state.
+* `permit.takeConfirmedBatch(approvedReview, index, fresh)` yields an
+  ExternalAnalysisBatch with receipt, inputJson, instruction and outputLimit.
+  The receipt contains reviewId, index, provider, account, model and sequence.
+  It correlates one handoff and never authorizes transport. Keep it local.
+* Send only inputJson and instruction as model content. Use the authorized
+  model with tools disabled. For Browser's ChatGPT owner call
+  `externalResponse(lease, batch.inputJson, batch.instruction, batch.outputLimit.toInt(), null) { ... }`.
+  The null documentCount avoids the document-only values schema. Check the
+  live source and `permit.isCurrent(fresh, batch.receipt)` inside admission
+  before writing. Cancel and retire the lease on stale state, timeout,
+  failure or uncertain transmission. Never retry. Recheck all live leases
+  and foreground authority before publishing or sharing any findings.
+* Accept only a complete, tool-free, matching-model reply with positive
+  integral output usage including reasoning. Call
+  `permit.acceptBatch(fresh, batch.receipt, answer.text, answer.outputTokens.toULong())`
+  once. The native permit checks the receipt, pinned state, candidate,
+  reviewed output ceiling and role JSON. The ceiling is a local acceptance
+  limit and cannot guarantee upstream billing. External AnalysisResult
+  inputTokens is zero because the owner reports only output usage.
+* Use `executeConfirmed(approvedReview, index, fresh)` for any local row.
+  End with `finishConfirmed(fresh)` after all receipts are accepted. On loss
+  of authority call `cancel()`, revoke the session and interrupt transport
+  through the Kotlin owner. Rust never obtains network authority for these
+  external assignments.
+
+The offline fixture `external_roles_are_serial_exact_and_require_live_one_use_receipts`
+covers role/model/account mismatch, replay, stale candidate and reassignment,
+ordering, malformed replies, usage limits, session revocation and native
+handoff into translated document input. It uses synthetic replies only.
 
 ### Role JSON
 

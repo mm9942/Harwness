@@ -2,12 +2,13 @@
 //! No generic prompt, tools, browsing, retry, memory write or patch authority.
 use super::{
     AppFunction, LocalPagePatch, LocalPageRole, ProviderStore, ROUTE_WRITES,
+    app_models::ExternalRolePin,
     content::{ContentFrame, ContentSource},
     ensure_outside_runtime, internal,
     local_translation::{MAX_INPUT_BYTES, Pin, REVIEW_TTL, unavailable},
 };
 use crate::{secrets::KeystoreSecretResolver, types::MobileError};
-use harw_config::app_models::AppModelRole;
+use harw_config::app_models::{AppModelRole, AppModelSelection};
 use harw_frontend_ir::{document::{Limits, MAX_DOCUMENT_SLOTS, MAX_DOCUMENT_SOURCE_BYTES}, live};
 use harw_types::cancel::{CancelReason, CancelToken};
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,7 @@ const MAX_ROWS: usize = 64;
 const MAX_FINDINGS: usize = 8;
 const OUTPUT: u32 = 2048;
 static NEXT_REVIEW: AtomicU64 = AtomicU64::new(1);
+static NEXT_RECEIPT: AtomicU64 = AtomicU64::new(1);
 
 fn invalid() -> MobileError {
     internal("Invalid content analysis partition or finding")
@@ -44,12 +46,42 @@ pub struct AnalysisPartition {
     pub count: u32,
 }
 
+/// One explicit external assignment per externally managed role. Account
+/// is the existing opaque reference, never a bearer token or a user name.
+#[derive(uniffi::Record)]
+pub struct ExternalAnalysisRoute {
+    pub role: AppFunction,
+    pub provider: String,
+    pub account: String,
+    pub model: String,
+}
+
+/// Host-local correlation only. Never include this record in model input.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ExternalAnalysisReceipt {
+    pub review_id: u64,
+    pub index: u32,
+    pub provider: String,
+    pub account: String,
+    pub model: String,
+    pub sequence: u64,
+}
+
+#[derive(uniffi::Record)]
+pub struct ExternalAnalysisBatch {
+    pub receipt: ExternalAnalysisReceipt,
+    pub input_json: String,
+    pub instruction: String,
+    pub output_limit: u32,
+}
+
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AnalysisRequestReview {
     pub partition: AnalysisPartition,
     pub provider: String,
     pub model: String,
     pub endpoint: String,
+    pub account: Option<String>,
     pub input_bytes: u32,
     pub output_limit: u32,
 }
@@ -100,6 +132,7 @@ pub enum AnalysisFinding {
 pub struct AnalysisResult {
     pub partition: AnalysisPartition,
     pub findings: Vec<AnalysisFinding>,
+    /// External transport reports output only. Zero means input usage unavailable.
     pub input_tokens: u64,
     pub output_tokens: u64,
 }
@@ -385,9 +418,15 @@ impl Hint {
     }
 }
 
+enum AnalysisPin {
+    Local(Pin),
+    External(ExternalRolePin),
+}
+
 enum Task {
     Pending,
     Running,
+    Awaiting(ExternalAnalysisReceipt),
     Done(AnalysisResult),
 }
 
@@ -395,7 +434,7 @@ enum Task {
 pub struct AnalysisPermit {
     binding: Binding,
     review: AnalysisReview,
-    pins: Vec<Pin>,
+    pins: Vec<AnalysisPin>,
     secrets: KeystoreSecretResolver,
     created: Instant,
     cancel: CancelToken,
@@ -405,7 +444,7 @@ pub struct AnalysisPermit {
 
 pub(super) fn prepare(
     store: &ProviderStore, source_locale: String, target_locale: String,
-    input: AnalysisInput, tasks: Vec<AnalysisPartition>,
+    input: AnalysisInput, tasks: Vec<AnalysisPartition>, routes: Vec<ExternalAnalysisRoute>,
 ) -> Result<Arc<AnalysisPermit>, MobileError> {
     ensure_outside_runtime()?;
     partitions(&input, &tasks)?;
@@ -420,10 +459,33 @@ pub(super) fn prepare(
     }
     let mut pins = Vec::new();
     let mut requests = Vec::new();
-    let mut width = 2;
+    let mut external_roles = BTreeSet::new();
+    if routes.len() > 3 || routes.iter().any(|r|
+        !tasks.iter().any(|t| t.role == r.role) || !external_roles.insert(AppModelRole::from(r.role)))
+    {
+        return Err(invalid());
+    }
+    let mut width = if routes.is_empty() { 2 } else { 1 };
     let _lock = ROUTE_WRITES.lock().map_err(|_| unavailable())?;
     for &partition in &tasks {
         let text = payload(&input, partition, &source_locale, &target_locale)?;
+        if let Some(route) = routes.iter().find(|r| r.role == partition.role) {
+            let selection = AppModelSelection::External {
+                provider: route.provider.clone(), account: route.account.clone(), model: route.model.clone(),
+            };
+            let pin = ExternalRolePin::capture(&store.home, partition.role.into(), selection)?;
+            // Unknown external model metadata uses the same conservative IR defaults.
+            let limits = Limits::from_model(None, None);
+            let output_limit = OUTPUT.min(limits.output_tokens as u32);
+            if text.len() + 1024 + output_limit as usize > limits.context_tokens { return Err(invalid()); }
+            requests.push(AnalysisRequestReview {
+                partition, provider: route.provider.clone(), model: route.model.clone(),
+                endpoint: String::new(), account: Some(route.account.clone()),
+                input_bytes: text.len() as u32, output_limit,
+            });
+            pins.push(AnalysisPin::External(pin));
+            continue;
+        }
         let (pin, config) = Pin::capture(&store.home, &store.secrets, partition.role.into())?;
         let model = config.find_model(&pin.target).ok_or_else(unavailable)?;
         let route = config.providers.get(&pin.target.provider).ok_or_else(unavailable)?;
@@ -439,9 +501,9 @@ pub(super) fn prepare(
         ).map_err(|_| unavailable())?;
         requests.push(AnalysisRequestReview {
             partition, provider: pin.target.provider.clone(), model: pin.target.id.clone(),
-            endpoint: pin.endpoint.clone(), input_bytes: text.len() as u32, output_limit,
+            endpoint: pin.endpoint.clone(), account: None, input_bytes: text.len() as u32, output_limit,
         });
-        pins.push(pin);
+        pins.push(AnalysisPin::Local(pin));
     }
     // One lane per endpoint, even for independently configured aliases.
     width = width.min(requests.iter().map(|r| &r.endpoint).collect::<BTreeSet<_>>().len());
@@ -477,7 +539,10 @@ impl AnalysisPermit {
     fn current(&self, input: &AnalysisInput) -> Result<(), MobileError> {
         if self.cancel.is_cancelled()
             || snapshot(input, !self.binding.candidate.is_empty())? != self.binding
-            || !self.pins.iter().all(|pin| pin.current(&self.secrets))
+            || !self.pins.iter().all(|pin| match pin {
+                AnalysisPin::Local(local) => local.current(&self.secrets),
+                AnalysisPin::External(external) => external.current(),
+            })
             || self.created.elapsed() > REVIEW_TTL || self.cancel.is_cancelled()
         {
             return Err(unavailable());
@@ -509,9 +574,14 @@ impl AnalysisPermit {
         let mut guard = self.tasks.lock().map_err(|_| unavailable())?;
         let jobs = guard.as_mut().ok_or_else(unavailable)?;
         if !matches!(jobs.get(index), Some(Task::Pending)) { return Err(invalid()); }
+        if self.review.requests.iter().any(|r| r.account.is_some())
+            && jobs[..index].iter().any(|task| !matches!(task, Task::Done(_)))
+        {
+            return Err(invalid());
+        }
         let mut running = 0;
         for (i, task) in jobs.iter().enumerate() {
-            if matches!(task, Task::Running) {
+            if matches!(task, Task::Running | Task::Awaiting(_)) {
                 running += 1;
                 if self.review.requests[i].endpoint == self.review.requests[index].endpoint {
                     return Err(invalid());
@@ -535,21 +605,31 @@ impl AnalysisPermit {
         let request = &self.review.requests[index];
         let task = request.partition;
         let text = payload(fresh, task, &approved.source_locale, &approved.target_locale)?;
+        let AnalysisPin::Local(pin) = &self.pins[index] else { return Err(invalid()); };
         let (body, input_tokens, output_tokens) = send(
-            &self.pins[index], text.as_str(), task.instruction()?, request.output_limit,
+            pin, text.as_str(), task.instruction()?, request.output_limit,
         )?;
-        if input_tokens == 0 || !(1..=u64::from(request.output_limit)).contains(&output_tokens) {
+        if input_tokens == 0 { return Err(invalid()); }
+        self.complete(index, fresh, &body, input_tokens, output_tokens)?;
+        guard.complete = true;
+        Ok(())
+    }
+
+    fn complete(&self, index: usize, fresh: &AnalysisInput, body: &str,
+                input_tokens: u64, output_tokens: u64) -> Result<(), MobileError> {
+        let request = &self.review.requests[index];
+        if !(1..=u64::from(request.output_limit)).contains(&output_tokens) {
             return Err(invalid());
         }
         let result = AnalysisResult {
-            partition: task, findings: decode(fresh, task, &body)?,
+            partition: request.partition, findings: decode(fresh, request.partition, body)?,
             input_tokens, output_tokens,
         };
         self.current(fresh)?;
         let mut state = self.tasks.lock().map_err(|_| unavailable())?;
         let jobs = state.as_mut().ok_or_else(unavailable)?;
+        if !matches!(jobs[index], Task::Running) { return Err(invalid()); }
         jobs[index] = Task::Done(result);
-        guard.complete = true;
         Ok(())
     }
 }
@@ -577,6 +657,76 @@ impl AnalysisPermit {
             Ok((Zeroizing::new(response.message.ok_or_else(invalid)?),
                 response.usage.prompt_tokens(), response.usage.output_tokens))
         })
+    }
+
+    /// The host owns the account and the live lease. Only the two wire strings
+    /// go into the request. The receipt stays with the host until acceptance.
+    pub fn take_confirmed_batch(
+        &self, approved: AnalysisReview, index: u32, fresh: AnalysisInput,
+    ) -> Result<ExternalAnalysisBatch, MobileError> {
+        let mut guard = RetireOnFailure { permit: self, complete: false };
+        ensure_outside_runtime()?;
+        let i = index as usize;
+        if approved != self.review || !matches!(self.pins.get(i), Some(AnalysisPin::External(_))) {
+            return Err(invalid());
+        }
+        self.claim(i)?;
+        self.current(&fresh)?;
+        let request = &self.review.requests[i];
+        let input = payload(&fresh, request.partition, &approved.source_locale, &approved.target_locale)?;
+        if input.len() != request.input_bytes as usize { return Err(invalid()); }
+        let receipt = ExternalAnalysisReceipt {
+            review_id: approved.review_id, index,
+            provider: request.provider.clone(), account: request.account.clone().ok_or_else(invalid)?,
+            model: request.model.clone(),
+            sequence: NEXT_RECEIPT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| unavailable())?,
+        };
+        let batch = ExternalAnalysisBatch {
+            receipt: receipt.clone(), input_json: input.to_string(),
+            instruction: request.partition.instruction()?.into(), output_limit: request.output_limit,
+        };
+        let mut state = self.tasks.lock().map_err(|_| unavailable())?;
+        let jobs = state.as_mut().ok_or_else(unavailable)?;
+        if !matches!(jobs[i], Task::Running) || self.cancel.is_cancelled() { return Err(unavailable()); }
+        jobs[i] = Task::Awaiting(receipt);
+        guard.complete = true;
+        Ok(batch)
+    }
+
+    /// Call inside the external account owner's admission callback, including
+    /// immediately before writing. A receipt is correlation, never a credential.
+    pub fn is_current(&self, fresh: AnalysisInput, receipt: ExternalAnalysisReceipt) -> bool {
+        let valid = self.current(&fresh).is_ok() && self.tasks.lock().is_ok_and(|state| {
+            matches!(state.as_ref().and_then(|jobs| jobs.get(receipt.index as usize)),
+                Some(Task::Awaiting(expected)) if expected == &receipt)
+        });
+        if !valid { self.cancel(); }
+        valid
+    }
+
+    /// Accept only the owner's completed, model-checked, tool-free text.
+    /// Output usage includes reasoning. A failed or duplicate receipt is terminal.
+    pub fn accept_batch(
+        &self, fresh: AnalysisInput, receipt: ExternalAnalysisReceipt, response_json: String,
+        output_tokens: u64,
+    ) -> Result<(), MobileError> {
+        let mut guard = RetireOnFailure { permit: self, complete: false };
+        let body = Zeroizing::new(response_json);
+        ensure_outside_runtime()?;
+        let index = receipt.index as usize;
+        {
+            let mut state = self.tasks.lock().map_err(|_| unavailable())?;
+            let task = state.as_mut().and_then(|jobs| jobs.get_mut(index)).ok_or_else(invalid)?;
+            if !matches!(&*task, Task::Awaiting(expected) if expected == &receipt) {
+                return Err(invalid());
+            }
+            *task = Task::Running;
+        }
+        self.current(&fresh)?;
+        self.complete(index, &fresh, &body, 0, output_tokens)?;
+        guard.complete = true;
+        Ok(())
     }
 
     /// Return advisory findings in review order only after a final live probe.
@@ -716,7 +866,7 @@ mod tests {
         store.set_route_models(route.id.clone(), vec!["terms".into(), "relations".into(), "check".into()])?;
         let choice = |name: &str| AppModelChoice::Exact { provider: route.id.clone(), model: name.into() };
         let requested = vec![AdapterCapability::AnalyzeContent, AdapterCapability::ExternalDocument,
-            AdapterCapability::TranslateDocument];
+            AdapterCapability::TranslateDocument, AdapterCapability::ExternalAnalysis];
         let manifest = || AdapterManifest {
             contract_version: 1, app_id: "dev.harw.fixture".into(), requested: requested.clone(),
         };
@@ -826,6 +976,24 @@ mod tests {
         store.set_app_model_assignment(Continuity, choice("terms"))?;
         store.set_app_model_assignment(Continuity, choice("relations"))?;
         assert!(reassigned.execute(&reassigned.review(), 0, &sample(), |_,_,_,_| panic!("changed pin")).is_err());
+        store.set_app_model_assignment(Continuity, AppModelChoice::External {
+            provider: provider.clone(), account: account.clone(), model: model.clone(),
+        })?;
+        let mixed = session.prepare_external_analysis("ja".into(), "de".into(), before(),
+            vec![task(Terminology), task(Continuity)], vec![ExternalAnalysisRoute {
+                role: Continuity, provider: provider.clone(), account: account.clone(), model: model.clone(),
+            }])?;
+        let all = mixed.review();
+        assert_eq!(all.parallelism, 1);
+        assert!(all.requests[0].account.is_none() && all.requests[1].account.is_some());
+        mixed.execute(&all, 0, &before(), |pin, _, _, _| {
+            assert_eq!(pin.target.id, "terms");
+            Ok((Zeroizing::new(TERMS.into()), 7, 9))
+        })?;
+        let next = mixed.take_confirmed_batch(all, 1, before())?;
+        mixed.accept_batch(before(), next.receipt, RELS.into(), 12)?;
+        assert_eq!(mixed.finish_confirmed(before())?.len(), 2);
+        store.set_app_model_assignment(Continuity, choice("relations"))?;
         let cancelled = prepare()?;
         assert!(cancelled.execute(&cancelled.review(), 0, &sample(), |_,_,_,_| {
             session.revoke();
@@ -833,6 +1001,132 @@ mod tests {
         }).is_err());
         assert!(cancelled.finish_confirmed(sample()).is_err());
         assert!(prepare().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn external_roles_are_serial_exact_and_require_live_one_use_receipts()
+        -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = ProviderStore::new(dir.path().to_str().ok_or("path")?.into(), MemoryKeystore::new())?;
+        let grants = vec![AdapterCapability::AnalyzeContent, AdapterCapability::ExternalAnalysis,
+            AdapterCapability::ExternalDocument];
+        let manifest = || AdapterManifest {
+            contract_version: 1, app_id: "dev.harw.external".into(), requested: grants.clone(),
+        };
+        let session = store.clone().register_app_adapter(manifest(), grants.clone())?;
+        let provider = "chatgpt-plan".to_owned();
+        let account = "a".repeat(64);
+        let route = |role, name: &str| ExternalAnalysisRoute {
+            role, provider: provider.clone(), account: account.clone(), model: name.into(),
+        };
+        let choice = |name: &str| AppModelChoice::External {
+            provider: provider.clone(), account: account.clone(), model: name.into(),
+        };
+        for (role, name) in [(Terminology, "gpt-t"), (Continuity, "gpt-c"),
+                             (Verification, "gpt-v"), (AppFunction::Translation, "gpt-d")] {
+            store.set_app_model_assignment(role, choice(name))?;
+        }
+        let before = || AnalysisInput { content: sample().content, translation: vec![] };
+        let tasks = || vec![task(Terminology), task(Continuity)];
+        let routes = || vec![route(Terminology, "gpt-t"), route(Continuity, "gpt-c")];
+        let prepare = || session.prepare_external_analysis("ja".into(), "de".into(), before(), tasks(), routes());
+        let denied = store.clone().register_app_adapter(manifest(), vec![AdapterCapability::AnalyzeContent])?;
+        assert!(denied.prepare_external_analysis("ja".into(), "de".into(), before(), tasks(), routes()).is_err());
+        assert!(session.prepare_analysis("ja".into(), "de".into(), before(), tasks()).is_err());
+        let mut wrong = routes();
+        wrong[0].account = "b".repeat(64);
+        let mut wrong_model = routes();
+        wrong_model[1].model = "gpt-t".into();
+        for bad in [wrong, wrong_model, vec![], vec![route(Terminology, "gpt-t")],
+                    vec![route(Terminology, "gpt-t"), route(Terminology, "gpt-t")]] {
+            assert!(session.prepare_external_analysis("ja".into(), "de".into(), before(), tasks(), bad).is_err());
+        }
+
+        let permit = prepare()?;
+        let review = permit.review();
+        assert_eq!(review.parallelism, 1);
+        assert_eq!(review.planned_requests, 2);
+        assert_eq!(review.reserved_output_tokens, 2 * OUTPUT);
+        let maximum = session.preview_external_document_with_hints(
+            provider.clone(), account.clone(), "gpt-d".into(), sample().content, permit.clone(),
+        )?;
+        for (i, text, name) in [(0, TERMS, "gpt-t"), (1, RELS, "gpt-c")] {
+            let batch = permit.take_confirmed_batch(review.clone(), i, before())?;
+            let request = &review.requests[i as usize];
+            assert_eq!(request.account.as_ref(), Some(&account));
+            assert!(request.endpoint.is_empty());
+            assert_eq!(batch.receipt.model, name);
+            assert_eq!(batch.input_json.len(), request.input_bytes as usize);
+            assert_eq!(batch.output_limit, request.output_limit);
+            for private in [account.as_str(), provider.as_str(), name, "tab-only", "Excluded", "Candidate"] {
+                assert!(!batch.input_json.contains(private) && !batch.instruction.contains(private));
+            }
+            assert!(permit.is_current(before(), batch.receipt.clone()));
+            permit.accept_batch(before(), batch.receipt, text.into(), 42)?;
+        }
+        let results = permit.finish_confirmed(before())?;
+        assert!(results.iter().all(|r| r.input_tokens == 0 && r.output_tokens == 42));
+        let doc = session.prepare_external_document_with_hints(
+            provider.clone(), account.clone(), "gpt-d".into(), sample().content, permit.clone(),
+        )?;
+        assert!(doc.review().total_input_bytes <= maximum.total_input_bytes);
+        let batch = doc.take_confirmed_batch(sample().content.frame, 0)?;
+        assert!(batch.input_json.contains("Hana") && batch.input_json.contains("uncertain"));
+        doc.cancel();
+
+        let verify = || session.prepare_external_analysis("ja".into(), "de".into(), sample(),
+            vec![task(Verification)], vec![route(Verification, "gpt-v")]);
+        let check = verify()?;
+        let batch = check.take_confirmed_batch(check.review(), 0, sample())?;
+        assert!(batch.input_json.contains("Candidate 12"));
+        check.accept_batch(sample(), batch.receipt, CHECKS.into(), 10)?;
+        assert_eq!(check.finish_confirmed(sample())?[0].findings.len(), 2);
+        let stale = verify()?;
+        let batch = stale.take_confirmed_batch(stale.review(), 0, sample())?;
+        let mut changed = sample();
+        changed.translation[1].value.push('!');
+        assert!(!stale.is_current(changed, batch.receipt.clone()));
+        assert!(stale.accept_batch(sample(), batch.receipt, CHECKS.into(), 10).is_err());
+
+        let wrong_order = prepare()?;
+        assert!(wrong_order.take_confirmed_batch(wrong_order.review(), 1, before()).is_err());
+        let overlap = prepare()?;
+        let first = overlap.take_confirmed_batch(overlap.review(), 0, before())?;
+        assert!(overlap.take_confirmed_batch(overlap.review(), 1, before()).is_err());
+        assert!(overlap.accept_batch(before(), first.receipt, TERMS.into(), 1).is_err());
+        let unapproved = prepare()?;
+        let mut short = unapproved.review();
+        short.requests.pop();
+        assert!(unapproved.take_confirmed_batch(short, 0, before()).is_err());
+        let no_local = prepare()?;
+        assert!(no_local.execute(&no_local.review(), 0, &before(), |_,_,_,_| panic!("local fallback")).is_err());
+        for (text, usage) in [(TERMS, 0), (TERMS, u64::from(OUTPUT)+1), (r#"{"terms":[],"tool_calls":[]}"#, 10)] {
+            let invalid = prepare()?;
+            let batch = invalid.take_confirmed_batch(invalid.review(), 0, before())?;
+            assert!(invalid.accept_batch(before(), batch.receipt.clone(), text.into(), usage).is_err());
+            assert!(invalid.accept_batch(before(), batch.receipt, TERMS.into(), 1).is_err());
+        }
+        let replay = prepare()?;
+        let batch = replay.take_confirmed_batch(replay.review(), 0, before())?;
+        replay.accept_batch(before(), batch.receipt.clone(), TERMS.into(), 1)?;
+        assert!(replay.accept_batch(before(), batch.receipt, TERMS.into(), 1).is_err());
+        assert!(replay.finish_confirmed(before()).is_err());
+        let tampered = prepare()?;
+        let mut receipt = tampered.take_confirmed_batch(tampered.review(), 0, before())?.receipt;
+        receipt.model = "gpt-c".into();
+        assert!(tampered.accept_batch(before(), receipt, TERMS.into(), 1).is_err());
+        let reassigned = prepare()?;
+        let batch = reassigned.take_confirmed_batch(reassigned.review(), 0, before())?;
+        store.set_app_model_assignment(Continuity, choice("gpt-v"))?;
+        store.set_app_model_assignment(Continuity, choice("gpt-c"))?;
+        assert!(!reassigned.is_current(before(), batch.receipt));
+        let revoked = prepare()?;
+        let batch = revoked.take_confirmed_batch(revoked.review(), 0, before())?;
+        session.revoke();
+        assert!(!revoked.is_current(before(), batch.receipt.clone()));
+        assert!(revoked.accept_batch(before(), batch.receipt, TERMS.into(), 1).is_err());
         Ok(())
     }
 }
