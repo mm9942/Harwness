@@ -846,6 +846,106 @@ fn check_reason(reason: &str) -> Result<(), CycleRefusal> {
     }
 }
 
+/// A compiled advisory engine may observe a live cycle, but it does not
+/// promote a claim or confer authority. Stale or unverified evidence is
+/// intentionally distinct from an independently revalidated observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeEvidenceState {
+    Missing,
+    Reported,
+    Observed,
+    VerificationStale,
+    VerifiedCurrent,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCriterionObservation {
+    pub criterion: ContentDigest,
+    pub evidence: Option<ContentDigest>,
+    pub state: NativeEvidenceState,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeExperienceView {
+    pub intent: ContentDigest,
+    pub fence: CheckpointFence,
+    pub criteria: Vec<NativeCriterionObservation>,
+    pub distinct_verified: usize,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeExperienceError {
+    Admission(CycleRefusal),
+    Stale,
+    Oversized,
+}
+
+/// First native WorkDriver/experience observation seam. Only the trusted
+/// host can supply current admission, checkpoint and bounded verification
+/// callbacks. The model receives digest-only criterion observations, never a
+/// raw receipt, locator, command, secret, or approval. A stored Verified flag
+/// does not substitute for revalidating the exact source digest now. Terminal
+/// cycles need separate committed-result readback; they are not admitted here.
+pub fn native_experience_view(
+    policy: &CycleAdmission,
+    state: &CycleCheckpoint,
+    expected: CheckpointFence,
+    mut current: impl FnMut(CheckpointFence) -> bool,
+    mut verify: impl FnMut(&EvidenceRecord) -> bool,
+) -> Result<NativeExperienceView, NativeExperienceError> {
+    check_state(policy, state).map_err(NativeExperienceError::Admission)?;
+    if state.fence != expected || !current(expected) {
+        return Err(NativeExperienceError::Stale);
+    }
+    if policy.intent.acceptance.len() > 128 {
+        return Err(NativeExperienceError::Oversized);
+    }
+    let mut verified = BTreeSet::new();
+    let mut criteria = Vec::new();
+    for criterion in &policy.intent.acceptance {
+        let record = state
+            .criteria_met
+            .get(criterion)
+            .and_then(|id| state.evidence.get(id).filter(|r| &r.id == id));
+        let (evidence, status) = match record {
+            None => (None, NativeEvidenceState::Missing),
+            Some(r) => {
+                let status = match r.trust {
+                    EvidenceTrust::Reported => NativeEvidenceState::Reported,
+                    EvidenceTrust::Observed => NativeEvidenceState::Observed,
+                    EvidenceTrust::Verified => {
+                        if !current(expected) {
+                            return Err(NativeExperienceError::Stale);
+                        }
+                        let valid = verify(r);
+                        if !current(expected) {
+                            return Err(NativeExperienceError::Stale);
+                        }
+                        if valid {
+                            verified.insert(r.digest);
+                            NativeEvidenceState::VerifiedCurrent
+                        } else {
+                            NativeEvidenceState::VerificationStale
+                        }
+                    }
+                };
+                (Some(r.digest), status)
+            }
+        };
+        criteria.push(NativeCriterionObservation {
+            criterion: ContentDigest::of(criterion.as_bytes()),
+            evidence,
+            state: status,
+        });
+    }
+    if !current(expected) {
+        return Err(NativeExperienceError::Stale);
+    }
+    Ok(NativeExperienceView {
+        intent: state.intent_digest,
+        fence: expected,
+        criteria,
+        distinct_verified: verified.len(),
+    })
+}
+
 /// Runtime-observed outcome of an admitted transition.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CycleObservations {
@@ -1535,6 +1635,75 @@ mod tests {
         let admitted = admit_cycle(&policy, &state, complete())
             .map_err(|_| TestError::Missing("verified completion is admitted"))?;
         assert_eq!(admitted.terminal(), Some(CycleTerminal::CompletionProposed));
+        Ok(())
+    }
+
+    #[test]
+    fn native_experience_requires_current_independent_evidence_not_a_stored_label() -> TestResult {
+        let (policy, mut state) = fixture()?;
+        state
+            .criteria_met
+            .insert("tested".into(), "evidence-1".into());
+        let view = native_experience_view(
+            &policy,
+            &state,
+            state.fence,
+            |_| true,
+            |_| panic!("observed is not verification"),
+        )
+        .map_err(|_| TestError::Missing("observed"))?;
+        assert_eq!(view.criteria[0].state, NativeEvidenceState::Observed);
+        assert_eq!(view.distinct_verified, 0);
+        let verified = evidence("gate-1", "synthetic verification", EvidenceTrust::Verified);
+        let digest = verified.digest;
+        state.evidence.insert(verified.id.clone(), verified);
+        state.criteria_met.insert("tested".into(), "gate-1".into());
+        let stale = native_experience_view(&policy, &state, state.fence, |_| true, |_| false)
+            .map_err(|_| TestError::Missing("stale"))?;
+        assert_eq!(
+            stale.criteria[0].state,
+            NativeEvidenceState::VerificationStale
+        );
+        assert_eq!(stale.distinct_verified, 0);
+        let current = native_experience_view(
+            &policy,
+            &state,
+            state.fence,
+            |_| true,
+            |r| r.id == "gate-1" && r.digest == digest,
+        )
+        .map_err(|_| TestError::Missing("current"))?;
+        assert_eq!(
+            current.criteria[0].state,
+            NativeEvidenceState::VerifiedCurrent
+        );
+        assert_eq!(current.distinct_verified, 1);
+        assert_eq!(current.criteria[0].evidence, Some(digest));
+        let mut calls = 0;
+        let lost = native_experience_view(
+            &policy,
+            &state,
+            state.fence,
+            |_| {
+                calls += 1;
+                calls < 3
+            },
+            |_| true,
+        );
+        assert_eq!(lost, Err(NativeExperienceError::Stale));
+        assert_eq!(
+            native_experience_view(
+                &policy,
+                &state,
+                CheckpointFence {
+                    sequence: state.fence.sequence + 1,
+                    ..state.fence
+                },
+                |_| true,
+                |_| panic!("stale fence")
+            ),
+            Err(NativeExperienceError::Stale)
+        );
         Ok(())
     }
 

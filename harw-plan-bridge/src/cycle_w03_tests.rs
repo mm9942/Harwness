@@ -485,4 +485,5 @@ async fn compiled_read_uses_existing_driver_and_reopens_terminal() -> TestResult
         assert_eq!(checkpoint.fence.epoch, epoch);
         assert_eq!(checkpoint.fence.sequence, 3);
     }
+    Ok(())
 }
