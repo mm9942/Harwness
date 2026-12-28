@@ -1219,6 +1219,26 @@ fn read_optional_no_symlink(path: &Path, mode: FactRead) -> MemoryResult<Option<
 // FactStore
 // ---------------------------------------------------------------------
 
+/// A normal, valid, exact-revision fact from one already-authorized mounted
+/// record. This contains no approval or proof that a source claim is true.
+/// The trusted host must independently bind the record to the current part,
+/// and recheck the digest and permission before using it. Metadata advisors
+/// can consume the digest and bounded fields without copying the fact text.
+pub struct NativeRecallSnapshot {
+    fact: Fact,
+    digest: harw_types::ContentDigest,
+}
+impl NativeRecallSnapshot {
+    #[must_use]
+    pub fn fact(&self) -> &Fact {
+        &self.fact
+    }
+    #[must_use]
+    pub fn digest(&self) -> harw_types::ContentDigest {
+        self.digest
+    }
+}
+
 /// Dateibasierter Speicher für Fakten unter einer Wurzel (Projekt oder
 /// Global), siehe Design §2/§3.
 ///
@@ -1645,6 +1665,75 @@ impl FactStore {
         let (fact, terms) = fact_from_markdown(text, name, scope).ok()?;
         (fact.name == name && fact.scope == scope && !terms.expired(OffsetDateTime::now_utc()))
             .then_some(fact)
+    }
+
+    /// A native model's automatic recall decoder. The caller must open the
+    /// bytes through its exact current authorized directory descriptor. This
+    /// does not accept a path or scope from model input. The first rollout
+    /// deliberately supports only explicitly labelled own-project records;
+    /// no shared, unclassified, legacy or sensitive records. Scope, origin,
+    /// sensitivity, expiration and content digest all derive from the same
+    /// immutable bounded observation, not a second file read.
+    #[must_use]
+    pub fn decode_mounted_native_recall(
+        name: &str,
+        bytes: &[u8],
+        expected: &OriginLabel,
+        now: OffsetDateTime,
+    ) -> Option<NativeRecallSnapshot> {
+        if !matches!(expected, OriginLabel::Project(_))
+            || !Self::is_valid_name(name)
+            || bytes.len() > 16 * 1024
+        {
+            return None;
+        }
+        let raw = std::str::from_utf8(bytes).ok()?;
+        let (fact, terms) = fact_from_markdown(raw, name, FactScope::Project).ok()?;
+        if fact.name != name
+            || fact.scope != FactScope::Project
+            || !terms.auto_recall(now)
+            || !(0.0..=1.0).contains(&fact.confidence)
+            || fact.created > fact.updated
+            || fact.updated > now
+            || Origin::from_sources(&fact.sources, |_| false) != Origin::from(expected)
+            || to_markdown(&fact, terms).as_bytes() != bytes
+        {
+            return None;
+        }
+        Some(NativeRecallSnapshot {
+            fact,
+            digest: harw_types::ContentDigest::of(bytes),
+        })
+    }
+
+    /// Native local recall against this store's own trusted origin. The
+    /// mounted access layer must check the caller before and after this read.
+    pub(crate) fn read_mounted_native_recall(
+        &self,
+        name: &str,
+    ) -> MemoryResult<Option<NativeRecallSnapshot>> {
+        let Some(expected) = self.origin_label() else {
+            return Ok(None);
+        };
+        if self.scope != FactScope::Project || !matches!(expected, OriginLabel::Project(_)) {
+            return Ok(None);
+        }
+        let path = self.path_for(name)?;
+        let Some(bytes) = read_optional_no_symlink(
+            &path,
+            FactRead::Mounted {
+                max_bytes: 16 * 1024,
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Self::decode_mounted_native_recall(
+            name,
+            &bytes,
+            expected,
+            OffsetDateTime::now_utc(),
+        ))
     }
 
     /// An expired record reads like a missing one.
@@ -3392,6 +3481,92 @@ mod tests {
             later.strictest(terms(Normal, Some(now))),
             terms(Normal, Some(now))
         );
+    }
+
+    #[test]
+    fn mounted_native_recall_uses_one_exact_normal_origin_snapshot() -> TestResult {
+        let root = tmp_root("mounted-native-recall");
+        let origin = project_origin('a')?;
+        let other = project_origin('b')?;
+        let store = FactStore::open(&root, FactScope::Project)
+            .map_err(ctx("open"))?
+            .with_origin(origin.clone());
+        let mut fact = sample_fact("one");
+        fact.scope = FactScope::Project;
+        store
+            .write_with_terms(
+                &fact,
+                FactTerms {
+                    sensitivity: Sensitivity::Normal,
+                    valid_until: None,
+                },
+            )
+            .map_err(ctx("write normal"))?;
+        let now = OffsetDateTime::now_utc();
+        let bytes = fs::read(store.path_for("one").map_err(ctx("path"))?).map_err(ctx("file"))?;
+        let snapshot = FactStore::decode_mounted_native_recall("one", &bytes, &origin, now)
+            .ok_or(TestError::Missing("native snapshot"))?;
+        assert_eq!(snapshot.digest(), harw_types::ContentDigest::of(&bytes));
+        assert_eq!(snapshot.fact().name, "one");
+        assert!(FactStore::decode_mounted_native_recall("one", &bytes, &other, now).is_none());
+        assert!(FactStore::decode_mounted_native_recall("two", &bytes, &origin, now).is_none());
+        assert!(
+            FactStore::decode_mounted_native_recall("one", &bytes, &OriginLabel::General, now)
+                .is_none()
+        );
+        let sensitive = to_markdown(
+            &fact,
+            FactTerms {
+                sensitivity: Sensitivity::Sensitive,
+                valid_until: None,
+            },
+        );
+        assert!(
+            FactStore::decode_mounted_native_recall("one", sensitive.as_bytes(), &origin, now)
+                .is_none()
+        );
+        let original = String::from_utf8(bytes.clone()).map_err(ctx("utf8"))?;
+        for changed in [
+            original.replace("sensitivity: normal", "sensitivity: sensitive"),
+            original.replace("sensitivity: normal", "sensitivity: unspecified"),
+            original.replace("scope: project", "scope: global"),
+            original.replace("scope: project\n", ""),
+            original.replace(
+                "sensitivity: normal",
+                "sensitivity: sensitive\nsensitivity: normal",
+            ),
+            original.replace(&origin.as_source(), &other.as_source()),
+        ] {
+            assert_ne!(original, changed);
+            assert!(
+                FactStore::decode_mounted_native_recall("one", changed.as_bytes(), &origin, now)
+                    .is_none()
+            );
+        }
+        let expired = original.replace(
+            "sensitivity: normal",
+            &format!("sensitivity: normal\nvalid_until: {}", format_rfc3339(now)),
+        );
+        assert!(
+            FactStore::decode_mounted_native_recall("one", expired.as_bytes(), &origin, now)
+                .is_none()
+        );
+        let mut changed = bytes.clone();
+        changed.extend_from_slice(b"\nchanged\n");
+        let newer = FactStore::decode_mounted_native_recall("one", &changed, &origin, now)
+            .ok_or(TestError::Missing("changed snapshot"))?;
+        assert_ne!(newer.digest(), snapshot.digest());
+        assert!(
+            FactStore::decode_mounted_native_recall(
+                "one",
+                &vec![b'x'; 16 * 1024 + 1],
+                &origin,
+                now
+            )
+            .is_none()
+        );
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]

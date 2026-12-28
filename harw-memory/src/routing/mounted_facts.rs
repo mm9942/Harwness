@@ -36,6 +36,16 @@ pub struct FactProcessingText {
     pub body: String,
 }
 
+/// Bounded, text-free local observation of an automatically recallable fact.
+/// A digest is a revision fence, not proof that the fact is true.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeRecallMetadata {
+    pub revision: harw_types::ContentDigest,
+    pub fact_type: crate::FactType,
+    pub updated: time::OffsetDateTime,
+    pub confidence: f32,
+}
+
 #[derive(Debug)]
 pub enum MountedFactError {
     ScopeMismatch,
@@ -81,6 +91,48 @@ impl<'store> MountedFactSource<'store> {
             return Err(MountedFactError::ScopeMismatch);
         }
         Ok(Self { source, store })
+    }
+
+    /// Local compiled specialist: one selected own-project record, exact
+    /// storage node and current authenticated read grant. No remote route,
+    /// arbitrary paths, private text, source claims or new write authority.
+    /// The caller must revalidate this revision and its grant at use time.
+    pub fn read_native_metadata<'turn>(
+        &self,
+        name: &str,
+        execution_node: &str,
+        mut current_access: impl FnMut(MemorySpaceRef<'store>, &str) -> Option<CurrentFactAccess<'turn>>,
+    ) -> Result<Option<NativeRecallMetadata>, MountedFactError> {
+        if self.source.scope != MemoryStorageScope::LegacyFacts(crate::FactScope::Project) {
+            return Err(MountedFactError::ScopeMismatch);
+        }
+        if execution_node != self.source.storage_node {
+            return Err(MountedFactError::ProcessingDenied(
+                MemoryProcessingDenial::LocalStorageBoundary,
+            ));
+        }
+        let mut revalidate = || {
+            current_access(self.source, name).ok_or(MountedFactError::ReadDenied)?;
+            validate_memory_processing(
+                self.source,
+                execution_node,
+                MemoryProcessingMode::LocalOnly,
+                ProcessorDestination::InProcess,
+                None,
+            )
+            .map_err(MountedFactError::ProcessingDenied)
+        };
+        revalidate()?;
+        let snapshot = self.store.read_mounted_native_recall(name);
+        revalidate()?;
+        Ok(snapshot
+            .map_err(MountedFactError::Store)?
+            .map(|s| NativeRecallMetadata {
+                revision: s.digest(),
+                fact_type: s.fact().fact_type,
+                updated: s.fact().updated,
+                confidence: s.fact().confidence,
+            }))
     }
 
     /// Gets one selected record after checking the read grant and processor
@@ -166,6 +218,100 @@ mod tests {
                 MemoryProcessingDenial::DestinationDenied
             ))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn native_metadata_requires_current_exact_local_read_and_normal_origin() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("store"))?;
+        let origin = crate::project_part::OriginLabel::Project(
+            crate::project_part::ProjectId::parse(&"a".repeat(32)).map_err(ctx("id"))?,
+        );
+        let store = FactStore::open(root.path(), FactScope::Project)
+            .map_err(ctx("open"))?
+            .with_origin(origin);
+        let fact = Fact {
+            name: "allowed-note".into(),
+            description: "PRIVATE_DESCRIPTION".into(),
+            fact_type: FactType::Decision,
+            scope: FactScope::Project,
+            created: OffsetDateTime::UNIX_EPOCH,
+            updated: OffsetDateTime::UNIX_EPOCH,
+            confidence: 0.75,
+            sources: vec!["file:PRIVATE_SOURCE".into()],
+            tags: vec!["PRIVATE_TAG".into()],
+            body: "PRIVATE_BODY".into(),
+        };
+        use crate::facts::{FactTerms, Sensitivity};
+        store
+            .write_with_terms(
+                &fact,
+                FactTerms {
+                    sensitivity: Sensitivity::Normal,
+                    valid_until: None,
+                },
+            )
+            .map_err(ctx("normal"))?;
+        let mounted =
+            MountedFactSource::from_verified_mount(SOURCE, &store).map_err(ctx("mount"))?;
+        let allow = |source, name: &str| {
+            (source == SOURCE && name == "allowed-note")
+                .then_some(CurrentFactAccess { processor: None })
+        };
+        let m = mounted
+            .read_native_metadata("allowed-note", SOURCE.storage_node, allow)
+            .map_err(ctx("read"))?
+            .ok_or(TestError::Missing("metadata"))?;
+        assert_eq!(m.fact_type, FactType::Decision);
+        assert_eq!(m.confidence, 0.75);
+        assert!(!format!("{m:?}").contains("PRIVATE_"));
+        assert_eq!(
+            m.revision,
+            harw_types::ContentDigest::of(
+                &std::fs::read(store.path_for("allowed-note").map_err(ctx("path"))?)
+                    .map_err(ctx("bytes"))?
+            )
+        );
+        assert!(matches!(
+            mounted.read_native_metadata("allowed-note", "foreign-node", |_, _| panic!(
+                "no read on foreign node"
+            )),
+            Err(MountedFactError::ProcessingDenied(
+                MemoryProcessingDenial::LocalStorageBoundary
+            ))
+        ));
+        assert!(matches!(
+            mounted.read_native_metadata("other-note", SOURCE.storage_node, allow),
+            Err(MountedFactError::ReadDenied)
+        ));
+        let mut checks = 0;
+        assert!(matches!(
+            mounted.read_native_metadata("allowed-note", SOURCE.storage_node, |source, name| {
+                checks += 1;
+                if checks == 1 {
+                    allow(source, name)
+                } else {
+                    None
+                }
+            }),
+            Err(MountedFactError::ReadDenied)
+        ));
+        assert_eq!(checks, 2);
+        store
+            .write_with_terms(
+                &fact,
+                FactTerms {
+                    sensitivity: Sensitivity::Sensitive,
+                    valid_until: None,
+                },
+            )
+            .map_err(ctx("sensitive"))?;
+        assert!(
+            mounted
+                .read_native_metadata("allowed-note", SOURCE.storage_node, allow)
+                .map_err(ctx("hidden"))?
+                .is_none()
+        );
         Ok(())
     }
 
