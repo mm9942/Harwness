@@ -7,6 +7,7 @@ use harw_protocol::{
 };
 use harw_types::{ItemId, SessionId, TenantId, ToolCallId, TurnId, WorkspaceId};
 mod source;
+pub mod trajectory;
 pub use source::DurableCaptureSource;
 use source::{ArchiveCursor, UserAnchor};
 use std::{

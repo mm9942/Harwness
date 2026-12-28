@@ -39,6 +39,10 @@ pub struct DurableCaptureSource {
     end: u64,
 }
 impl DurableCaptureSource {
+    pub(super) fn committed_end(&self) -> u64 {
+        self.end
+    }
+
     pub fn record_count(&self) -> u64 {
         self.end - self.first
     }
