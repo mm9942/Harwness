@@ -334,9 +334,96 @@ pub fn exact_work_source_receipt(
     .map_err(|_| Inconsistent)
 }
 
+/// Internal correlation fences for one currently checked owner job and its
+/// exact observation. None is a capability or a public identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct NativeWorkFence {
+    pub scope: harw_types::ContentDigest,
+    pub lease: harw_types::ContentDigest,
+    pub source: harw_types::ContentDigest,
+}
+impl std::fmt::Debug for NativeWorkFence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NativeWorkFence { .. }")
+    }
+}
+
+/// The host passes its actual admitted scope/token and independently checks
+/// current owner/approval/launch authority using its existing gate. Read the
+/// real durable record before and after an independently read current Goal
+/// and Plan. No lease guard is retained or renewed; this is a read-only
+/// observation, not a command, model dispatch or publication permission.
+/// The owned round state stays immutable while preparing an observation.
+/// Call again before and after model execution; stale receipt means abstain.
+pub fn read_claimed_work_fence(
+    jobs: &harw_session_store::JobStore,
+    token: &harw_job_runtime::LeaseToken,
+    scope: &harw_job_runtime::JobScope,
+    input: &WorkDriveInput<'_>,
+    plan: &Plan,
+    mut authority: impl FnMut() -> bool,
+    latest: impl FnOnce() -> Option<(Goal, Plan)>,
+) -> Result<NativeWorkFence, NativeWorkProjectionError> {
+    use NativeWorkProjectionError::Denied;
+    use harw_job_runtime::JobState;
+    let read = || {
+        let row = jobs.get(&token.work_id).map_err(|_| Denied)?;
+        if row.scope != *scope
+            || row.job.state != JobState::Running
+            || row.cancellation.is_some()
+            || row.lease_epoch != token.epoch
+            || row.lease.as_ref().is_none_or(|lease| {
+                !lease.matches_token(token) || lease.is_expired(jiff::Timestamp::now())
+            })
+        {
+            return Err(Denied);
+        }
+        Ok(row)
+    };
+    if !authority()
+        || input
+            .goal
+            .tenant
+            .as_ref()
+            .is_some_and(|tenant| tenant != scope.tenant())
+    {
+        return Err(Denied);
+    }
+    let before = read()?;
+    let expected = exact_work_source_receipt(input, plan)?;
+    let (goal, current_plan) = latest().ok_or(Denied)?;
+    let report = harw_plan::goal::evaluate_goal_with_evidence(&goal, Some(&current_plan));
+    let current = WorkDriveInput {
+        goal: &goal,
+        report: &report,
+        ..*input
+    };
+    let source = exact_work_source_receipt(&current, &current_plan)?;
+    if source != expected || !authority() {
+        return Err(Denied);
+    }
+    let after = read()?;
+    if before.input != after.input || before.scope != after.scope {
+        return Err(Denied);
+    }
+    let owner =
+        harw_types::ContentDigest::of_domain_stream("harwness.native-work-owner.v1", |writer| {
+            serde_json::to_writer(writer, &(&after.scope, &token.work_id))
+        })
+        .map_err(|_| NativeWorkProjectionError::Inconsistent)?;
+    Ok(NativeWorkFence {
+        scope: owner,
+        lease: token.endpoint_commitment(),
+        source,
+    })
+}
+
 fn flag(b: bool) -> f32 {
     if b { 1.0 } else { 0.0 }
 }
 fn ratio(a: u64, b: u64) -> f32 {
     (a as f64 / b as f64) as f32
 }
+
+#[cfg(test)]
+mod lease_tests;
