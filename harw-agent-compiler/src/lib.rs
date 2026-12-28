@@ -59,6 +59,7 @@ pub mod explain;
 pub mod fmt;
 pub mod graph;
 pub mod inspect;
+pub mod model_pack;
 pub mod passes;
 pub mod render;
 pub mod rights;
