@@ -72,38 +72,12 @@ pub trait OwnerAuthority {
     fn admitted_tool(&self, scope: &Scope, name: &str) -> Result<ToolClass>;
     fn verify_review(&self, scope: &Scope, pin: Digest, review_receipt: Digest) -> Result<()>;
 }
-/// Stable closed taxonomy: no credentials, arbitrary tool names or descriptions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolClass {
-    Read,
-    Search,
-    Edit,
-    Test,
-    Plan,
-    Delegate,
-    Other,
-}
+pub use harw_protocol::training::{Placement, Shape, Terminal, ToolClass};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Success,
     Error,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Placement {
-    Host,
-    Sandbox,
-    Gateway,
-    Unknown,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Terminal {
-    Completed,
-    Failed,
-    Aborted,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -261,6 +235,113 @@ pub fn project(
         turn: turn.clone(),
         schema: "harw.training.turn-shape.v1",
         events: projected,
+        incomplete_calls: (calls.len() - completed.len()) as u16,
+    })
+}
+
+/// The actual owner must verify the live capture source, complete queue,
+/// exact consent generation, registry, recipient and authenticated receipts.
+/// Caller-supplied shape vectors alone are not evidence.
+pub trait CaptureAuthority: OwnerAuthority {
+    fn verify_capture(&self, scope: &Scope, turn: &TurnId, shapes: &[Shape]) -> Result<()>;
+}
+
+/// Raw-free projection of the closed event stream. No reconstruction of
+/// TurnEvent or fabricated result payloads. Complete calls are not effects.
+pub fn project_capture(
+    owner: &impl CaptureAuthority,
+    scope: &Scope,
+    turn: &TurnId,
+    shapes: &[Shape],
+) -> Result<Projection> {
+    if !scope.valid() {
+        return Err(Error::Denied);
+    }
+    owner.authorize(scope, Stage::Capture)?;
+    if shapes.len() < 3 || shapes.len() > MAX_EVENTS {
+        return Err(Error::Limit);
+    }
+    owner.verify_capture(scope, turn, shapes)?;
+    let mut started = false;
+    let mut user = false;
+    let mut terminal = false;
+    let mut calls = HashMap::<ToolCallId, u16>::new();
+    let mut completed = BTreeSet::new();
+    let mut events = Vec::new();
+    for shape in shapes {
+        let id = match shape {
+            Shape::Started { turn }
+            | Shape::UserMessage { turn }
+            | Shape::AssistantMessage { turn }
+            | Shape::Requested { turn, .. }
+            | Shape::Completed { turn, .. }
+            | Shape::Terminal { turn, .. } => turn,
+        };
+        if id != turn || terminal {
+            return Err(Error::InvalidOrder);
+        }
+        match shape {
+            Shape::Started { .. } if !started => {
+                started = true;
+            }
+            Shape::UserMessage { .. } if started && !user => {
+                user = true;
+                events.push(Event::UserMessage);
+            }
+            Shape::AssistantMessage { .. } if user => events.push(Event::AssistantMessage),
+            Shape::Requested { call, class, .. } if user => {
+                if calls.len() >= MAX_CALLS {
+                    return Err(Error::Limit);
+                }
+                let ordinal = calls.len() as u16;
+                if calls.insert(call.clone(), ordinal).is_some() {
+                    return Err(Error::Duplicate);
+                }
+                events.push(Event::ToolRequest {
+                    ordinal,
+                    class: *class,
+                });
+            }
+            Shape::Completed {
+                call,
+                success,
+                placement,
+                ..
+            } if user => {
+                let ordinal = *calls.get(call).ok_or(Error::InvalidOrder)?;
+                if !completed.insert(ordinal) {
+                    return Err(Error::Duplicate);
+                }
+                events.push(Event::ToolResult {
+                    ordinal,
+                    outcome: if *success {
+                        Outcome::Success
+                    } else {
+                        Outcome::Error
+                    },
+                    placement: *placement,
+                });
+            }
+            Shape::Terminal { state, .. } if user => {
+                if *state == Terminal::Completed && calls.len() != completed.len() {
+                    return Err(Error::InvalidOrder);
+                }
+                terminal = true;
+                events.push(Event::Terminal { state: *state });
+            }
+            _ => return Err(Error::InvalidOrder),
+        }
+    }
+    if !terminal {
+        return Err(Error::InvalidOrder);
+    }
+    owner.authorize(scope, Stage::Capture)?;
+    owner.verify_capture(scope, turn, shapes)?;
+    Ok(Projection {
+        scope: *scope,
+        turn: turn.clone(),
+        schema: "harw.training.turn-shape.v1",
+        events,
         incomplete_calls: (calls.len() - completed.len()) as u16,
     })
 }

@@ -5,8 +5,7 @@ use harw_protocol::{
     TurnEvent,
     items::{ToolPlacement, TurnItem},
 };
-use harw_types::{SessionId, ToolCallId, TurnId};
-use serde::Serialize;
+use harw_types::{SessionId, TurnId};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -22,62 +21,7 @@ const ACTIVE: u8 = 0;
 const REVOKED: u8 = 1;
 const INCOMPLETE: u8 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolClass {
-    Read,
-    Search,
-    Edit,
-    Test,
-    Plan,
-    Delegate,
-    Other,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Placement {
-    Host,
-    Sandbox,
-    Gateway,
-    Unknown,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Terminal {
-    Completed,
-    Failed,
-    Aborted,
-}
-
-/// Private owner-side metadata. Never serialize the raw IDs into a training
-/// example. A durable owner reconciles turn/call IDs to authenticated receipts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Shape {
-    Started {
-        turn: TurnId,
-    },
-    UserMessage {
-        turn: TurnId,
-    },
-    AssistantMessage {
-        turn: TurnId,
-    },
-    Requested {
-        turn: TurnId,
-        call: ToolCallId,
-        class: ToolClass,
-    },
-    Completed {
-        turn: TurnId,
-        call: ToolCallId,
-        success: bool,
-        placement: Placement,
-    },
-    Terminal {
-        turn: TurnId,
-        state: Terminal,
-    },
-}
+pub use harw_protocol::training::{Placement, Shape, Terminal, ToolClass};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureState {
     Active,
@@ -279,6 +223,7 @@ impl TrainingEventTap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harw_types::ToolCallId;
     fn tap(cap: usize) -> (TrainingEventTap, TrainingCapture) {
         TrainingEventTap::new_owner_mount(
             SessionId::from_str("fixture-session"),

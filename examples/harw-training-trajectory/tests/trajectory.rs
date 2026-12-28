@@ -218,3 +218,79 @@ fn cross_scope_and_orphan_review_denied() {
         .is_err()
     );
 }
+
+impl CaptureAuthority for Owner {
+    fn verify_capture(&self, s: &Scope, _: &TurnId, _: &[Shape]) -> Result<()> {
+        self.authorize(s, Stage::Capture)
+    }
+}
+
+fn captured() -> Vec<Shape> {
+    vec![
+        Shape::Started { turn: turn() },
+        Shape::UserMessage { turn: turn() },
+        Shape::Requested {
+            turn: turn(),
+            call: call("a"),
+            class: ToolClass::Read,
+        },
+        Shape::Requested {
+            turn: turn(),
+            call: call("b"),
+            class: ToolClass::Search,
+        },
+        Shape::Completed {
+            turn: turn(),
+            call: call("b"),
+            success: true,
+            placement: Placement::Host,
+        },
+        Shape::Completed {
+            turn: turn(),
+            call: call("a"),
+            success: false,
+            placement: Placement::Unknown,
+        },
+        Shape::AssistantMessage { turn: turn() },
+        Shape::Terminal {
+            turn: turn(),
+            state: Terminal::Completed,
+        },
+    ]
+}
+
+#[test]
+fn captured_shapes_pair_without_raw_turn_events() {
+    let owner = Owner::new();
+    let p = project_capture(&owner, &scope(), &turn(), &captured()).unwrap();
+    let v = serde_json::to_value(p).unwrap();
+    assert_eq!(v["events"][3]["ordinal"], 1);
+    assert_eq!(v["events"][4]["ordinal"], 0);
+    assert_eq!(v["events"][4]["outcome"], "error");
+    assert_eq!(v["incomplete_calls"], 0);
+    assert!(!v.to_string().contains("verified_effect"));
+    assert!(!v.to_string().contains("turn-fixture"));
+}
+
+#[test]
+fn captured_shapes_reject_missing_duplicate_or_untrusted_evidence() {
+    let owner = Owner::new();
+    let mut missing = captured();
+    missing.remove(4);
+    assert!(project_capture(&owner, &scope(), &turn(), &missing).is_err());
+    let mut duplicate = captured();
+    duplicate.insert(4, duplicate[4].clone());
+    assert!(project_capture(&owner, &scope(), &turn(), &duplicate).is_err());
+    let mut no_user = captured();
+    no_user.remove(1);
+    assert!(project_capture(&owner, &scope(), &turn(), &no_user).is_err());
+    let mut aborted = missing;
+    *aborted.last_mut().unwrap() = Shape::Terminal {
+        turn: turn(),
+        state: Terminal::Aborted,
+    };
+    let p = project_capture(&owner, &scope(), &turn(), &aborted).unwrap();
+    assert_eq!(serde_json::to_value(p).unwrap()["incomplete_calls"], 1);
+    owner.allow.set(false);
+    assert!(project_capture(&owner, &scope(), &turn(), &captured()).is_err());
+}
