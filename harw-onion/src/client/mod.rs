@@ -396,10 +396,19 @@ impl OnionClient {
     }
 
     async fn bootstrap(&self) -> Result<(), OnionError> {
-        self.client
+        let started = Instant::now();
+        let result = self
+            .client
             .bootstrap()
             .await
-            .map_err(|error| map_arti_error(error, OnionStage::Bootstrap))
+            .map_err(|error| map_arti_error(error, OnionStage::Bootstrap));
+        tracing::trace!(
+            phase = "tor_bootstrap",
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            completed = result.is_ok(),
+            "onion transport phase"
+        );
+        result
     }
 
     async fn connect_before(
@@ -443,7 +452,8 @@ impl OnionClient {
         retry: bool,
         dial_timeout: Option<Duration>,
     ) -> Result<OnionStream, OnionError> {
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let deadline = started + timeout;
         let attempt = |deadline| self.connect_before(locator, scope, retry, deadline);
         let bootstrap = self.bootstrap();
         let result = match dial_timeout {
@@ -455,6 +465,12 @@ impl OnionClient {
         if let Err(error) = &result {
             tracing::debug!(onion = %locator.redacted(), stage = ?error.stage(), "onion dial failed");
         }
+        tracing::trace!(
+            phase = "tor_stream_total",
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            completed = result.is_ok(),
+            "onion transport phase"
+        );
         result
     }
 }

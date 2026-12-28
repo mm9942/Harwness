@@ -32,7 +32,9 @@ pub struct Scope {
 }
 
 impl Scope {
-    fn valid(&self) -> bool {
+    /// Validate the complete private scope before admitting translation or memory access.
+    #[must_use]
+    pub fn valid(&self) -> bool {
         let locale = |s: &str| s.len() <= 35 && s.split('-').all(|part| {
             !part.is_empty() && part.len() <= 8 && part.bytes().all(|b| b.is_ascii_alphanumeric())
         });

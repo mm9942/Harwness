@@ -1,0 +1,33 @@
+{
+  "candidate": {
+    "threshold": null,
+    "false_suggestions": 0,
+    "distinct_no_tool_prefixes": 2,
+    "ungated_suggestions": [
+      {
+        "class": "read",
+        "confidence": 0.4600604474544525
+      },
+      {
+        "class": "read",
+        "confidence": 0.4653046429157257
+      }
+    ]
+  },
+  "baseline": {
+    "threshold": null,
+    "false_suggestions": 0,
+    "distinct_no_tool_prefixes": 2,
+    "ungated_suggestions": [
+      {
+        "class": "read",
+        "confidence": 0.46049046516418457
+      },
+      {
+        "class": "read",
+        "confidence": 0.2650602459907532
+      }
+    ]
+  },
+  "limitation": "No-tool cases share the same metadata-only prefix with some tool cases; no candidate admission at all is not evidence of useful no-tool classification."
+}

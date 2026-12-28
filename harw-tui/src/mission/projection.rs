@@ -119,6 +119,7 @@ pub(crate) fn job_window_rows(jobs: &[JobRow]) -> Vec<&JobRow> {
 }
 
 /// Number of individually listed completions now shown only in history.
+#[cfg(test)]
 pub(crate) fn older_job_count(jobs: &[JobRow]) -> usize {
     jobs.iter()
         .filter(|row| !row.active && row.is_listed())

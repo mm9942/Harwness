@@ -843,6 +843,16 @@ fn live_tool_capabilities_follow_alias_denials_and_source_retirement() -> TestRe
     let original = ToolName::new("fs.read");
     let mut session = make_session(provider.clone(), SessionActivation::new(ToolProfile::Full))
         .with_spawn_context(test_spawn_context()?);
+    assert!(
+        tool_capabilities(&session)
+            .map_err(ctx("unbound model must deny scoped tools"))?
+            .is_empty()
+    );
+    assert!(find_executor(&session, &alias).is_none());
+    session = session.with_scoped_tool_model(
+        "fixture-provider".to_owned(),
+        std::collections::BTreeSet::from(["fixture-model".to_owned()]),
+    );
     let allowed = tool_capabilities(&session).map_err(ctx("current tool capabilities"))?;
     assert_eq!(allowed.len(), 1);
     assert_eq!(allowed[0].name, alias);
@@ -4006,6 +4016,72 @@ async fn tool_outcome_observer_sees_a_successful_tool_call() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn training_capture_actual_turn_without_ui_observer() -> TestResult {
+    use crate::training_capture::{CaptureState, ConsentBinding, ConsentLedger, Shape, Terminal, ToolClass};
+    let only = ToolCallId::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let handler = Arc::new(CountingApproval::allow_everything());
+    let provider = StubParallelProvider::instant(&["lookup"], Arc::clone(&executions));
+    let mut session = guarded_session(provider, Arc::clone(&handler))?;
+    let binding=ConsentBinding{
+        tenant:harw_types::TenantId::from_str("fixture-tenant"),
+        workspace:harw_types::WorkspaceId::from_str("fixture-workspace"),
+        subject:[1;32],session:session.id().clone(),dataset:[4;32],
+        generation:1,source_revision:1,registry:[2;32],recipient:[3;32],
+        review_receipt:[5;32],
+    };
+    let mut consent=ConsentLedger::default();
+    let classes=std::collections::BTreeMap::from([("lookup".into(), ToolClass::Read),("other-read".into(),ToolClass::Read)]);
+    let ttl=std::time::Duration::from_secs(60);
+    consent.register(binding.clone(),classes.clone(),ttl,|seen,map,time|seen==&binding&&map==&classes&&time==ttl)
+        .expect("synthetic independently verified consent");
+    let (tap, mut capture) = consent.mount(&binding,16).expect("synthetic owner mount");
+    assert!(consent.current(&binding,&capture));
+    assert!(session.set_training_event_tap(Some(tap)).is_ok());
+    assert!(!session.live_emitter().is_observed(), "training must not trigger raw provider streaming");
+    let temp=tempfile::tempdir().map_err(ctx("synthetic training journal"))?;
+    let store=crate::state_store::TranscriptStateStore::new(harw_session_store::TranscriptStore::new(temp.path()), |_|harw_types::ThreadRef::from_str("fixture-thread"));
+    let model = ScriptedModel::new(vec![
+        response_with(vec![call(&only, "lookup")]),
+        crate::model::ModelResponse::text("synthetic answer"),
+    ]);
+    let outcome = run_turn(&mut session, &model, &store, TurnInput::user("synthetic input"))
+        .await.map_err(ctx("synthetic training capture turn"))?;
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    let closed = consent.next_closed_turn(&binding,&mut capture).expect("closed live turn").expect("terminal captured");
+    let events = consent.closed_shapes(&binding,&closed).expect("current closed capture");
+    assert!(consent.next_closed_turn(&binding,&mut capture).unwrap().is_none());
+    let Some(Shape::Started { turn }) = events.first() else { panic!("missing authoritative start") };
+    assert!(matches!(events.get(1), Some(Shape::UserMessage { turn: got }) if got == turn));
+    let requested = events.iter().position(|event| matches!(event, Shape::Requested { turn: got, call, class: ToolClass::Read } if got == turn && call == &only));
+    let completed = events.iter().position(|event| matches!(event, Shape::Completed { turn: got, call, success: true, .. } if got == turn && call == &only));
+    assert!(matches!((requested, completed), (Some(a), Some(b)) if a < b));
+    assert!(events.iter().any(|e| matches!(e, Shape::AssistantMessage { turn: got } if got == turn)));
+    assert!(matches!(events.last(), Some(Shape::Terminal { turn: got, state: Terminal::Completed }) if got == turn));
+    assert!(consent.reconcile_closed(&binding,&closed,&store).is_ok(),"actual persisted user, assistant, tool request and result must reconcile");
+    let archive=harw_session_store::TranscriptStore::new(temp.path());
+    let mut records=archive.reader(session.id()).map_err(ctx("open synthetic journal"))?.collect::<Result<Vec<_>,_>>().map_err(ctx("read synthetic journal"))?;
+    let mut renamed=records.clone();
+    let request=renamed.iter_mut().find(|r|r.payload.get("type").and_then(|v|v.as_str())==Some("tool_call")).expect("durable tool call");
+    request.payload["tool_name"]=serde_json::json!("other-read");
+    archive.rewrite(session.id(),&renamed).map_err(ctx("rename synthetic journal tool"))?;
+    assert!(consent.reconcile_closed(&binding,&closed,&store).is_err(),"same-class tool substitution must not pass");
+    let result=records.iter_mut().find(|r|r.payload.get("type").and_then(|v|v.as_str())==Some("tool_result")).expect("durable tool result");
+    result.payload["result"]=serde_json::json!({"status":"error","message":"synthetic mismatch"});
+    archive.rewrite(session.id(),&records).map_err(ctx("rewrite synthetic journal"))?;
+    assert!(consent.reconcile_closed(&binding,&closed,&store).is_err(),"rewritten outcome must not pass source reconciliation");
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(capture.state(), CaptureState::Active);
+    let stale = session.live_emitter();
+    assert!(session.set_training_event_tap(None).is_ok());
+    stale.emit(TurnEvent::TurnAborted { turn_id: turn.clone() });
+    assert_eq!(capture.state(), CaptureState::Revoked);
+    assert!(consent.closed_shapes(&binding,&closed).is_none());
+    assert!(capture.try_recv().is_none());
+    Ok(())
+}
+
 // ------------------------------------------------------------------
 // W1-05: Aggregation Deny > AskUser > Allow über alle Handler
 // ------------------------------------------------------------------
@@ -5570,6 +5646,9 @@ async fn child_completion_emits_child_completed_after_the_result_is_persisted() 
         .begin_handoff(child.clone(), call_id.clone(), "worker".to_owned())
         .map_err(ctx("Handoff pausiert"))?;
     let store = crate::state_store::InMemoryStateStore::new();
+    // begin_handoff records a monotonic start; a visible wait is measured,
+    // not reported as the old unknown-duration sentinel.
+    tokio::time::sleep(std::time::Duration::from_millis(12)).await;
 
     let outcome = resume_after_child(
         &mut session,
@@ -5598,10 +5677,9 @@ async fn child_completion_emits_child_completed_after_the_result_is_persisted() 
         } => {
             assert_eq!(completed_child, child);
             assert_eq!(outcome, "completed");
-            assert_eq!(
-                duration_ms, 0,
-                "die Laufzeit des Kindes ist an dieser Stelle nicht bekannt \
-                     und wird deshalb nicht geraten"
+            assert!(
+                duration_ms >= 10,
+                "measured handoff duration: {duration_ms} ms"
             );
         }
         other => {
@@ -10235,7 +10313,10 @@ fn openai_compatible_rate_limit_uses_the_fixed_rate_limit_notice() {
 async fn durable_failure_notices_are_opt_in_and_never_store_provider_text() -> TestResult {
     for persist in [false, true] {
         let mut session = make_session(
-            StubToolProvider::with_names(&[]),
+            // GuardModel classifies tool-free requests as compaction. Give
+            // this normal turn one callable fixture so it consumes the scripted
+            // provider error instead of returning a synthetic summary.
+            StubToolProvider::with_names(&["lookup"]),
             SessionActivation::new(ToolProfile::Full),
         );
         if persist {
@@ -11675,8 +11756,8 @@ impl ToolProvider for AuthoredProjectionProvider {
         Some(spec)
     }
 
-    fn executor(&self, _name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
-        None
+    fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+        StubToolProvider::with_names(&["fs.read"]).executor(name)
     }
 }
 
@@ -12073,8 +12154,11 @@ fn discovery_pages_refuse_stale_catalog_and_late_description_after_source_retire
             self.specs.clone()
         }
 
-        fn executor(&self, _: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
-            None
+        fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+            self.specs
+                .iter()
+                .any(|spec| spec.name() == name.as_str())
+                .then(|| Arc::new(StubExecutor) as Arc<dyn ToolExecutor>)
         }
 
         fn tool_source_is_current(&self) -> bool {

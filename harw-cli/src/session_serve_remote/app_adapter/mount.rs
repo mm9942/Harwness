@@ -5,6 +5,7 @@ use super::*;
 pub(in crate::session_serve_remote) mod companion;
 pub(in crate::session_serve_remote) mod issuance;
 pub(in crate::session_serve_remote) mod gateway;
+pub(in crate::session_serve_remote) mod offer;
 use std::{os::unix::fs::MetadataExt, path::PathBuf, sync::Arc};
 use harw_protocol::PortError;
 use harw_session_host::{SessionHost, membership::UserMembershipResolver};
@@ -82,6 +83,7 @@ type Visits = std::sync::Mutex<std::collections::BTreeMap<[u8; 32], Attachment>>
 #[derive(Clone)]
 struct Index {
     visits: Arc<Visits>,
+    offers:Arc<offer::Inbox>,
     home: PathBuf,
     remote: PathBuf,
     profile: String,
@@ -131,6 +133,7 @@ pub(in crate::session_serve_remote) fn mount(
     ).map_err(|_| unavailable())?);
     let index = Index {
         visits: Arc::new(Visits::default()),
+        offers:Arc::new(offer::Inbox::default()),
         home: config.home.clone(), remote,
         profile: harw_home::active_profile_name(&config.home),
         gateway: gateway.clone(),
@@ -305,6 +308,11 @@ impl Index {
 }
 
 impl GrantIndex for Index {
+    fn browser_offer(&self,visit:&AppJobVisit,call:harw_protocol::app_adapter::page::offer_transport::OfferCall)
+        ->Result<harw_protocol::app_adapter::page::offer_transport::OfferReply,HostError>{
+        if !self.pins.current()||self.pins.fingerprint(visit.member().node.as_str())!=Some(visit.member().key_fingerprint){return Err(HostError::Revoked);}
+        self.offers.handle(visit,call)
+    }
     fn attributed(
         &self, visit: &AppJobVisit, call: &harw_protocol::app_adapter::companion::Call,
         effect: impl FnOnce(&ApprovedJob) -> Result<Reply, HostError>,

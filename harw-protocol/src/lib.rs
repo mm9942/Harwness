@@ -34,6 +34,7 @@ pub mod session_port;
 pub mod session_projection;
 pub mod session_wire;
 pub mod terminal;
+pub mod training;
 pub mod uia;
 pub mod wire;
 

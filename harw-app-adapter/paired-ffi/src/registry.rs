@@ -100,6 +100,11 @@ impl CallerRegistry {
             && self.companion.set(companion::Attribution::new(service)).is_ok()
     }
 
+    #[cfg(feature = "companion")]
+    pub(super) fn offer_association(&self)->Option<&Association>{
+        self.current().then_some(&self.pinned)
+    }
+
     pub fn retire(&self) { self.retired.store(true, Ordering::Release); }
 
     pub fn current(&self) -> bool {

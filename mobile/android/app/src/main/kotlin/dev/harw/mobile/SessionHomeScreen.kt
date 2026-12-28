@@ -82,10 +82,16 @@ internal fun SessionHomeScreen(
     projectLinks: HomeProjectLinks,
     modifier: Modifier = Modifier,
 ) {
-    val scope = remember(state.local, state.profile, state.deviceNodeId) { sessionHomeScope(state) }
+    val scope = sessionHomeScope(state)
     val generation = state.generation
+    val cache = rememberCloudDirectoryPresentation(state, connection)
+    val context = LocalContext.current
+    // A disconnected Cloud directory can display its encrypted last-good view;
+    // the actual Local backend must never be replaced by a cached Cloud record.
     if (scope == null || generation == null || !state.online) {
-        Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        val retained = cache.snapshot
+        if (!state.local && retained != null) CloudDirectoryPreview(retained, modifier)
+        else Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             DirectoryEmpty(
                 if (state.local) stringResource(R.string.unified_home_no_local)
                 else stringResource(R.string.unified_home_no_cloud),
@@ -93,7 +99,6 @@ internal fun SessionHomeScreen(
         }
         return
     }
-    val context = LocalContext.current
     val prefs = remember(context) { SessionHomePreferences(context) }
     var pins by remember(prefs, scope) { mutableStateOf(prefs.pins(scope)) }
     var grouping by remember(prefs, scope) { mutableStateOf(prefs.grouping(scope)) }
@@ -132,12 +137,33 @@ internal fun SessionHomeScreen(
 
     LaunchedEffect(connection, scope, generation, revision) {
         loading = true
-        rows = emptyList()
+        // Keep the last successfully authorized rows visible while a same-generation
+        // refresh is pending. A generation change still creates a fresh screen state.
+        // Never paginate using a cursor from the previous refresh attempt.
         cursor = null
         error = null
         try {
+            val visit = cache.visit
+            val ticket = CloudDirectoryCache.ticket()
             val first = connection.sessionHomePage(scope, generation, null) ?: return@LaunchedEffect
             applyPage(first, replace = true, previousCursor = null)
+            // Persist only the verified first slice. No session IDs, native capabilities or cursor.
+            val captureRetention = CloudDirectoryCache.retention(context)
+            if (visit.scope != null && visit.currentLive(generation) && captureRetention > 0) {
+                val observed = CloudDirectoryCache.stamp(context)
+                val owner = visit.scope
+                if (observed != null) {
+                    val preview = CloudDirectorySlice(observed, first.nextCursor == null && !first.legacy,
+                        first.sessions.take(CloudDirectoryMaxRows).map { CloudDirectoryLabel.display(it.displayTitle(context.getString(R.string.cloud_view_untitled)), it.updatedAt) }, captureRetention)
+                    uiScope.launch {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            CloudDirectoryCache.capture(context, owner, ticket, CloudDirectorySection.Sessions, preview) {
+                                visit.currentLive(generation) && connection.canUseSessionHome(scope, generation)
+                            }
+                        }
+                    }
+                }
+            }
             // Resolve a few older pins without keeping unverified cached titles or scanning endlessly.
             val wanted = pins.mapTo(hashSetOf()) { it.sessionId }
             repeat(MaxInitialPinPages - 1) {
@@ -155,6 +181,32 @@ internal fun SessionHomeScreen(
         }
     }
 
+    // Project observation has its own freshness; a session page must never refresh it.
+    LaunchedEffect(cache.visit, generation, state.projectSummariesGeneration, state.projectSummariesObserved, state.projectSummariesCacheTicket, state.projectSummariesRetention, state.projectsLoaded, state.projects, state.projectsError) {
+        val visit = cache.visit
+        val owner = visit.scope ?: return@LaunchedEffect
+        val captureRetention = state.projectSummariesRetention
+        if (!state.projectsLoaded || state.projectSummariesGeneration != generation || state.projectsError != null ||
+            !visit.currentLive(generation) || captureRetention == 0) return@LaunchedEffect
+        val observed = state.projectSummariesObserved ?: return@LaunchedEffect
+        val ticket = state.projectSummariesCacheTicket ?: return@LaunchedEffect
+        val preview = CloudDirectorySlice(observed, state.projectSummariesComplete && state.projects.size <= CloudDirectoryMaxRows,
+            state.projects.take(CloudDirectoryMaxRows).map {
+                CloudDirectoryLabel.display(it.label, context.getString(R.string.cloud_view_project_count, it.sessionCount.toString()))
+            }, captureRetention)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            CloudDirectoryCache.capture(context, owner, ticket, CloudDirectorySection.Projects, preview) {
+                visit.currentLive(generation) && connection.canUseSessionHome(scope, generation)
+            }
+        }
+    }
+
+    if (rows.isEmpty() && state.projects.isEmpty() && (loading || error != null) && cache.snapshot != null) {
+        // Keep the last-good display usable during the first live request. Unlike a live tile,
+        // its rows cannot open a host session. The refresh button is the only requested action.
+        CloudDirectoryPreview(cache.snapshot, modifier, onRefresh = if (!loading) ({ revision++; connection.refreshProjects() }) else null)
+        return
+    }
     val byId = remember(rows) { rows.associateBy { it.sessionId } }
     val projection = remember(scope, rows, pins) {
         projectUnifiedSessionHome(
@@ -291,18 +343,26 @@ internal fun SessionHomeScreen(
                     }
                 }
             }
-            IconButton(onClick = { revision++ }, enabled = !loading) {
+            IconButton(onClick = { revision++; connection.refreshProjects() }, enabled = !loading) {
                 Icon(Icons.Outlined.Refresh, stringResource(R.string.unified_home_refresh))
             }
         }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         val listNotice = error?.let { stringResource(it) }
+        val projectNotice = state.projectsError.takeUnless { grouping != HomeGrouping.Projects }
+        val cachedNotices = listOfNotNull(
+            listNotice.takeIf { rows.isNotEmpty() },
+            projectNotice.takeIf { state.projectsLoaded },
+        ).distinct()
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = pageListPadding(top = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            listNotice?.let { message -> item(key = "refresh-error") { StatusMessage(message, error = true) } }
+            if (cachedNotices.isNotEmpty()) item(key = "cached-refresh-status") {
+                CachedDirectoryRefreshStatus(cachedNotices)
+            }
+            listNotice?.takeIf { rows.isEmpty() }?.let { message -> item(key = "refresh-error") { StatusMessage(message, error = true) } }
             pinNotice?.let { note -> item(key = "pin-notice") { StatusMessage(note, error = true) } }
             if (legacy) item(key = "legacy-note") {
                 Text(stringResource(R.string.unified_home_warning), style = MaterialTheme.typography.bodySmall)
@@ -330,7 +390,7 @@ internal fun SessionHomeScreen(
                     TextButton(enabled = state.online, onClick = projectLinks.create) { Text(stringResource(R.string.unified_home_new_project)) }
                 }
                 // Both lists usually fail for the same reason; say it once.
-                state.projectsError?.takeUnless { it == listNotice }?.let { message ->
+                projectNotice?.takeUnless { state.projectsLoaded || it == listNotice }?.let { message ->
                     item(key = "project-error") { StatusMessage(message, error = true) }
                 }
                 projectLinks.suggestion?.let { suggestion ->
@@ -378,6 +438,27 @@ internal fun SessionHomeScreen(
             if (grouping == HomeGrouping.Sessions && canLoadMore) item(key = "more") {
                 TextButton(onClick = ::browseMore, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.unified_home_load_more)) }
             }
+        }
+    }
+}
+
+@Composable
+private fun CachedDirectoryRefreshStatus(messages: List<String>) {
+    var expanded by remember(messages) { mutableStateOf(false) }
+    Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    stringResource(R.string.mission_snapshot_refresh_failed),
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(onClick = { expanded = !expanded }) {
+                    Text(stringResource(if (expanded) R.string.mission_hide_details else R.string.mission_show_details))
+                }
+            }
+            if (expanded) messages.forEach { StatusMessage(it, error = true) }
         }
     }
 }

@@ -228,16 +228,16 @@
     "hi": " · Ctrl+O: टूल/तर्क विवरण"
   },
   "chrome.jobs_hint": {
-    "en": " · Jobs · Enter: details · j/k select · Esc: chat",
-    "de": " · Jobs · Enter: Details · j/k wählen · Esc: Chat",
-    "es": " · Tareas · Enter: detalles · j/k elegir · Esc: chat",
-    "fr": " · Tâches · Enter : détails · j/k sélectionner · Esc : chat",
-    "pt": " · Tarefas · Enter: detalhes · j/k selecionar · Esc: chat",
-    "ja": " · ジョブ · Enter: 詳細 · j/k 選択 · Esc: チャット",
-    "zh-CN": " · 作业 · Enter：详情 · j/k 选择 · Esc：聊天",
-    "ko": " · 작업 · Enter: 상세 · j/k 선택 · Esc: 채팅",
-    "vi": " · Tác vụ · Enter: chi tiết · j/k chọn · Esc: trò chuyện",
-    "hi": " · कार्य · Enter: विवरण · j/k चुनें · Esc: चैट"
+    "en": " · Jobs · Enter: details · j/k select · Esc: chat · h: history · c: hide",
+    "de": " · Jobs · Enter: Details · j/k wählen · Esc: Chat · h: Verlauf · c: ausblenden",
+    "es": " · Tareas · Enter: detalles · j/k elegir · Esc: chat · h: historial · c: ocultar",
+    "fr": " · Tâches · Enter : détails · j/k sélectionner · Esc : chat · h : historique · c : masquer",
+    "pt": " · Tarefas · Enter: detalhes · j/k selecionar · Esc: chat · h: histórico · c: ocultar",
+    "ja": " · ジョブ · Enter: 詳細 · j/k 選択 · Esc: チャット · h: 履歴 · c: 非表示",
+    "zh-CN": " · 作业 · Enter：详情 · j/k 选择 · Esc：聊天 · h：历史 · c：隐藏",
+    "ko": " · 작업 · Enter: 상세 · j/k 선택 · Esc: 채팅 · h: 기록 · c: 숨기기",
+    "vi": " · Tác vụ · Enter: chi tiết · j/k chọn · Esc: trò chuyện · h: lịch sử · c: ẩn",
+    "hi": " · कार्य · Enter: विवरण · j/k चुनें · Esc: चैट · h: इतिहास · c: छिपाएँ"
   },
   "chrome.finished_hint": {
     "en": " · Finished/Failed · Enter/f: expand/collapse · c: acknowledge errors",

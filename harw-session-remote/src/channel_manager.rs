@@ -1113,7 +1113,12 @@ where
     let mut remaining = MAX_RECOVERY_ATTEMPTS;
     loop {
         let result = {
+            let queued_at = Instant::now();
             let _slot = slots.acquire(class).await?;
+            tracing::trace!(
+                elapsed_ms = u64::try_from(queued_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "channel dial admission wait"
+            );
             if cancellation.is_cancelled() {
                 return Err(failure(ConnectFailureKind::Cancelled));
             }

@@ -1,0 +1,100 @@
+{
+  "schema": "harwness.moe.sparse-upcycle-pilot.v1",
+  "base": "HuggingFaceTB/SmolLM2-135M-Instruct",
+  "revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+  "license": "apache-2.0",
+  "manifest_sha256": "18cfd503d7c3e81c4e52ef458ea4586d810b7e2ca36830d12cb292bed92e492d",
+  "corpus_sha256": "6d5dbb7ba7ac89f130c13cc7962c67d2c6864678bad440759066667adc06ec01",
+  "source_sha256": "1f471fa9131f5da231f200c34bac73421406072fa99c854ae0e6bd54580d0083",
+  "layer": 20,
+  "routed_experts": 4,
+  "top_k": 1,
+  "original_parameters": 134515008,
+  "total_parameters": 142479936,
+  "active_parameters_approx": 134517312,
+  "original_ffn_parameters": 2654208,
+  "trainable_parameters": 10619136,
+  "warm_start_max_abs_error": 0.0,
+  "training_steps": 3,
+  "losses": [
+    {
+      "lm": 4.766848087310791,
+      "router": 1.3862943649291992,
+      "total": 5.113421440124512,
+      "forced_counts": [
+        27,
+        27,
+        27,
+        27
+      ]
+    },
+    {
+      "lm": 4.701696395874023,
+      "router": 1.3859796524047852,
+      "total": 5.048191070556641,
+      "forced_counts": [
+        33,
+        33,
+        33,
+        33
+      ]
+    },
+    {
+      "lm": 4.807566165924072,
+      "router": 1.3858225345611572,
+      "total": 5.154021739959717,
+      "forced_counts": [
+        32,
+        32,
+        32,
+        32
+      ]
+    }
+  ],
+  "max_parameter_changes": {
+    "experts.0.gate_proj.weight": 0.0003063678741455078,
+    "experts.0.up_proj.weight": 0.00030481815338134766,
+    "experts.0.down_proj.weight": 0.00030434131622314453,
+    "experts.1.gate_proj.weight": 0.00030612945556640625,
+    "experts.1.up_proj.weight": 0.0003046989440917969,
+    "experts.1.down_proj.weight": 0.0003066062927246094,
+    "experts.2.gate_proj.weight": 0.0003063678741455078,
+    "experts.2.up_proj.weight": 0.0003050565719604492,
+    "experts.2.down_proj.weight": 0.0003037452697753906,
+    "experts.3.gate_proj.weight": 0.0003063678741455078,
+    "experts.3.up_proj.weight": 0.00030422210693359375,
+    "experts.3.down_proj.weight": 0.0003046989440917969,
+    "router.weight": 0.0003004958853125572
+  },
+  "initial_router_diagnostic": {
+    "route_correct": 57,
+    "route_tokens": 228,
+    "expert_token_counts": [
+      248,
+      0,
+      0,
+      0
+    ]
+  },
+  "post_router_diagnostic": {
+    "route_correct": 113,
+    "route_tokens": 228,
+    "expert_token_counts": [
+      77,
+      31,
+      78,
+      62
+    ]
+  },
+  "train_seconds": 1.9078994559968123,
+  "weights_sha256": "e47c1a1dad8a80c20952924594f85ee75e45508ae1abe71865c655f8674259fe",
+  "reload_max_abs_error": 0.0,
+  "versions": {
+    "torch": "2.8.0+cpu",
+    "transformers": "4.57.3",
+    "safetensors": "0.7.0"
+  },
+  "enabled": false,
+  "quality_claim": false,
+  "limitations": "Three teacher-routed steps, one FFN layer with four real weight copies, not a fully trained MoE. Heldout router diagnostic only, eight examples balanced by expert family; no task accuracy or production inference claim. Base checkpoint required. No runtime permission from expert."
+}

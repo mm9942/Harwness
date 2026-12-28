@@ -208,6 +208,7 @@ pub struct AgentSession {
     /// Item-Updates). Andere Granularität als `event_tx` — daher ein
     /// eigener, separater Kanal statt Wiederverwendung.
     turn_event_tx: Option<mpsc::UnboundedSender<TurnEvent>>,
+    training_event_tap: Option<crate::training_capture::TrainingEventTap>,
     /// Optionaler agenten-übergreifender Live-Bus (siehe
     /// [`crate::agent_events`]); jedes Turn-Event wird mit Absender-Kennung
     /// zusätzlich hierher gespiegelt.
@@ -492,6 +493,7 @@ pub struct PendingHandoff {
 #[derive(Debug, Clone, Default)]
 pub struct LiveEmitter {
     turn_tx: Option<mpsc::UnboundedSender<TurnEvent>>,
+    training_event_tap: Option<crate::training_capture::TrainingEventTap>,
     hub: Option<(
         crate::agent_events::AgentEventHub,
         SessionId,
@@ -513,6 +515,7 @@ impl LiveEmitter {
 
     /// Sendet ein Turn-Event an Turn-Sink und Agenten-Bus (best effort).
     pub fn emit(&self, event: TurnEvent) {
+        if let Some(tap) = &self.training_event_tap { tap.observe(&event); }
         if let Some((hub, agent, parent, role)) = &self.hub
             && hub.observer_count() > 0
         {
@@ -648,6 +651,7 @@ impl AgentSession {
             active_provider: None,
             event_tx,
             turn_event_tx: None,
+            training_event_tap: None,
             activation: SessionActivation::default(),
             base_activation: SessionActivation::default(),
             pass_on_tools: BTreeSet::new(),
@@ -1613,6 +1617,38 @@ impl AgentSession {
         self
     }
 
+    /// Mount only an authenticated owner's explicit session-specific opt-in.
+    /// A mismatch cannot attach, and replacing an existing mount revokes it.
+    /// Child sessions do not inherit this tap automatically.
+    pub fn set_training_event_tap(
+        &mut self,
+        tap: Option<crate::training_capture::TrainingEventTap>,
+    ) -> Result<(), crate::training_capture::MountError> {
+        if tap.is_some() && !matches!(self.state, SessionState::Idle) {
+            return Err(crate::training_capture::MountError::TurnActive);
+        }
+        if tap.as_ref().is_some_and(|tap| !tap.matches_session(&self.id)) {
+            return Err(crate::training_capture::MountError::WrongSession);
+        }
+        if let Some(previous) = self.training_event_tap.take() { previous.revoke(); }
+        self.training_event_tap = tap;
+        Ok(())
+    }
+
+    /// Called only after canonical UserMessage persistence succeeds.
+    pub(crate) fn record_training_user(&self,turn:&TurnId,store:&dyn crate::state_store::StateStore) {
+        if self.current_turn.as_ref()==Some(turn) {
+            if let (Some(tap),Some(harw_protocol::items::TurnItem::UserMessage(user)))=(&self.training_event_tap,self.history().last()) {
+                tap.record_user_committed(turn,&user.id,store);
+            }
+        }
+    }
+    pub(crate) fn record_training_source_end(&self,turn:&TurnId,store:&dyn crate::state_store::StateStore) {
+        if self.current_turn.as_ref()==Some(turn) {
+            if let Some(tap)=&self.training_event_tap {tap.record_source_end(turn,store);}
+        }
+    }
+
     /// Hängt den agenten-übergreifenden Live-Bus an.
     #[must_use]
     pub fn with_agent_events(mut self, hub: crate::agent_events::AgentEventHub) -> Self {
@@ -1662,6 +1698,7 @@ impl AgentSession {
     pub fn live_emitter(&self) -> LiveEmitter {
         LiveEmitter {
             turn_tx: self.turn_event_tx.clone(),
+            training_event_tap: self.training_event_tap.clone(),
             hub: self.agent_events.clone().map(|hub| {
                 (
                     hub,
@@ -1954,6 +1991,7 @@ impl AgentSession {
                 let turn_id = TurnId::new();
                 self.state = SessionState::Running;
                 self.current_turn = Some(turn_id.clone());
+                if let Some(tap) = &self.training_event_tap { tap.record_start(&turn_id); }
                 let _ = self.event_tx.send(SessionEvent::TurnStarted {
                     session_id: self.id.clone(),
                     turn_id: turn_id.clone(),
@@ -2554,6 +2592,20 @@ mod tests {
             ExtensionRegistryBuilder::default().build(),
             event_tx,
         )
+    }
+
+    #[test]
+    fn training_capture_mount_is_session_bound_and_never_starts_mid_turn() {
+        use crate::training_capture::{MountError, TrainingEventTap};
+        let mut session = test_session();
+        let create = |id| TrainingEventTap::new_owner_mount(id, 1, [2;32], [3;32], Default::default(), 8).expect("synthetic mount");
+        let (wrong, _receiver) = create(SessionId::new());
+        assert_eq!(session.set_training_event_tap(Some(wrong)), Err(MountError::WrongSession));
+        assert!(session.training_event_tap.is_none());
+        let _turn = session.try_start_turn().expect("start");
+        let (matching, _receiver) = create(session.id().clone());
+        assert_eq!(session.set_training_event_tap(Some(matching)), Err(MountError::TurnActive));
+        assert!(session.training_event_tap.is_none());
     }
 
     #[test]

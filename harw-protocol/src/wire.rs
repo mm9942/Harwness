@@ -6,6 +6,18 @@ use serde_json::Value;
 
 const CURRENT_PROTOCOL_MAJOR: u32 = 1;
 
+/// Serde's internally tagged unit visitor ignores remaining fields even
+/// with `deny_unknown_fields` on the enum. Closed empty payloads must
+/// deserialize an actual empty struct instead of discarding that map.
+/// This preserves the public Rust variant and canonical wire encoding.
+pub(crate) fn strict_empty<'de,D:Deserializer<'de>>(deserializer:D)->Result<(),D::Error>{
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    Empty::deserialize(deserializer).map(|_|())
+}
+
+
 /// Versionierter Protokoll-Header — in jede Envelope einbettbar.
 #[derive(Debug, Clone, Serialize)]
 #[serde(deny_unknown_fields)]

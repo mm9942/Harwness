@@ -77,6 +77,7 @@ pub mod ids;
 pub mod job;
 pub mod lease;
 pub mod lifecycle;
+pub mod namespace;
 pub mod outcome;
 pub mod retry;
 pub mod spec;
@@ -90,6 +91,10 @@ pub use job::{Job, JobKind, JobState};
 pub use lease::{Lease, LeaseToken};
 pub use lifecycle::{
     InvalidTransitionRecord, LifecycleEvent, LifecycleState, LifecycleTransition, TransitionError,
+};
+pub use namespace::{
+    MAX_NAMESPACE_DEPTH, MAX_NAMESPACE_SEGMENT_BYTES, NamespaceError, NamespaceGeneration,
+    NamespacePath, NamespaceSegment, RuntimeNamespace,
 };
 pub use outcome::{CancellationCause, Deadline, DeadlineError, ExitOutcome};
 pub use retry::RetryPolicy;

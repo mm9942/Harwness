@@ -1,5 +1,9 @@
 //! Native client for Harw's Android phone-test app.
 
+// The onion transport's nested async futures exceed the default query depth
+// when computing their layouts, as in the CLI and TUI crates.
+#![recursion_limit = "256"]
+
 #[cfg(all(feature = "android-vpn", unix))]
 mod android_vpn_jni;
 mod backend;
@@ -430,7 +434,10 @@ pub use overview::{
     OverviewJob, OverviewJobDetail, OverviewJobEvent, OverviewJobs, OverviewSelectedAgent,
 };
 pub use provider::{ChatgptLinkAvailability, ChatgptProviderCredential, ChatgptProviderStatus};
-pub use providers::{MobileImageInput, ProviderStore, activate_local_model, active_local_model};
+#[cfg(feature = "app-provider-management")]
+pub use providers::{LocalDocumentPermit,LocalDocumentReview,LocalChatReview, LocalChatCandidate, LocalChatPermit, LocalTranslationReview, LocalTranslationCandidate, LocalTranslationPermit, LocalPageRole, LocalPageLiteral, LocalPageFrame, LocalPagePatch, LocalPageCandidate, LocalPagePermit};
+pub use providers::{AppFunction, AppModelAssignment, AppModelChoice, AppModelProvider,
+    MobileImageInput, ProviderStore, activate_local_model, active_local_model};
 pub use qr::{
     MobileQrError, ScannedEnrollment, ScannedProfile, decode_enrollment_code, decode_pairing_text,
     device_key_code, scan_enrollment_frame, scan_pairing_frame, scan_server_profile_frame,

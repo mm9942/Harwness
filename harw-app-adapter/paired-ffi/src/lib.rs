@@ -7,6 +7,8 @@ use harw_protocol::{Cursor, PortError,
 mod mobile;
 #[cfg(feature = "companion")]
 pub mod companion;
+#[cfg(feature = "companion")]
+pub mod offer;
 use mobile::PairedAppPort;
 pub use mobile::MobileVisit;
 use harw_types::{SessionId, WorkId};

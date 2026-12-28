@@ -199,6 +199,12 @@
         </receiver>
         <!-- No intent filter or authority-bearing extras. Every transaction must
              pass the live enrollment and current Binder-caller fences. -->
+        <!-- Authenticated own-app diagnostic only; there are no start or
+             reconfiguration transactions. The VPN service remains protected
+             by Android's BIND_VPN_SERVICE permission. -->
+        <service android:name=".HarwVpnRouteService"
+            android:enabled="@bool/harw_vpn_supported"
+            android:exported="true" />
         <service android:name=".PairedOwnerService"
             android:enabled="${pairedOwnerEnabled}"
             android:exported="true" />

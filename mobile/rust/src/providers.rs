@@ -5,6 +5,21 @@
 //! slot bound to the route, API and endpoint. Older route-ID slots remain
 //! readable until the user replaces the key.
 
+mod app_models;
+#[cfg(feature = "app-provider-management")]
+mod local_translation;
+#[cfg(feature = "app-provider-management")]
+mod local_chat;
+#[cfg(feature = "app-provider-management")]
+mod local_document;
+#[cfg(feature = "app-provider-management")]
+pub use local_document::{LocalDocumentPermit,LocalDocumentReview,ExternalDocumentPermit,ExternalDocumentReview,ExternalDocumentBatch,DocumentProgress,DocumentPhase,DocumentTaskProgress,DocumentTaskPhase};
+#[cfg(feature = "app-provider-management")]
+pub use local_chat::{LocalChatReview, LocalChatCandidate, LocalChatPermit,ExternalChatReview,ExternalChatRequest,ExternalChatPermit};
+#[cfg(feature = "app-provider-management")]
+pub use local_translation::{LocalTranslationReview, LocalTranslationCandidate, LocalTranslationPermit, LocalPageRole, LocalPageLiteral, LocalPageFrame, LocalPagePatch, LocalPageCandidate, LocalPagePermit};
+pub use app_models::{AppFunction, AppModelAssignment, AppModelChoice, AppModelProvider};
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -367,7 +382,7 @@ impl ProviderStore {
         ensure_outside_runtime()?;
         let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let existing = self.read_all()?;
-        let prepared = match self.prepare(&route, &secret, &existing) {
+        let mut prepared = match self.prepare(&route, &secret, &existing) {
             Ok(prepared) => prepared,
             Err(message) => return Ok(invalid_route(message)),
         };
@@ -377,6 +392,11 @@ impl ProviderStore {
             prepared.key.as_ref().map(|key| key.expose_secret()),
         )?;
         if persists(validation.outcome) {
+            if validation.outcome == ValidationOutcome::Valid {
+                merge_discovered_models(&mut prepared.provider.models,&validation.models);
+                prepared.text=toml::to_string(&prepared.provider)
+                    .map_err(|_|internal("could not render the discovered model list"))?;
+            }
             self.persist_prepared(prepared)?;
             validation.saved = true;
         }
@@ -459,6 +479,42 @@ impl ProviderStore {
             &provider,
             key.as_ref().map(|key| key.expose_secret()),
         )
+    }
+
+    /// Re-discover and persist models for one exact saved provider. Discovery
+    /// runs outside the write lock; a changed route makes the result stale.
+    /// Existing explicitly listed models and their order remain intact.
+    pub fn refresh_route_catalog(&self, route_id:String) -> Result<ProviderValidation,MobileError> {
+        ensure_outside_runtime()?;
+        let (before,mut provider,key)={
+            let _guard=ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+            let provider=self.load_route(&route_id)?.ok_or_else(unknown_route)?;
+            let before=route_revision(&self.route_path(&route_id))
+                .ok_or_else(||internal("could not read the selected route"))?;
+            let key=match provider.auth.as_ref() {
+                Some(_) => match route_secret_slot(&route_id,&provider)
+                    .ok_or(SecretError::InvalidSlot).and_then(|slot| self.secrets.resolve_slot(slot)) {
+                    Ok(key)=>Some(key),
+                    Err(_)=>return Ok(invalid_route("the stored API key could not be read".into())),
+                },
+                None=>None,
+            };
+            (before,provider,key)
+        };
+        let mut result=discover_blocking(&route_id,&provider,key.as_ref().map(|key|key.expose_secret()))?;
+        if result.outcome!=ValidationOutcome::Valid {return Ok(result);}
+        let _guard=ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        let path=self.route_path(&route_id);
+        if route_revision(&path).as_deref()!=Some(before.as_str()) {
+            return Ok(invalid_route("provider changed during model discovery; refresh again".into()));
+        }
+        if merge_discovered_models(&mut provider.models,&result.models) {
+            let text=toml::to_string(&provider).map_err(|_|internal("could not render the refreshed model list"))?;
+            write_private_atomic(&path,text.as_bytes())?;
+            let _=self.ensure_model_files(&route_id,&provider,WindowChange::Keep);
+        }
+        result.saved=true;
+        Ok(result)
     }
 
     /// The models stored in a route, the default first.
@@ -969,6 +1025,29 @@ fn outcome_only(
     }
 }
 
+fn route_revision(path:&std::path::Path)->Option<String> {
+    use std::io::Read;
+    let file=std::fs::File::open(path).ok()?;
+    let meta=file.metadata().ok()?;
+    if !meta.is_file() || meta.len()>MAX_ROUTE_FILE_BYTES{return None;}
+    let mut text=String::new();
+    file.take(MAX_ROUTE_FILE_BYTES+1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= MAX_ROUTE_FILE_BYTES).then_some(text)
+}
+
+/// Keep the user's default and explicit selections; add only bounded,
+/// syntactically valid IDs from this same provider's successful discovery.
+fn merge_discovered_models(models:&mut Vec<String>,found:&[String])->bool {
+    let before=models.len();
+    for model in found {
+        if models.len()>=MAX_IMPORT_MODELS {break;}
+        if check_model(model,false).is_ok() && !models.contains(model) {
+            models.push(model.clone());
+        }
+    }
+    models.len()!=before
+}
+
 fn persists(outcome: ValidationOutcome) -> bool {
     matches!(
         outcome,
@@ -1104,12 +1183,12 @@ fn api_for(kind: ProviderKind) -> String {
 /// used for the outgoing foreground request, independent of the route name.
 #[uniffi::export]
 pub fn provider_is_direct_xai(kind: ProviderKind, base_url: String) -> bool {
-    #[cfg(feature = "local-host")]
+    #[cfg(feature = "app-provider-management")]
     {
         check_base_url(&base_url, kind)
             .is_ok_and(|url| harw_provider_http::is_direct_xai(&api_for(kind), &url))
     }
-    #[cfg(not(feature = "local-host"))]
+    #[cfg(not(feature = "app-provider-management"))]
     {
         let _ = (kind, base_url);
         false
@@ -1133,7 +1212,7 @@ fn render_route(clean: &CleanRoute, with_auth: bool) -> Result<(String, Provider
     let mut models: Vec<_> = std::iter::once(clean.model.clone())
         .filter(|model| !model.is_empty())
         .collect();
-    #[cfg(feature = "local-host")]
+    #[cfg(feature = "app-provider-management")]
     if clean.kind == ProviderKind::OpenAiCompatible
         && harw_provider_http::is_azure_foundry_chat(&clean.id, &clean.base_url)
     {
@@ -1577,7 +1656,7 @@ fn derive_kind(api: &str, base_url: &str) -> ProviderKind {
     }
 }
 
-#[cfg(not(feature = "local-host"))]
+#[cfg(not(feature = "app-provider-management"))]
 fn discover_blocking(
     _id: &str,
     _provider: &ProviderToml,
@@ -1586,11 +1665,11 @@ fn discover_blocking(
     Ok(outcome_only(
         ValidationOutcome::NotChecked,
         None,
-        "provider validation needs the local-host build",
+        "provider validation needs the app-provider-management build",
     ))
 }
 
-#[cfg(feature = "local-host")]
+#[cfg(feature = "app-provider-management")]
 fn discover_blocking(
     id: &str,
     provider: &ProviderToml,
@@ -1609,7 +1688,7 @@ fn discover_blocking(
     )))
 }
 
-#[cfg(feature = "local-host")]
+#[cfg(feature = "app-provider-management")]
 async fn discover_before(
     deadline: std::time::Duration,
     probe: impl std::future::Future<Output = ProviderValidation>,
@@ -1625,7 +1704,7 @@ async fn discover_before(
         })
 }
 
-#[cfg(feature = "local-host")]
+#[cfg(feature = "app-provider-management")]
 async fn discover(id: &str, provider: &ProviderToml, key: Option<&str>) -> ProviderValidation {
     use std::collections::HashSet;
 
@@ -1936,7 +2015,7 @@ impl ProviderStore {
                     .map_err(|_| internal("the model context window is too large"))?;
                 table.insert("context_window".into(), toml::Value::Integer(tokens));
             }
-            #[cfg(feature = "local-host")]
+            #[cfg(feature = "app-provider-management")]
             if provider.api == API_OPENAI_CHAT
                 && harw_provider_http::is_azure_foundry_chat(route_id, &provider.base_url)
                 && harw_provider_http::azure_foundry_vision_deployments()
@@ -2087,6 +2166,104 @@ mod tests {
         let files = dir.path().to_str().ok_or("non-utf8 temp path")?.to_owned();
         let store = ProviderStore::new(files, keystore.clone())?;
         Ok((dir, keystore, store))
+    }
+
+    #[test]
+    fn application_model_choices_use_existing_provider_store_and_survive_reopen() -> TestResult {
+        let (dir, keys, store) = store()?;
+        for (id, url) in [
+            ("first", "https://first.example.invalid/v1"),
+            ("second", "https://second.example.invalid/v1"),
+        ] {
+            store.import_route(route(id, ProviderKind::OpenAiCompatible, url, "shared"), Vec::new())?;
+            store.set_route_models(id.into(), vec!["shared".into(), "org/model".into()])?;
+        }
+        let catalog = store.app_model_catalog()?;
+        for provider in ["first", "second"] {
+            assert!(catalog.iter().any(|entry| entry.provider == provider
+                && entry.models.contains(&"org/model".to_owned())));
+        }
+        let first = AppModelChoice::Exact {provider:"first".into(),model:"shared".into()};
+        let second = AppModelChoice::Exact {provider:"second".into(),model:"shared".into()};
+        store.set_app_model_assignment(AppFunction::Chat, first.clone())?;
+        store.set_app_model_assignment(AppFunction::Translation, second.clone())?;
+        let reopened = ProviderStore::new(dir.path().to_str().ok_or("profile path")?.to_owned(),keys)?;
+        assert_eq!(reopened.app_model_assignment(AppFunction::Chat)?.selection,first);
+        assert_eq!(reopened.app_model_assignment(AppFunction::Translation)?.selection,second);
+        reopened.delete_route("second".into())?;
+        let missing = reopened.app_model_assignment(AppFunction::Translation)?;
+        assert!(missing.unavailable);
+        assert_eq!(missing.selection,second);
+        assert!(missing.provider.is_none());
+        assert_eq!(reopened.app_model_assignment(AppFunction::Chat)?.provider.as_deref(),Some("first"));
+        Ok(())
+    }
+
+    #[test]
+    fn external_document_compiler_keeps_owner_and_role_exact_and_never_uses_local_api() -> TestResult {
+        let(_dir,_keys,store)=store()?;
+        let provider="chatgpt-plan".to_owned();let account="a".repeat(64);let model="gpt-fixture".to_owned();
+        let selection=AppModelChoice::External{provider:provider.clone(),account:account.clone(),model:model.clone()};
+        for role in [AppFunction::Chat,AppFunction::Translation,AppFunction::Terminology,AppFunction::Continuity,AppFunction::Verification]{
+            let saved=store.set_app_model_assignment(role,selection.clone())?;
+            assert!(saved.unavailable && saved.provider.is_none() && saved.model.is_none());
+            assert_eq!(saved.selection,selection);
+        }
+        let frame=||LocalPageFrame{surface:"fixture-tab".into(),navigation:"fixture-visit".into(),epoch:1,revision:1,
+            literals:(1..=80).map(|id|LocalPageLiteral{id,group:id,role:LocalPageRole::Prose,text:format!("Synthetic {id}")}).collect()};
+        let prepare=||store.prepare_external_document_translation(provider.clone(),account.clone(),model.clone(),"und".into(),"de".into(),frame());
+        assert!(store.prepare_local_document_translation("und".into(),"de".into(),frame()).is_err());
+        assert!(store.prepare_external_document_translation(provider.clone(),"b".repeat(64),model.clone(),"und".into(),"de".into(),frame()).is_err());
+        let permit=prepare()?;
+        assert_eq!(permit.review().planned_requests,1);
+        assert_eq!(permit.progress().phase,DocumentPhase::Prepared);
+        let batch=permit.take_confirmed_batch(frame(),0)?;
+        assert_eq!(permit.progress().tasks[0].phase,DocumentTaskPhase::Running);
+        assert_eq!(batch.count,80);
+        assert!(batch.input_json.contains("Synthetic 1") && !batch.input_json.contains("fixture-tab") && !batch.input_json.contains(&account));
+        let answer=serde_json::json!({"values":(1..=80).map(|i|format!("Text {i}")).collect::<Vec<_>>()}).to_string();
+        permit.accept_batch(frame(),0,answer.clone(),100)?;
+        assert_eq!(permit.progress().tasks[0].phase,DocumentTaskPhase::Validated);
+        assert_eq!(permit.finish_confirmed(frame())?.len(),80);
+        assert_eq!(permit.progress().phase,DocumentPhase::Compiled);
+        assert!(permit.finish_confirmed(frame()).is_err());
+        let stale=prepare()?;
+        store.set_app_model_assignment(AppFunction::Translation,AppModelChoice::Disabled)?;
+        store.set_app_model_assignment(AppFunction::Translation,selection.clone())?;
+        assert!(stale.take_confirmed_batch(frame(),0).is_err());
+        let changed=prepare()?;
+        let mut wrong=frame();wrong.literals[0].text="Changed".into();
+        assert!(changed.take_confirmed_batch(wrong,0).is_err());
+        let malformed=prepare()?;
+        malformed.take_confirmed_batch(frame(),0)?;
+        assert!(malformed.accept_batch(frame(),0,"{\"values\":[\"one\"]}".into(),1).is_err());
+        assert!(malformed.accept_batch(frame(),0,answer,100).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn external_chat_is_exact_role_pinned_one_shot_and_no_native_route()->TestResult{
+        let(_dir,_keys,store)=store()?;
+        let provider="chatgpt-plan".to_owned();let account="b".repeat(64);let model="fixture".to_owned();
+        let selection=AppModelChoice::External{provider:provider.clone(),account:account.clone(),model:model.clone()};
+        let prepare=||store.prepare_external_chat(provider.clone(),account.clone(),model.clone(),"hello".into());
+        store.set_app_model_assignment(AppFunction::Translation,selection.clone())?;
+        assert!(prepare().is_err());
+        store.set_app_model_assignment(AppFunction::Chat,selection.clone())?;
+        assert!(store.prepare_local_chat("hello".into()).is_err());
+        let approved=prepare()?;
+        assert!(!approved.is_current("hello".into()));
+        let request=approved.take_confirmed("hello".into())?;
+        assert_eq!(request.prompt,"hello");
+        assert!(approved.is_current("hello".into()));
+        assert!(!approved.is_current("different".into()));
+        assert_eq!(approved.finish_confirmed("hello".into(),"reply".into(),10)?,"reply");
+        assert!(approved.finish_confirmed("hello".into(),"reply".into(),10).is_err());
+        let stale=prepare()?;
+        store.set_app_model_assignment(AppFunction::Chat,AppModelChoice::Disabled)?;
+        store.set_app_model_assignment(AppFunction::Chat,selection)?;
+        assert!(stale.take_confirmed("hello".into()).is_err());
+        Ok(())
     }
 
     /// One route `mine`; each model file gets `declared` appended.
@@ -2612,7 +2789,7 @@ requests_per_minute = 3
         assert!(provider_defaults(ProviderKind::Anthropic).secret_required);
     }
 
-    #[cfg(feature = "local-host")]
+    #[cfg(feature = "app-provider-management")]
     #[tokio::test]
     async fn whole_discovery_timeout_cannot_commit_a_provider_route() -> TestResult {
         let timed_out = discover_before(
@@ -2934,7 +3111,7 @@ requests_per_minute = 3
         Ok(())
     }
 
-    #[cfg(not(feature = "local-host"))]
+    #[cfg(not(feature = "app-provider-management"))]
     #[test]
     fn save_without_feature_is_not_checked_and_saved() -> TestResult {
         let (_dir, keystore, store) = store()?;
@@ -2961,7 +3138,7 @@ requests_per_minute = 3
         Ok(())
     }
 
-    #[cfg(not(feature = "local-host"))]
+    #[cfg(not(feature = "app-provider-management"))]
     #[test]
     fn delete_removes_file_slot_and_active() -> TestResult {
         let (_dir, keystore, store) = store()?;
@@ -3004,7 +3181,7 @@ requests_per_minute = 3
         Ok(())
     }
 
-    #[cfg(feature = "local-host")]
+    #[cfg(feature = "app-provider-management")]
     mod network {
         use super::*;
         use std::io::{Read, Write};
@@ -3084,8 +3261,42 @@ requests_per_minute = 3
                 Some(&b"sk-test"[..])
             );
             assert_eq!(store.routes()?.len(), 1);
+            assert_eq!(store.route_models("local".into())?,["m1","m2"]);
+            store.set_route_models("local".into(),vec!["m1".into()])?;
+            let refreshed=store.refresh_route_catalog("local".into())?;
+            assert!(refreshed.saved);
+            assert_eq!(store.route_models("local".into())?,["m1","m2"]);
             store.activate_route("local".to_owned(), "m1".to_owned())?;
+            #[cfg(feature="local-host")]
             let _model = build_model_provider(store.home(), store.resolver())?;
+            Ok(())
+        }
+
+        #[test]
+        fn shared_discovery_keeps_two_provider_catalogues_and_role_choices() -> TestResult {
+            let (port_a, _requests_a)=serve(200,r#"{"data":[{"id":"shared"},{"id":"only-a"}]}"#)?;
+            let (port_b, _requests_b)=serve(200,r#"{"data":[{"id":"shared"},{"id":"only-b"}]}"#)?;
+            let (dir,keystore,store)=store()?;
+            for (id,port) in [("first",port_a),("second",port_b)] {
+                let route=route(id,ProviderKind::OpenAiCompatible,&format!("http://127.0.0.1:{port}/v1"),"shared");
+                assert!(store.save_route(route,Vec::new())?.saved);
+            }
+            store.set_app_model_assignment(AppFunction::Chat,AppModelChoice::Exact {
+                provider:"first".into(),model:"shared".into(),
+            })?;
+            store.set_app_model_assignment(AppFunction::Translation,AppModelChoice::Exact {
+                provider:"second".into(),model:"shared".into(),
+            })?;
+            let reopened=ProviderStore::new(dir.path().to_str().ok_or("profile path")?.to_owned(),keystore)?;
+            assert_eq!(reopened.route_models("first".into())?,["shared","only-a"]);
+            assert_eq!(reopened.route_models("second".into())?,["shared","only-b"]);
+            reopened.set_route_models("first".into(),vec!["shared".into()])?;
+            assert!(reopened.refresh_route_catalog("first".into())?.saved);
+            assert_eq!(reopened.route_models("first".into())?,["shared","only-a"]);
+            assert_eq!(reopened.route_models("second".into())?,["shared","only-b"]);
+            reopened.delete_route("first".into())?;
+            assert!(reopened.app_model_assignment(AppFunction::Chat)?.unavailable);
+            assert_eq!(reopened.app_model_assignment(AppFunction::Translation)?.provider.as_deref(),Some("second"));
             Ok(())
         }
 

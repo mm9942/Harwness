@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_view_cached_title">Último directorio Cloud conocido</string>
+    <string name="cloud_view_read_only">Sin conexión · solo lectura. Vuelve a conectar para abrir o cambiar sesiones.</string>
+    <string name="cloud_view_observed">Observado: %1$s</string>
+    <string name="cloud_view_partial">Lista parcial; puede haber más registros.</string>
+    <string name="cloud_view_empty">No hay entradas en esta instantánea.</string>
+    <string name="cloud_view_retention">Retención del directorio Cloud</string>
+    <string name="cloud_view_retention_detail">Solo presentación cifrada; no elimina chats ni archivos locales.</string>
+    <string name="cloud_view_requires_api">La vista Cloud persistente requiere Android 15 o posterior.</string>
+    <string name="cloud_view_clear">Borrar vista Cloud en caché</string>
+    <string name="cloud_view_disabled">Desactivado</string>
+    <string name="cloud_view_minutes">%1$d min</string>
+    <string name="cloud_view_hour">1 hora</string>
+    <string name="cloud_view_hours">%1$d horas</string>
+    <string name="cloud_view_project_count">%1$s sesiones</string>
+    <string name="cloud_view_untitled">Sesión sin título</string>
+</resources>

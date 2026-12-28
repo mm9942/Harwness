@@ -78,10 +78,19 @@ impl ProtectedOnionClient {
     }
 
     pub async fn bootstrap(&self) -> Result<(), OnionError> {
-        self.hub
+        let started = tokio::time::Instant::now();
+        let result = self
+            .hub
             .bootstrap()
             .await
-            .map_err(|error| map_arti_error(error, OnionStage::Bootstrap))
+            .map_err(|error| map_arti_error(error, OnionStage::Bootstrap));
+        tracing::trace!(
+            phase = "protected_tor_bootstrap",
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            completed = result.is_ok(),
+            "onion transport phase"
+        );
+        result
     }
 
     pub async fn dial_hub(

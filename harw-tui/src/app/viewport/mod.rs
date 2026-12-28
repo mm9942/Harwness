@@ -440,7 +440,7 @@ pub(super) fn render_viewport_scoped(
         if app.monitoring.panels.focus == crate::panes::PaneFocus::Jobs {
             tr(
                 "chrome.jobs_hint",
-                " · Jobs · Enter: details · j/k select · Esc: chat",
+                " · Jobs · Enter: details · j/k select · Esc: chat · h: history · c: hide",
             )
             .to_owned()
         } else {

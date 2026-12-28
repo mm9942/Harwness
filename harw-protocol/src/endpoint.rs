@@ -633,6 +633,7 @@ impl EndpointDescriptorV2 {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DiagnosticOperation {
+    #[serde(deserialize_with = "crate::wire::strict_empty")]
     Status,
     Snapshot {
         after: u64,
@@ -664,6 +665,7 @@ pub enum DiagnosticOperation {
     },
     /// Read the exact rights of this viewer. Requires v2 and is answered by
     /// the issuer. It is never forwarded to an endpoint.
+    #[serde(deserialize_with = "crate::wire::strict_empty")]
     Capabilities,
     /// A capture with a stated purpose and its own limits. Requires v2.
     StartCaptureV2 {
@@ -2200,6 +2202,18 @@ impl EndpointResponse {
 mod tests {
     use super::*;
     use crate::channel::ClientChannel;
+
+    #[test]
+    fn empty_diagnostic_operations_keep_exact_wire_shape() {
+        for (name,operation) in [("status",DiagnosticOperation::Status),("capabilities",DiagnosticOperation::Capabilities)] {
+            let exact=serde_json::json!({"op":name});
+            assert_eq!(serde_json::to_value(&operation).unwrap(),exact);
+            assert_eq!(serde_json::from_value::<DiagnosticOperation>(exact).unwrap(),operation);
+            for extra in [serde_json::json!(null),serde_json::json!({}),serde_json::json!("private")] {
+                assert!(serde_json::from_value::<DiagnosticOperation>(serde_json::json!({"op":name,"selector":extra})).is_err());
+            }
+        }
+    }
 
     #[test]
     fn exact_negotiation_bounds_and_no_free_form_payloads() {

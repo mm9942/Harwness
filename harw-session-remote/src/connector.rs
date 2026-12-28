@@ -2706,13 +2706,18 @@ async fn during<F: Future>(
     cancellation: &ConnectCancellation,
     work: F,
 ) -> Result<F::Output, ConnectFailure> {
-    tokio::select! {
+    let started = Instant::now();
+    let result = tokio::select! {
         biased;
         () = cancellation.cancelled() => Err(cancelled(stage)),
         result = tokio::time::timeout_at(deadline, work) => {
             result.map_err(|error| ConnectFailure::caused_by(stage, ConnectFailureKind::Timeout, error))
         }
-    }
+    };
+    // The nested future may return its own error: completed means this wait
+    // returned, not that authentication or a feature is ready. No route or key.
+    tracing::trace!(?stage, elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX), wait_completed = result.is_ok(), wait_failure = ?result.as_ref().err().map(ConnectFailure::kind), "authenticated connection phase wait");
+    result
 }
 
 pub(crate) fn checked_deadline(

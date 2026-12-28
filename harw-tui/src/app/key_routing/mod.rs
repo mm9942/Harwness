@@ -407,8 +407,19 @@ pub(super) fn handle_jobs_window_key(app: &mut ChatApp, key: KeyEvent) -> bool {
             None => false,
         };
     }
-    // Die Auswahl hängt an der Job-Kennung (bleibt beim Umsortieren).
-    let keys = crate::mission::jobs_window::row_keys(app.monitoring.agent_monitor.jobs());
+    if key.code == KeyCode::Char('h') {
+        app.monitoring.mission.jobs.toggle_job_history();
+        return true;
+    }
+    if key.code == KeyCode::Char('c') {
+        app.monitoring.mission.jobs.hide_job_history();
+        return true;
+    }
+    // The selection uses the same visible rows as the renderer and detail action.
+    let keys = crate::mission::jobs_window::row_keys(
+        app.monitoring.agent_monitor.jobs(),
+        &app.monitoring.mission.jobs,
+    );
     let ui = &mut app.monitoring.mission.jobs;
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => ui.select_step(true, &keys),

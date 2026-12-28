@@ -1953,6 +1953,12 @@ async fn dispatch_with_background_results(
         | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_CANCEL => {
             dispatch_cloud_assistant(port, &method, id, params).await
         }
+        harw_protocol::app_adapter::page::offer_transport::METHOD => {
+            match serde_json::from_value::<harw_protocol::app_adapter::page::offer_transport::OfferCall>(params) {
+                Ok(call)=>encode(id,port.app_browser_offer(call).await),
+                Err(_)=>error_response(id,error_codes::INVALID_PARAMS,"invalid encrypted browser offer"),
+            }
+        }
         harw_protocol::app_adapter::METHOD if params.get("attribution").is_some() => {
             match serde_json::from_value::<harw_protocol::app_adapter::companion::Call>(params) {
                 Ok(call) => encode(id, port.app_adapter_companion(call).await),

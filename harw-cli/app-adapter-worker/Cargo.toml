@@ -12,12 +12,22 @@ workspace = true
 [dependencies]
 harw-app-adapter = { path = "../../harw-app-adapter" }
 harw-app-adapter-host = { path = "../../harw-app-adapter/host" }
+harw-app-offer-crypto = { path = "../../harw-app-adapter/offer-crypto" }
 harw-translation-memory = { path = "../../harw-translation-memory" }
 harw-secrets = { path = "../../harw-secrets" }
+# Reuse the workspace-pinned installation signature verifier and fingerprint.
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+harw-node-transport = { path = "../../harw-node-transport" }
 rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
 harw-job-core = { path = "../../harw-job-core" }
 harw-job-store = { path = "../../harw-job-store" }
 harw-protocol = { path = "../../harw-protocol" }
+harw-config = { path = "../../harw-config" }
+harw-core = { path = "../../harw-core" }
+harw-extension-api = { path = "../../harw-extension-api" }
+harw-provider-http = { path = "../../harw-provider-http" }
+harw-types = { path = "../../harw-types" }
+tokio = { version = "1", features = ["time"] }
 secrecy = "0.8"
 serde.workspace = true
 serde_json.workspace = true
@@ -26,5 +36,4 @@ zeroize = "1"
 jiff.workspace = true
 
 [dev-dependencies]
-harw-types = { path = "../../harw-types" }
 tempfile.workspace = true

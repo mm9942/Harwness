@@ -3156,6 +3156,7 @@ async fn run_turn_with_approvals(
             transition_after_turn_failure(session, store, &ctx, &error).await;
             return Err(error);
         }
+        session.record_training_user(&ctx.turn_id,store);
     }
 
     if !personal_compose {
@@ -4082,7 +4083,7 @@ async fn resume_after_approval_with_store(
                                 Ok::<_, CoreError>((
                                     (
                                         ToolCallResult::error(format!(
-                                            "no executor for tool '{}'",
+                                            "no executor for tool '{}' (not callable in the current session; use tool.discover or tool.describe to find the canonical available tool name; do not guess aliases or retry unchanged)",
                                             pending.call.name
                                         )),
                                         0u64,
@@ -5678,7 +5679,7 @@ async fn drive_turn(
                         Ok::<_, CoreError>((
                             (
                                 ToolCallResult::error(format!(
-                                    "no executor for tool '{}'",
+                                    "no executor for tool '{}' (not callable in the current session; use tool.discover or tool.describe to find the canonical available tool name; do not guess aliases or retry unchanged)",
                                     call.name
                                 )),
                                 0u64,
@@ -5861,6 +5862,7 @@ async fn drive_turn(
     }
 
     // 7. Observer + Turn-Ende.
+    session.record_training_source_end(&handle.turn_id,store);
     emit(
         session,
         TurnEvent::TurnCompleted {

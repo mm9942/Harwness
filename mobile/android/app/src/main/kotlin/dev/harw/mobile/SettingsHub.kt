@@ -462,6 +462,7 @@ private fun HubSection(title: String, first: Boolean = false, content: @Composab
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DisplaySettings(context: Context) {
+    CloudDirectoryCacheSettings(context)
     var hideBar by remember { mutableStateOf(hideGestures(context)) }
     var theme by remember { mutableStateOf(readThemePref(context)) }
     var showReasoning by remember { mutableStateOf(readShowReasoningPref(context)) }

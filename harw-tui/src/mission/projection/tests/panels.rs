@@ -69,14 +69,12 @@ fn suspended_row_and_three_recent_jobs_coexist_with_sixty_outcomes_and_one_linke
     monitor.set_jobs(jobs.clone());
     let (active, finished) = render(&monitor);
     assert_eq!(
-        jobs_window::row_keys(monitor.jobs()),
-        ["held-job", "j-60", "j-59", "j-58"]
+        jobs_window::row_keys(monitor.jobs(), &WindowUi::default()),
+        ["held-job"]
     );
-    for id in ["held-job", "j-60", "j-59", "j-58"] {
-        assert!(active.contains(id), "{active}");
-    }
+    assert!(active.contains("held-job"), "{active}");
     assert!(
-        active.contains("+57") && !active.contains("j-57"),
+        active.contains("+60") && !active.contains("j-60"),
         "{active}"
     );
     assert!(

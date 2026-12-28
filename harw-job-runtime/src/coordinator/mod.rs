@@ -65,7 +65,7 @@ pub use frames::{DEFAULT_FRAME_BUFFER, FrameEvent, JobFrame, JobFrames};
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxExecutor, LinuxExecutorOptions, LinuxSandboxBackend};
 pub use runner::{
-    Coordinator, CoordinatorConfig, DEFAULT_LEASE_TTL, JobHandle, JobResult, MIN_LEASE_TTL,
-    Persistence, RecoveredJob, RecoveryDecision, SubmitOptions,
+    Coordinator, CoordinatorConfig, DEFAULT_LEASE_TTL, DEFAULT_NAMESPACE_CAPACITY, JobHandle,
+    JobResult, MIN_LEASE_TTL, Persistence, RecoveredJob, RecoveryDecision, SubmitOptions,
 };
 pub use store::{CoordinatorStore, ExistingJobReview};

@@ -504,11 +504,13 @@ fn render_viewport_resize_flip_keeps_selection_scroll_and_jobs() -> TestResult {
         app.viewport.last_regions.get().presence.live,
         "landscape first"
     );
-    let keys_owned: Vec<String> =
-        crate::mission::jobs_window::row_keys(app.monitoring.agent_monitor.jobs())
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+    let keys_owned: Vec<String> = crate::mission::jobs_window::row_keys(
+        app.monitoring.agent_monitor.jobs(),
+        &app.monitoring.mission.jobs,
+    )
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
     let keys: Vec<&str> = keys_owned.iter().map(String::as_str).collect();
     for _ in 0..3 {
         app.monitoring.mission.jobs.select_step(true, &keys);

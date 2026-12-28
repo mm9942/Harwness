@@ -31,6 +31,7 @@ pub mod memory_toml;
 pub mod merge;
 pub mod mode_toml;
 // Eigene Modellwerte (`model-prefs.toml`) und Modelle nach Anbieter und ID.
+pub mod app_models;
 pub mod model_index;
 pub mod model_prefs;
 pub mod model_toml;

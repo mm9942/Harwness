@@ -1,0 +1,56 @@
+{
+  "status": "rejected",
+  "seed": 2701,
+  "parameters": 3199,
+  "families": {
+    "train": 30,
+    "validation": 10,
+    "test": 12
+  },
+  "examples": {
+    "train": 507,
+    "validation": 183,
+    "test": 219
+  },
+  "best_epoch": 11,
+  "validation": {
+    "n": 183,
+    "top1": 0.44262295961380005,
+    "macro_f1": 0.30357530929902976,
+    "nll": 1.5023361444473267
+  },
+  "test": {
+    "n": 219,
+    "top1": 0.42009133100509644,
+    "macro_f1": 0.3097425485042208,
+    "nll": 1.6366326808929443
+  },
+  "baseline": {
+    "order": 4,
+    "alpha": 1.0,
+    "validation": {
+      "n": 183,
+      "top1": 0.4098360538482666,
+      "macro_f1": 0.2619533033514577,
+      "nll": 1.6528793573379517
+    },
+    "test": {
+      "n": 219,
+      "top1": 0.3378995358943939,
+      "macro_f1": 0.23201478257452135,
+      "nll": 1.7365130186080933
+    }
+  },
+  "selective_test": {
+    "threshold": null,
+    "accepted": 0,
+    "correct": 0,
+    "coverage": 0.0,
+    "accuracy": null
+  },
+  "reload_max_error": 0.0,
+  "corpus_sha256": "e05172f47821533c73c13d18f5b926e2dbe672ea04fcf725854b865ee743cd6a",
+  "weights_sha256": "f30d206ff0e3ab940b3ebe388356286dbe4fb8ba914e8db39bbb835a9b03cc65",
+  "torch": "2.8.0+cpu",
+  "limitations": "Synthetic observed next classes only, no prompt content, policy, optimality, authorization, real session or actual tool effect labels. No publication or deployment."
+}

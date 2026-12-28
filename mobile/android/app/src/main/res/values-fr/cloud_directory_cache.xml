@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_view_cached_title">Dernier annuaire Cloud connu</string>
+    <string name="cloud_view_read_only">Hors ligne · lecture seule. Reconnectez-vous pour ouvrir ou modifier les sessions.</string>
+    <string name="cloud_view_observed">Observé : %1$s</string>
+    <string name="cloud_view_partial">Liste partielle ; des éléments supplémentaires peuvent exister.</string>
+    <string name="cloud_view_empty">Aucun élément dans cet instantané.</string>
+    <string name="cloud_view_retention">Conservation de la vue Cloud</string>
+    <string name="cloud_view_retention_detail">Affichage chiffré uniquement ; ne supprime jamais les discussions ou fichiers locaux.</string>
+    <string name="cloud_view_requires_api">Les vues Cloud persistantes nécessitent Android 15 ou ultérieur.</string>
+    <string name="cloud_view_clear">Effacer la vue Cloud en cache</string>
+    <string name="cloud_view_disabled">Désactivé</string>
+    <string name="cloud_view_minutes">%1$d min</string>
+    <string name="cloud_view_hour">1 heure</string>
+    <string name="cloud_view_hours">%1$d heures</string>
+    <string name="cloud_view_project_count">%1$s sessions</string>
+    <string name="cloud_view_untitled">Session sans titre</string>
+</resources>

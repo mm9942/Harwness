@@ -1,0 +1,12 @@
+# Harwness MoE Micro – experimental 0.1
+This is an actual one-layer sparse-upcycling experiment, NOT a trained general-purpose model or a completed Harwness integration. It requires the exact public base HuggingFaceTB/SmolLM2-135M-Instruct, revision 12fd25f77366fa6b3b4b768ec3050bf629380bac, Apache-2.0; this package contains only the replacement layer (4 FFNs and router), not the full model. The exact base snapshot manifest is included. Only synthetic task data was used.
+
+Layer 20's dense FFN is replaced by four independent copied FFNs; token routing selects one. All four experts and router have changed weights after three CPU training steps. Before training, exact logits matched the base on the probe (max absolute error 0); after training the saved layer could be reloaded and matched the trained logits exactly (max absolute error 0). 142,479,936 total parameters, approximately 134,517,312 active for a token; 10,619,136 trainable in the replacement layer. The initial gate was all expert 0; after training the eight synthetic diagnostic examples produced assignments to all experts. Router token-label match was 113/228 vs 57/228 before, NOT end-task accuracy; diagnostic is small, and only three steps, no deployment quality claim. Counted expert-token assignments include padding whereas route accuracy uses non-padding tokens.
+
+The Python source and exact synthetic input corpus support reproducing the same experiment. See receipt.json for hashes, versions and losses. To re-run, use the exact verified base snapshot plus snapshot-manifest.json and matching SHA; run with a fresh output directory and pinned package versions in the receipt. Example:
+```sh
+python upcycle.py --snapshot /path/to/verified/snapshot --manifest snapshot-manifest.json --manifest-sha 18cfd503d7c3e81c4e52ef458ea4586d810b7e2ca36830d12cb292bed92e492d --corpus corpus.json --out fresh-output
+```
+No tool execution, hidden reasoning harvest, user data or external model calls. Experimental disabled; any Harwness use must bind exact artifact, source license, ABI, authority and eval.
+
+Repository note: weights are intentionally not checked into Git. This is a standalone training recipe rather than a runtime ABI or production compiler integration. An independent run against the exact manifest is needed before relying on any model behavior. The private owner retained the actual layer artifact; the receipt records its hash without exposing a private access link.

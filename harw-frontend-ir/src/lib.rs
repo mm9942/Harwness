@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
-//! Closed templates for app-owned UI only. No observation or admission APIs.
+//! Closed app-owned UI templates and the typed live-renderer projection dialect.
+//! Neither grants observation, model access or rendering authority.
 mod parse;
 pub mod bundle;
+pub mod live;
+pub mod document;
+pub mod execution;
 
 use std::collections::BTreeSet;
 

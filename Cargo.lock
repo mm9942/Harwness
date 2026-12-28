@@ -3036,12 +3036,19 @@ dependencies = [
 name = "harw-app-adapter-worker"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "blake3",
  "harw-app-adapter",
  "harw-app-adapter-host",
+ "harw-app-offer-crypto",
+ "harw-config",
+ "harw-core",
+ "harw-extension-api",
  "harw-job-core",
  "harw-job-store",
+ "harw-node-transport",
  "harw-protocol",
+ "harw-provider-http",
  "harw-secrets",
  "harw-translation-memory",
  "harw-types",
@@ -3051,6 +3058,18 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "harw-app-offer-crypto"
+version = "0.1.0"
+dependencies = [
+ "harw-protocol",
+ "harw-secrets",
+ "secrecy 0.8.0",
+ "serde_json",
  "zeroize",
 ]
 
@@ -5043,6 +5062,7 @@ dependencies = [
  "harw-home",
  "harw-infra-client",
  "harw-job-runtime",
+ "harw-job-store",
  "harw-knowledge",
  "harw-macros",
  "harw-matrix-game",
@@ -5058,6 +5078,7 @@ dependencies = [
  "harw-research",
  "harw-retention",
  "harw-sandbox",
+ "harw-secrets",
  "harw-session-store",
  "harw-tool-job",
  "harw-tool-plan",

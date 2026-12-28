@@ -276,7 +276,7 @@ use crate::export::{
     ExportAgentEntry, ExportEntry, ExportErrorEntry, ExportMetaExtensions, ExportOptions,
     ExportPlanEntry, ExportStatus,
 };
-use crate::frame_requester::{FrameRequester, MIN_FRAME_INTERVAL};
+use crate::frame_requester::{FrameRequester, MIN_FRAME_INTERVAL, PreviewFrameGate};
 use crate::history_cell::{
     AssistantHistoryCell, GoalCell, HistoryCell, PlainHistoryCell, PlanGraphCell,
     ReasoningHistoryCell, SharedPlanGraphCell, SharedReasoningCell, SharedToolCell, SubAgentCell,
@@ -3748,7 +3748,7 @@ fn is_goal_check_command(raw: &str) -> bool {
 /// Wartet auf ein Signal vom [`FrameRequester`], leert dann alle sofort
 /// verfügbaren weiteren Anfragen (Koaleszenz), sendet genau ein
 /// [`TuiEvent::Draw`] und wartet [`MIN_FRAME_INTERVAL`], bevor das nächste
-/// Draw entstehen kann (Throttling auf ~120 FPS). Endet, sobald der
+/// Draw entstehen kann (Throttling auf ~60 FPS). Endet, sobald der
 /// Frame-Kanal geschlossen wird oder der TUI-Kanal keinen Empfänger mehr hat.
 ///
 /// # Argumente
@@ -3758,12 +3758,12 @@ fn is_goal_check_command(raw: &str) -> bool {
 /// # Nebenläufigkeit
 /// Läuft als eigener Tokio-Task auf dem `current_thread`-Runtime.
 pub(crate) async fn frame_scheduler(
-    mut frame_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    mut frame_rx: tokio::sync::mpsc::Receiver<()>,
     tui_tx: tokio::sync::mpsc::UnboundedSender<QueuedTuiEvent>,
 ) {
     while frame_rx.recv().await.is_some() {
-        // Koaleszenz: alle bereits anstehenden Anfragen verwerfen.
-        while frame_rx.try_recv().is_ok() {}
+        // Producers coalesce into one slot. Do not drain in a busy loop:
+        // a racing producer may refill the slot indefinitely.
         if tui_tx.send(TuiEvent::Draw.into()).is_err() {
             break;
         }
@@ -4160,6 +4160,7 @@ async fn drive_turn_animated(
             let turn = retry.observe_compactions(run_turn(session, model, store, input));
             tokio::pin!(turn);
             let mut refresh = busy_refresh_interval(tokio::time::Instant::now());
+            let mut preview_frames = PreviewFrameGate::default();
             loop {
                 tokio::select! {
                     result = &mut turn => break result,
@@ -4337,15 +4338,17 @@ async fn drive_turn_animated(
                     // bereits während des Turns statt erst nach seinem Ende.
                     maybe_turn_event = turn_event_rx.recv() => {
                         if let Some(event) = maybe_turn_event {
+                            let preview = matches!(&event, TurnEvent::AssistantDelta { .. } | TurnEvent::ReasoningDelta { .. });
                             let redraw = handle_turn_event(app, turn_state, event);
                             // Terminal-Ownership MUSS vor dem ersten Frame nach
                             // Host-Ausführung wiederhergestellt sein. Andersherum
                             // landet genau dieser Frame im normalen tmux-Scrollback
                             // und bleibt dort als duplizierter Dock stehen.
-                            if app.take_needs_terminal_reassert() {
+                            let reassert = app.take_needs_terminal_reassert();
+                            if reassert {
                                 guard.reassert_terminal_modes();
                             }
-                            if redraw {
+                            if redraw && (!preview || reassert || preview_frames.allow(std::time::Instant::now())) {
                                 draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                             }
                         }
@@ -5288,6 +5291,7 @@ async fn drive_pauses_to_completion(
     let drive = approval_driver.drive_to_completion(session, model, store, children, outcome);
     tokio::pin!(drive);
     let mut refresh = busy_refresh_interval(tokio::time::Instant::now());
+    let mut preview_frames = PreviewFrameGate::default();
 
     loop {
         tokio::select! {
@@ -5613,14 +5617,16 @@ async fn drive_pauses_to_completion(
             }
             maybe_turn_event = turn_event_rx.recv() => {
                 if let Some(event) = maybe_turn_event {
+                    let preview = matches!(&event, TurnEvent::AssistantDelta { .. } | TurnEvent::ReasoningDelta { .. });
                     let redraw = handle_turn_event(app, turn_state, event);
                     // Wie im normalen Turn-Pfad: erst Alternate-Screen/Modi
                     // reparieren, dann zeichnen. Kein Frame darf zwischen
                     // Host-Rückkehr und Reassert in den Terminal-Scrollback.
-                    if app.take_needs_terminal_reassert() {
+                    let reassert = app.take_needs_terminal_reassert();
+                    if reassert {
                         guard.reassert_terminal_modes();
                     }
-                    if redraw {
+                    if redraw && (!preview || reassert || preview_frames.allow(std::time::Instant::now())) {
                         draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                     }
                 }
