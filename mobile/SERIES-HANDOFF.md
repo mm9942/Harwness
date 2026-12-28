@@ -1,66 +1,93 @@
 # Protected series handoff
 
-The Android consent in [SERIES-OWNER.md](SERIES-OWNER.md) permits the selected
-translation provider to see matching reviewed hints. It gives the separate
-Browser or Reader app permission to receive only its approved page result.
-The Binder v1 request and reply shapes stay unchanged. No hint, source text,
-key, review record or session handle belongs in the parcel.
+The consent described in [SERIES-OWNER.md](SERIES-OWNER.md) allows the
+selected provider to use reviewed hints. Browser and Reader receive only
+the approved translated page. Binder v1 stays unchanged. No hint, raw
+source, review, credential or native handle belongs in its parcel.
 
-## Native integration contract
+## Purpose and proof
 
-Use `providers::adapter::series::handoff` inside the mobile owner with
-`app-provider-management` and `paired-app-owner`. It has no foreign
-constructor. All steps below depend on a real authenticated owner. No owner
-implementation or production registration is installed by this adapter.
+The private protocol type `series::delivery::Review` has no deserializer.
+Both owners need independently authenticated copies of the exact operation,
+association, login incarnation, visit, work, recipient, hints commitment,
+reviewed page and access record. The visit must be unique and retired on
+replacement. The evidence reader computes `commitment` over one to eight
+independently witnessed values, including their local slot IDs. Keep these
+digests private.
 
-1. After per-work approval, foreground consent and analysis review, pin the
-   issued first-use `Arc<PairedJob>` and the independently approved `Review`.
-   Use the actual issued WorkId, binding, page, occurrence, wrapping recipient,
-   account incarnation, association and unique visit. Obtain the exact
-   `Access` from the protected journal with the reviewed `series_document`.
-   The owner computes `commitment` over the ordered, independently witnessed
-   series values and approved original slots. Keep this digest private.
-2. Implement `ProtectedReview` against the authenticated session. Its
-   `current` must derive the full record from live state independently,
-   including the unlocked foreground visit, selection, registration, source
-   rights, disclosure frontier, role permissions, login and expiry. Return
-   no record when unavailable. Avoid cycles back into the adapter or page
-   observer. Its `take` must consume the exact witnessed selection once even
-   across concurrent handles. Do not treat a lookup, a spent intent or the
-   local gateway observer as permission to transfer hints.
-3. Call `Handoff::open` once. Install `handoff.evidence()` as the accepted
-   visit's `Snapshot.evidence`. Require `handoff.current()` when projecting
-   that access. The existing series preparation path checks the original
-   frame, analysis partitions and provider route before dispatch. Never
-   start a second translation to obtain a receipt.
-4. Only the protected execution owner can supply `settled`. It must attest
-   actual use of that exact hint commitment in the committed job and bind
-   the same review to the delivered `SealedReceipt` and page result digest.
-   A RESULT response alone cannot establish this. Local list translation
-   and an unrelated settled page are ineligible.
-5. Keep the existing separately armed RESULT and RESOLVE operations. For
-   this purpose the native RESOLVE action calls `handoff.resolve(epoch,
-   digest)` once with its independently approved commitment. Use
-   `Disclosure::take_page` for the ordinary translated page reply. Retain
-   the guard and call `Disclosure::current` in the final disclosure check
-   before retiring the action. The app still has to recheck its own active
-   private node bindings or EPUB occurrence before atomic application.
-6. Revoke the handoff and cancel permits synchronously on loss of focus,
-   cancellation, Binder death, logout, re-pair, expiry or registration
-   replacement. A failed or ambiguous operation has no automatic fallback.
-   Ordinary translation without series selection continues independently.
+The server seals a distinct `ReviewedPage` inside the existing installation
+recipient envelope. It carries the translated page and a commitment to its
+purpose and review. It cannot be opened as an ordinary page. The receipt
+authenticates the encrypted bytes. The commitment checks exact agreement.
+Neither establishes actual provider use on its own. The protected journal
+must attest which reviewed values the committed invocation used. Never
+infer that from an observer, a spent intent, RESULT or a local candidate.
 
-## Remaining integration
+## Server publication
 
-The current owner must supply the protected evidence and settlement projection
-and select this guarded RESOLVE path for the approved purpose. No production
-`ProtectedReview` exists here. The default absent mapping leaves memory off.
-A change to the owner registration, native action wiring and release packaging
-requires coordination with the owner implementation.
+* In the independently approved translation path, retain the actual
+  `Dispatch::Committed` value. After settlement, inside
+  `Managed::with_series`, call `Stage::admit_reviewed_page` with the
+  original commit, live capture and the execution journal's review.
+  This checks the sealed owner lease, exact access, source and receipt.
+* Release the transaction and call `owner.reopen()` once. Consume the row
+  with `ReviewedSettlement::deliver` using the original stage, claim and
+  installation wrapper. The issuer must apply its existing membership,
+  recipient, claim, expiry and budget checks around publication. Pin the
+  independent checkpoint and recheck the exact execution and visit in
+  `PendingPage::commit` under the existing job fence.
+* Only a successful store acknowledgement returns `Published`. Supply
+  its `into_parts()` tuple to the protected settlement journal over the
+  authenticated owner path. Reconcile an uncertain result. Never invoke
+  the provider again or publish the page through the ordinary branch.
 
-Browser at `740d9718` needs a trusted issuer for `ReviewedBinderPage` with
-an explicit work and current frontier, separate from site preferences.
-Ready at `54a1f2e6` needs a trusted `ReaderOwnerOffer` producer and a
-provisioned `HARW_MOBILE_SIGNER` pin. Their local provider paths have no
-paired settlement authority. Neither app should reconstruct a scope or
-credentials from a site, book, translation candidate or returned page.
+## Mobile and Binder
+
+Use `app-provider-management` and `paired-app-owner` together. The
+registration contract on the separate `cd36cb06` branch supplies
+`MobileCore::prepare_reviewed_job` and `PairedJobRegistration.offer`.
+Keep the original window, registration, native reference and store.
+
+1. After OPEN, foreground consent and the exact role review, call
+   `Handoff::open(review, owner, reference)` inside the installer. It loads
+   the approved native job from the existing registration. Publish access
+   and `handoff.evidence()` together in the original protected `Snapshot`.
+   Require `handoff.current()` when projecting access. Do not re-enter
+   the projection or page observer from the independent live inspector.
+2. The installer implements `ProtectedReview`. Its `current` reads the
+   unlocked visit, consent, authorization, role fences, source, frontier,
+   account and expiry independently. Its `take` consumes the same witnessed
+   evidence once across concurrent handles. Its `settled` checks actual use
+   against the protected publication tuple. Missing or ambiguous state
+   must return no value.
+3. After a separately approved RESULT, the installer obtains a new
+   one-use RESOLVE approval and calls
+   `MobileSeriesResolve::arm(handoff, sequence)`. Transfer that opaque
+   handle and the corresponding `IssuedJobIntent` to
+   `GuardedSeriesResolve.arm(window, intent, handle)` on Main. The
+   registration's claim callback still consumes the exact installation
+   challenge at signing. No FFI constructor or signing key is exposed.
+4. The guarded action checks the immutable request and visit, consumes the
+   incoming proof and uses the original paired session. The SDK verifies
+   the encrypted receipt, protected purpose and exact page. The action
+   retains the disclosure guard for the final window check and retires it
+   on all exits. Recheck private app node bindings or EPUB occurrence at
+   atomic application. Never fall back to ordinary RESOLVE on failure.
+5. Clear the projection, revoke the handoff and cancel permits synchronously
+   on pause, cancellation, Binder death, logout, re-pair, grant expiry or
+   replacement. Ordinary independent translation remains available with
+   series memory disabled.
+
+## Remaining production dependency
+
+The current gateway observer witnesses a local hint. It does not record
+provider consumption or supply a protected cross-process review journal.
+The gateway must supply that execution record and select reviewed publication
+in its managed completion path. The authenticated installer must project
+that record, provision the one-use action approval and transfer the native
+handle to the owner UI. These entry points have no default issuer.
+
+Browser at `740d9718` needs a trusted `ReviewedBinderPage` issuer for the
+selected work and frontier. Ready at `54a1f2e6` needs a trusted
+`ReaderOwnerOffer` and a provisioned `HARW_MOBILE_SIGNER` pin. Their local
+translation candidates cannot supply a paired settlement.

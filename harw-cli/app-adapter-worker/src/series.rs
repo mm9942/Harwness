@@ -8,6 +8,8 @@ use harw_translation_memory::{
     review::{Approval, Settlement},
 };
 
+pub mod delivery;
+
 // Only the owner ledger can attest a settlement. In particular a bridge
 // cannot implement an always-true receipt validator in a downstream crate.
 pub(crate) mod private { pub trait Sealed {} }

@@ -3,6 +3,7 @@
 use super::*;
 use harw_app_adapter::{Dialect, Snapshot};
 use harw_protocol::app_adapter::page::{PageDelivery, PageProjection, ReaderPiece};
+use harw_protocol::app_adapter::{SealedReceipt, series::delivery::{Review, ReviewedPage}};
 use secrecy::ExposeSecret;
 
 /// Native observations only. Reader coordinates are frozen before approval
@@ -122,6 +123,30 @@ impl PairedJob {
     /// One whole validated batch. The receiving compiler must still recheck
     /// its private live node bindings on its own commit thread.
     pub async fn resolve_page(&self) -> PageResult {
+        self.open_page(None).await
+    }
+}
+
+impl PairedJob {
+    /// Native only. The protected owner supplies its independent readback.
+    /// The ordinary UniFFI page method cannot decode this purpose.
+    pub async fn resolve_reviewed_page(
+        &self, review: &Review, receipt: &SealedReceipt, result: [u8; 32],
+    ) -> PageResult {
+        if !review.valid() || result == [0; 32] || receipt.digest == [0; 32]
+            || receipt.job != review.job || receipt.binding != review.access.session
+            || receipt.epoch != review.access.claim_epoch
+            || !self.matches_series_review(&review.job, review.access.session,
+                &review.page, review.reader, review.recipient)
+            || !self.page_is_current(review.page.document, review.page.revision,
+                receipt.epoch, receipt.digest.to_vec())
+        {
+            return PageResult::Denied;
+        }
+        self.open_page(Some((review, receipt, result))).await
+    }
+
+    async fn open_page(&self, purpose: Option<(&Review, &SealedReceipt, [u8; 32])>) -> PageResult {
         let Some(page) = &self.rights.page else { return PageResult::Denied; };
         if self.rights.literal_slot.is_some() || self.vault.slot().is_some()
             || self.vault.page() != Some(&page.reviewed) || self.binding != page.binding
@@ -135,8 +160,19 @@ impl PairedJob {
             Err(SlotProjection::Unavailable) => return PageResult::Unavailable,
             Err(_) => return PageResult::Invalid,
         };
-        let Ok(body) = serde_json::from_slice::<PageDelivery>(clear.expose_secret())
-            else { return PageResult::Invalid; };
+        let body = match purpose {
+            None => serde_json::from_slice::<PageDelivery>(clear.expose_secret()).ok(),
+            Some((review, expected, result)) => {
+                if receipt.digest != expected.digest || receipt.epoch != expected.epoch
+                    || !self.matches_series_review(&review.job, review.access.session,
+                        &review.page, review.reader, review.recipient)
+                { return PageResult::Stale; }
+                serde_json::from_slice::<ReviewedPage>(clear.expose_secret()).ok()
+                    .and_then(|sealed| review.open(sealed, &receipt))
+                    .filter(|page| page.result_digest == result)
+            }
+        };
+        let Some(body) = body else { return PageResult::Invalid; };
         if !body.matches(&receipt, &page.reviewed) { return PageResult::Invalid; }
         let slots = body.batch.slots.into_iter()
             .map(|s| DeliveredLiteral { id: s.id, text: s.text }).collect();

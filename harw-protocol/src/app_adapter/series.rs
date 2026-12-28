@@ -2,6 +2,8 @@
 //! foreign constructors. A matching digest alone grants no access.
 use super::page::Digest;
 
+pub mod delivery;
+
 /// Independent commitments to the foreground renderer, approved analysis
 /// partitions (including their routes) and the exact translation recipient.
 #[derive(Clone, Copy, PartialEq, Eq)]

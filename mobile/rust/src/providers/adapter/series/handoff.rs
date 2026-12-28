@@ -1,44 +1,19 @@
 //! Native-only adapter between one reviewed evidence reader and one protected
 //! page result. No grant creation, hint RPC or alternate translation route.
 use super::{SeriesValue, plain};
-use harw_app_paired_ffi::{PageResult, PairedJob};
+use harw_app_paired_ffi::{PageResult, PairedJob, lookup_registered_app};
 use harw_protocol::app_adapter::{
     SealedReceipt,
-    page::{Digest, PageProjection, ReaderPiece},
-    series::{Access, OwnerSelection},
+    page::{Digest, PageProjection},
+    series::{Access, delivery::Review},
 };
+#[cfg(test)]
+use harw_protocol::app_adapter::{page::ReaderPiece, series::OwnerSelection};
+#[cfg(test)]
 use harw_types::WorkId;
 use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
 
-/// Independently approved on the native owner. The provider recipient in
-/// Access.document and the installation wrapping pin are distinct.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Review {
-    pub selection: OwnerSelection,
-    pub access: Access,
-    pub association: Digest,
-    pub login_epoch: u64,
-    pub visit: Digest,
-    pub job: WorkId,
-    pub recipient: Digest,
-    pub page: PageProjection,
-    pub reader: Option<ReaderPiece>,
-    pub hints: Digest,
-}
-
-impl Review {
-    fn valid(&self) -> bool {
-        let a = self.access;
-        !self.job.as_str().trim().is_empty() && self.selection.permits(&a) && !self.selection.allow_retention && !a.retain_reviewed
-            && self.login_epoch != 0 && ![self.association, self.visit, self.recipient, self.hints]
-                .contains(&[0; 32])
-            && self.page.valid() && a.manifest == self.page.manifest
-            && a.source_revision == self.page.revision && a.projection == self.page.projection
-            && a.execution == self.page.route
-            && self.reader.is_none_or(|p| p.series == a.series && p.work == a.work
-                && p.edition == a.edition && p.utf8_range.0 < p.utf8_range.1 && p.chunker_version != 0)
-    }
-}
+pub(crate) mod resolve;
 
 /// Keep this commitment in the protected journal only. Include local slot
 /// IDs explicitly since the provider serializer intentionally omits them.
@@ -112,6 +87,8 @@ const RESOLVING: u8 = 3;
 const CLOSED: u8 = 4;
 
 pub(crate) struct Handoff {
+    reference: u64,
+    armed: std::sync::atomic::AtomicBool,
     job: Arc<PairedJob>,
     read: Arc<Read>,
 }
@@ -158,10 +135,14 @@ impl Read {
 }
 
 impl Handoff {
+    /// The installer retains the original native reference after OPEN.
+    /// This is neither a Binder argument nor a restored registration.
     pub(crate) fn open(
-        expected: Review, owner: Arc<dyn ProtectedReview>, job: Arc<PairedJob>,
+        expected: Review, owner: Arc<dyn ProtectedReview>, reference: u64,
     ) -> Option<Arc<Self>> {
-        let active = Arc::new(Self { job, read: Read::open(expected, owner)? });
+        let read = Read::open(expected, owner)?;
+        let job = lookup_registered_app(reference)?.job()?;
+        let active = Arc::new(Self { reference, armed: false.into(), job, read });
         active.current().then_some(active)
     }
 
@@ -193,14 +174,16 @@ impl Handoff {
 
     /// Call inside the independently armed RESOLVE action, after RESULT has
     /// populated this job's encrypted vault. Cancellation after begin burns the try.
-    pub(crate) async fn resolve(
+    async fn resolve(
         self: &Arc<Self>, epoch: u64, digest: Digest,
     ) -> Option<Disclosure> {
         let (guard, settled) = self.read.begin(epoch, digest)?;
         let page = &self.read.review.page;
         if !self.current() || !self.job.page_is_current(page.document, page.revision, epoch,
             digest.to_vec()) || !self.current() { return None; }
-        let value = self.job.resolve_page().await;
+        let value = self.job.resolve_reviewed_page(
+            &self.read.review, &settled.receipt, settled.result,
+        ).await;
         if !settled.accepts(&value) { return None; }
         let disclosure = Disclosure { _guard: guard, active: self.clone(), settled, value: Some(value) };
         disclosure.current().then_some(disclosure)

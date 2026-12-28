@@ -68,6 +68,11 @@ pub struct SealedDelivery<'a> {
 }
 
 impl SealedDelivery<'_> {
+    pub(crate) fn receipt(&self) -> Result<SealedReceipt> {
+        serde_json::from_value(self.result.get("receipt").ok_or(Error::Invalid)?.clone())
+            .map_err(|_| Error::Invalid)
+    }
+
     /// The caller holds the current grant and host epoch through this write.
     /// Recheck the independent checkpoint inside the final job fence and
     /// return the fresh owner clock sample from that check.
@@ -116,7 +121,14 @@ impl Stage<'_> {
         wrapper: &dyn DekWrapper,
         now: u64,
     ) -> Result<SealedDelivery<'a>> {
-        self.check_translation(now)?;
+        self.seal_for(output, wrapper, now, None)
+    }
+
+    pub(crate) fn seal_for<'a>(
+        &self, output: Delivery<'a>, wrapper: &dyn DekWrapper, now: u64,
+        review: Option<&harw_protocol::app_adapter::series::delivery::Review>,
+    ) -> Result<SealedDelivery<'a>> {
+        if review.is_some() { self.check(now)?; } else { self.check_translation(now)?; }
         let r = output.receipt;
         check_receipt(self.admission, r)?;
         let claim = output.claim;
@@ -135,12 +147,18 @@ impl Stage<'_> {
                 {
                     return Err(Error::Stale);
                 }
-                serde_json::to_vec(&harw_protocol::app_adapter::page::PageDelivery {
+                let page = harw_protocol::app_adapter::page::PageDelivery {
                     version: 2, job: claim.job.id.clone(), binding: output.binding,
                     epoch, batch: settled.batch, result_digest: r.result_digest,
-                })
+                };
+                match review {
+                    None => serde_json::to_vec(&page),
+                    Some(pin) if pin.recipient == output.recipient =>
+                        serde_json::to_vec(&pin.bind(page).ok_or(Error::Denied)?),
+                    Some(_) => return Err(Error::Denied),
+                }
             }
-            (None, Payload::Single(text)) => {
+            (None, Payload::Single(text)) if review.is_none() => {
                 if text.trim().is_empty() || text.len() > 8192
                     || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
                     || r.result_digest != *blake3::hash(text.as_bytes()).as_bytes()

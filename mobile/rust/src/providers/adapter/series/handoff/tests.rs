@@ -184,3 +184,62 @@ fn only_original_ordered_result_and_cancellation_retires_the_visit_attempt() {
     drop(guard);
     assert!(!h.current());
 }
+
+#[test]
+fn protected_page_rejects_downgrade_wrong_visit_and_swapped_proof() {
+    use harw_protocol::app_adapter::{
+        page::{Literal, PageBatch, PageDelivery}, series::delivery::ReviewedPage,
+    };
+    let r = approved();
+    let receipt = committed(&r).receipt;
+    let page = || {
+        let batch = PageBatch {
+            page: r.page.clone(),
+            slots: vec![Literal { id: 5, text: "A".into() }, Literal { id: 6, text: "B".into() }],
+        };
+        PageDelivery {
+            version: 2, job: r.job.clone(), binding: r.access.session,
+            epoch: r.access.claim_epoch, result_digest: batch.digest().unwrap(), batch,
+        }
+    };
+    let ordinary = serde_json::to_vec(&page()).unwrap();
+    assert!(serde_json::from_slice::<ReviewedPage>(&ordinary).is_err());
+    let bytes = serde_json::to_vec(&r.bind(page()).unwrap()).unwrap();
+    assert!(serde_json::from_slice::<PageDelivery>(&bytes).is_err());
+    let decode = || serde_json::from_slice::<ReviewedPage>(&bytes).unwrap();
+    assert!(r.open(decode(), &receipt).is_some());
+    let mut changes = vec![r.clone(); 9];
+    changes[0].visit = [22; 32];
+    changes[1].hints = [23; 32];
+    changes[2].association = [24; 32];
+    changes[3].login_epoch += 1;
+    changes[4].access.document.recipient = [25; 32];
+    changes[5].access.context = [26; 32];
+    changes[6].access.operation += 1;
+    changes[7].access.grant_epoch += 1;
+    changes[7].selection.grant_epoch += 1;
+    changes[8].recipient = [27; 32];
+    for other in changes {
+        assert!(other.valid());
+        assert!(other.open(decode(), &receipt).is_none());
+    }
+    let mut wrong = committed(&r).receipt;
+    wrong.epoch += 1;
+    assert!(r.open(decode(), &wrong).is_none());
+    let mut edited: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    edited["page"]["batch"]["slots"][0]["text"] = "changed".into();
+    assert!(r.open(serde_json::from_value(edited).unwrap(), &receipt).is_none());
+}
+
+#[test]
+fn receipt_never_releases_a_page_after_owner_revocation() {
+    let r = approved();
+    let owner = fixture(&r);
+    let read = Read::open(r.clone(), owner.clone()).unwrap();
+    assert!(read.read_once().is_some());
+    *owner.receipt.lock().unwrap() = Some(committed(&r));
+    *owner.live.lock().unwrap() = None;
+    assert!(read.begin(17, [17; 32]).is_none());
+    *owner.live.lock().unwrap() = Some(r);
+    assert!(!read.current());
+}
