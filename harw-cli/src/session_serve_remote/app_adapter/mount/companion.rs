@@ -3,7 +3,7 @@
 use super::*;
 use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 use harw_node_transport::{ML_DSA_65_SIGNATURE_LEN, node_key_fingerprint};
-use harw_protocol::app_adapter::companion::{Association, Call, Response, transcript};
+use harw_protocol::app_adapter::companion::{Association, Call, EnrollmentChallenge, Response, transcript};
 use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 use harw_app_adapter_worker::installation_proof::PendingInstallationProof;
@@ -35,8 +35,8 @@ pub(in crate::session_serve_remote) struct EnrollmentPresentation {
 impl EnrollmentPresentation {
     /// Display the exact association and transfer the challenge only via the
     /// independently authenticated installation owner channel. Not a grant.
-    pub(in crate::session_serve_remote) fn review(&self) -> (&ItemId, [u8;32], &Association, Vec<u8>) {
-        (self.review.request(),self.proof.review_binding(),self.proof.association(),self.proof.transcript())
+    pub(in crate::session_serve_remote) fn review(&self) -> (&ItemId, [u8;32], &Association, EnrollmentChallenge) {
+        (self.review.request(),self.proof.review_binding(),self.proof.association(),self.proof.challenge())
     }
 }
 

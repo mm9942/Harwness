@@ -6,7 +6,7 @@ use aws_lc_rs::{
     signature::{ML_DSA_65, UnparsedPublicKey},
 };
 use harw_node_transport::{ML_DSA_65_SIGNATURE_LEN, node_key_fingerprint};
-use harw_protocol::app_adapter::companion::Association;
+use harw_protocol::app_adapter::companion::{Association, EnrollmentChallenge};
 use harw_translation_memory::{Error, Result};
 use std::time::{Duration, Instant};
 
@@ -17,9 +17,9 @@ type Digest = [u8; 32];
 /// from the candidate's claims. `context` binds the actual owner/session review.
 pub struct PendingInstallationProof {
     association: Association,
-    association_pin: Digest,
-    context: Digest,
-    nonce: Digest,
+    challenge: EnrollmentChallenge,
+    transcript: Vec<u8>,
+    binding: Digest,
     public: Vec<u8>,
     deadline: Instant,
 }
@@ -44,11 +44,18 @@ impl PendingInstallationProof {
         if nonce == [0; 32] {
             return Err(Error::Custody);
         }
-        Ok(Self {
-            association,
-            association_pin,
+        let challenge = EnrollmentChallenge {
+            association: association_pin,
             context,
             nonce,
+        };
+        let transcript = challenge.transcript().ok_or(Error::Denied)?;
+        let binding = challenge.review_binding().ok_or(Error::Denied)?;
+        Ok(Self {
+            association,
+            challenge,
+            transcript,
+            binding,
             public,
             deadline: Instant::now() + Duration::from_secs(90),
         })
@@ -56,19 +63,15 @@ impl PendingInstallationProof {
     pub fn association(&self) -> &Association {
         &self.association
     }
+    pub fn challenge(&self) -> EnrollmentChallenge {
+        self.challenge
+    }
     /// A fixed-size, domain-separated challenge, not a general signing API.
     pub fn transcript(&self) -> Vec<u8> {
-        let mut bytes = b"harwness.paired.companion.enrollment.v1\0".to_vec();
-        bytes.extend(self.association_pin);
-        bytes.extend(self.context);
-        bytes.extend(self.nonce);
-        bytes
+        self.transcript.clone()
     }
     pub fn review_binding(&self) -> Digest {
-        blake3::derive_key(
-            "harwness.paired.companion.enrollment-review.v1",
-            &self.transcript(),
-        )
+        self.binding
     }
     /// Consumes the single challenge on success, malformed signature, expiry
     /// or revocation. Currentness must come from the trusted owner channel.
@@ -81,7 +84,7 @@ impl PendingInstallationProof {
     ) -> Result<VerifiedInstallation> {
         let live = || {
             Instant::now() < self.deadline
-                && current().and_then(|a| a.commitment()) == Some(self.association_pin)
+                && current().and_then(|a| a.commitment()) == Some(self.challenge.association)
         };
         if !live() || signature.len() != ML_DSA_65_SIGNATURE_LEN {
             return Err(Error::Denied);
