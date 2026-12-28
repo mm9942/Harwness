@@ -20,6 +20,10 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 /// event and both relationship names under their own authorized senses.
 pub trait SeriesOwner: Send + Sync {
     fn current(&self, expected: &Document) -> Option<Access>;
+    /// Check the exact foreground slots against the independently issued
+    /// Browser or Reader projection, before any curated value is requested.
+    fn permits_frame(&self, _access: &Access, _source: ContentSource, _frame: &LocalPageFrame)
+        -> bool { false }
     fn reviewed(&self, access: &Access) -> Option<Vec<SeriesValue>>;
 }
 
@@ -74,7 +78,7 @@ impl SeriesValue {
 
 impl ProviderStore {
     /// No UniFFI constructor or callback for this authority.
-    pub fn register_app_adapter_with_series(
+    pub(crate) fn register_app_adapter_with_series(
         self: Arc<Self>, manifest: AdapterManifest, approved: Vec<AdapterCapability>,
         owner: Box<dyn SeriesOwner>,
     ) -> Result<Arc<AppAdapterSession>, MobileError> {
@@ -209,6 +213,7 @@ impl AppAdapterSession {
         let (source, target, frame, transient) = analysis.document_hints(content, false)?;
         let expected = document(&review, &frame, route)?;
         let access = owner.current(&expected).filter(|a| a.matches(&expected)).ok_or_else(denied)?;
+        if !owner.permits_frame(&access, review.source, &frame) { return Err(denied()); }
         let permit = Arc::new(SeriesPermit {
             owner, access, analysis, fence, retired: AtomicBool::new(false),
         });
@@ -269,6 +274,7 @@ mod tests {
         fn current(&self, _: &Document) -> Option<Access> {
             *self.0.lock().unwrap()
         }
+        fn permits_frame(&self, _: &Access, _: ContentSource, _: &LocalPageFrame) -> bool { true }
         fn reviewed(&self, access: &Access) -> Option<Vec<SeriesValue>> {
             if self.current(&access.document) != Some(*access) { return None; }
             Some(vec![SeriesValue::Term {

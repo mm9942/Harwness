@@ -141,6 +141,35 @@ pub(super) fn recipient(wrapper: &dyn DekWrapper) -> Option<[u8; 32]> {
 }
 
 impl NodeEnrollment {
+    /// Narrow native guard. Re-open the exact enrolled page lease without
+    /// consuming, arming or restoring an operation. Never hold the entries
+    /// lock across a foreground capture or owner callback.
+    #[cfg(feature = "companion")]
+    pub fn current_series_page(&self, reference: u64, expected: &registry::Decision) -> bool {
+        let Client::Mobile(visit) = &self.client else { return false; };
+        let ApprovedAction::Job { first_issue: true, rights: grant, page: Some(page) } =
+            &expected.action else { return false; };
+        let issued = &expected.issued;
+        if reference == 0 || self.stop.is_cancelled() || !grant.resolve || !grant.result
+            || grant.single_literal_slot.is_some() || !page.valid()
+            || issued.installation != self.installation { return false; }
+        let (lease, capture) = {
+            let Ok(entries) = self.entries.try_read() else { return false; };
+            let Some(entry) = entries.get(&reference) else { return false; };
+            let a = &entry.approval;
+            let Target::Job { job, rights } = &a.target else { return false; };
+            let Some(p) = &rights.page else { return false; };
+            if a.restore_only || a.binding != issued.binding || entry.generation != issued.generation
+                || job != &issued.job || rights.recipient_pin != Some(grant.recipient)
+                || rights.resolve.is_none() || rights.result.is_none() || rights.submit.is_none()
+                || p.binding != issued.binding || &p.reviewed != page { return false; }
+            (entry.lease.clone(), p.clone())
+        };
+        lease.current() && capture.current()
+            && visit.registry.lookup(&issued.binding).as_ref() == Some(expected)
+            && lease.current() && !self.stop.is_cancelled()
+    }
+
     /// Call BEFORE owner review. Never acquire a new port from the renewal
     /// channel while consuming a decision. This method sends no request.
     pub fn from_existing(client: Arc<RemoteHarwness>, installation: Installation,

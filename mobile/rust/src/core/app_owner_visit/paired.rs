@@ -2,6 +2,8 @@
 use super::{MobileAppOwnerVisit, MobileCore, pinned_onion};
 mod browser_review;
 mod wrapping_owner;
+#[cfg(feature = "app-provider-management")]
+pub(crate) mod series;
 use harw_app_paired_ffi::enrollment::{EnrollmentDecision, custody::{InstallationKeyHandle, InstallationKeyScope}};
 use harw_app_paired_ffi::{
     MobileVisit, ObservePage,
@@ -21,6 +23,11 @@ use std::sync::{Arc, atomic::Ordering};
 /// AndroidCaller comes from OS facts for the still-live, pinned incoming UID.
 /// Membership is a separate enrolled owner decision, never platform extras.
 pub(crate) trait CurrentOwner: Send + Sync + 'static {
+    // Optional protected translation journal. A job grant alone never
+    // enables a memory disclosure. No Binder-supplied numeric identity.
+    #[cfg(feature = "app-provider-management")]
+    fn series_journal(&self) -> Option<&dyn series::Journal> { None }
+
     fn installed(&self) -> Option<AndroidCaller>;
     // Resolve the local profile selection to its independently approved remote scope.
     fn membership(&self, android_profile: &str) -> Option<Association>;
@@ -66,7 +73,7 @@ impl InstallationKey {
     }
 }
 
-struct AppAttribution {
+pub(super) struct AppAttribution {
     pin: std::sync::Weak<MobileAppOwnerVisit>,
     source: Arc<dyn CurrentOwner>,
     member: Association,
@@ -268,7 +275,7 @@ impl MobileCore {
             || &approved.issued.installation != installation || approved.issued.binding != binding {
             return None;
         }
-        let (visit, custody, _) = self.capture_enrolled_visit(pin, source.clone(), &member, true)?;
+        let (visit, custody, _service) = self.capture_enrolled_visit(pin, source.clone(), &member, true)?;
         if source.approved(&binding)? != approved { return None; }
         let node = NodeEnrollment::from_mobile(visit, installation.clone(), custody)?;
         if !current() || !node.admit_mobile(reference, &binding, observe)
@@ -278,6 +285,11 @@ impl MobileCore {
         }
         if !current() || source.approved(&binding).as_ref() != Some(&approved)
             || !node.install() || !current() {
+            pin.retire();
+            return None;
+        }
+        #[cfg(feature = "app-provider-management")]
+        if pin.series_service.set(_service).is_err() {
             pin.retire();
             return None;
         }
@@ -424,6 +436,12 @@ impl MobileCore {
 #[cfg(test)]
 mod offer_tests {
     use super::*;
+
+    #[cfg(feature = "app-provider-management")]
+    #[test]
+    fn series_job_only_owner_has_no_memory_authority() {
+        assert!(JobOnly.series_journal().is_none());
+    }
 
     // Existing job-only owners must never implicitly authorize source disclosure.
     struct JobOnly;
