@@ -14,6 +14,8 @@ use harw_memory::routing::{
 };
 use harw_native_model::{Engine, Error as ModelError, NativeModel};
 
+pub mod registry;
+
 /// The compiled engine can abstain or propose a review of exactly the input
 /// revision. It cannot certify evidence or directly promote a fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
