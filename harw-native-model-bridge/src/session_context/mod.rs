@@ -2,6 +2,9 @@
 //! This is an observation and advisory interface, never a fact verifier,
 //! context disclosure, permission grant or automatic memory update.
 
+/// Revision-bound sparse inputs for an approved local specialist.
+pub mod memory_features;
+
 use harw_context_ledger::TurnActivity;
 use harw_core::session::{AgentSession, SessionState, TurnHandle};
 use harw_digest::ContentDigest;
