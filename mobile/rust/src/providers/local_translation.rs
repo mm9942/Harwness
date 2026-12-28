@@ -257,13 +257,32 @@ impl Pin {
         },backend.respond(request))).await
             .map_err(|_|internal("Local app-model request timed out; no automatic retry"))?
             .map_err(|_|internal("Local app-model request failed; no automatic retry"))?;
-        if !sent.load(Ordering::SeqCst)||cancel.is_cancelled()||!self.current(secrets)||
-            response.stop!=StopReason::EndTurn||!response.tool_calls.is_empty()||
-            response.usage.prompt_tokens()==0||response.usage.output_tokens==0||response.usage.output_tokens>u64::from(output){
+        if !sent.load(Ordering::SeqCst) {
+            return Err(internal("Local app-model request not admitted"));
+        }
+        if cancel.is_cancelled()||!self.current(secrets) {
             return Err(unavailable());
+        }
+        if let Some(fault)=response_fault(&response.stop,!response.tool_calls.is_empty(),
+            response.usage.prompt_tokens(),response.usage.output_tokens,u64::from(output)) {
+            return Err(internal(fault));
         }
         Ok(response)
     }
+}
+
+/// Keep response admission fail-closed. Only stable, source-independent
+/// diagnostic strings cross the FFI; no provider reason, body or credentials.
+fn response_fault(stop:&StopReason,has_tools:bool,input:u64,output:u64,limit:u64)->Option<&'static str>{
+    if has_tools||*stop==StopReason::ToolUse {
+        Some("Local app-model response used tools")
+    }else if *stop!=StopReason::EndTurn {
+        Some("Local app-model response incomplete")
+    }else if input==0||output==0 {
+        Some("Local app-model usage missing")
+    }else if output>limit {
+        Some("Local app-model output budget exceeded")
+    }else{None}
 }
 
 /// Frozen, short-lived, single-use native review. Source text stays in memory
@@ -343,6 +362,23 @@ mod tests {
     use crate::{providers::{AppFunction, AppModelChoice}, secrets::test_support::MemoryKeystore,
         types::{ProviderKind, ProviderRoute}};
     use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener};
+
+    #[test]
+    fn response_gate_reports_only_fixed_diagnostics() {
+        let cases = [
+            (StopReason::MaxTokens,false,1,1,8,Some("Local app-model response incomplete")),
+            (StopReason::ToolUse,false,1,1,8,Some("Local app-model response used tools")),
+            (StopReason::EndTurn,true,1,1,8,Some("Local app-model response used tools")),
+            (StopReason::EndTurn,false,0,1,8,Some("Local app-model usage missing")),
+            (StopReason::EndTurn,false,1,0,8,Some("Local app-model usage missing")),
+            (StopReason::EndTurn,false,1,9,8,Some("Local app-model output budget exceeded")),
+            (StopReason::EndTurn,false,1,8,8,None),
+            (StopReason::Other("private data".into()),false,1,1,8,Some("Local app-model response incomplete")),
+        ];
+        for (stop,tools,input,output,limit,expected) in cases {
+            assert_eq!(response_fault(&stop,tools,input,output,limit),expected);
+        }
+    }
 
     #[test]
     fn actual_local_api_document_uses_one_request_for_many_slots()->Result<(),Box<dyn std::error::Error+Send+Sync>> {

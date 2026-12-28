@@ -80,6 +80,16 @@ fn valid_locale(s:&str)->bool {s.len()<=35&&s.split('-').all(|p|!p.is_empty()&&p
 fn valid_literal(s:&str)->bool {!s.trim().is_empty()&&s.len()<=4096&&!s.contains(['<','>'])&&!s.chars().any(|c|c.is_control())}
 #[derive(serde::Serialize)] struct ModelDocument<'a>{source_locale:&'a str,target_locale:&'a str,groups:Vec<(&'a str,Vec<&'a str>)>}
 #[derive(serde::Deserialize)] #[serde(deny_unknown_fields)] struct Answer{values:Vec<String>}
+/// Validate a whole response before any compiler result. Faults are fixed
+/// strings, never the malformed response or provider's diagnostic payload.
+fn parse_document_response(body:&str,count:usize)->Result<Vec<String>,MobileError>{
+    if body.len()>256*1024{return Err(internal("Document translation response oversized"));}
+    let answer:Answer=serde_json::from_str(body).map_err(|_|internal("Invalid document translation response"))?;
+    if answer.values.len()!=count{return Err(internal("Document translation response count mismatch"));}
+    if !answer.values.iter().all(|v|valid_literal(v)){return Err(internal("Document translation response invalid literal"));}
+    Ok(answer.values)
+}
+
 /// Shared deterministic plan and payload compiler: local API and app-owned
 /// external routes share the exact same IR, grouping, and budget boundaries.
 fn compile_payloads(source:&str,target:&str,frame:&LocalPageFrame,limits:Limits)
@@ -162,11 +172,9 @@ impl LocalDocumentPermit {
                         workers.spawn(async move{
                             let response=pin.respond_prepared(backend.as_ref(),&secrets,created,&token,&payload.text,
                                 INSTRUCTION,payload.output,DOCUMENT_TTL,REQUEST_TTL).await?;
-                            let body=Zeroizing::new(response.message.ok_or_else(unavailable)?);
-                            if body.len()>256*1024{return Err(unavailable());}
-                            let answer:Answer=serde_json::from_str(&body).map_err(|_|internal("Invalid document translation response"))?;
-                            if answer.values.len()!=payload.count||!answer.values.iter().all(|v|valid_literal(v)){return Err(unavailable());}
-                            Ok::<_,MobileError>((task,answer.values,response.usage.prompt_tokens(),response.usage.output_tokens))
+                            let body=Zeroizing::new(response.message.ok_or_else(||internal("Document translation response missing text"))?);
+                            let values=parse_document_response(&body,payload.count)?;
+                            Ok::<_,MobileError>((task,values,response.usage.prompt_tokens(),response.usage.output_tokens))
                         });
                     }
                     if graph.progress().completed==graph.progress().planned{break;}
@@ -280,11 +288,11 @@ impl ExternalDocumentPermit{
         let mut status=ProgressGuard{progress:&self.progress,done:false};
         let awaiting=state.awaiting.take().ok_or_else(unavailable)?;
         let response=Zeroizing::new(response_json);
-        if awaiting.index!=index||index!=state.next||output_tokens==0||output_tokens>u64::from(awaiting.output)||
-            response.len()>256*1024{return Err(unavailable());}
-        let answer:Answer=serde_json::from_str(&response).map_err(|_|internal("Invalid document translation response"))?;
-        if answer.values.len()!=awaiting.count||!answer.values.iter().all(|v|valid_literal(v)){return Err(unavailable());}
-        state.values.extend(answer.values);
+        if awaiting.index!=index||index!=state.next{return Err(unavailable());}
+        if output_tokens==0{return Err(internal("Local app-model usage missing"));}
+        if output_tokens>u64::from(awaiting.output){return Err(internal("Local app-model output budget exceeded"));}
+        let values=parse_document_response(&response,awaiting.count)?;
+        state.values.extend(values);
         state.next=state.next.checked_add(1).ok_or_else(unavailable)?;
         *guard=Some(state);
         self.progress.task(index,DocumentTaskPhase::Validated);status.done=true;
@@ -301,5 +309,27 @@ impl ExternalDocumentPermit{
         let patch=self.plan.compile(&fresh.snapshot(),state.values).map_err(|_|unavailable())?;
         self.progress.terminal(DocumentPhase::Compiled);status.done=true;
         Ok(patch.literals.into_iter().map(|p|LocalPagePatch{id:p.slot.id,group:p.slot.group,role:p.slot.role.into(),value:p.value}).collect())
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+    #[test]
+    fn document_response_has_exact_safe_diagnostics() {
+        let cases = [
+            ("not-json",1,"Invalid document translation response"),
+            (r#"{"values":["ok"],"extra":"private"}"#,1,"Invalid document translation response"),
+            (r#"{"values":["one"]}"#,2,"Document translation response count mismatch"),
+            (r#"{"values":["<tag>"]}"#,1,"Document translation response invalid literal"),
+            (r#"{"values":["  "]}"#,1,"Document translation response invalid literal"),
+        ];
+        for (body,count,expected) in cases {
+            let error=parse_document_response(body,count).unwrap_err();
+            assert!(matches!(error,MobileError::Internal{detail} if detail==expected));
+        }
+        let huge="x".repeat(256*1024+1);
+        assert!(matches!(parse_document_response(&huge,1),Err(MobileError::Internal{detail}) if detail=="Document translation response oversized"));
+        assert_eq!(parse_document_response(r#"{"values":["Übersetzung"]}"#,1).unwrap(),vec!["Übersetzung"]);
     }
 }
