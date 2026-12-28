@@ -1536,6 +1536,14 @@ impl HostInner {
         &self,
         record: &HostedSessionRecord,
     ) -> Result<Option<crate::driver::ExecutionAdmission>, HostError> {
+        self.check_execution_admission(record, true)
+    }
+
+    fn check_execution_admission(
+        &self,
+        record: &HostedSessionRecord,
+        refresh_creator: bool,
+    ) -> Result<Option<crate::driver::ExecutionAdmission>, HostError> {
         if record.creator_execution.is_none() {
             // Dedicated-host compatibility for legacy transcripts. A shared
             // listener must not admit legacy records without a trusted migration.
@@ -1592,7 +1600,7 @@ impl HostInner {
                 });
             }
         }
-        if let Some(identity) = refreshed {
+        if refresh_creator && let Some(identity) = refreshed {
             creators.insert(record.session_id.clone(), identity);
         }
         admitted.map(Some).ok_or_else(|| {
@@ -2369,8 +2377,13 @@ struct SlotSink {
 mod app_chat;
 pub use app_chat::{ChatEvidence, ChatObservation};
 mod work_audit;
+pub use work_audit::HostedWorkOrigin;
 
 impl EventSink for SlotSink {
+    fn work_origin(&self, input: &TurnInput) -> Option<HostedWorkOrigin> {
+        HostedWorkOrigin::capture(self, input)
+    }
+
     fn work_audit(&self, input: &TurnInput) -> Option<harw_tools::executor::WorkAudit> {
         work_audit::bind(self, input)
     }

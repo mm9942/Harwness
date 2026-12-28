@@ -1,32 +1,27 @@
-//! Explicit compiler-linked native WorkDriver model composition. No global
-//! model, session, lease, or owner state is retained here. The immutable code
-//! pointer is installed once by a trusted compiled entrypoint, not by config,
-//! a tool, a provider response or an agent.
+//! Compatibility entry for a compiler-linked WorkDriver model.
 use crate::HomeChoice;
 use harw_native_model_bridge::work_state::CompiledWorkFactory;
 use std::{process::ExitCode, sync::OnceLock};
 
-static FACTORY: OnceLock<CompiledWorkFactory> = OnceLock::new();
-pub(crate) fn factory() -> Option<CompiledWorkFactory> {
-    FACTORY.get().copied()
-}
+// Preserve single-entry semantics without registering a callable loader.
+static ENTERED: OnceLock<()> = OnceLock::new();
 
-/// Explicit variant of the existing embedded UIA entrypoint. A generated
-/// binary can link a verified engine + its private weights and pass the
-/// statically compiled factory. All ordinary Harw binaries remain unchanged.
-/// The result is a per-claim diagnostic review hint, not an authority or a
-/// replacement for the deterministic WorkDriver.
+/// The embedded UIA runs normally. A verified artifact authenticates neither
+/// the originating live turn nor its association with a later worker lease.
+/// Until the host can supply that grant, keep the loader out of process-wide
+/// state. Even an external implementation of `TurnOwner` must supply its own
+/// factory explicitly.
 pub fn run_with_embedded_uia_and_work_model(
     artifact: &'static [u8],
     home: HomeChoice,
-    factory: CompiledWorkFactory,
+    _factory: CompiledWorkFactory,
 ) -> ExitCode {
     if let Err(error) = crate::embedded_uia::verify_embedded(artifact) {
         eprintln!("harw: {error}");
         return ExitCode::from(2);
     }
-    if FACTORY.set(factory).is_err() {
-        eprintln!("harw: compiled work-model factory already installed");
+    if ENTERED.set(()).is_err() {
+        eprintln!("harw: embedded work-model entry already used");
         return ExitCode::from(2);
     }
     crate::run_with_embedded_uia(artifact, home)

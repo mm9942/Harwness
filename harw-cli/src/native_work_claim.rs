@@ -127,22 +127,6 @@ impl NativeWorkClaim {
         result
     }
 
-    /// Close admission synchronously. Engine destruction belongs to the
-    /// blocking runtime, including when a supervisor drops its future.
-    pub(crate) fn interrupt(self: &std::sync::Arc<Self>) {
-        if self.closed.swap(true, Ordering::AcqRel) || self.model.get().is_none() {
-            return;
-        }
-        let claim = std::sync::Arc::clone(self);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            drop(runtime.spawn_blocking(move || {
-                let _ = claim.stop();
-            }));
-        } else {
-            let _ = claim.stop();
-        }
-    }
-
     fn check_open(&self) -> Result<(), WorkRefusal> {
         if self.closed.load(Ordering::Acquire) {
             return Err(WorkRefusal::Model(Error::Cancelled));

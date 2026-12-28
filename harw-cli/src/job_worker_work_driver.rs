@@ -119,9 +119,6 @@ mod plan_only;
 
 #[path = "job_worker_work_driver_revision.rs"]
 mod revision;
-#[cfg(feature = "native-work-advice")]
-#[path = "job_worker_work_driver_native_advice.rs"]
-mod native_advice;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -926,8 +923,6 @@ pub(super) struct DrivePorts<'a> {
     pub(super) pacer: &'a dyn Pacer,
     /// Provider-Taktung vor jedem Worker-Block.
     pub(super) pacing: &'a dyn ProviderPacing,
-    #[cfg(feature = "native-work-advice")]
-    pub(super) native_advice: Option<&'a native_advice::ClaimAdvice>,
 }
 
 /// Ende einer Runde.
@@ -1358,12 +1353,6 @@ pub(super) async fn drive_round(
         Some(plan) => WorkDriver::decide_with_plan(&decision_input, plan),
         None => WorkDriver::decide(&decision_input),
     };
-    #[cfg(feature = "native-work-advice")]
-    if progress.is_none() && let (Some(advisor), Some(plan)) = (ports.native_advice, plan.as_ref()) {
-        // Bounded shadow observation only. The already computed deterministic
-        // decision and all independent effect gates remain unchanged.
-        advisor.observe(&decision_input, plan).await;
-    }
     if let Some(view) = progress.as_ref() {
         let terminal = matches!(
             goal.status,
@@ -2938,14 +2927,9 @@ pub(super) async fn execute_work_driver_claim(
     // Derselbe Provider wie die Worker (die Budget-Hülle reicht durch).
     let pacing = ModelPacing(Arc::clone(&budgeted));
     let guarded_verifier = gate.verifier(verifier);
-    #[cfg(feature = "native-work-advice")]
-    // Detached claims have no authenticated originating TurnHandle, ledger
-    // revision or owner generation. Keep only job-scoped shadow review here.
-    // A later child worker turn cannot authorize NativeTurnClaim::step, which
-    // would also duplicate the deterministic decision already made by drive_round.
-    let native_advice = crate::native_work_model_entry::factory().map(|factory| {
-        native_advice::ClaimAdvice::new(Arc::clone(&gate), control.cancellation(), factory)
-    });
+    // A worker claim (also on resume) has no authenticated originating
+    // session or turn. Never use a linked factory or a child turn here.
+    // drive_round makes the sole decision under the existing effect gates.
     let ports = DrivePorts {
         goals: goal_access.as_ref(),
         workers: &spawner,
@@ -2954,8 +2938,6 @@ pub(super) async fn execute_work_driver_claim(
         scope_guard: &guard,
         pacer: &pacer,
         pacing: &pacing,
-        #[cfg(feature = "native-work-advice")]
-        native_advice: native_advice.as_ref(),
     };
     let cancellation = control.cancellation();
     let cancelled = move || *cancellation.borrow();
@@ -5432,8 +5414,6 @@ mod tests {
                 scope_guard: &self.guard,
                 pacer: &self.pacer,
                 pacing: &self.pacing,
-                #[cfg(feature = "native-work-advice")]
-                native_advice: None,
             }
         }
     }
@@ -6514,6 +6494,9 @@ mod tests {
         let positive_harness = self::harness()?;
         let mut positive_fakes = Fakes::new(goal);
         positive_fakes.goals.plan = Some(plan.clone());
+        // The real claimed job has exactly this plan. A detached round
+        // needs no originating turn, even with native-work-advice linked.
+        let token = test_claim_with_input(&positive_harness.store, &input)?;
         let mut positive_memory = memory_for(&input, None);
         let positive_end = step(
             &positive_harness,
@@ -6525,6 +6508,13 @@ mod tests {
         .await;
         assert_eq!(positive_end, RoundsEnd::Yielded);
         assert_eq!(positive_fakes.spawner.calls()?.len(), 1);
+        assert_eq!(state_of(&positive_harness)?.iteration, 1);
+        let row = positive_harness
+            .store
+            .get(&token.work_id)
+            .map_err(ctx("live claim"))?;
+        assert!(row.lease.is_some_and(|lease| lease.matches_token(&token)));
+        assert!(row.completion.is_none());
         input.admitted_plan = None;
         input.frozen_scope = None;
         assert!(check_admitted_plan_revision(&input, Some(&plan)).is_ok());
@@ -6886,8 +6876,6 @@ mod tests {
             scope_guard: &guard,
             pacer: &pacer,
             pacing: &pacing,
-            #[cfg(feature = "native-work-advice")]
-            native_advice: None,
         };
         let end = execute_wave(&mut state, &mut memory, &ports, requests).await;
         assert_eq!(end, None);
@@ -7668,8 +7656,6 @@ mod tests {
             scope_guard: &guard,
             pacer: &pacer,
             pacing: &pacing,
-            #[cfg(feature = "native-work-advice")]
-            native_advice: None,
         };
         let requests_len = requests.len();
         let end = execute_wave(&mut state, &mut memory, &ports, requests).await;

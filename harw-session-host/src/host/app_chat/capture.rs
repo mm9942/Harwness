@@ -119,6 +119,10 @@ struct Observed {
 }
 
 impl EventSink for Observed {
+    fn work_origin(&self, input: &TurnInput) -> Option<crate::host::HostedWorkOrigin> {
+        self.downstream.work_origin(input)
+    }
+
     fn work_audit(&self, input: &TurnInput) -> Option<harw_tools::executor::WorkAudit> {
         self.downstream.work_audit(input)
     }

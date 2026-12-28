@@ -179,6 +179,14 @@ pub struct ParkedApproval {
 /// with a scripted fake. All calls are per session; the driver guarantees one
 /// leg (turn or resume) at a time per session (host arbiter).
 pub trait CoreRuntime: Send + Sync + 'static {
+    /// Only a runtime retaining the live execution admission can attest a turn.
+    fn work_execution(
+        &self,
+        _session: &SessionId,
+    ) -> Option<(std::num::NonZeroU64, ExecutionAdmission)> {
+        None
+    }
+
     fn archive_state_store(&self) -> Option<&dyn StateStore> {
         None
     }
@@ -504,6 +512,8 @@ impl std::fmt::Debug for CoreTurnDriver {
         f.debug_struct("CoreTurnDriver").finish_non_exhaustive()
     }
 }
+
+mod work_turn;
 
 impl CoreTurnDriver {
     /// Build the driver from `config`.
@@ -1188,6 +1198,7 @@ impl TurnDriver for CoreTurnDriver {
             let control = TurnControl::new()
                 .with_retry_progress(retry.clone())
                 .with_work_audit(sink.work_audit(&input))
+                .with_work_turn(self.work_origin(&input, sink.as_ref()))
                 .with_hosted_title_source(input.title_seed_human)
                 .with_rewrite_replacement_id(input.rewrite_replacement_id.clone())
                 .with_history_replaced(Arc::new(move || {
@@ -2696,6 +2707,18 @@ async fn finish_leg(
 }
 
 impl CoreRuntime for HarwCoreRuntime {
+    fn work_execution(
+        &self,
+        session: &SessionId,
+    ) -> Option<(std::num::NonZeroU64, ExecutionAdmission)> {
+        let admissions = self.admissions.try_lock().ok()?;
+        let state = admissions.get(session)?;
+        Some((
+            std::num::NonZeroU64::new(state.generation)?,
+            state.admission.clone()?,
+        ))
+    }
+
     fn archive_state_store(&self) -> Option<&dyn StateStore> {
         self.factory.archive_state_store()
     }
@@ -6101,6 +6124,66 @@ mod approval_questions {
         let shown = "tool 'hosts.delete' requires approval\nPath: /a\nThis cannot be undone.";
         assert_eq!(sink.summaries(), [shown, shown]);
         assert_eq!(core.asked(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hosted_work_requires_the_exact_resolved_call_and_payload() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let core = Parked::on("work_driver.enqueue", None);
+        let driver = driver(dir.path(), &core)?;
+        let session = SessionId::new();
+        let request = ItemId::from_str(core.request.id.as_str());
+        let ApprovalKind::DynamicTool {
+            turn_id,
+            tool_name,
+            arguments,
+        } = &core.request.kind
+        else {
+            return Err("tool".into());
+        };
+        let mut pending = harw_core::session::PendingApproval {
+            call: harw_extension_api::ToolCall {
+                id: ToolCallId::new(),
+                name: harw_extension_api::ToolName::new(tool_name.clone()),
+                arguments: arguments.clone(),
+            },
+            request: request.clone(),
+            actor: operator(),
+            requested_at: core.request.requested_at,
+            timeout_at: core.request.timeout_at,
+        };
+        driver.approvals.issue(&ApprovalRecord {
+            request: request.clone(),
+            session: session.clone(),
+            call_id: pending.call.id.clone(),
+            actor: operator(),
+            issued_at: pending.requested_at,
+            tenant: Some(harw_types::TenantId::from_str("tenant")),
+        })?;
+        let sink: Arc<dyn EventSink> = Arc::new(Recorder::default());
+        driver
+            .park(&session, &sink, &pending.call.id, &request)
+            .await?;
+        let read = |p: &harw_core::session::PendingApproval, t: &TurnId| {
+            work_turn::approved(&driver.approvals, &session, t, p)
+        };
+        assert!(read(&pending, turn_id).is_none());
+        driver.approvals.resolve(
+            &session,
+            &request,
+            ReviewDecision::Approved,
+            None,
+            &operator(),
+            &harw_types::SystemClock,
+        )?;
+        assert!(read(&pending, turn_id).is_some());
+        assert!(read(&pending, &TurnId::new()).is_none());
+        pending.call.arguments = serde_json::json!({"goal_id":"other"});
+        assert!(read(&pending, turn_id).is_none());
+        pending.call.arguments = arguments.clone();
+        pending.call.id = ToolCallId::new();
+        assert!(read(&pending, turn_id).is_none());
         Ok(())
     }
 

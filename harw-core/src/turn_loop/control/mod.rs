@@ -216,6 +216,7 @@ pub struct TurnControl {
     tool_call_meter: Option<Arc<dyn ToolCallMeter>>,
     // The host receives a signal only after the complete rewind frame is durable.
     history_replaced: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(super) work_turn: Option<Arc<super::work_turn::WorkTurn>>,
     work_audit: Option<harw_tools::executor::WorkAudit>,
     rewind_media: Option<Arc<RewindMediaCheck>>,
     rewrite_replacement_id: Option<harw_types::ItemId>,
@@ -318,6 +319,7 @@ impl TurnControl {
             delegated_usage: None,
             tool_call_meter: None,
             history_replaced: None,
+            work_turn: None,
             work_audit: None,
             rewind_media: None,
             rewrite_replacement_id: None,
@@ -849,6 +851,24 @@ impl TurnControl {
         meter
             .started
             .is_some_and(|started| started.elapsed() >= self.limits.wall_time)
+    }
+
+    // Read-only. Optional advice must never change the deterministic stop reason.
+    pub(super) fn work_live(&self) -> bool {
+        if self.personal_turn.is_some()
+            || self.cancel.reason().is_some()
+            || self.token_budget_exhausted()
+        {
+            return false;
+        }
+        let Ok(meter) = self.meter.try_lock() else {
+            return false;
+        };
+        meter.started.is_some()
+            && meter.stop_detail.is_none()
+            && meter.model_rounds < self.limits.max_model_rounds
+            && meter.usage.output_tokens < self.limits.max_output_tokens_total
+            && !self.wall_time_exceeded(&meter)
     }
 
     // Prüfpunkt vor einem Modellaufruf: Abbruch, Runden, Ausgabe-Tokens, Wanduhr.
