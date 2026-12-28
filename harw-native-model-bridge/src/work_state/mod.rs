@@ -6,7 +6,8 @@ use harw_native_model::{Engine, Error as ModelError, NativeModel};
 use harw_plan::goal::GoalId;
 use harw_plan::{Plan, PlanId, RevisionId};
 use harw_plan_bridge::native_work_state::{
-    NativeWorkPlanMode, NativeWorkProjectionError, NativeWorkState, project_native_work_state,
+    NativeWorkPlanMode, NativeWorkProjectionError, NativeWorkState, exact_work_source_receipt,
+    project_native_work_state,
 };
 use harw_plan_bridge::work_driver::WorkDriveInput;
 
@@ -114,8 +115,10 @@ impl WorkAdmission {
     /// host supplies an independent exact source/version receipt covering
     /// the observations, not a feature hash or a model-issued claim. This
     /// must include any relevant evidence/verification/worker-state changes
-    /// even when the bounded features stay the same. No locks or borrowed
-    /// snapshots are retained in the returned observation.
+    /// even when the bounded features stay the same. The adapter additionally
+    /// computes an independent exact digest of the supplied real typed input;
+    /// equal features or a reused external stamp cannot mask a changed input.
+    /// No locks, text or borrowed snapshots are retained in the observation.
     pub fn observe(
         &self,
         input: &WorkDriveInput<'_>,
@@ -129,9 +132,11 @@ impl WorkAdmission {
             self.matches(input, plan)
         })
         .map_err(WorkRefusal::Projection)?;
+        let exact = exact_work_source_receipt(input, plan).map_err(WorkRefusal::Projection)?;
         Ok(WorkObservation {
             binding: self.clone(),
             source,
+            exact,
             state,
         })
     }
@@ -143,6 +148,7 @@ impl WorkAdmission {
 pub struct WorkObservation {
     binding: WorkAdmission,
     source: ContentDigest,
+    exact: ContentDigest,
     state: NativeWorkState,
 }
 

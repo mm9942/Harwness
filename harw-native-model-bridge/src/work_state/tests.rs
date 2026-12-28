@@ -360,3 +360,103 @@ fn model_scope_mismatch_and_cancelled_inference_cannot_publish() {
     });
     assert_eq!(waiting.status(), harw_native_model::Status::Stopped);
 }
+
+#[test]
+fn exact_evidence_and_worker_revision_change_even_when_features_and_owner_stamp_equal() {
+    use harw_plan::{EvidenceKind, EvidenceRef};
+    use harw_plan_bridge::native_work_state::{NativeWorkPlanMode, project_native_work_state};
+    use harw_plan_bridge::work_driver::{
+        WorkScope, WorkerOutcome, WorkerResultSummary, WorkerState,
+    };
+    let f = Fixture::new();
+    let b = f.admitted();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let m = model(calls.clone());
+    let mut before = f.plan.clone();
+    before.nodes[0].evidence.push(EvidenceRef {
+        kind: EvidenceKind::Diff,
+        locator: "fixture/artifact.txt".into(),
+        attached_at: OffsetDateTime::UNIX_EPOCH,
+        actor: "synthetic".into(),
+        digest: Some(ContentDigest::of(b"evidence version one")),
+    });
+    let mut after = before.clone();
+    after.nodes[0].evidence[0].digest = Some(ContentDigest::of(b"evidence version two"));
+    let before_report = evaluate_goal_with_evidence(&f.goal, Some(&before));
+    let after_report = evaluate_goal_with_evidence(&f.goal, Some(&after));
+    let original = WorkDriveInput {
+        report: &before_report,
+        ..f.input()
+    };
+    let changed = WorkDriveInput {
+        report: &after_report,
+        ..f.input()
+    };
+    assert_eq!(
+        project_native_work_state(&original, &before, NativeWorkPlanMode::Bound, |_, _| true),
+        project_native_work_state(&changed, &after, NativeWorkPlanMode::Bound, |_, _| true)
+    );
+    let mut reads = 0;
+    assert_eq!(
+        infer_work_advice(&m, &b, |admitted| {
+            reads += 1;
+            if reads == 3 {
+                admitted.observe(&changed, &after, stamp())
+            } else {
+                admitted.observe(&original, &before, stamp())
+            }
+        }),
+        Err(WorkRefusal::Stale)
+    );
+    let worker = WorkerState {
+        worker_id: "synthetic-worker".into(),
+        scope: WorkScope {
+            id: "scope-one".into(),
+            summary: "synthetic task".into(),
+            owned_paths: vec!["fixture/artifact.txt".into()],
+            criteria: vec![0],
+        },
+        attempts: 1,
+        last_result: Some(WorkerResultSummary {
+            outcome: WorkerOutcome::Failed {
+                reason: "first error".into(),
+            },
+            summary: "synthetic report".into(),
+            artifacts: vec![],
+            suggested_next: None,
+            criteria_addressed: vec![0],
+        }),
+        context_tokens_used: 12,
+        cache_hit_ratio: None,
+    };
+    let first = [worker.clone()];
+    let mut second = [worker];
+    second[0].last_result.as_mut().unwrap().outcome = WorkerOutcome::Failed {
+        reason: "different error".into(),
+    };
+    let initial = WorkDriveInput {
+        workers: &first,
+        ..f.input()
+    };
+    let changed = WorkDriveInput {
+        workers: &second,
+        ..f.input()
+    };
+    assert_eq!(
+        project_native_work_state(&initial, &f.plan, NativeWorkPlanMode::Bound, |_, _| true),
+        project_native_work_state(&changed, &f.plan, NativeWorkPlanMode::Bound, |_, _| true)
+    );
+    let mut reads = 0;
+    assert_eq!(
+        infer_work_advice(&m, &b, |admitted| {
+            reads += 1;
+            admitted.observe(
+                if reads == 2 { &changed } else { &initial },
+                &f.plan,
+                stamp(),
+            )
+        }),
+        Err(WorkRefusal::Stale)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

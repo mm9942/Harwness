@@ -121,6 +121,19 @@ impl ContentDigest {
         Self(*blake3::hash(bytes).as_bytes())
     }
 
+    /// Compute a domain-separated digest from a stream without retaining its
+    /// contents. The domain is a fixed protocol label chosen by trusted code,
+    /// not a secret key. A failed writer returns its error without a digest.
+    /// The caller remains responsible for authorization and canonical input.
+    pub fn of_domain_stream<E>(
+        domain: &'static str,
+        write: impl FnOnce(&mut dyn std::io::Write) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let mut hasher = blake3::Hasher::new_derive_key(domain);
+        write(&mut hasher)?;
+        Ok(Self(*hasher.finalize().as_bytes()))
+    }
+
     /// Borrows the raw 32 digest bytes.
     ///
     /// # Description
@@ -345,6 +358,27 @@ mod tests {
     use super::ContentDigest;
     use crate::test_support::{TestResult, ctx};
     use std::str::FromStr;
+
+    #[test]
+    fn domain_stream_is_chunk_independent_and_propagates_writer_failure() -> TestResult {
+        let whole = ContentDigest::of_domain_stream("harw.test.stream.v1", |w| w.write_all(b"ab"))
+            .map_err(ctx("whole stream"))?;
+        let split = ContentDigest::of_domain_stream("harw.test.stream.v1", |w| {
+            w.write_all(b"a")?;
+            w.write_all(b"b")
+        })
+        .map_err(ctx("split stream"))?;
+        let other = ContentDigest::of_domain_stream("harw.test.other.v1", |w| w.write_all(b"ab"))
+            .map_err(ctx("other domain"))?;
+        assert_eq!(whole, split);
+        assert_ne!(whole, other);
+        assert_ne!(whole, ContentDigest::of(b"ab"));
+        assert!(ContentDigest::of_domain_stream("harw.test.stream.v1", |w| {
+            w.write_all(b"partial")?;
+            Err(std::io::Error::other("interrupted"))
+        }).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_of_is_deterministic() {

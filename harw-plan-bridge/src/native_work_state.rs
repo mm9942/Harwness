@@ -229,6 +229,111 @@ pub fn project_native_work_state(
     Ok(out)
 }
 
+/// Internal exact observation receipt, not a feature hash, evidence proof,
+/// access grant or public identifier. Stream the complete typed WorkDriver
+/// input to a domain-separated digest; no raw text is retained or sent to
+/// an engine. The owner must read the actual current goal/plan/worker state
+/// and independently validate its job lease and evidence authority. A caller
+/// must not substitute a historical snapshot or a model-selected digest.
+pub fn exact_work_source_receipt(
+    input: &WorkDriveInput<'_>,
+    plan: &Plan,
+) -> Result<harw_types::ContentDigest, NativeWorkProjectionError> {
+    use crate::work_driver::{BudgetUsageSnapshot, WorkDriveLimits};
+    use NativeWorkProjectionError::{Denied, Inconsistent};
+    use harw_plan::goal::GoalReport;
+    // Exhaustive destructuring deliberately catches added fields: future
+    // changes to the typed contract require an explicit receipt decision.
+    let WorkDriveInput {
+        goal,
+        report,
+        iteration,
+        workers,
+        scope_hints,
+        usage,
+        limits,
+        verification,
+        judge,
+        worker_role,
+        effective_parallel,
+        now,
+    } = input;
+    if goal.revision == 0
+        || plan.revision.value() == 0
+        || goal.plan_id.as_ref() != Some(&plan.id)
+        || goal.plan_revision != Some(plan.revision)
+        || goal.tenant != plan.tenant
+        || plan.goal_id.as_deref() != Some(goal.id.as_str())
+    {
+        return Err(Denied);
+    }
+    let GoalReport {
+        criteria_met,
+        criteria_open,
+        invariants_violated,
+        coverage,
+        blocking_nodes,
+        next_actions,
+    } = report;
+    if !coverage.is_finite()
+        || workers
+            .iter()
+            .any(|w| w.cache_hit_ratio.is_some_and(|x| !x.is_finite()))
+    {
+        return Err(Inconsistent);
+    }
+    let BudgetUsageSnapshot {
+        tokens_used,
+        started_at,
+        iterations_without_progress,
+    } = usage;
+    let WorkDriveLimits {
+        max_iterations,
+        max_attempts_per_worker,
+        max_parallel_workers,
+        token_budget,
+        wall_budget,
+        stall_iterations,
+        respawn_context_tokens,
+    } = limits;
+    let clock = |t: time::OffsetDateTime| (t.unix_timestamp_nanos(), t.offset().whole_seconds());
+    // Order and exact field coverage are versioned by the domain label.
+    let value = (
+        goal,
+        plan,
+        (
+            criteria_met,
+            criteria_open,
+            invariants_violated,
+            coverage.to_bits(),
+            blocking_nodes,
+            next_actions,
+        ),
+        iteration,
+        workers,
+        scope_hints,
+        (tokens_used, clock(*started_at), iterations_without_progress),
+        (
+            max_iterations,
+            max_attempts_per_worker,
+            max_parallel_workers,
+            token_budget,
+            wall_budget.whole_nanoseconds(),
+            stall_iterations,
+            respawn_context_tokens,
+        ),
+        verification,
+        judge,
+        worker_role,
+        effective_parallel,
+        clock(*now),
+    );
+    harw_types::ContentDigest::of_domain_stream("harwness.native-work-source.v1", |writer| {
+        serde_json::to_writer(writer, &value)
+    })
+    .map_err(|_| Inconsistent)
+}
+
 fn flag(b: bool) -> f32 {
     if b { 1.0 } else { 0.0 }
 }
