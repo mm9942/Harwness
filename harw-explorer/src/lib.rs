@@ -14,6 +14,7 @@ pub mod filetype;
 pub mod index;
 pub mod projects;
 pub mod relations;
+pub mod training;
 pub mod walk;
 
 mod scan;
