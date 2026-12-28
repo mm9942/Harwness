@@ -11,14 +11,20 @@ rust-version.workspace = true
 [features]
 default = []
 verification = ["dep:harw-plan-bridge"]
+session-context = ["dep:harw-core", "dep:harw-context-ledger", "dep:harw-types"]
 
 [dependencies]
+harw-core = { path = "../harw-core", optional = true }
+harw-context-ledger = { path = "../harw-context-ledger", optional = true }
+harw-types = { path = "../harw-types", optional = true }
 harw-digest = { path = "../harw-digest" }
 harw-memory = { path = "../harw-memory" }
 harw-native-model = { path = "../harw-native-model" }
 harw-plan-bridge = { path = "../harw-plan-bridge", optional = true }
 
 [dev-dependencies]
+harw-extension-api = { path = "../harw-extension-api" }
+tokio = { version = "1", features = ["sync"] }
 harw-plan = { path = "../harw-plan" }
 harw-job-runtime = { path = "../harw-job-runtime" }
 tempfile = { workspace = true }

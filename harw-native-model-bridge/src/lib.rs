@@ -106,3 +106,7 @@ impl<'a, 'store, E: Engine<Request = NativeRecallMetadata, Response = NativeMemo
 /// Optional directly linked verifier adapters, shared with the WorkDriver.
 #[cfg(feature = "verification")]
 pub mod verification;
+
+/// Opt-in adapter for the existing admitted session context ledger.
+#[cfg(feature = "session-context")]
+pub mod session_context;

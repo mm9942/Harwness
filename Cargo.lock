@@ -4862,14 +4862,19 @@ dependencies = [
 name = "harw-native-model-bridge"
 version = "0.11.0"
 dependencies = [
+ "harw-context-ledger",
+ "harw-core",
  "harw-digest",
+ "harw-extension-api",
  "harw-job-runtime",
  "harw-memory",
  "harw-native-model",
  "harw-plan",
  "harw-plan-bridge",
+ "harw-types",
  "tempfile",
  "time",
+ "tokio",
 ]
 
 [[package]]
