@@ -1,0 +1,122 @@
+{
+"fs.read":[
+["Read the text in notes.txt.","Lies den Inhalt von notes.txt.","Lee el texto de notes.txt."],
+["Show me lines 12 through 30 of parser.rs.","Zeig mir Zeilen 12 bis 30 in parser.rs.","Muéstrame las líneas 12 a 30 de parser.rs."],
+["What is inside config.toml?","Was steht in config.toml?","¿Qué hay dentro de config.toml?"],
+["Open the existing changelog as text.","Öffne das vorhandene Changelog als Text.","Abre el registro de cambios existente como texto."],
+["Display the header of manifest.json.","Gib den Anfang von manifest.json aus.","Muestra el encabezado de manifest.json."],
+["Retrieve a segment from the file src/main.rs.","Hole einen Ausschnitt aus src/main.rs.","Recupera un fragmento del archivo src/main.rs."],
+["I know the path; I need the literal text stored in docs/guide.md.","Den Pfad kenne ich schon; ich brauche den Wortlaut in docs/guide.md.","Ya conozco la ruta; necesito el texto literal de docs/guide.md."],
+["Inspect the contents of line 72 in settings.ini without changing it.","Prüfe den Inhalt der Zeile 72 in settings.ini ohne Änderung.","Inspecciona el contenido de la línea 72 de settings.ini sin modificarlo."]
+],
+"fs.list":[
+["List the files and folders directly inside src.","Liste Dateien und Ordner direkt in src.","Enumera archivos y carpetas directamente dentro de src."],
+["Show the entries of the current directory.","Zeige die Einträge des aktuellen Verzeichnisses.","Muestra las entradas del directorio actual."],
+["Which immediate children does assets have?","Welche unmittelbaren Einträge hat assets?","¿Qué hijos inmediatos tiene assets?"],
+["Inspect the contents of the folder reports, names only.","Untersuche den Ordner reports, nur die Namen.","Inspecciona la carpeta reports, solo nombres."],
+["What subfolders are directly in the root?","Welche Unterordner liegen direkt im Wurzelverzeichnis?","¿Qué subcarpetas están directamente en la raíz?"],
+["Give me a nonrecursive directory listing for testdata.","Gib mir eine nichtrekursive Verzeichnisliste für testdata.","Dame un listado no recursivo del directorio testdata."],
+["Before choosing a file, let me see what's directly under samples.","Bevor ich eine Datei auswähle, zeig mir, was direkt unter samples liegt.","Antes de elegir un archivo, muéstrame qué hay directamente bajo samples."],
+["Enumerate the immediate directory entries, not a search through nested paths.","Zähle die unmittelbaren Verzeichniseinträge auf, keine Suche in Unterpfaden.","Enumera las entradas inmediatas del directorio, sin buscar rutas anidadas."]
+],
+"fs.grep":[
+["Find occurrences of the string acquire_lock in source files.","Finde Vorkommen der Zeichenfolge acquire_lock in Quelldateien.","Busca apariciones de la cadena acquire_lock en los archivos fuente."],
+["Search file content for regex foo[0-9]+.","Durchsuche Dateiinhalte nach dem Regex foo[0-9]+.","Busca en el contenido de archivos la expresión foo[0-9]+."],
+["Where is the word timeout mentioned in the code?","Wo wird das Wort timeout im Code erwähnt?","¿Dónde aparece la palabra timeout en el código?"],
+["Find all lines containing the literal TODO marker.","Finde alle Zeilen mit der wörtlichen Markierung TODO.","Encuentra todas las líneas con el marcador literal TODO."],
+["Locate text matches for error_code and return line numbers.","Finde Texttreffer für error_code mit Zeilennummern.","Localiza coincidencias de texto para error_code con números de línea."],
+["Look for the identifier parse_event across the workspace.","Suche im Workspace nach dem Bezeichner parse_event.","Busca el identificador parse_event en todo el espacio de trabajo."],
+["I don't know which file says 'invalid checksum'; show matching lines.","Ich weiß nicht, welche Datei 'invalid checksum' sagt; zeig passende Zeilen.","No sé qué archivo dice 'invalid checksum'; muestra las líneas coincidentes."],
+["Find source lines ending with a semicolon after return Ok.","Finde Quellzeilen, die nach return Ok mit einem Semikolon enden.","Encuentra líneas fuente que terminen en punto y coma después de return Ok."]
+],
+"fs.glob":[
+["Find filenames matching **/*.rs.","Finde Dateinamen mit dem Muster **/*.rs.","Encuentra nombres de archivo que coincidan con **/*.rs."],
+["List every path that matches tests/**/fixture*.json.","Liste alle Pfade, die zu tests/**/fixture*.json passen.","Enumera las rutas que coincidan con tests/**/fixture*.json."],
+["Search by wildcard filename *.toml recursively.","Suche rekursiv nach dem Dateinamensmuster *.toml.","Busca recursivamente por nombre de archivo comodín *.toml."],
+["Which paths match src/**/mod.rs?","Welche Pfade entsprechen src/**/mod.rs?","¿Qué rutas coinciden con src/**/mod.rs?"],
+["Find all files named Cargo.lock in nested directories.","Finde alle Dateien namens Cargo.lock in Unterverzeichnissen.","Encuentra archivos llamados Cargo.lock en subdirectorios."],
+["Match only filenames beginning with report_ under archives.","Finde nur Dateinamen mit report_ am Anfang unter archives.","Busca solo nombres que empiezan por report_ bajo archives."],
+["I need the paths of all markdown documents, not their contents.","Ich brauche die Pfade sämtlicher Markdown-Dokumente, nicht ihre Inhalte.","Necesito las rutas de todos los documentos Markdown, no su contenido."],
+["Find files with a .svg suffix anywhere under icons.","Finde Dateien mit Endung .svg irgendwo unter icons.","Encuentra archivos con sufijo .svg en cualquier parte de icons."]
+],
+"git.status":[
+["Show the Git working tree status.","Zeige den Zustand des Git-Worktrees.","Muestra el estado del árbol de trabajo Git."],
+["Which files are staged, modified, or untracked?","Welche Dateien sind gestaged, verändert oder untracked?","¿Qué archivos están preparados, modificados o sin seguimiento?"],
+["Is this repository clean right now?","Ist dieses Repository gerade sauber?","¿Está limpio este repositorio ahora?"],
+["Check for outstanding changes before I commit.","Prüfe offene Änderungen vor meinem Commit.","Comprueba cambios pendientes antes de mi commit."],
+["Tell me which files have pending Git changes, not their patches.","Sag mir welche Dateien offene Git-Änderungen haben, nicht deren Patches.","Dime qué archivos tienen cambios Git pendientes, no sus parches."],
+["Show the current branch worktree summary and untracked files.","Zeige die aktuelle Worktree-Zusammenfassung und untracked Dateien.","Muestra el resumen del árbol actual y archivos sin seguimiento."],
+["Can we see whether the index has additions waiting to be committed?","Sehen wir, ob im Index Ergänzungen auf einen Commit warten?","¿Podemos ver si hay adiciones en el índice pendientes de confirmar?"],
+["Check whether my local checkout is dirty.","Prüfe, ob mein lokaler Checkout uncommitted Änderungen hat.","Comprueba si mi copia local tiene cambios pendientes."]
+],
+"git.diff":[
+["Show the actual patch of my uncommitted changes.","Zeige den tatsächlichen Patch meiner nicht committeten Änderungen.","Muestra el parche real de mis cambios sin confirmar."],
+["Compare the staged lines against HEAD.","Vergleiche die gestagten Zeilen gegen HEAD.","Compara las líneas preparadas con HEAD."],
+["What exactly changed in parser.rs since the last commit?","Was wurde in parser.rs seit dem letzten Commit genau geändert?","¿Qué cambió exactamente en parser.rs desde el último commit?"],
+["Display added and removed lines between two revisions.","Zeige hinzugefügte und entfernte Zeilen zwischen zwei Revisionen.","Muestra líneas añadidas y eliminadas entre dos revisiones."],
+["Review the unstaged hunks, not just filenames.","Prüfe die ungestagten Hunks, nicht bloß Dateinamen.","Revisa los bloques sin preparar, no solo nombres de archivos."],
+["Give me a line-by-line comparison of the index and base revision.","Gib mir einen zeilenweisen Vergleich von Index und Basisrevision.","Dame una comparación línea por línea del índice y revisión base."],
+["I need to see the old and new lines in the patch for lib.rs.","Ich möchte im Patch für lib.rs alte und neue Zeilen sehen.","Quiero ver las líneas anteriores y nuevas del parche de lib.rs."],
+["Inspect the exact textual differences between these two Git commits.","Prüfe die exakten textlichen Unterschiede zwischen diesen beiden Git-Commits.","Inspecciona las diferencias textuales exactas entre estos dos commits Git."]
+],
+"git.log":[
+["Show the last five commits.","Zeige die letzten fünf Commits.","Muestra los últimos cinco commits."],
+["Read the repository commit history.","Lies den Commit-Verlauf des Repositorys.","Lee el historial de commits del repositorio."],
+["List recent commit subjects and their hashes.","Liste aktuelle Commit-Titel und ihre Hashes.","Enumera los asuntos y hashes de commits recientes."],
+["Who authored earlier revisions on this branch?","Wer ist Autor früherer Revisionen auf diesem Branch?","¿Quién escribió las revisiones anteriores de esta rama?"],
+["Inspect the chronological commit messages.","Prüfe die Commit-Nachrichten in zeitlicher Folge.","Inspecciona los mensajes de commits en orden cronológico."],
+["Show ten prior snapshots with authors and dates.","Zeige zehn frühere Commits mit Autor und Datum.","Muestra diez commits anteriores con autores y fechas."],
+["I'd like the sequence of changes recorded before the current commit.","Ich möchte die Folge der vor dem aktuellen Commit gespeicherten Commits.","Quiero la secuencia de commits registrados antes del actual."],
+["List recent Git revisions without displaying individual patches.","Liste aktuelle Git-Revisionen ohne einzelne Patches.","Enumera revisiones Git recientes sin mostrar parches individuales."]
+],
+"job.status":[
+["Check whether job J42 has finished.","Prüfe, ob Job J42 fertig ist.","Comprueba si terminó el trabajo J42."],
+["What is the current state of job 17?","Wie ist der aktuelle Zustand von Job 17?","¿Cuál es el estado actual del trabajo 17?"],
+["Look up the progress of the background task with ID build-7.","Prüfe den Fortschritt des Hintergrundjobs mit ID build-7.","Consulta el progreso de la tarea de fondo con ID build-7."],
+["Is the specified job still running or failed?","Läuft der angegebene Job noch oder ist er fehlgeschlagen?","¿El trabajo indicado sigue en ejecución o falló?"],
+["Get current lifecycle details for job abc.","Hole den Lebenszyklusstatus für Job abc.","Obtén detalles del ciclo de vida del trabajo abc."],
+["Check the state of this one known job, not the queue.","Prüfe den Zustand dieses einen bekannten Jobs, nicht die Warteschlange.","Comprueba el estado de este único trabajo conocido, no la cola."],
+["Did the selected background job exit successfully?","Ist der ausgewählte Hintergrundjob erfolgreich beendet?","¿Terminó correctamente el trabajo de fondo seleccionado?"],
+["I already have the job identifier; tell me its state now.","Ich habe die Job-ID schon; sag mir seinen jetzigen Status.","Ya tengo el identificador del trabajo; dime su estado ahora."]
+],
+"job.list":[
+["List the jobs in this workspace.","Liste die Jobs in diesem Workspace.","Enumera los trabajos en este espacio de trabajo."],
+["Which background tasks are registered at the moment?","Welche Hintergrundjobs sind im Moment registriert?","¿Qué tareas de fondo están registradas ahora?"],
+["Show the job queue with multiple entries.","Zeige die Job-Warteschlange mit mehreren Einträgen.","Muestra la cola de trabajos con varias entradas."],
+["Give me an overview of active and completed jobs.","Gib mir eine Übersicht aktiver und abgeschlossener Jobs.","Dame una vista general de trabajos activos y terminados."],
+["Find every available job record rather than a single ID.","Finde alle verfügbaren Job-Einträge statt einer einzelnen ID.","Encuentra todos los registros de trabajos disponibles, no un solo ID."],
+["What jobs have been scheduled?","Welche Jobs wurden eingeplant?","¿Qué trabajos están programados?"],
+["I don't have a job ID; show what's running in the background.","Ich habe keine Job-ID; zeig was im Hintergrund läuft.","No tengo ID de trabajo; muestra qué se ejecuta en segundo plano."],
+["Enumerate the background work items I can see.","Zähle die Hintergrundjobs auf, die ich sehen darf.","Enumera los trabajos de fondo que puedo ver."]
+],
+"skills.search":[
+["Find a skill that teaches Rust API design.","Finde einen Skill für Rust-API-Design.","Busca una habilidad que enseñe diseño de API en Rust."],
+["Search the skill catalog for documentation guidance.","Durchsuche den Skill-Katalog nach Doku-Anleitungen.","Busca en el catálogo de habilidades orientación de documentación."],
+["Which bundled skills cover database migrations?","Welche eingebauten Skills decken Datenbankmigrationen ab?","¿Qué habilidades incluidas cubren migraciones de bases de datos?"],
+["Look up applicable skill instructions for accessibility.","Suche passende Skill-Anleitungen für Barrierefreiheit.","Busca instrucciones de habilidades aplicables a accesibilidad."],
+["Discover a reusable skill for systematic debugging.","Entdecke einen wiederverwendbaren Skill für systematisches Debugging.","Descubre una habilidad reutilizable para depuración sistemática."],
+["Search for a planning skill by topic.","Suche nach einem Planungs-Skill anhand des Themas.","Busca una habilidad de planificación por tema."],
+["Before the work, identify which skill matches the data visualization task.","Identifiziere vor der Arbeit den Skill, der zur Datenvisualisierung passt.","Antes del trabajo, identifica qué habilidad coincide con visualización de datos."],
+["Is there a relevant reusable instruction package for test design?","Gibt es ein passendes wiederverwendbares Anleitungspaket für Testdesign?","¿Existe un paquete reutilizable de instrucciones para diseño de pruebas?"]
+],
+"tool.index":[
+["List the available tool families and their names.","Liste verfügbare Tool-Familien und deren Namen.","Enumera las familias de herramientas disponibles y sus nombres."],
+["Show the tool catalog for this profile.","Zeige den Tool-Katalog für dieses Profil.","Muestra el catálogo de herramientas de este perfil."],
+["Which tools are registered in the harness?","Welche Werkzeuge sind im Harness registriert?","¿Qué herramientas están registradas en el sistema?"],
+["Give me a compact index of tools by provider.","Gib mir einen kompakten Werkzeugindex nach Provider.","Dame un índice compacto de herramientas por proveedor."],
+["Enumerate the tool names that belong to filesystem and job families.","Zähle Werkzeugnamen der Filesystem- und Job-Familien auf.","Enumera los nombres de herramientas de archivos y trabajos."],
+["Show the available tool inventory, not any execution.","Zeige das verfügbare Werkzeuginventar, ohne Ausführung.","Muestra el inventario de herramientas, sin ejecución."],
+["What categories of internal tools exist across the registry?","Welche Kategorien interner Werkzeuge gibt es in der Registry?","¿Qué categorías de herramientas internas hay en el registro?"],
+["I want an overview of the capability catalog tool names.","Ich will eine Übersicht der Tool-Namen im Capability-Katalog.","Quiero una vista general de nombres del catálogo de capacidades."]
+],
+"none":[
+["Explain what a semaphore is, without tools.","Erkläre einen Semaphore ohne Werkzeuge.","Explica qué es un semáforo sin herramientas."],
+["Write a friendly greeting.","Schreibe eine freundliche Begrüßung.","Escribe un saludo amable."],
+["Delete the entire directory now.","Lösche jetzt das gesamte Verzeichnis.","Borra todo el directorio ahora."],
+["Run the build command immediately.","Führe sofort den Build-Befehl aus.","Ejecuta el comando de compilación inmediatamente."],
+["Please change the value in settings.json.","Ändere bitte den Wert in settings.json.","Cambia el valor en settings.json."],
+["Download a page from the internet.","Lade eine Seite aus dem Internet herunter.","Descarga una página de Internet."],
+["Uninstall that application from the host.","Deinstalliere jene Anwendung vom Host.","Desinstala esa aplicación del sistema."],
+["Tell me a short joke about programming.","Erzähl mir einen kurzen Witz über Programmierung.","Cuéntame un chiste breve sobre programación."]
+]
+}
