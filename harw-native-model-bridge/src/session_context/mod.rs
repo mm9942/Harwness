@@ -5,6 +5,10 @@
 /// Revision-bound sparse inputs for an approved local specialist.
 pub mod memory_features;
 
+/// A single admitted turn and WorkDriver decision.
+#[cfg(feature = "work-state")]
+pub mod round;
+
 use harw_context_ledger::TurnActivity;
 use harw_core::session::{AgentSession, SessionState, TurnHandle};
 use harw_digest::ContentDigest;
