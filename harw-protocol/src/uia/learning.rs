@@ -65,6 +65,7 @@ fn valid_review(value: &str) -> bool {
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantLearningAction {
+    #[serde(deserialize_with = "crate::wire::strict_empty")]
     List,
     Approve { review: String },
     Reject { review: String },
@@ -125,8 +126,11 @@ pub enum AssistantLearningResult {
     Pending {
         rows: Vec<AssistantLearningProposal>,
     },
+    #[serde(deserialize_with = "crate::wire::strict_empty")]
     Applied,
+    #[serde(deserialize_with = "crate::wire::strict_empty")]
     Unchanged,
+    #[serde(deserialize_with = "crate::wire::strict_empty")]
     Rejected,
 }
 
@@ -176,6 +180,20 @@ impl AssistantLearningReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_learning_actions_and_results_reject_extra_fields() {
+        let exact=serde_json::json!({"kind":"list"});
+        assert_eq!(serde_json::to_value(AssistantLearningAction::List).unwrap(),exact);
+        assert!(matches!(serde_json::from_value::<AssistantLearningAction>(exact),Ok(AssistantLearningAction::List)));
+        assert!(serde_json::from_str::<AssistantLearningAction>(r#"{"kind":"list","review":null}"#).is_err());
+        for (name,result) in [("applied",AssistantLearningResult::Applied),("unchanged",AssistantLearningResult::Unchanged),("rejected",AssistantLearningResult::Rejected)] {
+            let exact=serde_json::json!({"kind":name});
+            assert_eq!(serde_json::to_value(&result).unwrap(),exact);
+            assert!(serde_json::from_value::<AssistantLearningResult>(exact).is_ok_and(|value|value==result));
+            assert!(serde_json::from_value::<AssistantLearningResult>(serde_json::json!({"kind":name,"rows":[]})).is_err());
+        }
+    }
+
     #[test]
     fn only_typed_proposals_in_the_reviewed_field_are_allowed() {
         let mut row = AssistantLearningProposal {
