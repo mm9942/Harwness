@@ -1,6 +1,7 @@
 //! Local Workbench co-approval. Not a command, model tool, device grant or
 //! reusable resolution lookup. The gateway must independently consume its
 //! enrolled owner decision for this same binding before publishing anything.
+pub mod training_stage;
 use crate::knowledge_common::knowledge_store;
 use harw_knowledge::{KnowledgeStore, workbench::{WorkbenchScope, read_context_snapshot, with_session_revision}};
 use harw_operations::OpContext;
@@ -241,6 +242,52 @@ mod tests {
             session, tenant, workspace: WorkspaceId::from_str("ws"),
             revision, expires, binding: [7; 32],
         }, store))
+    }
+
+    #[tokio::test]
+    async fn encrypted_training_stage_requires_actual_durable_capture_and_current_owner() -> TestResult {
+        use super::training_stage::{TrainingStageVault,recipient_pin};
+        use harw_core::{AgentSession,RecordingModelProvider,TranscriptStateStore,TurnInput,TurnOutcome,run_turn};
+        use harw_secrets::{LocalHpkeDekWrapper,CryptoPolicy};
+        use secrecy::SecretBox;
+        let (ctx,scope,knowledge)=fixture(PrincipalKind::Human,PermissionTier::Owner)?;
+        let temp=tempfile::tempdir().map_err(map("temporary training staging"))?;
+        let wrapper=LocalHpkeDekWrapper::new("fixture/training",1,CryptoPolicy::strongest(),SecretBox::new(vec![7;32].into_boxed_slice())).map_err(map("training wrapper"))?;
+        let proposal=TrainingProposal{dataset:[4;32],source_revision:1,generation:1,registry:[2;32],recipient:recipient_pin(&wrapper).ok_or(TestError::Missing("recipient"))?,classes:BTreeMap::new(),ttl_secs:60};
+        let review=TrainingReview::begin(&ctx,scope.revision,knowledge.root(),proposal,|_,_,_|true).ok_or(TestError::Missing("consent"))?;
+        let (request,_,_,_,digest)=review.scope();let request=request.clone();let mut ledger=ConsentLedger::default();
+        let binding=review.decide(&ctx,&request,digest,ReviewDecision::ApprovedOnce,&mut ledger,|_,_,_|true).ok_or(TestError::Missing("consent approved"))?;
+        let (tap,mut capture)=ledger.mount(&binding,16).map_err(|_|TestError::Missing("tap"))?;
+        let (tx,_rx)=tokio::sync::mpsc::unbounded_channel();
+        let mut session=AgentSession::new_with_id(binding.session.clone(),harw_types::AgentRole::Assistant,None,harw_extension_api::empty_extension_registry(),tx);
+        session.set_training_event_tap(Some(tap)).map_err(|_|TestError::Missing("mount"))?;
+        let journal=TranscriptStateStore::new(harw_session_store::TranscriptStore::new(&temp.path().join("journal")), |_|harw_types::ThreadRef::from_str("fixture-thread"));
+        let model=RecordingModelProvider::with_response("SYNTHETIC_ANSWER_NOT_STAGED");
+        let outcome=run_turn(&mut session,&model,&journal,TurnInput::user("SYNTHETIC_USER_NOT_STAGED")).await.map_err(map("synthetic turn"))?;
+        assert!(matches!(outcome,TurnOutcome::Completed));
+        let closed=ledger.next_closed_turn(&binding,&mut capture).map_err(|_|TestError::Missing("capture"))?.ok_or(TestError::Missing("closed"))?;
+        let vault=TrainingStageVault::create(&temp.path().join("staging"),&wrapper).map_err(|_|TestError::Missing("staging vault"))?;
+        assert!(vault.stage(&ctx,&ledger,&binding,&closed,&journal,|_|false).is_err());
+        let receipt=vault.stage(&ctx,&ledger,&binding,&closed,&journal,|_|true).map_err(|_|TestError::Missing("encrypted stage"))?;
+        assert_eq!(receipt.event_count(),3);
+        assert!(vault.verify(&ctx,&ledger,&binding,&closed,&journal,&receipt,|_|true).is_ok());
+        assert!(vault.stage(&ctx,&ledger,&binding,&closed,&journal,|_|true).is_err());
+        let bytes=std::fs::read(temp.path().join("staging/records").join(format!("{}.json",receipt.id()))).map_err(map("read encrypted row"))?;
+        let raw=String::from_utf8_lossy(&bytes);assert!(!raw.contains("SYNTHETIC_USER_NOT_STAGED")&&!raw.contains("SYNTHETIC_ANSWER_NOT_STAGED")&&!raw.contains(binding.session.as_str()));
+        let outer:serde_json::Value=serde_json::from_slice(&bytes).map_err(map("sealed row"))?;
+        let sealed:harw_secrets::SecretRecord=serde_json::from_value(outer["sealed"].clone()).map_err(map("sealed record"))?;
+        let opened=harw_secrets::envelope::open_v3(&wrapper,&sealed).map_err(map("test-only decrypt"))?;
+        use secrecy::ExposeSecret;
+        let plain=String::from_utf8_lossy(opened.expose_secret());
+        assert!(!plain.contains("SYNTHETIC_USER_NOT_STAGED")&&!plain.contains("SYNTHETIC_ANSWER_NOT_STAGED")&&!plain.contains(binding.session.as_str())&&!plain.contains(closed.turn().as_str()));
+        let body:serde_json::Value=serde_json::from_str(&plain).map_err(map("training metadata"))?;
+        assert_eq!(body["events"],serde_json::json!([{"kind":"user_message"},{"kind":"assistant_message"},{"kind":"terminal","state":"completed"}]));
+        let wrong=LocalHpkeDekWrapper::new("fixture/training",1,CryptoPolicy::strongest(),SecretBox::new(vec![8;32].into_boxed_slice())).map_err(map("different key"))?;
+        let other_vault=TrainingStageVault::create(&temp.path().join("staging"),&wrong).map_err(|_|TestError::Missing("wrong-key vault"))?;
+        assert!(other_vault.verify(&ctx,&ledger,&binding,&closed,&journal,&receipt,|_|true).is_err());
+        ledger.revoke(&binding.session);
+        assert!(vault.verify(&ctx,&ledger,&binding,&closed,&journal,&receipt,|_|true).is_err());
+        Ok(())
     }
 
     #[test]

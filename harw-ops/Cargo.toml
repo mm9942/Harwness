@@ -33,6 +33,10 @@ harw-memory = { path = "../harw-memory" }
 harw-model-catalog = { path = "../harw-model-catalog" }
 harw-provider = { path = "../harw-provider" }
 harw-session-store = { path = "../harw-session-store" }
+# Owner-local encrypted training candidates reuse existing custody and atomic records.
+harw-secrets = { path = "../harw-secrets" }
+harw-job-store = { path = "../harw-job-store" }
+secrecy = "0.8"
 harw-job-runtime = { path = "../harw-job-runtime" }
 harw-extension-api = { path = "../harw-extension-api" }
 harw-tool-shell = { path = "../harw-tool-shell" }
@@ -150,7 +154,6 @@ chatgpt-oauth = ["harw-provider/chatgpt-oauth"]
 
 [dev-dependencies]
 tokio = { version = "1.52.3", features = ["rt", "rt-multi-thread", "macros"] }
-secrecy = "0.8"
 # Slice B4: Persistenz-Rundlauf-Tests (`/permissions`, `/add-workdir`,
 # `/memory`) gegen ein temporäres Verzeichnis statt echter `HARW_HOME`/`HOME`-
 # Env-Mutation (nicht thread-sicher, würde parallele Tests gefährden).
