@@ -1,0 +1,292 @@
+//! Low-level native model instance. The compiler links a concrete Rust engine
+//! (including its Harw operation adapters) into the executable. Embedded and
+//! externally loaded immutable weights pass through the same verified package
+//! boundary. This library neither owns memory nor schedules jobs, and a model
+//! cannot obtain tool, storage or effect authority by declaring an interface.
+#![forbid(unsafe_code)]
+
+use harw_digest::ContentDigest;
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// The exact weight and typed-interface identities selected by a trusted host
+/// or compiler manifest, never taken from an unverified model package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackagePin {
+    pub weights: ContentDigest,
+    pub interface: ContentDigest,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    PackageMismatch,
+    Busy,
+    NotRunning,
+    ScopeMismatch,
+    Cancelled,
+    Unavailable,
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Error {}
+
+/// Borrowed verified bytes; only this module constructs the proof. A loader
+/// may copy or map the data into its own engine, but no user state is embedded.
+pub struct VerifiedPackage<'a> {
+    pin: PackagePin,
+    weights: &'a [u8],
+    interface: &'a [u8],
+}
+impl<'a> VerifiedPackage<'a> {
+    pub fn pin(&self) -> PackagePin {
+        self.pin
+    }
+    pub fn weights(&self) -> &'a [u8] {
+        self.weights
+    }
+    pub fn interface(&self) -> &'a [u8] {
+        self.interface
+    }
+}
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+impl Cancellation {
+    /// A native engine should check this during expensive computation. Even
+    /// an engine ignoring it cannot publish a completion after cancellation.
+    pub fn requested(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+    fn request(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Statically linked implementation of the compiled model's typed request and
+/// result. Host-side access rights, evidence and persistence remain at their
+/// real existing Harw adapters; this trait is not a permission grant.
+pub trait Engine: Send + Sync + 'static {
+    type Request;
+    type Response;
+    fn infer(&self, request: Self::Request, cancel: &Cancellation)
+    -> Result<Self::Response, Error>;
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Stopped,
+    Starting,
+    Ready,
+    Running,
+    Stopping,
+    Faulted,
+}
+
+enum Slot<E> {
+    Stopped,
+    Starting(Cancellation),
+    Ready { scope: ContentDigest, engine: E },
+    Running(Cancellation),
+    Stopping(Cancellation),
+}
+
+/// One compiled model instance. The caller runs these blocking entry points
+/// on its existing isolated job/runtime worker, not on TUI or renderer threads.
+/// The trusted host supplies a scope pin after real authorization; a digest
+/// alone is not authorization. Scope equality prevents accidental rebinding,
+/// and the actual Harw adapters must revalidate their live admission on use.
+pub struct NativeModel<E> {
+    slot: Mutex<Slot<E>>,
+}
+impl<E: Engine> Default for NativeModel<E> {
+    fn default() -> Self {
+        Self {
+            slot: Mutex::new(Slot::Stopped),
+        }
+    }
+}
+impl<E: Engine> NativeModel<E> {
+    fn lock(&self) -> Result<MutexGuard<'_, Slot<E>>, Error> {
+        self.slot.lock().map_err(|_| Error::Unavailable)
+    }
+    pub fn status(&self) -> Status {
+        match self.lock().as_deref() {
+            Ok(Slot::Stopped) => Status::Stopped,
+            Ok(Slot::Starting(_)) => Status::Starting,
+            Ok(Slot::Ready { .. }) => Status::Ready,
+            Ok(Slot::Running(_)) => Status::Running,
+            Ok(Slot::Stopping(_)) => Status::Stopping,
+            Err(_) => Status::Faulted,
+        }
+    }
+    pub fn start(
+        &self,
+        pin: PackagePin,
+        interface: &[u8],
+        weights: &[u8],
+        scope: ContentDigest,
+        load: impl FnOnce(VerifiedPackage<'_>) -> Result<E, Error>,
+    ) -> Result<(), Error> {
+        let token = Cancellation::default();
+        {
+            let mut slot = self.lock()?;
+            if !matches!(*slot, Slot::Stopped) {
+                return Err(Error::Busy);
+            }
+            *slot = Slot::Starting(token.clone());
+        }
+        let guard = Phase {
+            model: self,
+            token,
+            armed: true,
+        };
+        if weights.is_empty()
+            || interface.is_empty()
+            || ContentDigest::of(weights) != pin.weights
+            || ContentDigest::of(interface) != pin.interface
+        {
+            return Err(Error::PackageMismatch);
+        }
+        if guard.token.requested() {
+            return Err(Error::Cancelled);
+        }
+        // Never hold the slot mutex across a model load, inference or drop.
+        let engine = load(VerifiedPackage {
+            pin,
+            weights,
+            interface,
+        })?;
+        guard.install(scope, engine)
+    }
+    pub fn infer(&self, scope: ContentDigest, request: E::Request) -> Result<E::Response, Error> {
+        // Declare the phase before the engine: on unwind Rust drops the
+        // engine first, so no restart can overlap its destructor.
+        let guard = Phase {
+            model: self,
+            token: Cancellation::default(),
+            armed: true,
+        };
+        let engine = {
+            let mut slot = self.lock()?;
+            match &*slot {
+                Slot::Ready { scope: bound, .. } if *bound != scope => {
+                    return Err(Error::ScopeMismatch);
+                }
+                Slot::Ready { .. } => {}
+                Slot::Stopped => return Err(Error::NotRunning),
+                _ => return Err(Error::Busy),
+            }
+            // Checked above under the same mutex.
+            let Slot::Ready { engine, .. } =
+                std::mem::replace(&mut *slot, Slot::Running(guard.token.clone()))
+            else {
+                return Err(Error::Unavailable);
+            };
+            engine
+        };
+        let result = engine.infer(request, &guard.token);
+        let cancelled = guard.complete(scope, engine)?;
+        if cancelled {
+            Err(Error::Cancelled)
+        } else {
+            result
+        }
+    }
+    /// Request cancellation of the current inference, keeping the model ready
+    /// after the engine has actually returned. The next run gets a new token.
+    pub fn cancel(&self) -> Result<(), Error> {
+        match &*self.lock()? {
+            Slot::Running(token) => {
+                token.request();
+                Ok(())
+            }
+            Slot::Stopped | Slot::Ready { .. } => Err(Error::NotRunning),
+            _ => Err(Error::Busy),
+        }
+    }
+    /// Stop is idempotent. Running/starting engines drain cooperatively, with
+    /// late results discarded. A new start is rejected until resources drop.
+    pub fn stop(&self) -> Result<(), Error> {
+        let (engine, token) = {
+            let mut slot = self.lock()?;
+            match &*slot {
+                Slot::Stopped | Slot::Stopping(_) => return Ok(()),
+                Slot::Starting(token) | Slot::Running(token) => {
+                    token.request();
+                    let token = token.clone();
+                    *slot = Slot::Stopping(token);
+                    return Ok(());
+                }
+                Slot::Ready { .. } => {}
+            }
+            let token = Cancellation::default();
+            token.request();
+            let Slot::Ready { engine, .. } =
+                std::mem::replace(&mut *slot, Slot::Stopping(token.clone()))
+            else {
+                return Err(Error::Unavailable);
+            };
+            (engine, token)
+        };
+        let guard = Phase {
+            model: self,
+            token,
+            armed: true,
+        };
+        drop(engine);
+        drop(guard);
+        Ok(())
+    }
+}
+
+/// A phase owns its exact cancellation identity. Unwind or a failed load
+/// cannot leave the instance in Running/Starting. Engine destruction takes
+/// place before clearing the stopping state.
+struct Phase<'a, E: Engine> {
+    model: &'a NativeModel<E>,
+    token: Cancellation,
+    armed: bool,
+}
+impl<E: Engine> Phase<'_, E> {
+    fn install(mut self, scope: ContentDigest, engine: E) -> Result<(), Error> {
+        let mut slot = self.model.lock()?;
+        if matches!(&*slot,Slot::Starting(t) if t.same(&self.token)) && !self.token.requested() {
+            *slot = Slot::Ready { scope, engine };
+            self.armed = false;
+            return Ok(());
+        }
+        drop(slot);
+        drop(engine);
+        Err(Error::Cancelled)
+    }
+    fn complete(mut self, scope: ContentDigest, engine: E) -> Result<bool, Error> {
+        let mut slot = self.model.lock()?;
+        if matches!(&*slot,Slot::Running(t) if t.same(&self.token)) {
+            let cancelled = self.token.requested();
+            *slot = Slot::Ready { scope, engine };
+            self.armed = false;
+            return Ok(cancelled);
+        }
+        drop(slot);
+        drop(engine);
+        Ok(true)
+    }
+}
+impl<E: Engine> Drop for Phase<'_, E> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut slot) = self.model.lock() {
+            if matches!(&*slot,Slot::Starting(t)|Slot::Running(t)|Slot::Stopping(t) if t.same(&self.token))
+            {
+                *slot = Slot::Stopped;
+            }
+        }
+    }
+}

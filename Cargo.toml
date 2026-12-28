@@ -67,6 +67,8 @@ members = [
     "harw-provider",
     "harw-provider-http",
     "harw-model-catalog",
+    # Compiled model lifecycle: no scheduler, storage or provider authority.
+    "harw-native-model",
     "harw-install",
     # Phase 1 — new crates (dependency-ordered):
     "harw-secrets",
