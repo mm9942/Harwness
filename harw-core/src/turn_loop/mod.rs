@@ -3156,6 +3156,7 @@ async fn run_turn_with_approvals(
             transition_after_turn_failure(session, store, &ctx, &error).await;
             return Err(error);
         }
+        session.record_training_user(&ctx.turn_id);
     }
 
     if !personal_compose {

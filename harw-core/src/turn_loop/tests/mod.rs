@@ -4016,6 +4016,47 @@ async fn tool_outcome_observer_sees_a_successful_tool_call() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn training_capture_actual_turn_without_ui_observer() -> TestResult {
+    use crate::training_capture::{CaptureState, Shape, Terminal, ToolClass, TrainingEventTap};
+    let only = ToolCallId::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let handler = Arc::new(CountingApproval::allow_everything());
+    let provider = StubParallelProvider::instant(&["lookup"], Arc::clone(&executions));
+    let mut session = guarded_session(provider, Arc::clone(&handler))?;
+    let (tap, mut capture) = TrainingEventTap::new_owner_mount(
+        session.id().clone(), 1, [2; 32], [3; 32],
+        std::collections::BTreeMap::from([("lookup".into(), ToolClass::Read)]), 16,
+    ).expect("synthetic owner mount");
+    assert!(session.set_training_event_tap(Some(tap)).is_ok());
+    assert!(!session.live_emitter().is_observed(), "training must not trigger raw provider streaming");
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = ScriptedModel::new(vec![
+        response_with(vec![call(&only, "lookup")]),
+        crate::model::ModelResponse::text("synthetic answer"),
+    ]);
+    let outcome = run_turn(&mut session, &model, &store, TurnInput::user("synthetic input"))
+        .await.map_err(ctx("synthetic training capture turn"))?;
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    let mut events = Vec::new();
+    while let Some(event) = capture.try_recv() { events.push(event); }
+    let Some(Shape::Started { turn }) = events.first() else { panic!("missing authoritative start") };
+    assert!(matches!(events.get(1), Some(Shape::UserMessage { turn: got }) if got == turn));
+    let requested = events.iter().position(|event| matches!(event, Shape::Requested { turn: got, call, class: ToolClass::Read } if got == turn && call == &only));
+    let completed = events.iter().position(|event| matches!(event, Shape::Completed { turn: got, call, success: true, .. } if got == turn && call == &only));
+    assert!(matches!((requested, completed), (Some(a), Some(b)) if a < b));
+    assert!(events.iter().any(|e| matches!(e, Shape::AssistantMessage { turn: got } if got == turn)));
+    assert!(matches!(events.last(), Some(Shape::Terminal { turn: got, state: Terminal::Completed }) if got == turn));
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(capture.state(), CaptureState::Active);
+    let stale = session.live_emitter();
+    assert!(session.set_training_event_tap(None).is_ok());
+    stale.emit(TurnEvent::TurnAborted { turn_id: turn.clone() });
+    assert_eq!(capture.state(), CaptureState::Revoked);
+    assert!(capture.try_recv().is_none());
+    Ok(())
+}
+
 // ------------------------------------------------------------------
 // W1-05: Aggregation Deny > AskUser > Allow über alle Handler
 // ------------------------------------------------------------------

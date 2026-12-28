@@ -20,6 +20,7 @@ mod turn_feedback;
 pub mod background_children;
 pub mod cancel;
 pub mod capture;
+pub mod training_capture;
 // Runde 5, Teil O: Freigabe-Fragen von Kindern an die Nutzerin.
 pub mod child_approval;
 // Wave 3, part 3C: seam so `ManagedAgentSpawner` may delegate a child's run
