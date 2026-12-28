@@ -12,7 +12,7 @@ fn id() -> FixtureId {
 }
 
 fn replay(fixture: &Fixture) -> Result<Navigation<'_>, Rejection> {
-    let mut nav = fixture.start();
+    let mut nav = fixture.start(0x15a);
     for expected in fixture.teacher().0 {
         let state = nav.observe();
         let right = state.candidates.iter().position(|c| c == expected);
@@ -30,7 +30,7 @@ fn replay(fixture: &Fixture) -> Result<Navigation<'_>, Rejection> {
 #[test]
 fn wire_contract_and_denials() -> Result<(), Rejection> {
     let fixture = id().generate();
-    let mut nav = fixture.start();
+    let mut nav = fixture.start(0x15a);
     let start = nav.observe();
     assert!(start.reads.is_empty() && start.graph.is_none() && start.relation.is_none());
     assert_eq!(nav.select(start.turn, 2), Err(Rejection::BadPointer));
@@ -50,6 +50,7 @@ fn wire_contract_and_denials() -> Result<(), Rejection> {
         json!({"name":"fs.grep","arguments":{"path":"stock","pattern":r"^pub\s+fn\s+count_42\b",
                "glob":"**/*.rs","max_matches":16}}),
         json!({"name":"fs.read","arguments":{"path":"stock/src/lib.rs","offset":0,"max_bytes":4096}}),
+        json!({"name":"fs.read","arguments":{"path":"stock/src/second.rs","offset":0,"max_bytes":4096}}),
     ];
     for row in trace {
         let turn = nav.observe().turn;
@@ -62,7 +63,7 @@ fn wire_contract_and_denials() -> Result<(), Rejection> {
         nav.submit(turn, row)?;
     }
     let end = nav.observe();
-    assert_eq!(end.reads.len(), 2);
+    assert_eq!(end.reads.len(), 3);
     assert_eq!(end.graph.map(|g| g.package.as_str()), Some("cart"));
     assert_eq!(end.relation, Some(&fixture.edge));
     nav.finish(end.turn, fixture.teacher().1)
@@ -125,6 +126,8 @@ fn family_splits_and_abstention() -> Result<(), Rejection> {
         nav.finish(nav.observe().turn, &positive.answer)?;
         for scenario in [Scenario::Missing, Scenario::Ambiguous] {
             let negative = FixtureId { scenario, ..base }.generate();
+            assert_eq!(negative.route, positive.route);
+            assert!(negative.files().keys().eq(positive.files().keys()));
             let nav = replay(&negative)?;
             let turn = nav.observe().turn;
             nav.finish(turn, &Answer::Abstain)?;
@@ -135,7 +138,24 @@ fn family_splits_and_abstention() -> Result<(), Rejection> {
 }
 
 #[test]
-fn independent_graph_matches_real_explorer() -> Result<(), Box<dyn std::error::Error>> {
+fn opposite_masks_reverse_every_pointer() -> Result<(), Rejection> {
+    let f = id().generate();
+    let mut a = f.start(0x15a);
+    let mut b = f.start(!0x15a);
+    for expected in f.teacher().0 {
+        let left = a.observe();
+        let right = b.observe();
+        assert_eq!(b.select(left.turn, 0), Err(Rejection::StaleTurn));
+        assert!(left.candidates.iter().eq(right.candidates.iter().rev()));
+        let i = usize::from(&left.candidates[0] != expected);
+        a.select(left.turn, i)?;
+        b.select(right.turn, 1 - i)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_relation_matches_real_explorer() -> Result<(), Box<dyn std::error::Error>> {
     for revised in [false, true] {
         let f = FixtureId {
             family: Family::Nested,
@@ -149,6 +169,21 @@ fn independent_graph_matches_real_explorer() -> Result<(), Box<dyn std::error::E
             std::fs::create_dir_all(file.parent().ok_or("missing parent")?)?;
             std::fs::write(file, text)?;
         }
+        // Cargo graph labels are package names. The revised directory name
+        // changes while the package and dependency table key stay stable.
+        let manifest = |root: &std::path::Path| -> Result<toml::Table, Box<dyn std::error::Error>> {
+            let text = std::fs::read_to_string(dir.path().join(root).join("Cargo.toml"))?;
+            Ok(toml::from_str(&text)?)
+        };
+        let consumer = manifest(&f.edge.from)?;
+        let provider = manifest(&f.edge.to)?;
+        assert_eq!(
+            consumer["package"]["name"].as_str(),
+            Some(f.graph.package.as_str())
+        );
+        let label = f.graph.dependency.as_str();
+        assert_eq!(provider["package"]["name"].as_str(), Some(label));
+        assert!(consumer["dependencies"].get(label).is_some());
         let index = ExplorerIndex::build(dir.path(), &ExplorerOptions::default())?;
         assert!(!index.truncated);
         assert!(index.relations.contains(&f.edge));

@@ -148,10 +148,13 @@ impl Fixture {
         (&self.route, &self.answer)
     }
 
+    /// Supply a private ordering mask independently of the public task.
+    /// Evaluate paired masks (mask and !mask) to balance every position.
     #[must_use]
-    pub fn start(&self) -> Navigation<'_> {
+    pub fn start(&self, order_mask: u32) -> Navigation<'_> {
         Navigation {
             fixture: self,
+            order_mask,
             step: 0,
         }
     }
@@ -177,6 +180,7 @@ pub struct Dependency {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Turn {
     id: FixtureId,
+    order_mask: u32,
     step: usize,
 }
 
@@ -204,6 +208,7 @@ pub enum Rejection {
 
 pub struct Navigation<'a> {
     fixture: &'a Fixture,
+    order_mask: u32,
     step: usize,
 }
 
@@ -234,8 +239,7 @@ impl<'a> Navigation<'a> {
                 }
             }
             candidates.push(other);
-            let order = f.id.seed.wrapping_mul(0x9e37_79b9);
-            if order.rotate_left(self.step as u32) & 1 != 0 {
+            if (self.order_mask >> self.step) & 1 != 0 {
                 candidates.reverse();
             }
         }
@@ -249,6 +253,7 @@ impl<'a> Navigation<'a> {
         Observation {
             turn: Turn {
                 id: f.id,
+                order_mask: self.order_mask,
                 step: self.step,
             },
             goal: &f.goal,
@@ -267,7 +272,8 @@ impl<'a> Navigation<'a> {
     }
 
     fn check(&self, turn: Turn) -> Result<(), Rejection> {
-        if turn.id != self.fixture.id || turn.step != self.step {
+        if turn.id != self.fixture.id || turn.order_mask != self.order_mask || turn.step != self.step
+        {
             return Err(Rejection::StaleTurn);
         }
         Ok(())

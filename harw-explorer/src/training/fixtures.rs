@@ -98,6 +98,15 @@ impl FixtureId {
             kind: RelationKind::PathDependency,
             label: Some(package.into()),
         };
+        // Equal file counts and routes for all labels. Only the source
+        // distinguishes a second definition from a misleading comment.
+        let second = format!("{provider}/src/second.rs");
+        let other = if self.scenario == Scenario::Ambiguous {
+            format!("{line}{newline}")
+        } else {
+            format!("// {line}{newline}")
+        };
+        files.insert(second.clone(), other);
         let answer = match self.scenario {
             Scenario::Unique => Answer::Found {
                 relation: Box::new(edge.clone()),
@@ -106,14 +115,14 @@ impl FixtureId {
             },
             Scenario::Missing => Answer::Abstain,
             Scenario::Ambiguous => {
-                source.push_str(&format!("pub mod second;{newline}{line}{newline}"));
-                files.insert(format!("{provider}/src/second.rs"), format!("{line}\n"));
+                source.push_str(&format!("{line}{newline}"));
                 Answer::Abstain
             }
         };
+        source.push_str(&format!("pub mod second;{newline}"));
         files.insert(path.clone(), source);
 
-        let mut route = vec![
+        let route = vec![
             Call::Tree {
                 path: ".".into(),
                 depth: 6,
@@ -144,10 +153,8 @@ impl FixtureId {
                 max_matches: 16,
             },
             Call::read(path),
+            Call::read(second),
         ];
-        if self.scenario == Scenario::Ambiguous {
-            route.push(Call::read(format!("{provider}/src/second.rs")));
-        }
         Fixture {
             id: self,
             files,
