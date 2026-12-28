@@ -3,6 +3,7 @@
 //! pinned wrapping key. No raw seed import/export, generic signature, job
 //! admission or automatic replacement of lost/corrupt custody.
 use super::{EnrollmentDecision, sign_reviewed};
+mod platform;
 mod wrapping;
 use crate::registry::AndroidCaller;
 use aws_lc_rs::{
@@ -12,6 +13,11 @@ use aws_lc_rs::{
 use harw_job_store::{RecordStore, StoreError, StoreRecord};
 use harw_node_transport::node_key_fingerprint;
 use harw_secrets::{CryptoPolicy, DekWrapper, SecretId, SecretRecord, envelope};
+pub use platform::{
+    CurrentWrappingOwner, EnrollmentWrappingError, EnrollmentWrappingPermit,
+    EnrollmentWrappingSeedSink, EnrollmentWrappingStorage, WrappingLoad, WrappingOwnerState,
+    prepare_platform_wrapping,
+};
 use secrecy::{ExposeSecret, SecretVec};
 use serde::{Deserialize, Serialize};
 use std::path::Path;

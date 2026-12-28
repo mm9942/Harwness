@@ -262,3 +262,115 @@ fn native_pre_wrapper_binding_and_key_material_are_domain_separated_and_restorab
             .is_none()
     );
 }
+
+#[test]
+fn platform_wrapping_callback_is_one_use_and_native_pin_stays_authoritative() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Owner {
+        state: Mutex<Option<WrappingOwnerState>>,
+        claims: AtomicUsize,
+    }
+    impl CurrentWrappingOwner for Owner {
+        fn current(&self) -> Option<WrappingOwnerState> {
+            self.state.lock().ok()?.clone()
+        }
+        fn claim_create(&self, _: &InstallationWrappingContext) -> bool {
+            self.claims.fetch_add(1, Ordering::SeqCst) == 0
+        }
+    }
+    struct Disk {
+        seed: Mutex<Option<Vec<u8>>>,
+        retained: Mutex<Option<Arc<EnrollmentWrappingPermit>>>,
+        revoke: bool,
+        duplicate: bool,
+        owner: Arc<Owner>,
+    }
+    impl EnrollmentWrappingStorage for Disk {
+        fn create_once(
+            &self,
+            permit: Arc<EnrollmentWrappingPermit>,
+        ) -> Result<(), EnrollmentWrappingError> {
+            assert!(permit.current());
+            assert!(permit.claim_create());
+            assert!(!permit.claim_create());
+            assert_eq!(permit.binding().len(), 64);
+            let mut slot = self.seed.lock().unwrap();
+            assert!(slot.is_none());
+            *slot = Some(vec![42; 32]);
+            Ok(())
+        }
+        fn recover(
+            &self,
+            permit: Arc<EnrollmentWrappingPermit>,
+            sink: Arc<EnrollmentWrappingSeedSink>,
+        ) -> Result<(), EnrollmentWrappingError> {
+            assert!(permit.current());
+            sink.receive(self.seed.lock().unwrap().clone().unwrap())?;
+            if self.duplicate {
+                assert!(sink.receive(vec![43; 32]).is_err());
+            }
+            *self.retained.lock().unwrap() = Some(permit);
+            if self.revoke {
+                *self.owner.state.lock().unwrap() = None;
+            }
+            Ok(())
+        }
+    }
+    let context = InstallationWrappingContext::from_scope(&scope(&wrapper(8)));
+    let owner = Arc::new(Owner {
+        state: Mutex::new(Some(WrappingOwnerState {
+            context: context.clone(),
+            expected_wrap_pin: None,
+        })),
+        claims: AtomicUsize::new(0),
+    });
+    let disk = Disk {
+        seed: Mutex::new(None),
+        retained: Mutex::new(None),
+        revoke: false,
+        duplicate: false,
+        owner: owner.clone(),
+    };
+    let created = prepare_platform_wrapping(&disk, owner.clone(), WrappingLoad::Create).unwrap();
+    let pin = created.scope().wrap_pin;
+    let retained = disk.retained.lock().unwrap().clone().unwrap();
+    assert!(!retained.current());
+    assert!(!retained.claim_create());
+    assert_eq!(owner.claims.load(Ordering::SeqCst), 1);
+    *owner.state.lock().unwrap() = Some(WrappingOwnerState {
+        context: context.clone(),
+        expected_wrap_pin: Some(pin),
+    });
+    let restored = prepare_platform_wrapping(&disk, owner.clone(), WrappingLoad::Restore).unwrap();
+    assert_eq!(restored.public_key(), created.public_key());
+    assert!(prepare_platform_wrapping(&disk, owner.clone(), WrappingLoad::Create).is_none());
+    *owner.state.lock().unwrap() = Some(WrappingOwnerState {
+        context: context.clone(),
+        expected_wrap_pin: Some([99; 32]),
+    });
+    assert!(prepare_platform_wrapping(&disk, owner.clone(), WrappingLoad::Restore).is_none());
+    *owner.state.lock().unwrap() = Some(WrappingOwnerState {
+        context,
+        expected_wrap_pin: Some(pin),
+    });
+    let duplicate = Disk {
+        seed: Mutex::new(Some(vec![42; 32])),
+        retained: Mutex::new(None),
+        revoke: false,
+        duplicate: true,
+        owner: owner.clone(),
+    };
+    assert!(prepare_platform_wrapping(&duplicate, owner.clone(), WrappingLoad::Restore).is_none());
+    let revoked = Disk {
+        seed: Mutex::new(Some(vec![42; 32])),
+        retained: Mutex::new(None),
+        revoke: true,
+        duplicate: false,
+        owner: owner.clone(),
+    };
+    assert!(prepare_platform_wrapping(&revoked, owner.clone(), WrappingLoad::Restore).is_none());
+    assert_eq!(owner.claims.load(Ordering::SeqCst), 1);
+}
