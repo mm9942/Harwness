@@ -172,7 +172,7 @@ harw-job-store = { path = "../harw-job-store" }
 harw-plan = { path = "../harw-plan" }
 harw-plan-bridge = { path = "../harw-plan-bridge" }
 harw-native-model = { path = "../harw-native-model", optional = true }
-harw-native-model-bridge = { path = "../harw-native-model-bridge", optional = true, features = ["work-state"] }
+harw-native-model-bridge = { path = "../harw-native-model-bridge", optional = true, features = ["work-state", "session-context"] }
 # `sync`: watch/oneshot für den geordneten Shutdown von `harw serve`
 # (`main.rs::serve_until`); `signal`: SIGTERM/SIGINT (`lifecycle::ShutdownSignals`).
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "signal", "sync"] }
@@ -290,6 +290,7 @@ harw-job-executor-oci = { path = "../harw-job-executor-oci", optional = true }
 harw-placement-model = { path = "../harw-placement-model", optional = true }
 
 [dev-dependencies]
+harw-context-ledger = { path = "../harw-context-ledger" }
 tempfile = "3"
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "process", "io-util", "fs", "test-util"] }
