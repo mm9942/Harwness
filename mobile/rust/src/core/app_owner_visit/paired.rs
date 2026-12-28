@@ -1,7 +1,7 @@
 //! In-process Android owner only. No signer, session or approval crosses UniFFI.
 use super::{MobileAppOwnerVisit, MobileCore, pinned_onion};
 mod browser_review;
-use harw_app_paired_ffi::enrollment::{EnrollmentDecision, sign_reviewed};
+use harw_app_paired_ffi::enrollment::{EnrollmentDecision, custody::{InstallationKeyHandle, InstallationKeyScope}};
 use harw_app_paired_ffi::{
     MobileVisit, ObservePage,
     node::{Custody, Installation, NodeEnrollment},
@@ -49,6 +49,7 @@ pub(crate) trait CurrentOwner: Send + Sync + 'static {
 pub(crate) trait CurrentEnrollmentReview: Send + Sync {
     fn installed(&self) -> Option<AndroidCaller>;
     fn current(&self, android_profile: &str) -> Option<EnrollmentDecision>;
+    fn custody_scope(&self, android_profile: &str) -> Option<InstallationKeyScope>;
     fn claim(&self, visit: &Arc<MobileAppOwnerVisit>, decision: &EnrollmentDecision) -> bool;
 }
 
@@ -204,7 +205,7 @@ impl MobileCore {
     /// foreground Onion connection, OS installation and carrier remain pinned.
     pub(crate) fn sign_companion_enrollment_from_review(
         &self, pin: &Arc<MobileAppOwnerVisit>, expected: &EnrollmentDecision,
-        key: &InstallationKey, source: &dyn CurrentEnrollmentReview,
+        key: &InstallationKeyHandle, source: &dyn CurrentEnrollmentReview,
     ) -> Option<Vec<u8>> {
         let current = || {
             let active = self.app_owner_for_review()?;
@@ -229,7 +230,8 @@ impl MobileCore {
             let reviewed = source.current(&pin.profile_id)?;
             (&reviewed == expected).then_some(reviewed)
         };
-        sign_reviewed(expected, &key.0, current, |decision| source.claim(pin, decision))
+        key.sign_enrollment(expected, || source.custody_scope(&pin.profile_id),
+            current, |decision| source.claim(pin, decision))
     }
 
     /// Retain this actual object across review. A successor can share a label.

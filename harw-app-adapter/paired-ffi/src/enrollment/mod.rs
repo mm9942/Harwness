@@ -61,3 +61,6 @@ pub fn sign_reviewed(
 
 #[cfg(test)]
 mod tests;
+
+/// Native sealed installation-key custody.
+pub mod custody;
