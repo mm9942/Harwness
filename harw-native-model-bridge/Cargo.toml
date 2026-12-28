@@ -10,11 +10,13 @@ rust-version.workspace = true
 
 [features]
 default = []
+os-lifecycle = ["dep:harw-job-runtime", "dep:harw-types"]
 verification = ["dep:harw-plan-bridge"]
 work-state = ["dep:harw-plan-bridge", "dep:harw-plan"]
 session-context = ["dep:harw-core", "dep:harw-context-ledger", "dep:harw-types"]
 
 [dependencies]
+harw-job-runtime = { path = "../harw-job-runtime", optional = true }
 harw-core = { path = "../harw-core", optional = true }
 harw-context-ledger = { path = "../harw-context-ledger", optional = true }
 harw-types = { path = "../harw-types", optional = true }
