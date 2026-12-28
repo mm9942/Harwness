@@ -301,6 +301,7 @@ fn bounded_assistant_request(request: &RequestEnvelope) -> bool {
 /// or file part exceed the common Assistant limit.
 fn conversation_limit(method: &str) -> Option<usize> {
     match method {
+        harw_protocol::app_adapter::page::offer_transport::METHOD=>Some(harw_protocol::app_adapter::page::offer_transport::MAX_RPC_BYTES),
         harw_protocol::methods::METHOD_ASSISTANT_SUBMIT_V2 => {
             Some(harw_protocol::uia::MAX_ASSISTANT_SUBMIT_V2_MESSAGE_BYTES)
         }

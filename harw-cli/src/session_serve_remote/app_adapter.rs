@@ -44,6 +44,8 @@ pub(super) enum Origin<'a> {
 /// independently of membership. Hold its live grant through this short effect.
 /// Never run a model or wait for a worker while holding that guard.
 pub(super) trait GrantIndex {
+    fn browser_offer(&self,_visit:&AppJobVisit,_call:harw_protocol::app_adapter::page::offer_transport::OfferCall)
+        ->Result<harw_protocol::app_adapter::page::offer_transport::OfferReply,HostError>{Err(HostError::Revoked)}
     fn attributed(
         &self, visit: &AppJobVisit, call: &harw_protocol::app_adapter::companion::Call,
         effect: impl FnOnce(&ApprovedJob) -> Result<Reply, HostError>,
@@ -290,6 +292,8 @@ pub(super) struct Server<I> {
 }
 
 impl<I: GrantIndex + Send + Sync> harw_session_host::host::AppJobService for Server<I> {
+    fn browser_offer(&self,visit:&AppJobVisit,call:harw_protocol::app_adapter::page::offer_transport::OfferCall)
+        ->Result<harw_protocol::app_adapter::page::offer_transport::OfferReply,HostError>{self.index.browser_offer(visit,call)}
     fn companion(
         &self,
         visit: &AppJobVisit,

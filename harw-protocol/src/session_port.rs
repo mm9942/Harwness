@@ -192,6 +192,11 @@ pub trait SessionPort: Send + Sync {
     ) -> PortFuture<'_, crate::session_wire::CloudAssistantSnapshot> {
         unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_WITH_RECALL)
     }
+    /// Ciphertext-only Browser offer on an explicitly admitted owner visit.
+    fn app_browser_offer(&self,_call:crate::app_adapter::page::offer_transport::OfferCall)
+        ->PortFuture<'_,crate::app_adapter::page::offer_transport::OfferReply>{
+        unsupported(crate::app_adapter::page::offer_transport::METHOD)
+    }
     /// An attributed call cannot fall back to a bare job operation.
     fn app_adapter_companion(
         &self,

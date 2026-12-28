@@ -8070,6 +8070,10 @@ impl SessionPort for HostConnection {
         })
     }
 
+    fn app_browser_offer(&self,call:harw_protocol::app_adapter::page::offer_transport::OfferCall)
+        ->PortFuture<'_,harw_protocol::app_adapter::page::offer_transport::OfferReply>{
+        Box::pin(self.app_call(move |service,visit|service.browser_offer(visit,call)))
+    }
     fn app_adapter_companion(
         &self,
         call: harw_protocol::app_adapter::companion::Call,
@@ -8987,6 +8991,10 @@ impl AppJobVisit {
 /// Independently authorized application jobs. Implementations must validate
 /// the live application grant at the effect, not just the device membership.
 pub trait AppJobService: Send + Sync {
+    /// A short ciphertext-only mailbox operation. No decrypt, model or job
+    /// admission while the host/member guard is held. Default denies.
+    fn browser_offer(&self,_visit:&AppJobVisit,_call:harw_protocol::app_adapter::page::offer_transport::OfferCall)
+        ->Result<harw_protocol::app_adapter::page::offer_transport::OfferReply,HostError>{Err(HostError::Revoked)}
     /// Verify attribution independently of membership on this exact visit.
     ///
     /// # Errors

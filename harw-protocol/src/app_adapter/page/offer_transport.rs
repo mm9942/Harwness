@@ -1,13 +1,15 @@
 //! Bounded ciphertext-only candidate offer wire. Distinct from existing job
 //! RPCs and from reviewed result delivery; decoding does not grant authority.
 use super::Digest;
+use serde::{Deserialize, Serialize};
 const MAGIC: &[u8; 8] = b"HBOFR001";
 pub const MAX_CIPHERTEXT_BYTES: usize = 65_536;
 pub const SIGNATURE_BYTES: usize = 3309;
 const HEADER: usize = 8 + 4 * 32 + 4;
 pub const MAX_WIRE_BYTES: usize = HEADER + MAX_CIPHERTEXT_BYTES + SIGNATURE_BYTES;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OfferChallenge {
     pub association: Digest,
     pub visit: Digest,
@@ -124,5 +126,80 @@ impl SealedBrowserOffer {
             OfferCiphertext::new(bytes[HEADER..HEADER + size].to_vec())?,
             bytes[HEADER + size..].to_vec(),
         )
+    }
+}
+
+/// Separate optional operation. Never retry a rejected offer as a job call.
+pub const METHOD: &str = "app_adapter.browser_offer.v1";
+pub const MAX_RPC_BYTES: usize = 4 * MAX_WIRE_BYTES + 2048;
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "offer", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OfferCall {
+    Challenge {
+        visit: Digest,
+    },
+    Submit {
+        visit: Digest,
+        #[serde(deserialize_with = "bounded_wire")]
+        wire: Vec<u8>,
+    },
+}
+impl OfferCall {
+    pub fn visit(&self) -> Digest {
+        match self {
+            Self::Challenge { visit } | Self::Submit { visit, .. } => *visit,
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "offer", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OfferReply {
+    Challenge { challenge: OfferChallenge },
+    Accepted { receipt: Digest },
+}
+fn bounded_wire<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    use serde::de::{Error as _, SeqAccess, Visitor};
+    struct Bounded;
+    impl<'de> Visitor<'de> for Bounded {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded encrypted browser offer")
+        }
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Vec<u8>, S::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_WIRE_BYTES));
+            while let Some(byte) = seq.next_element::<u8>()? {
+                if out.len() >= MAX_WIRE_BYTES {
+                    return Err(S::Error::custom("offer too large"));
+                }
+                out.push(byte);
+            }
+            if out.is_empty() {
+                return Err(S::Error::custom("empty offer"));
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Bounded)
+}
+
+#[cfg(test)]
+mod rpc_tests {
+    use super::*;
+    #[test]
+    fn offer_rpc_is_separate_and_bounds_ciphertext_only() {
+        let visit = [8; 32];
+        let challenge = OfferCall::Challenge { visit };
+        let json = serde_json::to_value(&challenge).unwrap();
+        assert!(serde_json::from_value::<crate::app_adapter::Request>(json.clone()).is_err());
+        let decoded: OfferCall = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(decoded.visit(), visit);
+        let mut malformed = json;
+        malformed["source"] = serde_json::json!("must never enter this RPC");
+        assert!(serde_json::from_value::<OfferCall>(malformed).is_err());
+        for size in [0, MAX_WIRE_BYTES + 1] {
+            let too_big = serde_json::json!({"offer":"submit","visit":visit,"wire":vec![0u8;size]});
+            assert!(serde_json::from_value::<OfferCall>(too_big).is_err());
+        }
+        assert_ne!(METHOD, crate::app_adapter::METHOD);
     }
 }

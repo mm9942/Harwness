@@ -62,6 +62,10 @@ impl Review {
         Self::begin_kind(ctx,scope,expected_root,"workbench.paired-installation.v1")
     }
 
+    /// Separate pre-job Browser source-disclosure review. Does not approve a model or job.
+    pub fn begin_browser_offer(ctx:&OpContext,scope:Scope,expected_root:&Path)->Option<Self>{
+        Self::begin_kind(ctx,scope,expected_root,"workbench.browser-offer.v1")
+    }
     fn begin_kind(ctx:&OpContext,scope:Scope,expected_root:&Path,kind:&'static str)->Option<Self>{
         let owner = operator(ctx, &scope)?;
         let approvals = ctx.service::<Arc<ApprovalStore>>()?.clone();

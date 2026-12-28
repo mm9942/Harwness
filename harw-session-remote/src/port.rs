@@ -238,6 +238,10 @@ fn session_ref(session: SessionId) -> SessionRef {
 }
 
 impl SessionPort for RemotePort {
+    fn app_browser_offer(&self,call:harw_protocol::app_adapter::page::offer_transport::OfferCall)
+        ->PortFuture<'_,harw_protocol::app_adapter::page::offer_transport::OfferReply>{
+        Box::pin(async move {self.connection.call(harw_protocol::app_adapter::page::offer_transport::METHOD,&call,Effect::None).await})
+    }
     fn app_adapter_companion(
         &self,
         call: harw_protocol::app_adapter::companion::Call,
