@@ -110,3 +110,7 @@ pub mod verification;
 /// Opt-in adapter for the existing admitted session context ledger.
 #[cfg(feature = "session-context")]
 pub mod session_context;
+
+/// Opt-in advisory model input for the admitted WorkDriver state.
+#[cfg(feature = "work-state")]
+pub mod work_state;

@@ -11,6 +11,7 @@ rust-version.workspace = true
 [features]
 default = []
 verification = ["dep:harw-plan-bridge"]
+work-state = ["dep:harw-plan-bridge", "dep:harw-plan"]
 session-context = ["dep:harw-core", "dep:harw-context-ledger", "dep:harw-types"]
 
 [dependencies]
@@ -21,6 +22,7 @@ harw-digest = { path = "../harw-digest" }
 harw-memory = { path = "../harw-memory" }
 harw-native-model = { path = "../harw-native-model" }
 harw-plan-bridge = { path = "../harw-plan-bridge", optional = true }
+harw-plan = { path = "../harw-plan", optional = true }
 
 [dev-dependencies]
 harw-extension-api = { path = "../harw-extension-api" }
