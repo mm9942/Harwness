@@ -5,18 +5,21 @@ use harw_protocol::{
     TurnEvent,
     items::{ToolPlacement, TurnItem},
 };
-use harw_types::{SessionId, TurnId};
+use harw_types::{SessionId, TenantId, TurnId, WorkspaceId};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
 const MAX_QUEUE: usize = 4096;
 const MAX_TOOLS: usize = 512;
+const MAX_CONSENTS: usize = 128;
+const MAX_CONSENT_TTL: Duration = Duration::from_secs(3600);
 const ACTIVE: u8 = 0;
 const REVOKED: u8 = 1;
 const INCOMPLETE: u8 = 2;
@@ -35,6 +38,190 @@ pub enum MountError {
     TurnActive,
 }
 
+/// Exact local review subject. No deserializer or implicit account-wide
+/// consent. The authenticated owner must obtain a review receipt for this
+/// complete binding from the independent authorization/source-rights owner.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConsentBinding {
+    pub tenant: TenantId,
+    pub workspace: WorkspaceId,
+    pub subject: [u8; 32],
+    pub session: SessionId,
+    pub dataset: [u8; 32],
+    pub generation: u64,
+    pub source_revision: u64,
+    pub registry: [u8; 32],
+    pub recipient: [u8; 32],
+    pub review_receipt: [u8; 32],
+}
+
+impl ConsentBinding {
+    fn valid(&self) -> bool {
+        [
+            self.tenant.as_str(),
+            self.workspace.as_str(),
+            self.session.as_str(),
+        ]
+        .iter()
+        .all(|id| !id.trim().is_empty() && id.len() <= 255)
+            && self.generation > 0
+            && self.source_revision > 0
+            && ![
+                self.subject,
+                self.dataset,
+                self.registry,
+                self.recipient,
+                self.review_receipt,
+            ]
+            .contains(&[0; 32])
+    }
+}
+
+struct ConsentEntry {
+    binding: ConsentBinding,
+    classes: BTreeMap<String, ToolClass>,
+    deadline: Instant,
+    revoked: bool,
+    state: Option<Arc<AtomicU8>>,
+}
+
+impl ConsentEntry {
+    fn revoke(&mut self) {
+        self.revoked = true;
+        if let Some(state) = &self.state {
+            state.store(REVOKED, Ordering::Release);
+        }
+    }
+}
+
+/// In-memory owner consent fence. Default-off, one mount per generation,
+/// bounded lifetime, no implicit renewal, and no reconstruction on restart.
+/// An authenticated owner must independently establish the full review proof;
+/// this type neither authenticates a principal nor persists approvals.
+#[derive(Default)]
+pub struct ConsentLedger {
+    entries: HashMap<SessionId, ConsentEntry>,
+}
+
+impl ConsentLedger {
+    /// Register only after independently authenticating the user, source rights,
+    /// purpose and receipt. The verifier belongs to the trusted owner boundary;
+    /// never derive it from a caller's boolean, model output or request payload.
+    pub fn register(
+        &mut self,
+        binding: ConsentBinding,
+        classes: BTreeMap<String, ToolClass>,
+        ttl: Duration,
+        verify_review: impl FnOnce(&ConsentBinding, &BTreeMap<String, ToolClass>, Duration) -> bool,
+    ) -> Result<(), MountError> {
+        if !binding.valid()
+            || ttl.is_zero()
+            || ttl > MAX_CONSENT_TTL
+            || classes.len() > MAX_TOOLS
+            || classes
+                .keys()
+                .any(|name| name.is_empty() || name.len() > 128)
+        {
+            return Err(MountError::Invalid);
+        }
+        let deadline = Instant::now().checked_add(ttl).ok_or(MountError::Invalid)?;
+        if let Some(old) = self.entries.get(&binding.session) {
+            if binding.generation <= old.binding.generation
+                || binding.review_receipt == old.binding.review_receipt
+            {
+                return Err(MountError::Invalid);
+            }
+        } else if self.entries.len() >= MAX_CONSENTS {
+            return Err(MountError::Invalid);
+        }
+        if !verify_review(&binding, &classes, ttl) || Instant::now() >= deadline {
+            return Err(MountError::Invalid);
+        }
+        if let Some(old) = self.entries.get_mut(&binding.session) {
+            old.revoke();
+        }
+        self.entries.insert(
+            binding.session.clone(),
+            ConsentEntry {
+                binding,
+                classes,
+                deadline,
+                revoked: false,
+                state: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Use the frozen class map from the exact reviewed registry, never a
+    /// model- or mount-caller-selected replacement. One mount per generation.
+    pub fn mount(
+        &mut self,
+        binding: &ConsentBinding,
+        capacity: usize,
+    ) -> Result<(TrainingEventTap, TrainingCapture), MountError> {
+        let entry = self
+            .entries
+            .get_mut(&binding.session)
+            .ok_or(MountError::Invalid)?;
+        if entry.revoked
+            || entry.state.is_some()
+            || &entry.binding != binding
+            || Instant::now() >= entry.deadline
+        {
+            return Err(MountError::Invalid);
+        }
+        let (tap, capture) = TrainingEventTap::new_until(
+            binding.session.clone(),
+            binding.generation,
+            binding.registry,
+            binding.recipient,
+            entry.classes.clone(),
+            capacity,
+            entry.deadline,
+        )?;
+        entry.state = Some(tap.state.clone());
+        Ok((tap, capture))
+    }
+
+    /// Owner-side fence for consumption/publication. Supply the independently
+    /// resolved *current* binding and still verify durable source/effect
+    /// receipts. Queue completeness and consent do not prove execution.
+    pub fn current(&self, binding: &ConsentBinding, capture: &TrainingCapture) -> bool {
+        self.entries.get(&binding.session).is_some_and(|entry| {
+            !entry.revoked
+                && entry.binding == *binding
+                && Instant::now() < entry.deadline
+                && entry
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| Arc::ptr_eq(state, &capture.state))
+                && capture.state() == CaptureState::Active
+        })
+    }
+
+    pub fn revoke(&mut self, session: &SessionId) {
+        if let Some(entry) = self.entries.get_mut(session) {
+            entry.revoke();
+        }
+    }
+}
+
+impl Drop for ConsentLedger {
+    fn drop(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.revoke();
+        }
+    }
+}
+
+fn effective_state(state: &AtomicU8, deadline: Instant) -> u8 {
+    if Instant::now() >= deadline {
+        let _ = state.compare_exchange(ACTIVE, REVOKED, Ordering::AcqRel, Ordering::Acquire);
+    }
+    state.load(Ordering::Acquire)
+}
+
 /// Owner-resolved consent handle. Creating one in Rust is NOT a user approval:
 /// the authenticated owner must first verify subject, tenant, workspace,
 /// purpose, source rights, consent generation, expiry and exact registry.
@@ -47,22 +234,32 @@ pub struct TrainingEventTap {
     recipient: [u8; 32],
     classes: Arc<BTreeMap<String, ToolClass>>,
     state: Arc<AtomicU8>,
+    deadline: Instant,
     tx: mpsc::Sender<Shape>,
 }
 /// Receiver and lifetime control remain with the authenticated owner. A queue
 /// gap invalidates the entire capture, even if a terminal event is present.
 #[derive(Debug)]
 pub struct TrainingCapture {
-    pub session: SessionId,
-    pub generation: u64,
-    pub registry: [u8; 32],
-    pub recipient: [u8; 32],
+    session: SessionId,
+    generation: u64,
+    registry: [u8; 32],
+    recipient: [u8; 32],
     state: Arc<AtomicU8>,
+    deadline: Instant,
     rx: mpsc::Receiver<Shape>,
 }
 impl TrainingCapture {
+    pub fn binding(&self) -> (&SessionId, u64, [u8; 32], [u8; 32]) {
+        (
+            &self.session,
+            self.generation,
+            self.registry,
+            self.recipient,
+        )
+    }
     pub fn state(&self) -> CaptureState {
-        match self.state.load(Ordering::Acquire) {
+        match effective_state(&self.state, self.deadline) {
             ACTIVE => CaptureState::Active,
             REVOKED => CaptureState::Revoked,
             _ => CaptureState::Incomplete,
@@ -87,7 +284,9 @@ impl Drop for TrainingCapture {
     }
 }
 impl TrainingEventTap {
-    pub fn new_owner_mount(
+    // Only the existing synthetic core tests may bypass the owner ledger.
+    #[cfg(test)]
+    pub(crate) fn new_owner_mount(
         session: SessionId,
         generation: u64,
         registry: [u8; 32],
@@ -95,7 +294,28 @@ impl TrainingEventTap {
         classes: BTreeMap<String, ToolClass>,
         capacity: usize,
     ) -> Result<(Self, TrainingCapture), MountError> {
-        if session.as_str().trim().is_empty()
+        Self::new_until(
+            session,
+            generation,
+            registry,
+            recipient,
+            classes,
+            capacity,
+            Instant::now() + Duration::from_secs(60),
+        )
+    }
+
+    fn new_until(
+        session: SessionId,
+        generation: u64,
+        registry: [u8; 32],
+        recipient: [u8; 32],
+        classes: BTreeMap<String, ToolClass>,
+        capacity: usize,
+        deadline: Instant,
+    ) -> Result<(Self, TrainingCapture), MountError> {
+        if Instant::now() >= deadline
+            || session.as_str().trim().is_empty()
             || generation == 0
             || registry == [0; 32]
             || recipient == [0; 32]
@@ -115,6 +335,7 @@ impl TrainingEventTap {
                 recipient,
                 classes: Arc::new(classes),
                 state: state.clone(),
+                deadline,
                 tx,
             },
             TrainingCapture {
@@ -123,12 +344,13 @@ impl TrainingEventTap {
                 registry,
                 recipient,
                 state,
+                deadline,
                 rx,
             },
         ))
     }
     pub fn matches_session(&self, session: &SessionId) -> bool {
-        self.session == *session && self.state.load(Ordering::Acquire) == ACTIVE
+        self.session == *session && effective_state(&self.state, self.deadline) == ACTIVE
     }
     pub fn revoke(&self) {
         self.state.store(REVOKED, Ordering::Release);
@@ -142,7 +364,8 @@ impl TrainingEventTap {
                 .compare_exchange(ACTIVE, INCOMPLETE, Ordering::AcqRel, Ordering::Acquire);
     }
     fn send_shape(&self, value: Shape) {
-        if self.state.load(Ordering::Acquire) == ACTIVE && self.tx.try_send(value).is_err() {
+        if effective_state(&self.state, self.deadline) == ACTIVE && self.tx.try_send(value).is_err()
+        {
             self.invalidate();
         }
     }
@@ -155,7 +378,7 @@ impl TrainingEventTap {
     /// Synchronous cheap projection; try_send is never a wait. Unknown tool or
     /// channel full/closed invalidates capture instead of silently losing rows.
     pub fn observe(&self, event: &TurnEvent) {
-        if self.state.load(Ordering::Acquire) != ACTIVE {
+        if effective_state(&self.state, self.deadline) != ACTIVE {
             return;
         }
         let value = match event {
@@ -243,6 +466,109 @@ mod tests {
             arguments: serde_json::json!({"private":"not copied"}),
         }
     }
+    #[test]
+    fn owner_consent_is_exact_one_mount_and_revocable() {
+        let session = SessionId::from_str("fixture-session");
+        let binding = ConsentBinding {
+            tenant: TenantId::from_str("tenant"),
+            workspace: WorkspaceId::from_str("workspace"),
+            subject: [1; 32],
+            session: session.clone(),
+            dataset: [4; 32],
+            generation: 1,
+            source_revision: 1,
+            registry: [2; 32],
+            recipient: [3; 32],
+            review_receipt: [5; 32],
+        };
+        let ttl = Duration::from_secs(60);
+        let classes = BTreeMap::from([("fs.read".into(), ToolClass::Read)]);
+        let mut ledger = ConsentLedger::default();
+        assert!(
+            ledger
+                .register(binding.clone(), classes.clone(), ttl, |_, _, _| false)
+                .is_err()
+        );
+        assert!(
+            ledger
+                .register(
+                    binding.clone(),
+                    classes.clone(),
+                    Duration::ZERO,
+                    |_, _, _| true
+                )
+                .is_err()
+        );
+        assert!(
+            ledger
+                .register(
+                    binding.clone(),
+                    classes.clone(),
+                    ttl,
+                    |actual, map, time| actual == &binding && map == &classes && time == ttl
+                )
+                .is_ok()
+        );
+        let mut foreign = binding.clone();
+        foreign.recipient = [8; 32];
+        assert!(ledger.mount(&foreign, 8).is_err());
+        let (tap, mut capture) = ledger.mount(&binding, 8).unwrap();
+        assert!(ledger.current(&binding, &capture));
+        assert!(!ledger.current(&foreign, &capture));
+        assert!(ledger.mount(&binding, 8).is_err());
+        tap.observe(&request("fs.read"));
+        assert!(matches!(
+            capture.try_recv(),
+            Some(Shape::Requested {
+                class: ToolClass::Read,
+                ..
+            })
+        ));
+        tap.record_start(&TurnId::from_str("turn"));
+        ledger.revoke(&session);
+        assert_eq!(capture.state(), CaptureState::Revoked);
+        assert!(!ledger.current(&binding, &capture));
+        assert!(capture.try_recv().is_none());
+        assert!(!tap.matches_session(&session));
+        assert!(
+            ledger
+                .register(binding.clone(), classes.clone(), ttl, |_, _, _| true)
+                .is_err()
+        );
+        let mut next = binding.clone();
+        next.generation = 2;
+        assert!(
+            ledger
+                .register(next.clone(), classes.clone(), ttl, |_, _, _| true)
+                .is_err()
+        );
+        next.review_receipt = [6; 32];
+        assert!(
+            ledger
+                .register(next.clone(), classes, ttl, |_, _, _| true)
+                .is_ok()
+        );
+        let (tap2, mut cap2) = ledger.mount(&next, 8).unwrap();
+        assert!(!ledger.current(&binding, &cap2));
+        assert!(ledger.current(&next, &cap2));
+        drop(ledger);
+        assert_eq!(cap2.state(), CaptureState::Revoked);
+        assert!(cap2.try_recv().is_none());
+        assert!(!tap2.matches_session(&session));
+    }
+
+    #[test]
+    fn expired_capture_rejects_already_queued_rows() {
+        let (mut tap, mut capture) = tap(4);
+        tap.record_start(&TurnId::from_str("turn"));
+        let deadline = Instant::now();
+        tap.deadline = deadline;
+        capture.deadline = deadline;
+        assert_eq!(capture.state(), CaptureState::Revoked);
+        assert!(capture.try_recv().is_none());
+        assert!(!tap.matches_session(&SessionId::from_str("fixture-session")));
+    }
+
     #[test]
     fn projection_is_closed_and_revocable() {
         let (tap, mut capture) = tap(4);

@@ -30,3 +30,22 @@ Durable integration evidence: `harw-core/src/state_store.rs::save_background_res
 ## Shared raw-free capture projection
 
 The owner-local `harw_protocol::training::Shape` contract is now shared with the live tap. It deliberately has no Serde implementation for the shape carrying private IDs. `project_capture` pairs the exact already sanitized request/completion records directly, requires the authoritative persisted user marker and terminal, and calls the separate `CaptureAuthority::verify_capture` before and after projection. This requires the real owner to verify complete capture state and authenticated source/receipt binding, not merely permit a caller-constructed vector. Successful terminal with missing calls, duplicate/cross-turn records, missing user marker and denied authority are rejected; incomplete failed/aborted runs remain distinct. No effect is inferred from a successful tool outcome. The standalone consumer passed seven integration tests, the actual core capture path passed four focused tests, including the actual synthetic tool-running turn. Production opt-in, durable staging, independent source/effect review and encrypted export remain open.
+
+### Owner-local consent fence
+
+The core capture path now consumes one explicit, independently reviewed
+consent generation per session through `ConsentLedger`. The binding covers
+tenant/workspace/subject/session/dataset, source and consent revisions, exact
+registry/recipient pins, fresh review receipt and a bounded monotonic lease.
+The owner verifier receives the exact class map and duration at registration;
+the stored map cannot be substituted at mount. Revocation, replacement,
+expiry and ledger drop retire old clones and already queued rows. The
+owner can recheck the full current binding and exact receiver under its
+authority before consuming or publishing. The ledger remains default-off,
+in-memory only, with no wire decoder and no implicit renewal, and is not
+authentication or independent proof of source/effect receipts. Production
+owner approval UI, persistent consent/audit state and encrypted reviewed
+staging are still needed. The actual synthetic tool-running core turn now
+uses the consent-ledger mount, and six focused core tests passed, including
+exact binding, frozen classes, single mount, expired queued records and
+revocation. No actual user session data was captured.

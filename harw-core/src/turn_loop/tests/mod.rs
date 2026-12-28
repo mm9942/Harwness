@@ -4018,16 +4018,26 @@ async fn tool_outcome_observer_sees_a_successful_tool_call() -> TestResult {
 
 #[tokio::test]
 async fn training_capture_actual_turn_without_ui_observer() -> TestResult {
-    use crate::training_capture::{CaptureState, Shape, Terminal, ToolClass, TrainingEventTap};
+    use crate::training_capture::{CaptureState, ConsentBinding, ConsentLedger, Shape, Terminal, ToolClass};
     let only = ToolCallId::new();
     let executions = Arc::new(AtomicUsize::new(0));
     let handler = Arc::new(CountingApproval::allow_everything());
     let provider = StubParallelProvider::instant(&["lookup"], Arc::clone(&executions));
     let mut session = guarded_session(provider, Arc::clone(&handler))?;
-    let (tap, mut capture) = TrainingEventTap::new_owner_mount(
-        session.id().clone(), 1, [2; 32], [3; 32],
-        std::collections::BTreeMap::from([("lookup".into(), ToolClass::Read)]), 16,
-    ).expect("synthetic owner mount");
+    let binding=ConsentBinding{
+        tenant:harw_types::TenantId::from_str("fixture-tenant"),
+        workspace:harw_types::WorkspaceId::from_str("fixture-workspace"),
+        subject:[1;32],session:session.id().clone(),dataset:[4;32],
+        generation:1,source_revision:1,registry:[2;32],recipient:[3;32],
+        review_receipt:[5;32],
+    };
+    let mut consent=ConsentLedger::default();
+    let classes=std::collections::BTreeMap::from([("lookup".into(), ToolClass::Read)]);
+    let ttl=std::time::Duration::from_secs(60);
+    consent.register(binding.clone(),classes.clone(),ttl,|seen,map,time|seen==&binding&&map==&classes&&time==ttl)
+        .expect("synthetic independently verified consent");
+    let (tap, mut capture) = consent.mount(&binding,16).expect("synthetic owner mount");
+    assert!(consent.current(&binding,&capture));
     assert!(session.set_training_event_tap(Some(tap)).is_ok());
     assert!(!session.live_emitter().is_observed(), "training must not trigger raw provider streaming");
     let store = crate::state_store::InMemoryStateStore::new();
