@@ -28,6 +28,14 @@ pub struct BrowserOfferAttachment {
     pub installation_public:Vec<u8>,
     pub recipient:Arc<PublicHpkeDekWrapper>,
 }
+impl BrowserOfferAttachment {
+    /// A native owner may check the exact independently enrolled recipient,
+    /// installation and source before consuming its protected action. This
+    /// is validation only, not a claim, signing capability or grant.
+    pub fn matches_review(&self, association:&Association, visit:[u8;32], source:[u8;32])->bool {
+        attachment_matches(self,association,visit,source)
+    }
+}
 /// Implemented only by the protected native owner. Current must revalidate
 /// OS caller/foreground/owner registry and cancellation, not caller extras.
 /// Claim atomically consumes the exact local source approval before any
