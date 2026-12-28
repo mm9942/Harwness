@@ -64,6 +64,26 @@ pub(in crate::session_serve_remote) struct Gateway {
     worker: crate::job_worker::PairedWorker<Issuer>,
 }
 
+/// A local owner-held source disclosure presentation, distinct from
+/// translation-job presentation. No transport handler can construct this.
+pub(in crate::session_serve_remote) struct BrowserPresentation {
+    presentation: offer::OfferPresentation,
+    recipient: Arc<harw_secrets::LocalHpkeDekWrapper>,
+}
+impl BrowserPresentation {
+    pub(in crate::session_serve_remote) fn review(&self) -> (
+        &ItemId, Digest, &harw_protocol::app_adapter::companion::Association,
+        &SessionId, u32, harw_types::ContentDigest, Option<Digest>,
+    ) { self.presentation.review() }
+}
+
+/// The private owner executor holds this ticket until source transfer has
+/// completed; dropping it revokes the inbox. No ticket crosses the RPC plane.
+pub(in crate::session_serve_remote) struct BrowserIntake(offer::OfferTicket);
+impl BrowserIntake {
+    pub(in crate::session_serve_remote) fn ready(&self) -> bool { self.0.ready() }
+}
+
 pub(in crate::session_serve_remote) struct Presentation {
     pending: issuance::Pending,
     review: Review,
@@ -237,6 +257,42 @@ impl Gateway {
     pub(in crate::session_serve_remote) fn register(issuer: Issuer) -> Result<Self, HostError> {
         let worker = crate::job_worker::PairedWorker::register(Issuer::claim_ready)?;
         Ok(Self { issuer, worker })
+    }
+
+    /// First source-disclosure review on the existing authenticated owner
+    /// visit. The local presenter must display the actual association, scope
+    /// and recipient metadata; it may not synthesize approval from a job.
+    pub(in crate::session_serve_remote) fn present_browser_source(
+        &self, ctx: &OpContext, visit: AppJobVisit,
+        owner: Arc<companion::Enrollment>, recipient: Arc<harw_secrets::LocalHpkeDekWrapper>,
+        generation: u32, revision: harw_types::ContentDigest,
+    ) -> Result<BrowserPresentation, HostError> {
+        let wrapper: Arc<dyn harw_secrets::DekWrapper> = recipient.clone();
+        let presentation = self.issuer.present_browser_offer(ctx, visit, owner, wrapper, generation, revision)?;
+        Ok(BrowserPresentation { presentation, recipient })
+    }
+
+    /// Resolve exactly the local human review. Only the authenticated
+    /// owner-channel delivery can publish the public recipient and one-time
+    /// visit pin. It cannot deliver a private key or create job access.
+    pub(in crate::session_serve_remote) fn decide_browser_source(
+        &self, ctx: &OpContext, presented: BrowserPresentation,
+        request: &ItemId, answer: ReviewDecision,
+        inspect: Arc<offer::OfferInspect>,
+        deliver: impl FnOnce(offer::OfferDelivery) -> Result<(), HostError>,
+    ) -> Result<BrowserIntake, HostError> {
+        let BrowserPresentation { presentation, recipient } = presented;
+        let ticket = self.issuer.approve_browser_offer(ctx, presentation, request, answer, inspect)?;
+        self.issuer.deliver_browser_offer(&ticket, recipient.as_ref(), deliver)?;
+        Ok(BrowserIntake(ticket))
+    }
+
+    /// A separately reviewed translation job can use the returned candidate.
+    /// Intake itself does not reserve budgets, issue a job or select a model.
+    pub(in crate::session_serve_remote) fn take_browser_source(
+        &self, intake: BrowserIntake,
+    ) -> Result<harw_protocol::app_adapter::page::offer::BrowserSourceOffer, HostError> {
+        self.issuer.take_browser_offer(intake.0)
     }
 
     pub(in crate::session_serve_remote) fn present(
