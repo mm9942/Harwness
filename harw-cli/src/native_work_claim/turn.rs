@@ -3,24 +3,31 @@
 //! the originating session grant and must never manufacture one from a job,
 //! a chat alias, a worker turn or the presence of the linked factory.
 
-use super::{ClaimStatus, CompiledWorkFactory, Error, NativeWorkAdvice, NativeWorkClaim, WorkRefusal};
+use super::{
+    ClaimStatus, CompiledWorkFactory, Error, NativeWorkAdvice, NativeWorkClaim, WorkRefusal,
+};
 use harw_core::session::{AgentSession, TurnHandle};
-use harw_job_runtime::{JobKind, JobScope, LeaseToken};
+use harw_job_runtime::{JobKind, JobScope, LeaseToken, StoredJob};
 use harw_native_model_bridge::session_context::{
     ContextAdmission,
     round::{RoundFence, WorkRound},
 };
 use harw_ops::work_driver::{
-    AdmittedPlanBaseline, WORK_DRIVER_INPUT_SCHEMA_VERSION, WORK_DRIVER_JOB_KIND, WorkDriverJobInput,
+    AdmittedPlanBaseline, WORK_DRIVER_INPUT_SCHEMA_VERSION, WORK_DRIVER_JOB_KIND,
+    WorkDriverJobInput,
 };
-use harw_plan::{Plan, goal::{Goal, GoalStatus}};
+use harw_plan::{
+    Plan,
+    goal::{Goal, GoalId, GoalStatus},
+};
 use harw_plan_bridge::{
     native_work_state::read_claimed_work_fence,
     work_driver::{WorkDriveInput, WorkDrivePlan},
 };
 use harw_session_store::JobStore;
 use harw_types::{ApprovalActor, ContentDigest, WorkId};
-use std::num::NonZeroU64;
+use jiff::Timestamp;
+use std::num::{NonZeroU32, NonZeroU64};
 
 /// Non-wire correlation only. The lease field is the token's endpoint commitment.
 #[derive(Clone, PartialEq, Eq)]
@@ -29,8 +36,39 @@ pub struct TurnBinding {
     pub work_id: WorkId,
     pub scope: JobScope,
     pub lease: ContentDigest,
+    /// One-based attempt and exact durable snapshot admitted by the host.
+    /// Even a same-token renewal invalidates this observation.
+    pub attempt: NonZeroU32,
+    pub job_revision: NonZeroU64,
+    pub goal_id: GoalId,
+    pub goal_revision: NonZeroU64,
+    pub plan: AdmittedPlanBaseline,
+    /// Independent host grant deadline, never inferred from lease TTL.
+    pub expires_at: Timestamp,
     pub owner_generation: NonZeroU64,
     pub turn_revision: ContentDigest,
+}
+
+impl TurnBinding {
+    // Use the same attempt predicate as the store's endpoint gate. Read only.
+    // No lease renewal or record lock is needed for an observation.
+    fn live_job(&self, jobs: &JobStore, token: &LeaseToken) -> Option<StoredJob> {
+        let row = jobs.get(&self.work_id).ok()?;
+        let now = Timestamp::now();
+        (row.job.id == self.work_id
+            && row.scope == self.scope
+            && row.admits_endpoint_attempt(self.attempt.get(), token.epoch, self.lease, now)
+            && row.lease.as_ref().is_some_and(|lease| {
+                lease.matches_token(token) && lease.acquired_at <= now && lease.heartbeat_at <= now
+            })
+            && row.revision == self.job_revision.get()
+            && row.revision != u64::MAX
+            && matches!(&row.job.kind, JobKind::Custom(name) if name == WORK_DRIVER_JOB_KIND)
+            && row.job.budget.check(&row.job.usage).is_ok()
+            && !crate::chat_work_driver::remaining_wall(&row).is_zero()
+            && now < self.expires_at)
+            .then_some(row)
+    }
 }
 
 /// Trusted, claim-specific session host. Never implement this with cached
@@ -39,6 +77,12 @@ pub struct TurnBinding {
 /// Return None if no consistent read is possible. Rotate generation on any
 /// regrant, restart, migration or remount, and revision on ledger changes.
 /// Revoke and stop the old claim before replacement, even between rounds.
+///
+/// The driver must retain the originating running session and handle, and
+/// join its authenticated execution admission to the exact approved work
+/// at enqueue and again at claim. A session epoch, activity counts and a
+/// token-keyed cancellation registry cannot reconstruct that association.
+/// No detached worker implements this interface.
 pub trait TurnOwner: Sync {
     fn current(&self) -> Option<TurnBinding>;
     /// Fresh, scoped store read under the same owner admission.
@@ -55,8 +99,8 @@ pub struct NativeTurnClaim<'a> {
 }
 
 impl<'a> NativeTurnClaim<'a> {
-    /// Prefer the host's linked factory, otherwise use the existing embedded
-    /// entrypoint's factory. Neither path loads anything until step admission.
+    /// Only the owner host can provide the loader. Never resolve a missing
+    /// factory from ambient CLI state. Loading is deferred to step admission.
     ///
     /// # Errors
     /// Missing grant, mismatched lease or no linked factory.
@@ -66,17 +110,28 @@ impl<'a> NativeTurnClaim<'a> {
         token: &'a LeaseToken,
         factory: Option<CompiledWorkFactory>,
     ) -> Result<Self, WorkRefusal> {
+        let factory = factory.ok_or(WorkRefusal::Denied)?;
         let bound = owner.current().ok_or(WorkRefusal::Denied)?;
         if bound.work_id != token.work_id
+            || token.nonce.trim().is_empty()
             || bound.lease != token.endpoint_commitment()
             || bound.admission.scope().as_bytes() == &[0; 32]
             || bound.turn_revision.as_bytes() == &[0; 32]
+            || bound.scope.tenant().as_str().trim().is_empty()
+            || bound.scope.workspace().as_str().trim().is_empty()
+            || bound.live_job(jobs, token).is_none()
+            || owner.current().as_ref() != Some(&bound)
+            || Timestamp::now() >= bound.expires_at
         {
             return Err(WorkRefusal::Denied);
         }
-        let factory = factory.or_else(crate::native_work_model_entry::factory)
-            .ok_or(WorkRefusal::Denied)?;
-        Ok(Self { bound, owner, jobs, token, claim: NativeWorkClaim::new(factory) })
+        Ok(Self {
+            bound,
+            owner,
+            jobs,
+            token,
+            claim: NativeWorkClaim::new(factory),
+        })
     }
 
     #[must_use]
@@ -93,7 +148,8 @@ impl<'a> NativeTurnClaim<'a> {
     }
 
     /// Exactly one deterministic decision, with an independent review hint.
-    /// Neither authorizes execution. Recheck authority before any effect.
+    /// Immediate consumption only. Across an await use `step_pending` and
+    /// `PendingTurnReview::readback`. Neither authorizes any effect.
     ///
     /// # Errors
     /// Any failed round retires the binding. A busy caller cannot displace
@@ -105,6 +161,24 @@ impl<'a> NativeTurnClaim<'a> {
         input: &WorkDriveInput<'_>,
         plan: &Plan,
     ) -> Result<(WorkDrivePlan, Option<NativeWorkAdvice>), WorkRefusal> {
+        // WorkRound performs the final live read after planning. No handoff
+        // here, so preserve the single exclusive section for immediate use.
+        self.step_pending(session, handle, input, plan)
+            .map(|review| review.output)
+    }
+
+    /// Keep both outputs opaque until the owner consumes them after a wait.
+    /// No lock is held across the handoff.
+    ///
+    /// # Errors
+    /// Same admission and retirement rules as `step`.
+    pub fn step_pending(
+        &self,
+        session: &AgentSession,
+        handle: &TurnHandle,
+        input: &WorkDriveInput<'_>,
+        plan: &Plan,
+    ) -> Result<PendingTurnReview<'_, 'a>, WorkRefusal> {
         self.claim.exclusive(|| {
             let read = || self.read(session, handle, input, plan);
             let expected = read()?;
@@ -115,8 +189,18 @@ impl<'a> NativeTurnClaim<'a> {
                 }
                 Ok(live.claim)
             })?;
-            let round = WorkRound { admission: &self.bound.admission, session, handle, expected };
-            round.step(Some(model), input, plan, |_| read())
+            let round = WorkRound {
+                admission: &self.bound.admission,
+                session,
+                handle,
+                expected,
+            };
+            let output = round.step(Some(model), input, plan, |_| read())?;
+            Ok(PendingTurnReview {
+                turn: self,
+                expected,
+                output,
+            })
         })
     }
 
@@ -135,13 +219,24 @@ impl<'a> NativeTurnClaim<'a> {
         {
             return Err(WorkRefusal::Stale);
         }
-        let activity = session.native_context_activity(handle).ok_or(WorkRefusal::Denied)?;
+        let activity = session
+            .native_context_activity(handle)
+            .ok_or(WorkRefusal::Denied)?;
         let claim = read_claimed_work_fence(
-            self.jobs, self.token, &b.scope, input, plan,
+            self.jobs,
+            self.token,
+            &b.scope,
+            input,
+            plan,
             || self.owner.current().as_ref() == Some(b) && self.matches_job(input, plan),
             || self.owner.latest(),
-        ).map_err(WorkRefusal::Projection)?;
-        if claim.lease != b.lease || self.owner.current().as_ref() != Some(b) {
+        )
+        .map_err(WorkRefusal::Projection)?;
+        if claim.lease != b.lease
+            || session.native_context_activity(handle) != Some(activity)
+            || self.owner.current().as_ref() != Some(b)
+            || b.live_job(self.jobs, self.token).is_none()
+        {
             return Err(WorkRefusal::Stale);
         }
         self.claim.check_open()?;
@@ -157,25 +252,63 @@ impl<'a> NativeTurnClaim<'a> {
     // Only direct, tenant-bound, goal-based WorkDriver admissions are supported.
     // read_claimed_work_fence separately checks lease, cancellation and source.
     fn matches_job(&self, input: &WorkDriveInput<'_>, plan: &Plan) -> bool {
-        let Ok(row) = self.jobs.get(&self.bound.work_id) else { return false };
-        if row.scope != self.bound.scope || row.job.id != self.bound.work_id
-            || !matches!(&row.job.kind, JobKind::Custom(name) if name == WORK_DRIVER_JOB_KIND)
-        {
+        let Some(row) = self.bound.live_job(self.jobs, self.token) else {
             return false;
-        }
-        let Ok(job) = WorkDriverJobInput::from_job(&row) else { return false };
-        let Ok(baseline) = AdmittedPlanBaseline::capture(plan) else { return false };
+        };
+        let Ok(job) = WorkDriverJobInput::from_job(&row) else {
+            return false;
+        };
+        let Ok(baseline) = AdmittedPlanBaseline::capture(plan) else {
+            return false;
+        };
         job.schema_version == WORK_DRIVER_INPUT_SCHEMA_VERSION
             && job.prerequisites.is_none()
             && job.tenant.as_ref() == Some(row.scope.tenant())
             && job.tenant == input.goal.tenant
             && input.goal.status == GoalStatus::Active
+            && input.goal.id == self.bound.goal_id
+            && input.goal.revision == self.bound.goal_revision.get()
+            && baseline == self.bound.plan
             && job.goal_id == input.goal.id.as_str()
             && job.plan_id.as_deref() == Some(plan.id.as_str())
             && job.plan_revision == Some(plan.revision.value())
             && job.admitted_plan.as_ref() == Some(&baseline)
-            && job.frozen_scope.as_ref().is_none_or(|pin| pin.plan_revision == baseline.plan_revision)
+            && job
+                .frozen_scope
+                .as_ref()
+                .is_none_or(|pin| pin.plan_revision == baseline.plan_revision)
             && !job.requested_by.trim().is_empty()
             && matches!(row.scope.submitter(), ApprovalActor::Operator { id } if id == &job.requested_by)
+    }
+}
+
+/// A one-shot result tied to its exact claim. No hint or decision can be
+/// extracted after a wait without another live read of the entire round.
+#[must_use]
+pub struct PendingTurnReview<'claim, 'host> {
+    turn: &'claim NativeTurnClaim<'host>,
+    expected: RoundFence,
+    output: (WorkDrivePlan, Option<NativeWorkAdvice>),
+}
+
+impl PendingTurnReview<'_, '_> {
+    /// Consume on the isolated work runtime. The caller must still use the
+    /// normal WorkDriver gates immediately before each effect.
+    ///
+    /// # Errors
+    /// Refuses and retires a stale or cancelled round without re-planning.
+    pub fn readback(
+        self,
+        session: &AgentSession,
+        handle: &TurnHandle,
+        input: &WorkDriveInput<'_>,
+        plan: &Plan,
+    ) -> Result<(WorkDrivePlan, Option<NativeWorkAdvice>), WorkRefusal> {
+        self.turn.claim.exclusive(|| {
+            if self.turn.read(session, handle, input, plan)? != self.expected {
+                return Err(WorkRefusal::Stale);
+            }
+            Ok(self.output)
+        })
     }
 }
