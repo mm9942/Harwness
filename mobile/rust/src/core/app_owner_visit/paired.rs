@@ -1,6 +1,7 @@
 //! In-process Android owner only. No signer, session or approval crosses UniFFI.
 use super::{MobileAppOwnerVisit, MobileCore, pinned_onion};
 mod browser_review;
+use harw_app_paired_ffi::enrollment::{EnrollmentDecision, sign_reviewed};
 use harw_app_paired_ffi::{
     MobileVisit, ObservePage,
     node::{Custody, Installation, NodeEnrollment},
@@ -40,6 +41,15 @@ pub(crate) trait CurrentOwner: Send + Sync + 'static {
     fn claim_browser_offer(&self, _pin: &Arc<MobileAppOwnerVisit>, _decision: &BrowserOfferDecision) -> bool { false }
     fn take_browser_offer_key(&self, _pin: &Arc<MobileAppOwnerVisit>,
         _proof: &OfferSigningProof<'_>) -> Option<Arc<InstallationKey>> { None }
+}
+
+/// Independent pre-enrollment installer. It cannot grant a job or source
+/// disclosure. Candidate and claim must come from the protected native owner
+/// interaction and authenticated installer channel, never Binder extras.
+pub(crate) trait CurrentEnrollmentReview: Send + Sync {
+    fn installed(&self) -> Option<AndroidCaller>;
+    fn current(&self, android_profile: &str) -> Option<EnrollmentDecision>;
+    fn claim(&self, visit: &Arc<MobileAppOwnerVisit>, decision: &EnrollmentDecision) -> bool;
 }
 
 /// The enrollment owner opens an existing installation role for one action.
@@ -188,6 +198,40 @@ impl InstallationService for AppAttribution {
 }
 
 impl MobileCore {
+    /// Pre-enrollment possession proof from the protected native installer.
+    /// No raw signing FFI, key import, job admission or reconnect. The exact
+    /// local review is consumed by its independent owner. The existing
+    /// foreground Onion connection, OS installation and carrier remain pinned.
+    pub(crate) fn sign_companion_enrollment_from_review(
+        &self, pin: &Arc<MobileAppOwnerVisit>, expected: &EnrollmentDecision,
+        key: &InstallationKey, source: &dyn CurrentEnrollmentReview,
+    ) -> Option<Vec<u8>> {
+        let current = || {
+            let active = self.app_owner_for_review()?;
+            if !Arc::ptr_eq(&active, pin) || !pin.owner.ptr_eq(&Arc::downgrade(&self.shared))
+                || expected.member.caller.uid != pin.caller_uid
+                || expected.member.caller.package != pin.caller_package
+                || expected.member.caller.current_certificate != pin.signer
+                || expected.member.member_node.as_str() != self.enrollment.node_id.as_str()
+                || node_key_fingerprint(&self.local.identity.public_key)? != expected.member.member_key
+            { return None; }
+            {
+                let state = self.shared.state.try_lock().ok()?;
+                let profile = &state.profile.as_ref()?.profile;
+                let gateway_key = hex::decode(&profile.server_public_key_hex).ok()?;
+                if state.profile_epoch != pin.profile_epoch || state.route_policy_epoch != pin.policy_epoch
+                    || !pin.link.ptr_eq(&Arc::downgrade(&pinned_onion(&state)?))
+                    || profile.server_node_id != expected.member.installation.gateway
+                    || node_key_fingerprint(&gateway_key)? != expected.member.installation.gateway_key
+                { return None; }
+            }
+            if source.installed()? != expected.member.caller { return None; }
+            let reviewed = source.current(&pin.profile_id)?;
+            (&reviewed == expected).then_some(reviewed)
+        };
+        sign_reviewed(expected, &key.0, current, |decision| source.claim(pin, decision))
+    }
+
     /// Retain this actual object across review. A successor can share a label.
     pub(crate) fn app_owner_for_review(&self) -> Option<Arc<MobileAppOwnerVisit>> {
         let pin = self.shared.app_owner_pin.try_lock().ok()?.upgrade()?;
