@@ -1,5 +1,6 @@
 //! In-process Android owner only. No signer, session or approval crosses UniFFI.
 use super::{MobileAppOwnerVisit, MobileCore, pinned_onion};
+mod browser_review;
 use harw_app_paired_ffi::{
     MobileVisit, ObservePage,
     node::{Custody, Installation, NodeEnrollment},
@@ -312,6 +313,35 @@ impl MobileCore {
             &self.local, registry, &gateway, resolve)?;
         service.active()?;
         Some((visit, custody, service))
+    }
+
+    /// Native review executor entry point. The protected caller supplies an
+    /// independently authenticated gateway attachment and a current OS and
+    /// enrollment reader, not values decoded from an app parcel. The source
+    /// review is retired after the single attempt (including errors).
+    pub(crate) async fn send_browser_offer_from_review(
+        &self,
+        pin: &Arc<MobileAppOwnerVisit>,
+        member: Association,
+        attachment: BrowserOfferAttachment,
+        key: Arc<InstallationKey>,
+        installed: impl Fn() -> Option<AndroidCaller> + Send + Sync + 'static,
+        membership: impl Fn(&str) -> Option<Association> + Send + Sync + 'static,
+        custody: impl Fn(&Association) -> Option<Custody> + Send + Sync + 'static,
+        candidate: BrowserSourceOffer,
+    ) -> Result<[u8;32], PortError> {
+        let ticket = attachment.decision.visit;
+        if !attachment.matches_review(&member, ticket, candidate.commitment()) {
+            return Err(PortError::Revoked);
+        }
+        let owner = browser_review::BrowserReviewOwner::from_review(pin, member, attachment,
+            key, installed, membership, custody).ok_or(PortError::Revoked)?;
+        // If this future is cancelled, Drop of the scope revokes the review
+        // even while another temporary Arc still exists in the transport.
+        struct Retire(Arc<browser_review::BrowserReviewOwner>);
+        impl Drop for Retire { fn drop(&mut self) { self.0.retire(); } }
+        let _retire = Retire(owner.clone());
+        self.send_reviewed_browser_offer(pin, owner, ticket, candidate).await
     }
 
     /// Native-only source transfer before any job reservation. Does not install
