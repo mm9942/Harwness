@@ -1,6 +1,7 @@
 //! In-process Android owner only. No signer, session or approval crosses UniFFI.
 use super::{MobileAppOwnerVisit, MobileCore, pinned_onion};
 mod browser_review;
+mod wrapping_owner;
 use harw_app_paired_ffi::enrollment::{EnrollmentDecision, custody::{InstallationKeyHandle, InstallationKeyScope}};
 use harw_app_paired_ffi::{
     MobileVisit, ObservePage,
