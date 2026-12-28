@@ -191,6 +191,8 @@ mod worker_cancellation;
 
 pub use embedded_uia::{HomeChoice, run_with_embedded_uia};
 #[cfg(feature = "native-work-advice")]
+pub mod native_work_claim;
+#[cfg(feature = "native-work-advice")]
 mod native_work_model_entry;
 #[cfg(feature = "native-work-advice")]
 pub use native_work_model_entry::run_with_embedded_uia_and_work_model;
