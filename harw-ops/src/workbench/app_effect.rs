@@ -58,6 +58,10 @@ impl Review {
     /// Called by the trusted local presenter holding the immutable review.
     /// Only the opaque commitment goes in the private approval store.
     pub fn begin(ctx: &OpContext, scope: Scope, expected_root: &Path) -> Option<Self> {
+        Self::begin_kind(ctx,scope,expected_root,"workbench.paired-installation.v1")
+    }
+
+    fn begin_kind(ctx:&OpContext,scope:Scope,expected_root:&Path,kind:&'static str)->Option<Self>{
         let owner = operator(ctx, &scope)?;
         let approvals = ctx.service::<Arc<ApprovalStore>>()?.clone();
         let knowledge = knowledge_store(ctx).ok()?;
@@ -73,7 +77,7 @@ impl Review {
             issued_at: Timestamp::now(),
         };
         let payload = serde_json::json!({
-            "kind": "workbench.paired-installation.v1", "binding": scope.binding,
+            "kind": kind, "binding": scope.binding,
             "revision": scope.revision, "workspace": scope.workspace, "timeout_at": scope.expires,
         });
         approvals.issue_with_payload(&record, &payload).ok()?;
@@ -121,6 +125,98 @@ impl Review {
     }
 }
 
+use harw_core::training_capture::{ConsentBinding, ConsentLedger, ToolClass};
+use std::{collections::BTreeMap, time::Duration};
+
+/// Owner-side input only: it is not a wire request, model tool or consent.
+pub struct TrainingProposal {
+    pub dataset:[u8;32],
+    pub source_revision:u64,
+    pub generation:u64,
+    pub registry:[u8;32],
+    pub recipient:[u8;32],
+    pub classes:BTreeMap<String,ToolClass>,
+    pub ttl_secs:u16,
+}
+
+/// A local authenticated human's one-use Workbench review. Source rights and
+/// current registry/recipient are independently supplied by the actual owner;
+/// neither membership nor a model output is sufficient.
+#[must_use]
+pub struct TrainingReview {
+    review:Review,
+    binding:ConsentBinding,
+    classes:BTreeMap<String,ToolClass>,
+    ttl:Duration,
+    digest:[u8;32],
+}
+
+impl TrainingReview {
+    pub fn begin(
+        ctx:&OpContext,revision:ContentDigest,expected_root:&Path,proposal:TrainingProposal,
+        source_current:impl FnOnce(&ConsentBinding,&BTreeMap<String,ToolClass>,Duration)->bool,
+    )->Option<Self>{
+        if proposal.source_revision==0||proposal.generation==0||proposal.ttl_secs==0||proposal.ttl_secs>3600
+            || [proposal.dataset,proposal.registry,proposal.recipient].contains(&[0;32])
+            || proposal.classes.len()>512||proposal.classes.keys().any(|key|key.is_empty()||key.len()>128) {
+            return None;
+        }
+        let principal=ctx.service::<Principal>()?;
+        let tenant=ctx.tenant()?.clone();
+        let workspace=ctx.sandbox().workspace().workspace().clone();
+        let session=ctx.session_id().clone();
+        let subject=*ContentDigest::of(&serde_json::to_vec(&("harw.training.subject.v1",&tenant,principal.id())).ok()?).as_bytes();
+        let nonce=ItemId::new();
+        let review_receipt=*ContentDigest::of(&serde_json::to_vec(&("harw.training.review.nonce.v1",nonce.as_str())).ok()?).as_bytes();
+        let binding=ConsentBinding{
+            tenant:tenant.clone(),workspace:workspace.clone(),subject,session:session.clone(),
+            dataset:proposal.dataset,generation:proposal.generation,source_revision:proposal.source_revision,
+            registry:proposal.registry,recipient:proposal.recipient,review_receipt,
+        };
+        let ttl=Duration::from_secs(u64::from(proposal.ttl_secs));
+        let expires=Timestamp::now().checked_add(jiff::SignedDuration::from_secs(90)).ok()?;
+        // Canonical tuple with a sorted class map; no raw transcript in the
+        // commitment or durable approval record.
+        let digest=*ContentDigest::of(&serde_json::to_vec(&(
+            "harw.training.workbench-consent.v1",(&binding.tenant,&binding.workspace,&binding.session),
+            binding.subject,binding.dataset,binding.source_revision,binding.generation,
+            binding.registry,binding.recipient,binding.review_receipt,&proposal.classes,
+            proposal.ttl_secs,revision,expires,
+        )).ok()?).as_bytes();
+        let scope=Scope{binding:digest,tenant,workspace,session,revision,expires};
+        operator(ctx,&scope)?;
+        if !source_current(&binding,&proposal.classes,ttl){return None;}
+        let review=Review::begin_kind(ctx,scope,expected_root,"workbench.training-consent.v1")?;
+        Some(Self{review,binding,classes:proposal.classes,ttl,digest})
+    }
+
+    /// The trusted local presenter shows the complete frozen scope, not just
+    /// the digest; it must obtain an explicit one-time user answer.
+    pub fn scope(&self)->(&ItemId,&ConsentBinding,&BTreeMap<String,ToolClass>,Duration,[u8;32]){
+        (self.review.request(),&self.binding,&self.classes,self.ttl,self.digest)
+    }
+
+    /// The exact Workbench proof is consumed while the local owner and
+    /// revision fences hold. The source verifier must be nonblocking and
+    /// independent of the model/presenter; do not re-enter Workbench here.
+    /// No capture is mounted automatically; the owner still controls scope
+    /// and rechecks durable receipts before staging/export.
+    pub fn decide(
+        self,ctx:&OpContext,request:&ItemId,digest:[u8;32],decision:ReviewDecision,
+        ledger:&mut ConsentLedger,
+        source_current:impl FnOnce(&ConsentBinding,&BTreeMap<String,ToolClass>,Duration)->bool,
+    )->Option<ConsentBinding>{
+        let Self{review,binding,classes,ttl,digest:expected}=self;
+        if expected!=digest{return None;}
+        let returned=binding.clone();
+        review.decide(ctx,request,digest,decision,|proof|{
+            ledger.register(binding,classes,ttl,|actual,map,duration|
+                proof.matches(expected)&&source_current(actual,map,duration)
+            ).ok().map(|_|returned)
+        })?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +241,41 @@ mod tests {
             session, tenant, workspace: WorkspaceId::from_str("ws"),
             revision, expires, binding: [7; 32],
         }, store))
+    }
+
+    #[test]
+    fn training_review_is_exact_human_owner_and_source_bound() -> TestResult {
+        use harw_core::training_capture::{ConsentLedger,ToolClass};
+        use std::collections::BTreeMap;
+        let proposal=||TrainingProposal{
+            dataset:[4;32],source_revision:1,generation:1,registry:[2;32],recipient:[3;32],
+            classes:BTreeMap::from([("fs.read".into(),ToolClass::Read)]),ttl_secs:60,
+        };
+        for (kind,tier) in [(PrincipalKind::Model,PermissionTier::Owner),(PrincipalKind::Human,PermissionTier::Maintainer)]{
+            let (ctx,scope,store)=fixture(kind,tier)?;
+            assert!(TrainingReview::begin(&ctx,scope.revision,store.root(),proposal(),|_,_,_|true).is_none());
+        }
+        let (ctx,scope,store)=fixture(PrincipalKind::Human,PermissionTier::Owner)?;
+        assert!(TrainingReview::begin(&ctx,scope.revision,store.root(),proposal(),|_,_,_|false).is_none());
+        for case in ["source-denied","swapped","generic","rejected","stale","approved"] {
+            let (ctx,scope,store)=fixture(PrincipalKind::Human,PermissionTier::Owner)?;
+            let review=TrainingReview::begin(&ctx,scope.revision,store.root(),proposal(),|_,_,_|true)
+                .ok_or(TestError::Missing("training review"))?;
+            let (request,_,_,_,digest)=review.scope();
+            let request=request.clone();
+            if case=="stale"{
+                harw_knowledge::workbench::add_hypothesis(&store,&WorkbenchScope::Session(scope.session.as_str().to_owned()),&harw_knowledge::AgentId::new("operator"),"change",Timestamp::now()).map_err(map("update workbench"))?;
+            }
+            let decision=match case{"generic"=>ReviewDecision::Approved,"rejected"=>ReviewDecision::Rejected,_=>ReviewDecision::ApprovedOnce};
+            let mut ledger=ConsentLedger::default();
+            let returned=review.decide(&ctx,&request,if case=="swapped"{[8;32]}else{digest},decision,&mut ledger,|_,_,_|case!="source-denied");
+            assert_eq!(returned.is_some(),case=="approved", "{case}");
+            if let Some(binding)=returned{
+                let (_tap,capture)=ledger.mount(&binding,8).map_err(|_|TestError::Missing("consent mount"))?;
+                assert!(ledger.current(&binding,&capture));
+            }
+        }
+        Ok(())
     }
 
     #[test]

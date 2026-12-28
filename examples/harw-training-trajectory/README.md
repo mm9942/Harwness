@@ -49,3 +49,18 @@ staging are still needed. The actual synthetic tool-running core turn now
 uses the consent-ledger mount, and six focused core tests passed, including
 exact binding, frozen classes, single mount, expired queued records and
 revocation. No actual user session data was captured.
+
+The local Workbench now has a dedicated `TrainingReview` effect rather than
+a generic model tool. It derives subject, tenant, workspace and session from
+the authenticated local human Owner context, binds exact dataset/source/
+generation/registry/recipient, class map and duration to a fresh review
+nonce and current Workbench revision, and records the distinct
+`workbench.training-consent.v1` approval payload. Only the exact one-shot
+approval under the same live owner and revision can register in
+`ConsentLedger`, with independent source-rights revalidation at issuance
+and decision. Model/maintainer, rejected, generic approval, swapped digest,
+stale revision and withdrawn source evidence fail closed. Three focused
+Workbench effect tests passed, including existing paired application review
+regressions. A trusted presenter/source-owner implementation must still
+call this local API; no automatic capture, persistent consent storage,
+network route or real user session export has been enabled.
