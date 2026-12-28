@@ -2939,7 +2939,9 @@ pub(super) async fn execute_work_driver_claim(
     let pacing = ModelPacing(Arc::clone(&budgeted));
     let guarded_verifier = gate.verifier(verifier);
     #[cfg(feature = "native-work-advice")]
-    let native_advice = native_advice::ClaimAdvice::new(Arc::clone(&gate));
+    let native_advice = crate::native_work_model_entry::factory().map(|factory| {
+        native_advice::ClaimAdvice::new(Arc::clone(&gate), control.cancellation(), factory)
+    });
     let ports = DrivePorts {
         goals: goal_access.as_ref(),
         workers: &spawner,
