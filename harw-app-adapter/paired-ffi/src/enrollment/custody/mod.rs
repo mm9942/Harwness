@@ -4,6 +4,7 @@
 //! admission or automatic replacement of lost/corrupt custody.
 use super::{EnrollmentDecision, sign_reviewed};
 mod platform;
+mod review_ledger;
 mod wrapping;
 use crate::registry::AndroidCaller;
 use aws_lc_rs::{
@@ -17,6 +18,10 @@ pub use platform::{
     CurrentWrappingOwner, EnrollmentWrappingError, EnrollmentWrappingPermit,
     EnrollmentWrappingSeedSink, EnrollmentWrappingStorage, WrappingLoad, WrappingOwnerState,
     prepare_platform_wrapping,
+};
+pub use review_ledger::{
+    CurrentWrappingReviewSource, DurableWrappingOwner, InstallationCreateApproval,
+    WrappingCreateApproval,
 };
 use secrecy::{ExposeSecret, SecretVec};
 use serde::{Deserialize, Serialize};
@@ -154,7 +159,7 @@ impl InstallationKeyHandle {
 // handle rather than trusting a second pathname lookup. Never create a new
 // private partition implicitly on a failed open. Android/Linux only.
 #[cfg(unix)]
-fn store(root: &Path, create: bool) -> Option<RecordStore<Row>> {
+fn store<R: StoreRecord>(root: &Path, create: bool) -> Option<RecordStore<R>> {
     use std::os::unix::fs::MetadataExt;
     if !root.is_absolute() || root.canonicalize().ok()?.as_path() != root {
         return None;
@@ -181,7 +186,7 @@ fn store(root: &Path, create: bool) -> Option<RecordStore<Row>> {
         .then_some(opened)
 }
 #[cfg(not(unix))]
-fn store(_root: &Path, _create: bool) -> Option<RecordStore<Row>> {
+fn store<R: StoreRecord>(_root: &Path, _create: bool) -> Option<RecordStore<R>> {
     None
 }
 

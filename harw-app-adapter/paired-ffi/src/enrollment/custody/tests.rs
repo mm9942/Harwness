@@ -374,3 +374,116 @@ fn platform_wrapping_callback_is_one_use_and_native_pin_stays_authoritative() {
     assert!(prepare_platform_wrapping(&revoked, owner.clone(), WrappingLoad::Restore).is_none());
     assert_eq!(owner.claims.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn durable_wrapping_review_claim_and_pin_survive_reopen_without_rearming() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, SystemTime},
+    };
+    struct Owner {
+        context: Mutex<Option<InstallationWrappingContext>>,
+        approval: Mutex<Option<WrappingCreateApproval>>,
+        installation: Mutex<Option<InstallationCreateApproval>>,
+    }
+    impl CurrentWrappingReviewSource for Owner {
+        fn context(&self) -> Option<InstallationWrappingContext> {
+            self.context.lock().ok()?.clone()
+        }
+        fn approved_create(&self) -> Option<WrappingCreateApproval> {
+            self.approval.lock().ok()?.clone()
+        }
+        fn approved_installation_create(&self) -> Option<InstallationCreateApproval> {
+            self.installation.lock().ok()?.clone()
+        }
+    }
+    let root = Temp::new();
+    let context = InstallationWrappingContext::from_scope(&scope(&wrapper(8)));
+    let approval = WrappingCreateApproval {
+        binding: context.binding_hex().unwrap(),
+        review: [88; 32],
+        expires: SystemTime::now() + Duration::from_secs(20),
+    };
+    let source = Arc::new(Owner {
+        context: Mutex::new(Some(context.clone())),
+        approval: Mutex::new(None),
+        installation: Mutex::new(None),
+    });
+    assert!(DurableWrappingOwner::begin_reviewed(&root.0, source.clone()).is_none());
+    *source.approval.lock().unwrap() = Some(approval.clone());
+    let ledger = DurableWrappingOwner::begin_reviewed(&root.0, source.clone()).unwrap();
+    assert!(DurableWrappingOwner::begin_reviewed(&root.0, source.clone()).is_none());
+    let second = DurableWrappingOwner::open_existing(&root.0, source.clone()).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let claimed = std::thread::scope(|s| {
+        let first = s.spawn(|| {
+            barrier.wait();
+            ledger.claim_create(&context)
+        });
+        let other = s.spawn(|| {
+            barrier.wait();
+            second.claim_create(&context)
+        });
+        [first.join().unwrap(), other.join().unwrap()]
+            .into_iter()
+            .filter(|x| *x)
+            .count()
+    });
+    assert_eq!(claimed, 1);
+    drop(ledger);
+    drop(second);
+    let reopened = DurableWrappingOwner::open_existing(&root.0, source.clone()).unwrap();
+    assert!(!reopened.claim_create(&context));
+    let prepared = context
+        .prepare_wrapper(SecretBox::new(vec![42; 32].into_boxed_slice()), || {
+            Some(context.clone())
+        })
+        .unwrap();
+    let pin = prepared.scope().wrap_pin;
+    assert!(reopened.commit_wrapper(&prepared));
+    assert!(!reopened.commit_wrapper(&prepared));
+    drop(reopened);
+    *source.approval.lock().unwrap() = None;
+    let restored = DurableWrappingOwner::open_existing(&root.0, source.clone()).unwrap();
+    assert_eq!(restored.current().unwrap().expected_wrap_pin, Some(pin));
+    assert!(!restored.claim_create(&context));
+    assert!(restored.create_installation(&prepared).is_none());
+    *source.installation.lock().unwrap() = Some(InstallationCreateApproval {
+        binding: context.binding_hex().unwrap(),
+        wrap_pin: pin,
+        review: approval.review,
+        expires: approval.expires,
+    });
+    assert!(restored.create_installation(&prepared).is_none());
+    *source.installation.lock().unwrap() = Some(InstallationCreateApproval {
+        binding: context.binding_hex().unwrap(),
+        wrap_pin: pin,
+        review: [89; 32],
+        expires: SystemTime::now() + Duration::from_secs(20),
+    });
+    let key = restored.create_installation(&prepared).unwrap();
+    let installation_pin = key.fingerprint();
+    drop(key);
+    assert!(restored.create_installation(&prepared).is_none());
+    *source.installation.lock().unwrap() = None;
+    assert_eq!(
+        restored.expected_installation_pin(&prepared),
+        Some(installation_pin)
+    );
+    assert_eq!(
+        restored.open_installation(&prepared).unwrap().fingerprint(),
+        installation_pin
+    );
+
+    let mut foreign = context.clone();
+    foreign.caller.instance = [99; 32];
+    *source.context.lock().unwrap() = Some(foreign);
+    assert!(restored.current().is_none());
+    assert!(restored.open_installation(&prepared).is_none());
+    assert!(DurableWrappingOwner::open_existing(&root.0, source.clone()).is_none());
+    assert!(restored.retire());
+    *source.context.lock().unwrap() = Some(context);
+    *source.approval.lock().unwrap() = Some(approval);
+    assert!(restored.current().is_none());
+    assert!(DurableWrappingOwner::begin_reviewed(&root.0, source.clone()).is_none());
+}
