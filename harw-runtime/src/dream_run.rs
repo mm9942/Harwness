@@ -1352,6 +1352,163 @@ mod tests {
         Ok(())
     }
 
+    /// A deterministic provider used only to check the real scoped reasoner,
+    /// transcript boundary, review-gated write, and durable readback. This is
+    /// not an embedded text model or a replacement for DreamReflection.
+    struct ScopedReviewModel(std::sync::atomic::AtomicUsize);
+    impl ModelProvider for ScopedReviewModel {
+        fn respond<'a>(&'a self, request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+            Box::pin(async move {
+                let prompt = serde_json::to_string(request.history.items())
+                    .map_err(|_| harw_core::ModelError::RequestFailed("fixture history".into()))?;
+                if !request.tools.is_empty()
+                    || !prompt.contains("SCOPED_SOURCE_17")
+                    || prompt.contains("FOREIGN_DECOY_19")
+                    || prompt.contains("OLD_DREAM_23")
+                {
+                    return Err(harw_core::ModelError::RequestFailed(
+                        "scope boundary".into(),
+                    ));
+                }
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(harw_core::ModelResponse::text(
+                    r#"{"summary":"SCOPED_SOURCE_17 is reviewable.","suggestions":[{"kind":"topic","target":"topic/scoped-review-fence","text":"Review SCOPED_SOURCE_17 before promotion."}]}"#,
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_dream_report_reopens_without_cross_part_or_auto_promotion() -> TestResult {
+        use harw_knowledge::dream::{DreamSuggestionStatus, read_report_data};
+        let world = World::new()?;
+        let (_, own) = world.isolated("native-primary", Reads::default())?;
+        let (_, foreign) = world.isolated("native-decoy", Reads::default())?;
+        let part = part_root(&own)?;
+        let foreign_part = part_root(&foreign)?;
+        assert_ne!(part, foreign_part);
+        let sessions = world.sessions();
+        for (context, session, text) in [
+            (
+                &own,
+                "native-own",
+                "SCOPED_SOURCE_17: update a reviewable topic",
+            ),
+            (
+                &foreign,
+                "native-foreign",
+                "FOREIGN_DECOY_19: contradictory observation",
+            ),
+        ] {
+            let id = SessionId::from_str(session);
+            bind_new_session(context, &sessions, &id)?;
+            append_user_transcript_item(
+                &sessions,
+                &id,
+                ThreadRef::from_str("cli:same-display-name"),
+                0,
+                text,
+            )?;
+        }
+        let old = dream_session_id("dream-20260718T081500");
+        bind_new_session(&own, &sessions, &old)?;
+        append_user_transcript_item(
+            &sessions,
+            &old,
+            dream_thread_for_session(&old),
+            0,
+            "OLD_DREAM_23 must never feed a later dream",
+        )?;
+        let source_root = knowledge_store(&own).ok_or(TestError::Missing("own knowledge"))?;
+        let topic = source_root.topic_path("scoped-review-fence");
+        assert!(!topic.exists());
+        let decoy_before = files(&foreign_part)?;
+        let provider = Arc::new(ScopedReviewModel(std::sync::atomic::AtomicUsize::new(0)));
+        let launcher = RuntimeDreamLauncher::for_scope(
+            provider.clone() as Arc<dyn ModelProvider>,
+            Arc::new(source_root),
+            Some(Arc::new(JobStore::new(&part))),
+            sessions.clone(),
+            Arc::new(ResolvedConfig::default()),
+            DreamScope::for_context(&own),
+        );
+        let result = launcher
+            .launch(DreamTrigger::Manual)
+            .await
+            .map_err(ctx("launch scoped dream"))?;
+        assert!(result.structured && result.in_ledger);
+        assert_eq!(result.data.suggestions.len(), 1);
+        assert_eq!(
+            result.data.suggestions[0].status,
+            DreamSuggestionStatus::Pending
+        );
+        assert_eq!(
+            result.data.suggestions[0].target.as_deref(),
+            Some("topic/scoped-review-fence")
+        );
+        assert!(result.report_path.starts_with(part.join("knowledge")));
+        assert!(
+            !topic.exists(),
+            "pending review must not silently promote a topic"
+        );
+        assert_eq!(
+            files(&foreign_part)?,
+            decoy_before,
+            "other part was not changed"
+        );
+        let called = provider.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(called > 0);
+        drop(launcher);
+        drop(own);
+        // Reopen the same real part and durable stores. No provider call on readback.
+        let reopened = world.open(&world.folder("native-primary")?)?;
+        let own_store =
+            knowledge_store(&reopened).ok_or(TestError::Missing("reopened knowledge"))?;
+        let date = result.data.report_date();
+        let report = read_report_data(&own_store, &date, &result.work_id)
+            .map_err(ctx("reread report"))?
+            .ok_or(TestError::Missing("durable report"))?;
+        assert_eq!(report, result.data);
+        let ledger = JobStore::new(&part);
+        assert_eq!(
+            ledger
+                .get(&harw_job_runtime::WorkId::from_str(&result.work_id))
+                .map_err(ctx("read dream ledger"))?
+                .job
+                .state,
+            harw_job_runtime::JobState::Completed
+        );
+        assert_eq!(
+            read_scheduler_state(&own_store)
+                .map_err(ctx("read scheduler"))?
+                .last_work_id
+                .as_deref(),
+            Some(result.work_id.as_str())
+        );
+        assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), called);
+        assert!(!topic.exists());
+        let decoy_store =
+            knowledge_store(&foreign).ok_or(TestError::Missing("foreign knowledge"))?;
+        assert!(
+            read_report_data(&decoy_store, &date, &result.work_id)
+                .map_err(ctx("foreign readback"))?
+                .is_none()
+        );
+        // A completely separate state root with the same project label cannot
+        // retrieve this report. The same compiled runtime code is used for both.
+        let other_world = World::new()?;
+        let (_, other) = other_world.isolated("native-primary", Reads::default())?;
+        let other_store =
+            knowledge_store(&other).ok_or(TestError::Missing("other root knowledge"))?;
+        assert!(
+            read_report_data(&other_store, &date, &result.work_id)
+                .map_err(ctx("other root readback"))?
+                .is_none()
+        );
+        assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), called);
+        Ok(())
+    }
+
     /// Dateien unter dem Teil, mit Inhalt.
     type Snapshot = Vec<(PathBuf, Vec<u8>)>;
 
