@@ -304,6 +304,9 @@ mod tests {
             assert_eq!(result.is_ok(),case=="approved", "{case}");
             if let Ok(projection)=result {
                 assert_eq!(projection.events(),&serde_json::json!([{"kind":"user_message"},{"kind":"assistant_message"},{"kind":"terminal","state":"completed"}]));
+                let trajectory=projection.into_tool_trajectory().map_err(|_|TestError::Missing("approved trajectory"))?;
+                assert_eq!(trajectory.destination(),destination);
+                assert!(trajectory.is_empty(),"a real completed turn without tools must not invent a training label");
             }
         }
         let review=vault.begin_projection(&ctx,&ledger,&binding,&closed,&journal,&receipt,scope.revision,knowledge.root(),destination,|_,_|true).map_err(|_|TestError::Missing("projection review before revoke"))?;

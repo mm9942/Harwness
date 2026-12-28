@@ -500,3 +500,150 @@ impl TrainingProjectionReview {
         Ok(ReviewedTrainingMetadata { destination, events })
     }
 }
+
+
+/// Only observed, ID-free event classes. A successful result is not proof of
+/// committed effects, a correct tool choice, or tool authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrajectoryEvent {
+    UserMessage,
+    AssistantMessage,
+    Requested { ordinal: usize, class: ToolClass },
+    Completed { ordinal: usize, success: bool },
+}
+
+/// One compact sequence and target offsets. No quadratic prefix copies.
+/// This is a local supervised next-tool-class dataset candidate, not an
+/// executable instruction, network export, or verified optimal policy.
+pub struct ToolTrajectory {
+    destination: [u8;32],
+    sequence: Vec<TrajectoryEvent>,
+    targets: Vec<(usize,ToolClass)>,
+}
+pub struct ToolTrajectoryExample<'a> {
+    prefix: &'a [TrajectoryEvent],
+    target: ToolClass,
+}
+impl ToolTrajectoryExample<'_> {
+    pub fn prefix(&self) -> &[TrajectoryEvent] { self.prefix }
+    pub fn target(&self) -> ToolClass { self.target }
+}
+impl ToolTrajectory {
+    pub fn destination(&self) -> [u8;32] { self.destination }
+    pub fn len(&self) -> usize { self.targets.len() }
+    pub fn is_empty(&self) -> bool { self.targets.is_empty() }
+    pub fn example(&self, index: usize) -> Option<ToolTrajectoryExample<'_>> {
+        let &(end,target)=self.targets.get(index)?;
+        Some(ToolTrajectoryExample{prefix:self.sequence.get(..end)?,target})
+    }
+}
+fn observed_class(value:&str)->Option<ToolClass>{
+    Some(match value {
+        "read"=>ToolClass::Read, "search"=>ToolClass::Search,
+        "edit"=>ToolClass::Edit, "test"=>ToolClass::Test, "plan"=>ToolClass::Plan,
+        "delegate"=>ToolClass::Delegate, "other"=>ToolClass::Other, _=>return None,
+    })
+}
+impl ReviewedTrainingMetadata {
+    /// Consumes the actual reviewed projection. Validate the entire sequence
+    /// first, so an incomplete/reordered malformed tail cannot yield partial
+    /// training examples. Each target is the observed next request class and
+    /// the feature prefix ends strictly before that request (no future label
+    /// leakage). Tool completions may occur out of order.
+    pub fn into_tool_trajectory(self) -> Result<ToolTrajectory> {
+        const MAX_EVENTS:usize=1024;
+        const MAX_CALLS:usize=256;
+        let events=self.events.as_array().ok_or(StageError::Invalid)?;
+        if self.destination==[0;32] || !(2..=MAX_EVENTS).contains(&events.len()) {
+            return Err(StageError::Invalid);
+        }
+        let mut sequence=Vec::with_capacity(events.len()-1);
+        let mut targets=Vec::new();
+        let mut completions:Vec<bool>=Vec::new();
+        for (i,event) in events.iter().enumerate() {
+            let object=event.as_object().ok_or(StageError::Invalid)?;
+            let kind=object.get("kind").and_then(serde_json::Value::as_str).ok_or(StageError::Invalid)?;
+            let ordinal=|| object.get("ordinal").and_then(serde_json::Value::as_u64)
+                .and_then(|n|usize::try_from(n).ok()).ok_or(StageError::Invalid);
+            if i==0 && kind!="user_message" || i==events.len()-1 && kind!="terminal" {
+                return Err(StageError::Invalid);
+            }
+            match kind {
+                "user_message" if i==0 && object.len()==1 => sequence.push(TrajectoryEvent::UserMessage),
+                "assistant_message" if i>0 && object.len()==1 => sequence.push(TrajectoryEvent::AssistantMessage),
+                "tool_request" if i>0 && object.len()==3 && completions.len()<MAX_CALLS => {
+                    let ordinal=ordinal()?;
+                    if ordinal!=completions.len(){return Err(StageError::Invalid);}
+                    let class=object.get("class").and_then(serde_json::Value::as_str)
+                        .and_then(observed_class).ok_or(StageError::Invalid)?;
+                    targets.push((sequence.len(),class));
+                    completions.push(false);
+                    sequence.push(TrajectoryEvent::Requested{ordinal,class});
+                }
+                "tool_result" if i>0 && object.len()==3 => {
+                    let ordinal=ordinal()?;
+                    let done=completions.get_mut(ordinal).ok_or(StageError::Invalid)?;
+                    if *done{return Err(StageError::Invalid);}
+                    let success=object.get("success").and_then(serde_json::Value::as_bool).ok_or(StageError::Invalid)?;
+                    *done=true;
+                    sequence.push(TrajectoryEvent::Completed{ordinal,success});
+                }
+                "terminal" if i==events.len()-1 && object.len()==2
+                    && object.get("state").and_then(serde_json::Value::as_str)==Some("completed")
+                    && completions.iter().all(|done|*done)=>{},
+                _=>return Err(StageError::Invalid),
+            }
+        }
+        Ok(ToolTrajectory{destination:self.destination,sequence,targets})
+    }
+}
+
+#[cfg(test)]
+mod trajectory_tests {
+    use super::*;
+    #[test]
+    fn supervised_examples_never_see_future_events_or_infer_unobserved_labels() {
+        let input=ReviewedTrainingMetadata{
+            destination:[9;32],
+            events:serde_json::json!([
+                {"kind":"user_message"},
+                {"kind":"tool_request","ordinal":0,"class":"read"},
+                {"kind":"tool_request","ordinal":1,"class":"search"},
+                {"kind":"tool_result","ordinal":1,"success":false},
+                {"kind":"tool_result","ordinal":0,"success":true},
+                {"kind":"assistant_message"},
+                {"kind":"tool_request","ordinal":2,"class":"plan"},
+                {"kind":"tool_result","ordinal":2,"success":true},
+                {"kind":"terminal","state":"completed"}
+            ])
+        };
+        let trajectory=input.into_tool_trajectory().unwrap();
+        assert_eq!(trajectory.destination(),[9;32]);
+        assert_eq!(trajectory.len(),3);
+        assert_eq!(trajectory.example(0).unwrap().prefix(),&[TrajectoryEvent::UserMessage]);
+        assert_eq!(trajectory.example(0).unwrap().target(),ToolClass::Read);
+        assert_eq!(trajectory.example(1).unwrap().prefix(),&[TrajectoryEvent::UserMessage,TrajectoryEvent::Requested{ordinal:0,class:ToolClass::Read}]);
+        assert_eq!(trajectory.example(1).unwrap().target(),ToolClass::Search);
+        let last=trajectory.example(2).unwrap();
+        assert_eq!(last.target(),ToolClass::Plan);
+        assert_eq!(last.prefix().len(),6);
+        assert!(last.prefix().contains(&TrajectoryEvent::Completed{ordinal:1,success:false}));
+        assert!(trajectory.example(3).is_none());
+    }
+    #[test]
+    fn malformed_or_unsupported_trajectories_never_produce_training_rows() {
+        for events in [
+            serde_json::json!([{"kind":"user_message","text":"do not accept"}]),
+            serde_json::json!([{"kind":"user_message"},{"kind":"tool_request","ordinal":1,"class":"read"},{"kind":"terminal","state":"completed"}]),
+            serde_json::json!([{"kind":"user_message"},{"kind":"tool_request","ordinal":0,"class":"unknown"},{"kind":"terminal","state":"completed"}]),
+            serde_json::json!([{"kind":"user_message"},{"kind":"tool_request","ordinal":0,"class":"read"},{"kind":"terminal","state":"completed"}]),
+            serde_json::json!([{"kind":"user_message"},{"kind":"tool_result","ordinal":0,"success":true},{"kind":"terminal","state":"completed"}]),
+            serde_json::json!([{"kind":"user_message"},{"kind":"terminal","state":"completed"},{"kind":"assistant_message"}]),
+            serde_json::json!([{"kind":"user_message"},{"kind":"terminal","state":"failed"}]),
+        ] {
+            assert!(ReviewedTrainingMetadata{destination:[9;32],events}.into_tool_trajectory().is_err());
+        }
+        let no_tools=ReviewedTrainingMetadata{destination:[9;32],events:serde_json::json!([{"kind":"user_message"},{"kind":"assistant_message"},{"kind":"terminal","state":"completed"}])}.into_tool_trajectory().unwrap();
+        assert_eq!(no_tools.len(),0);
+    }
+}
