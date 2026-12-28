@@ -62,6 +62,13 @@ impl Review {
         Self::begin_kind(ctx,scope,expected_root,"workbench.paired-installation.v1")
     }
 
+    /// One scoped series observation, separate from installation, job and
+    /// source-transfer approvals. The scope digest binds the concrete
+    /// operation, account, work, frontier, key and approved recipient.
+    pub fn begin_series_read(ctx: &OpContext, scope: Scope, expected_root: &Path) -> Option<Self> {
+        Self::begin_kind(ctx, scope, expected_root, "workbench.paired-series-read.v1")
+    }
+
     /// Independent, pre-job installation key enrollment. This decision covers
     /// exactly the presented possession challenge, not a job or disclosure.
     pub fn begin_companion_enrollment(ctx: &OpContext, scope: Scope, expected_root: &Path) -> Option<Self> {
@@ -357,6 +364,37 @@ mod tests {
                 let (_tap,capture)=ledger.mount(&binding,8).map_err(|_|TestError::Missing("consent mount"))?;
                 assert!(ledger.current(&binding,&capture));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn series_read_needs_separate_current_human_approval() -> TestResult {
+        let (ctx, scope, store) = fixture(PrincipalKind::Model, PermissionTier::Owner)?;
+        assert!(Review::begin_series_read(&ctx, scope, store.root()).is_none());
+        for case in ["wrong-book", "generic", "rejected", "stale", "once"] {
+            let (ctx, scope, store) = fixture(PrincipalKind::Human, PermissionTier::Owner)?;
+            let session = scope.session.clone();
+            let expected = scope.binding;
+            let review = Review::begin_series_read(&ctx, scope, store.root())
+                .ok_or(TestError::Missing("series review"))?;
+            assert_eq!(review.payload["kind"], "workbench.paired-series-read.v1");
+            let request = review.request().clone();
+            let mut received = expected;
+            if case == "wrong-book" { received[0] ^= 1; }
+            if case == "stale" {
+                harw_knowledge::workbench::add_hypothesis(&store,
+                    &WorkbenchScope::Session(session.as_str().to_owned()),
+                    &harw_knowledge::AgentId::new("operator"), "changed", Timestamp::now())
+                    .map_err(map("update series review"))?;
+            }
+            let answer = match case {
+                "generic" => ReviewDecision::Approved,
+                "rejected" => ReviewDecision::Rejected,
+                _ => ReviewDecision::ApprovedOnce,
+            };
+            let result = review.decide(&ctx, &request, received, answer, |p| p.matches(expected));
+            assert_eq!(result == Some(true), case == "once");
         }
         Ok(())
     }

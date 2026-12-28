@@ -1,6 +1,7 @@
 //! Installed gateway composition only. Nothing here is a transport or
 //! model capability. All journal projections originate in the independent
 //! protected owner, including the per-work choice and the memory floor.
+pub(in crate::session_serve_remote) mod approval;
 use super::{Arc, Assignment, Authorization, Custody, Digest, Domain, ExecutionError,
     Head, HostError, Installed, Ledger, Managed, Native, OwnerConnection, Stage, Timestamp, Write};
 use harw_app_adapter_worker::{execution::{
@@ -44,7 +45,7 @@ impl Gate {
 /// Hold the policy guard for settlement. Reads must fail on contention.
 /// The owner supplies its independently pinned memory/checkpoint record.
 /// The source borrow in publication ends with the call, before delivery.
-pub(in crate::session_serve_remote) trait ProtectedReview {
+trait ProtectedReview {
     fn record(&self) -> Option<ReviewRecord>;
     /// Local storage only, restricted to the occurrence chosen by the
     /// authenticated memory lookup. An absent original denies disclosure.
@@ -62,9 +63,9 @@ pub(in crate::session_serve_remote) trait ProtectedReview {
 }
 
 pub(in crate::session_serve_remote) struct Review<'a> {
-    pub inspect: Arc<Inspect>,
-    pub journal: &'a dyn ProtectedReview,
-    pub key: &'a dyn DekWrapper,
+    inspect: Arc<Inspect>,
+    journal: &'a dyn ProtectedReview,
+    key: &'a dyn DekWrapper,
 }
 
 /// One instance for one execution. Checkpoint is still the sole authority

@@ -293,6 +293,10 @@ impl MobileCore {
             pin.retire();
             return None;
         }
+        // A source-only or ordinary job remains usable without this optional
+        // second confirmation. No selection is constructed from its fields.
+        #[cfg(feature = "app-provider-management")]
+        series::offer_read(pin, reference, &approved);
         Some(())
     }
 

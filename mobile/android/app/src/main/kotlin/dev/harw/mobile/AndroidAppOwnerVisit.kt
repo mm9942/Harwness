@@ -199,6 +199,22 @@ internal class AndroidAppOwnerVisit private constructor(
     private fun foreground(): Boolean = !closed && lifecycle.currentState == Lifecycle.State.RESUMED &&
         app.existingConnection === connection && connection.state.value.appOwnerScope() == scope
 
+    // A veto on an independently approved, current installation and job.
+    // No Binder argument selects the work, the reference or the destination.
+    internal fun seriesPrompt(): String? {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        if (!foreground() || !caller.unchanged(app)) return null
+        return pin.seriesReadPrompt()
+    }
+
+    internal suspend fun answerSeries(accept: Boolean): Boolean {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        if (closed) return false
+        if (!accept) return pin.answerSeriesRead(false)
+        if (!stillCurrent() || closed || !caller.unchanged(app)) return false
+        return pin.answerSeriesRead(true)
+    }
+
     // Invoke synchronously on each incoming Binder transaction before dispatch
     // to Main. This one-shot observation is only an additional deny fence.
     // The owner must associate it with the immutable typed action under review.

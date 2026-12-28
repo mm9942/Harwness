@@ -117,6 +117,8 @@ impl Presentation {
 /// SDK owner sees the projection. Keep the private worker ticket in process.
 pub(in crate::session_serve_remote) struct Installed {
     registration: IssuedRegistration,
+    workspace: harw_types::WorkspaceId,
+    revision: harw_types::ContentDigest,
     member: VerifiedUserMembership,
     stage: Digest,
     auth: Authorization,
@@ -406,6 +408,8 @@ impl Gateway {
         } = presented;
         let (permit, binding, _, _) = pending.review();
         let stage = permit.reviewed_stage;
+        let workspace = permit.workspace.clone();
+        let revision = permit.workbench_revision;
         let expires = permit.expires;
         let approval = permit.approval;
         // A rejection must still be recorded when the independent owner
@@ -442,6 +446,8 @@ impl Gateway {
             .ok_or(HostError::Revoked)??;
         Ok(Installed {
             registration,
+            workspace,
+            revision,
             member,
             stage,
             auth,
@@ -469,8 +475,29 @@ impl Gateway {
             recipient, ledger, db, None)
     }
 
-    /// Native presenter only. The ordinary entry above never selects memory.
-    pub(in crate::session_serve_remote) fn run_reviewed_translation(
+    /// The opt-in path consumes the one Workbench decision. No fallback to
+    /// another route or implicit retry if consent disappears.
+    pub(in crate::session_serve_remote) fn run_with_approved_series(
+        &self,
+        installed: &Installed,
+        revision: u64,
+        stage: &Stage<'_>,
+        invocation: Invocation<'_>,
+        input_bound: &dyn Fn(&ModelRequest) -> Option<u64>,
+        recipient: &dyn harw_secrets::DekWrapper,
+        ledger: &Ledger<'_>,
+        db: &mut OwnerConnection,
+        approved: series::approval::ApprovedRead<'_>,
+        observe: &dyn Fn(&harw_protocol::app_adapter::series::Access,
+            Option<&harw_app_adapter_worker::execution::owner::series::Hint>) -> bool,
+    ) -> Result<Option<Completion>, HostError> {
+        approved.run(observe, |review| {
+            self.run_reviewed_translation(installed, revision, stage, invocation, input_bound,
+                recipient, ledger, db, Some(review))
+        })
+    }
+
+    fn run_reviewed_translation(
         &self,
         installed: &Installed,
         revision: u64,

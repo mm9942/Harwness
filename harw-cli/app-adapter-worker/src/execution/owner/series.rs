@@ -5,6 +5,7 @@
 use super::{Assignment, Digest, Domain, Head, Ledger, Status, managed::{Custody, Native}};
 use crate::{Frontier, Link, Stage, Transaction, Vault, delivery, series::{SeriesOwner, private}};
 pub use harw_app_adapter::private_job::{PieceReceipt, PieceRef};
+pub use harw_app_adapter::private_job::Frontier as ReadFrontier;
 pub use harw_translation_memory::Hint;
 pub use harw_translation_memory::{Head as MemoryHead, review::SourceSlot};
 use super::managed::Managed;

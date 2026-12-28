@@ -531,6 +531,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                         DodWakeDestination(cloud, dodAuthorization, this@MainActivity.wakeLink, ::finish)
                     } else {
                         // Only reached once the app lock is open.
+                        SeriesReadDialog(this@MainActivity)
                         LaunchedEffect(window.transfersWanted) {
                             if (window.transfersWanted) openWantedCloudTransfers()
                         }

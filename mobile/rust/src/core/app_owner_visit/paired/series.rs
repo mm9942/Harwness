@@ -8,7 +8,7 @@ use harw_protocol::app_adapter::{
     page::{Digest, PageProjection, ReaderPiece},
     series::{Access, Document, OwnerSelection},
 };
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Weak, atomic::{AtomicU8, Ordering}};
 
 /// Native session issuance. Pin the actual store object, not a path or a
 /// preference key. Reader occurrence and capabilities come from review.
@@ -61,6 +61,93 @@ trait Journal: Send + Sync {
     /// Read only the bounded, authenticated Stage::series_hint projection
     /// for this exact review. Neither a query string nor a fallback cache.
     fn reviewed(&self, binding: Digest) -> Option<(Access, Vec<SeriesValue>)>;
+}
+
+const OFFERED: u8 = 0;
+const PRESENTED: u8 = 1;
+const ACCEPTED: u8 = 2;
+const CLOSED: u8 = 3;
+
+pub(crate) struct Choice {
+    reference: u64,
+    enrollment: Enrollment,
+    decision: Decision,
+    store: Weak<ProviderStore>,
+    state: AtomicU8,
+}
+
+fn answer_once(state: &AtomicU8, accept: bool, current: impl Fn() -> bool) -> bool {
+    if !accept {
+        state.store(CLOSED, Ordering::Release);
+        return false;
+    }
+    if !current() {
+        state.store(CLOSED, Ordering::Release);
+        return false;
+    }
+    if state.compare_exchange(PRESENTED, ACCEPTED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    if !current() {
+        state.store(CLOSED, Ordering::Release);
+        return false;
+    }
+    state.load(Ordering::Acquire) == ACCEPTED
+}
+
+pub(super) fn offer_read(pin: &MobileAppOwnerVisit, reference: u64, decision: &Decision) {
+    let Some(service) = pin.series_service.get() else { return; };
+    let Some(s) = service.source.series_snapshot(reference) else { return; };
+    if !permits_roles(&s.enrollment.capabilities) || s.enrollment.selection.allow_retention
+        || !same_registration(&s.enrollment, Some(&s.enrollment))
+        || s.enrollment.selection.binding != decision.issued.binding { return; }
+    let choice = Choice {
+        reference, enrollment: s.enrollment, decision: decision.clone(),
+        store: s.store, state: AtomicU8::new(OFFERED),
+    };
+    if choice.current(pin).is_some() { let _ = pin.series_choice.set(choice); }
+}
+
+impl Choice {
+    fn current(&self, pin: &MobileAppOwnerVisit) -> Option<Snapshot> {
+        let service = pin.series_service.get()?;
+        if !std::ptr::eq(service.active()?.as_ref(), pin) { return None; }
+        let s = service.source.series_snapshot(self.reference)?;
+        let auth = InstallationService::current(service.as_ref(), &self.enrollment.selection.binding)?;
+        if !same_registration(&self.enrollment, Some(&s.enrollment))
+            || auth.association != self.enrollment.association || auth.decision != self.decision
+            || !s.store.ptr_eq(&self.store) || s.store.upgrade().is_none()
+            || !pin.enrollment.get()?.current_series_page(self.reference, &self.decision)
+            || s.access.is_some_and(|a| !self.enrollment.selection.permits(&a))
+        {
+            return None;
+        }
+        service.active()?;
+        Some(s)
+    }
+
+    pub(crate) fn present(&self, pin: &MobileAppOwnerVisit) -> Option<String> {
+        self.current(pin)?;
+        self.state.compare_exchange(OFFERED, PRESENTED, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        let s = self.enrollment.selection;
+        Some(format!(
+            "{} · Instanz {} · Projekt {}\nSerie {} · Werk {} · Ausgabe {}\n\nFür diese Übersetzung geprüfte Begriffe und Beziehungen bis zum bestätigten Lesestand verwenden? Der freigegebene Übersetzungsanbieter kann passende Hinweise erhalten. Es werden keine neuen Fakten gespeichert.",
+            pin.caller_package, s.instance, s.project, s.series, s.work, s.edition,
+        ))
+    }
+
+    pub(crate) fn answer(&self, pin: &MobileAppOwnerVisit, accept: bool) -> bool {
+        answer_once(&self.state, accept, || self.current(pin).is_some())
+    }
+
+    fn snapshot(&self, pin: &MobileAppOwnerVisit, reference: u64) -> Option<Snapshot> {
+        if self.reference != reference || self.state.load(Ordering::Acquire) != ACCEPTED {
+            return None;
+        }
+        let result = self.current(pin);
+        if result.is_none() { self.state.store(CLOSED, Ordering::Release); }
+        result.filter(|_| self.state.load(Ordering::Acquire) == ACCEPTED)
+    }
 }
 
 struct PairedOwner {
@@ -127,7 +214,8 @@ fn matches_page(
 
 impl PairedOwner {
     fn snapshot(&self) -> Option<Snapshot> {
-        let s = self.service.source.series_snapshot(self.reference)?;
+        let pin = self.service.active()?;
+        let s = pin.series_choice.get()?.snapshot(&pin, self.reference)?;
         if !same_registration(&self.approved, Some(&s.enrollment))
             || !s.store.ptr_eq(&self.store) || s.store.upgrade().is_none() { return None; }
         Some(s)
@@ -199,7 +287,7 @@ impl MobileCore {
         if reference == 0 || !Arc::ptr_eq(&self.app_owner_for_review()?, &pin) { return None; }
         let service = pin.series_service.get()?.clone();
         if !Arc::ptr_eq(&service.active()?, &pin) { return None; }
-        let snapshot = service.source.series_snapshot(reference)?;
+        let snapshot = pin.series_choice.get()?.snapshot(&pin, reference)?;
         let approved = snapshot.enrollment;
         if !Arc::ptr_eq(&snapshot.store.upgrade()?, &store)
             || !same_registration(&approved, Some(&approved))
@@ -223,6 +311,24 @@ mod tests {
     use super::*;
     use crate::{LocalPageLiteral, LocalPageRole};
     use harw_protocol::app_adapter::page::{reader_source_digest, source_digest};
+
+    #[test]
+    fn series_choice_requires_presentation_and_both_live_checks() {
+        let state = AtomicU8::new(OFFERED);
+        assert!(!answer_once(&state, true, || true));
+        state.store(PRESENTED, Ordering::Release);
+        assert!(!answer_once(&state, false, || true));
+        assert!(!answer_once(&state, true, || true));
+        state.store(PRESENTED, Ordering::Release);
+        let first = std::cell::Cell::new(true);
+        assert!(!answer_once(&state, true, || first.replace(false)));
+        assert_eq!(state.load(Ordering::Acquire), CLOSED);
+        state.store(PRESENTED, Ordering::Release);
+        assert!(answer_once(&state, true, || true));
+        assert!(!answer_once(&state, true, || true));
+        assert!(!answer_once(&state, false, || true));
+        assert_eq!(state.load(Ordering::Acquire), CLOSED);
+    }
 
     #[test]
     fn series_revocation_logout_repair_and_route_rights() {

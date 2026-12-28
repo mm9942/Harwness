@@ -68,6 +68,8 @@ internal class OwnerWindow private constructor(
 
     companion object {
         private val offered = AtomicReference<OwnerWindow?>()
+        private val series = kotlinx.coroutines.flow.MutableStateFlow<SeriesQuestion?>(null)
+        val seriesQuestion: kotlinx.coroutines.flow.StateFlow<SeriesQuestion?> get() = series
 
         // Called only after an authenticated installation review. No default
         // implementation. There is at most one foreground owner visit.
@@ -88,6 +90,29 @@ internal class OwnerWindow private constructor(
         }
 
         internal fun current() = offered.get()
+    }
+
+    internal fun presentTo(activity: MainActivity) = ui === activity && !ended.get()
+
+    internal class SeriesQuestion(
+        val owner: OwnerWindow,
+        private val pin: AndroidAppOwnerVisit,
+        val message: String,
+    ) {
+        suspend fun answer(permit: Boolean) {
+            if (!series.compareAndSet(this, null)) return
+            val live = permit && owner.live() && owner.visit.get() === pin &&
+                owner.peer.get()?.isBinderAlive == true
+            if (pin.answerSeries(live) && !owner.live()) pin.answerSeries(false)
+        }
+    }
+
+    // Scheduling the prompt never suspends a Binder request for user input.
+    private fun offerSeries(pin: AndroidAppOwnerVisit) {
+        if (!live() || visit.get() !== pin || peer.get()?.isBinderAlive != true) return
+        val message = pin.seriesPrompt() ?: return
+        val question = SeriesQuestion(this, pin, message)
+        if (series.compareAndSet(null, question) && !live()) series.compareAndSet(question, null)
     }
 
     private fun live(): Boolean = !ended.get() && offered.get() === this &&
@@ -120,6 +145,7 @@ internal class OwnerWindow private constructor(
         if (!ended.compareAndSet(false, true)) return
         installFence.retire()
         offered.compareAndSet(this, null)
+        series.value?.takeIf { it.owner === this }?.let { series.compareAndSet(it, null) }
         try {
             registration.revoke()
         } finally {
@@ -164,8 +190,12 @@ internal class OwnerWindow private constructor(
                             }
                         }
                     }
-                    if (acquired && live() && token.isBinderAlive && os.unchanged(app))
+                    if (acquired && live() && token.isBinderAlive && os.unchanged(app)) {
+                        visit.get()?.let { current ->
+                            android.os.Handler(Looper.getMainLooper()).post { offerSeries(current) }
+                        }
                         return JobReply.Opened
+                    }
                     close()
                     return JobReply.Denied
                 } catch (_: Exception) {

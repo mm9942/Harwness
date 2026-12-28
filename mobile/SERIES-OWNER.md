@@ -8,9 +8,25 @@ sides. A profile path, an app ID or a UI selection cannot create this authority.
 ## Gateway
 
 The native presenter uses the existing Workbench decision and `Installed` returned
-by `Gateway::decide`. Only the protected presenter may call
-`Gateway::run_reviewed_translation` with `Some(series::Review)`. It supplies the
-existing memory wrapping key and two independent live inputs.
+by `Gateway::decide`. `Gateway::run_translation` remains independent and takes
+no series input. For a separately selected, same-edition read use the following
+sequence on the trusted worker side.
+
+1. Resolve the enrolled wrapping key and existing independent memory checkpoint.
+   Use `series::approval::memory_domain` for the scope. The memory floor cannot be
+   the budget checkpoint. Resolve exactly one locally selected prior occurrence
+   from the approved manifest. Do not bootstrap either floor from SQLite.
+2. Call `Gateway::present_series_read` with the exact installed job and stage.
+   Display `Pending::prompt()` on the authenticated CLI/TUI. Require affirmative
+   confirmation of the identified prior occurrence and the work. Silence or
+   rejection leaves memory off. No model or transport can approve this request.
+3. Pass that request ID and decision to `Gateway::decide_series_read`.
+   Workbench rechecks the human owner, store, session and revision. Only
+   `ApprovedOnce` returns an `ApprovedRead`. Move it into the one call to
+   `Gateway::run_with_approved_series`. The observer is local to this invocation.
+   A refusal must never replay a job or send a second provider request.
+
+The read handler needs two independent live inputs.
 
 * The nonblocking inspector returns a `Stamp` from the enrolled identity and
   current account lease. Include the precise issued binding, association,
@@ -25,7 +41,9 @@ existing memory wrapping key and two independent live inputs.
   local occurrence. `observe` is a synchronous local handoff for the single
   witnessed hint. It does not authorize transport or a new provider call.
 
-The worker reads after assignment and before reservation. It can retain only after
+The concrete Workbench approval is read-only. It cannot authorize a correction
+or retention. The worker reads after assignment and before reservation.
+A future independent retention approval can retain only after
 the existing bridge produces a committed receipt. Supply `publication` only for
 confirmed facts, borrowing original source and slot ranges for verification.
 Each fact needs its own approved stage and commitment. No raw run belongs in
@@ -50,7 +68,13 @@ login epoch, association, original weak store handle, optional current access
 and a bounded evidence reader. The default returns no snapshot. Only the
 reviewed native owner may supply this mapping. Nothing on Binder can fill it.
 
-1. Before submission, call `registerPairedSeriesAdapter(pin, reference, store)`
+After an authenticated OPEN, the Android owner schedules the question outside
+the synchronous Binder transaction. Only the unlocked foreground activity that
+owns the visit displays `SeriesReadDialog`. An explicit one-time confirmation
+is an additional veto. The prompt cannot create host approval. No valid
+snapshot means no prompt. Leaving the foreground retires the visit.
+
+1. After confirmation and before submission, call `registerPairedSeriesAdapter(pin, reference, store)`
    on the same `MobileCore`. Keep the returned session. The encrypted intent
    consumes this attachment once, independently of submission. Do not repeat
    registration after a lost response. Reject restored or already submitted jobs.

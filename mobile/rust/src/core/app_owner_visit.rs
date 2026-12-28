@@ -25,6 +25,8 @@ pub struct MobileAppOwnerVisit {
     enrollment: std::sync::OnceLock<Arc<harw_app_paired_ffi::node::NodeEnrollment>>,
     #[cfg(all(feature = "paired-app-owner", feature = "app-provider-management"))]
     series_service: std::sync::OnceLock<Arc<paired::AppAttribution>>,
+    #[cfg(all(feature = "paired-app-owner", feature = "app-provider-management"))]
+    series_choice: std::sync::OnceLock<paired::series::Choice>,
 }
 
 fn pinned_onion(state: &CoreState) -> Option<Arc<Link>> {
@@ -94,6 +96,8 @@ impl MobileCore {
             enrollment: std::sync::OnceLock::new(),
             #[cfg(all(feature = "paired-app-owner", feature = "app-provider-management"))]
             series_service: std::sync::OnceLock::new(),
+            #[cfg(all(feature = "paired-app-owner", feature = "app-provider-management"))]
+            series_choice: std::sync::OnceLock::new(),
         });
         drop(state);
         #[cfg(feature = "paired-app-owner")]
@@ -150,6 +154,22 @@ impl MobileAppOwnerVisit {
             && self.foreground.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
+    /// An owner-local veto on an already authenticated read. The UI cannot
+    /// provide an app, work, permission, recipient or reference here.
+    pub fn series_read_prompt(&self) -> Option<String> {
+        #[cfg(all(feature = "paired-app-owner", feature = "app-provider-management"))]
+        { self.series_choice.get()?.present(self) }
+        #[cfg(not(all(feature = "paired-app-owner", feature = "app-provider-management")))]
+        { None }
+    }
+
+    pub fn answer_series_read(&self, accept: bool) -> bool {
+        #[cfg(all(feature = "paired-app-owner", feature = "app-provider-management"))]
+        { self.series_choice.get().is_some_and(|choice| choice.answer(self, accept)) }
+        #[cfg(not(all(feature = "paired-app-owner", feature = "app-provider-management")))]
+        { let _ = accept; false }
+    }
+
     pub fn retire(&self) {
         self.closed.store(true, Ordering::Release);
         self.stop.cancel();
@@ -201,6 +221,8 @@ mod tests {
             enrollment: std::sync::OnceLock::new(),
             #[cfg(all(feature = "paired-app-owner", feature = "app-provider-management"))]
             series_service: std::sync::OnceLock::new(),
+            #[cfg(all(feature = "paired-app-owner", feature = "app-provider-management"))]
+            series_choice: std::sync::OnceLock::new(),
         };
         let child = pin.stop.clone();
         pin.retire();
