@@ -59,7 +59,7 @@ impl ExactRoute {
         Ok(Self { target, stamps: RouteStamps { account, route, model, resolution } })
     }
 
-    fn matches(&self, assignment:&Assignment<'_>) -> bool {
+    pub(super) fn matches(&self, assignment:&Assignment<'_>) -> bool {
         self.stamps.account==assignment.account && self.stamps.route==assignment.route
             && self.stamps.model==assignment.model
             && self.stamps.resolution==assignment.stage.admission.request.budget_reservation.resolution

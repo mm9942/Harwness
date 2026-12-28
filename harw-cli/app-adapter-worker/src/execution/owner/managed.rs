@@ -283,6 +283,56 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn native_route_reaches_durable_page_readback_and_holds_unknown_cost() -> Result<(), Error> {
+        exercise_http_candidate(6)?;
+        exercise_http_candidate(7)
+    }
+
+    struct OwnerProof<'a> {
+        admission: &'a Admission,
+        stamps: crate::translation::route::RouteStamps,
+        charge: Option<u64>,
+        charge_reads: Cell<usize>,
+    }
+
+    impl crate::translation::native::Owner for OwnerProof<'_> {
+        type Caller = u64;
+        type Grant = u64;
+        fn now(&self) -> u64 { 2 }
+        fn bind(&mut self, caller: &u64) -> Result<(Principal, JobRef, Cost), Error> {
+            if *caller != 42 { return Err(Error::Denied); }
+            Ok((self.admission.principal.clone(), self.admission.request.job_ref, self.admission.ceiling))
+        }
+        fn authorize(&mut self, caller: &u64, grant: &u64, task: &Assignment<'_>) -> Result<Admission, Error> {
+            if *caller != 42 || *grant != 17 { return Err(Error::Denied); }
+            self.current(task)?;
+            Ok(self.admission.clone())
+        }
+        fn current(&self, task: &Assignment<'_>) -> Result<u64, Error> {
+            if task.stage.admission != self.admission || task.account != self.stamps.account
+                || task.route != self.stamps.route || task.model != self.stamps.model || task.binding != [1;32]
+            { return Err(Error::Denied); }
+            Ok(2)
+        }
+        fn fence(&self, task: &Assignment<'_>) -> Result<std::sync::Arc<dyn Fn()->bool+Send+Sync>, Error> {
+            self.current(task)?;
+            Ok(std::sync::Arc::new(||true))
+        }
+        fn check_tariff(&self, task: &Assignment<'_>) -> Result<(), Error> { self.current(task).map(|_| ()) }
+        fn input_bound(&self, request: &harw_core::ModelRequest) -> Option<u64> {
+            assert!(request.tools.is_empty());
+            Some(40)
+        }
+        fn verified_charge(&self, task: &Assignment<'_>, stamps: &crate::translation::route::RouteStamps, usage: &harw_types::TokenUsage) -> Option<u64> {
+            self.current(task).ok()?;
+            assert_eq!(stamps.resolution, self.stamps.resolution);
+            assert_eq!(usage.total(), 5);
+            self.charge_reads.set(self.charge_reads.get()+1);
+            self.charge
+        }
+    }
+
     fn exercise_http_candidate(case: u8) -> Result<(),Error> {
         use crate::{page::{LivePage,ReviewedPage}, translation::route::{self,ExactRoute}};
         use harw_app_adapter::{Dialect,SourceRef,Snapshot,TextSlot};
@@ -373,6 +423,72 @@ mod tests {
         let permit=ReservedInvocation{assignment:&task,unused:std::sync::atomic::AtomicBool::new(true)};
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Error::Invalid)?;
         let home=tempfile::tempdir().map_err(|_|Error::Invalid)?;
+        if case >= 6 {
+            use crate::translation::native::{Invocation, RouteNative};
+            let key = LocalHpkeDekWrapper::new("fixture/native-route", 1, CryptoPolicy::strongest(),
+                secrecy::SecretBox::new(vec![7;32].into_boxed_slice())).map_err(|_|Error::Invalid)?;
+            let book = ledger(&key);
+            let mut db = OwnerConnection::open(home.path().join("owner.db")).map_err(|_|Error::Invalid)?;
+            db.execute_batch("PRAGMA synchronous=FULL").map_err(|_|Error::Invalid)?;
+            let tx = db.transaction().map_err(|_|Error::Invalid)?;
+            let head = book.provision(&tx, task.buckets().into_iter().map(|bucket|Limit {
+                bucket,tokens:100,micros:40,admissions:2,
+            }).collect(), ||Ok(()))?;
+            tx.commit().map_err(|_|Error::Unknown)?;
+            let floor = Floor(Cell::new(head));
+            let mut proof = OwnerProof { admission:&admission,stamps:route.stamps,
+                charge:if case==6 { Some(1) } else {None},charge_reads:Cell::new(0) };
+            if case==6 {
+                let mut stale_config=config.clone();
+                stale_config.providers.get_mut("fixture").ok_or(Error::Invalid)?.base_url="http://127.0.0.1:1/v1".into();
+                let invocation = Invocation { runtime:&rt,live:&live,approved,route:&route,config:&stale_config,
+                    bindings:&bindings,home:home.path(),resolver:None,account_scope:None,
+                    output_tokens:8,batch_id:10,stop:harw_types::cancel::CancelToken::new() };
+                let mut stale=RouteNative::new(&mut proof,invocation);
+                for caller in [41,42] {
+                    let mut a=assignment(&stage,&claim);
+                    a.account=route.stamps.account;a.route=route.stamps.route;a.model=route.stamps.model;
+                    let mut managed=Managed::new(&mut stale,&floor,&book,&mut db,a);
+                    assert!(matches!(stage.execute_managed(&claim,&mut managed,&caller,&17,|_|Ok(claim.lease.expires_at)),Dispatch::Refused));
+                    assert!(floor.0.get()==head);
+                }
+            }
+            let invocation = Invocation { runtime:&rt,live:&live,approved,route:&route,config:&config,
+                bindings:&bindings,home:home.path(),resolver:None,account_scope:None,
+                output_tokens:8,batch_id:10,stop:harw_types::cancel::CancelToken::new() };
+            let mut native=RouteNative::new(&mut proof,invocation);
+            for i in 0..2 {
+                let mut a=assignment(&stage,&claim);
+                a.account=route.stamps.account;a.route=route.stamps.route;a.model=route.stamps.model;
+                let mut managed=Managed::new(&mut native,&floor,&book,&mut db,a);
+                let outcome=stage.execute_managed(&claim,&mut managed,&42,&17,|_|Ok(claim.lease.expires_at));
+                if case==6 && i==0 {
+                    let Dispatch::Committed(commit)=outcome else {panic!("expected a durable page commit")};
+                    let reopened=managed.reopen()?;
+                    assert!(reopened.row.output.actual==Cost{tokens:5,micros:1});
+                    assert_eq!(commit.batch(),10);
+                    reopened.deliver(*commit,&stage,&claim,[1;32],[2;32],|delivery,domain,head| {
+                        assert!(domain==book.domain && head==floor.0.get());
+                        assert!(matches!(delivery.payload,crate::delivery::Payload::Page(page) if page.batch.slots[0].text=="Hallo" && page.tokens==5));
+                        Ok(())
+                    })?;
+                    assert!(managed.reopen().is_err());
+                } else {
+                    assert!(matches!(outcome,Dispatch::Reconcile));
+                    assert!(managed.reopen().is_err());
+                }
+            }
+            drop(native);
+            assert_eq!(proof.charge_reads.get(),1);
+            let tx=db.transaction().map_err(|_|Error::Invalid)?;
+            let stored=book.load(&tx,floor.0.get())?;
+            let expected=if case==6 {(95,39,1)}else{(36,30,1)};
+            assert!(stored.balances.iter().all(|b|(b.tokens,b.micros,b.admissions)==expected));
+            let request=server.join().map_err(|_|Error::Unknown)??;
+            assert_eq!(request["model"],"offline-test");
+            assert!(request["messages"].to_string().contains("Hello"));
+            return Ok(());
+        }
         let current:Arc<dyn Fn()->bool+Send+Sync>=Arc::new(||true);
         let candidate=rt.block_on(route::invoke(&task,&permit,&live,approved,&route,&config,&bindings,
             home.path(),None,None,8,|request| {
