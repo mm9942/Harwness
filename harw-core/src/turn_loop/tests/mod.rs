@@ -4048,8 +4048,9 @@ async fn training_capture_actual_turn_without_ui_observer() -> TestResult {
     let outcome = run_turn(&mut session, &model, &store, TurnInput::user("synthetic input"))
         .await.map_err(ctx("synthetic training capture turn"))?;
     assert!(matches!(outcome, TurnOutcome::Completed));
-    let mut events = Vec::new();
-    while let Some(event) = capture.try_recv() { events.push(event); }
+    let closed = consent.next_closed_turn(&binding,&mut capture).expect("closed live turn").expect("terminal captured");
+    let events = consent.closed_shapes(&binding,&closed).expect("current closed capture");
+    assert!(consent.next_closed_turn(&binding,&mut capture).unwrap().is_none());
     let Some(Shape::Started { turn }) = events.first() else { panic!("missing authoritative start") };
     assert!(matches!(events.get(1), Some(Shape::UserMessage { turn: got }) if got == turn));
     let requested = events.iter().position(|event| matches!(event, Shape::Requested { turn: got, call, class: ToolClass::Read } if got == turn && call == &only));
@@ -4063,6 +4064,7 @@ async fn training_capture_actual_turn_without_ui_observer() -> TestResult {
     assert!(session.set_training_event_tap(None).is_ok());
     stale.emit(TurnEvent::TurnAborted { turn_id: turn.clone() });
     assert_eq!(capture.state(), CaptureState::Revoked);
+    assert!(consent.closed_shapes(&binding,&closed).is_none());
     assert!(capture.try_recv().is_none());
     Ok(())
 }

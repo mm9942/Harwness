@@ -64,3 +64,5 @@ Workbench effect tests passed, including existing paired application review
 regressions. A trusted presenter/source-owner implementation must still
 call this local API; no automatic capture, persistent consent storage,
 network route or real user session export has been enabled.
+
+The live owner now has `ConsentLedger::next_closed_turn`: a bounded, nonserializable `ClosedCapture` can only be issued by consuming the exact mounted receiver. It rejects duplicate or cross-turn rows, missing user markers, unmatched or duplicate completions, a successful terminal with pending calls, queue gaps and mixed raw-drain/closed-consumption modes. A failed or aborted turn is explicitly distinct. `closed_shapes` rechecks the exact mounted generation, expiry and revocation. This is live metadata provenance only: the independent durable archive/source-rights/effect receipts and encrypted staging are still required before either review or export.

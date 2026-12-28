@@ -5,9 +5,9 @@ use harw_protocol::{
     TurnEvent,
     items::{ToolPlacement, TurnItem},
 };
-use harw_types::{SessionId, TenantId, TurnId, WorkspaceId};
+use harw_types::{SessionId, TenantId, ToolCallId, TurnId, WorkspaceId};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 const MAX_QUEUE: usize = 4096;
 const MAX_TOOLS: usize = 512;
 const MAX_CONSENTS: usize = 128;
+const MAX_CLOSED_TURNS: usize = 256;
 const MAX_CONSENT_TTL: Duration = Duration::from_secs(3600);
 const ACTIVE: u8 = 0;
 const REVOKED: u8 = 1;
@@ -200,6 +201,79 @@ impl ConsentLedger {
         })
     }
 
+    /// Consume one complete, ordered turn directly from the live receiver.
+    /// A caller-provided vector is deliberately not accepted. The owner still
+    /// needs independently verified durable evidence before staging or export.
+    pub fn next_closed_turn(
+        &self,
+        binding: &ConsentBinding,
+        capture: &mut TrainingCapture,
+    ) -> Result<Option<ClosedCapture>, MountError> {
+        if !self.current(binding, capture) {
+            return Err(MountError::Invalid);
+        }
+        if capture.legacy_used {
+            capture.invalidate();
+            return Err(MountError::Invalid);
+        }
+        capture.closed_mode = true;
+        while let Some(row) = capture.receive() {
+            if capture.pending.rows.len() >= MAX_QUEUE || !capture.pending.push(row) {
+                capture.invalidate();
+                return Err(MountError::Invalid);
+            }
+            if capture.pending.terminal() {
+                let pending = std::mem::take(&mut capture.pending);
+                let Some(turn) = pending.turn else {
+                    capture.invalidate();
+                    return Err(MountError::Invalid);
+                };
+                if capture.closed_turns.len() >= MAX_CLOSED_TURNS
+                    || !capture.closed_turns.insert(turn.clone())
+                {
+                    capture.invalidate();
+                    return Err(MountError::Invalid);
+                }
+                if !self.current(binding, capture) {
+                    return Err(MountError::Invalid);
+                }
+                return Ok(Some(ClosedCapture {
+                    binding: binding.clone(),
+                    turn,
+                    rows: pending.rows,
+                    state: capture.state.clone(),
+                }));
+            }
+        }
+        if !self.current(binding, capture) {
+            return Err(MountError::Invalid);
+        }
+        Ok(None)
+    }
+
+    /// Recheck the exact mounted generation, not merely an equal session ID.
+    /// This is live metadata provenance, never an execution or export receipt.
+    pub fn closed_shapes<'a>(
+        &self,
+        binding: &ConsentBinding,
+        closed: &'a ClosedCapture,
+    ) -> Option<&'a [Shape]> {
+        self.entries
+            .get(&binding.session)
+            .filter(|entry| {
+                !entry.revoked
+                    && entry.binding == *binding
+                    && closed.binding == *binding
+                    && Instant::now() < entry.deadline
+                    && entry
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| Arc::ptr_eq(state, &closed.state))
+                    && effective_state(&closed.state, entry.deadline) == ACTIVE
+            })
+            .map(|_| closed.rows.as_slice())
+    }
+
     pub fn revoke(&mut self, session: &SessionId) {
         if let Some(entry) = self.entries.get_mut(session) {
             entry.revoke();
@@ -237,9 +311,81 @@ pub struct TrainingEventTap {
     deadline: Instant,
     tx: mpsc::Sender<Shape>,
 }
+/// A live, nonserializable owner-local turn issued only by the actual capture
+/// receiver. No public constructor or clone, and no implication of durable
+/// execution, effects, or permission to train/export.
+pub struct ClosedCapture {
+    binding: ConsentBinding,
+    turn: TurnId,
+    rows: Vec<Shape>,
+    state: Arc<AtomicU8>,
+}
+impl ClosedCapture {
+    pub fn turn(&self) -> &TurnId {
+        &self.turn
+    }
+}
+#[derive(Default)]
+struct PendingCapture {
+    turn: Option<TurnId>,
+    user: bool,
+    calls: HashMap<ToolCallId, bool>,
+    rows: Vec<Shape>,
+}
+impl PendingCapture {
+    fn push(&mut self, row: Shape) -> bool {
+        let id = match &row {
+            Shape::Started { turn }
+            | Shape::UserMessage { turn }
+            | Shape::AssistantMessage { turn }
+            | Shape::Requested { turn, .. }
+            | Shape::Completed { turn, .. }
+            | Shape::Terminal { turn, .. } => turn,
+        };
+        if self.turn.as_ref().is_some_and(|turn| turn != id) || self.terminal() {
+            return false;
+        }
+        let valid = match &row {
+            Shape::Started { turn } if self.turn.is_none() => {
+                self.turn = Some(turn.clone());
+                true
+            }
+            Shape::UserMessage { .. } if self.turn.is_some() && !self.user => {
+                self.user = true;
+                true
+            }
+            Shape::AssistantMessage { .. } if self.user => true,
+            Shape::Requested { call, .. } if self.user && self.calls.len() < MAX_TOOLS => {
+                if self.calls.contains_key(call) {
+                    false
+                } else {
+                    self.calls.insert(call.clone(), false);
+                    true
+                }
+            }
+            Shape::Completed { call, .. } if self.user => match self.calls.get_mut(call) {
+                Some(closed) if !*closed => {
+                    *closed = true;
+                    true
+                }
+                _ => false,
+            },
+            Shape::Terminal { state, .. } if self.user => {
+                *state != Terminal::Completed || self.calls.values().all(|closed| *closed)
+            }
+            _ => false,
+        };
+        if valid {
+            self.rows.push(row);
+        }
+        valid
+    }
+    fn terminal(&self) -> bool {
+        matches!(self.rows.last(), Some(Shape::Terminal { .. }))
+    }
+}
 /// Receiver and lifetime control remain with the authenticated owner. A queue
 /// gap invalidates the entire capture, even if a terminal event is present.
-#[derive(Debug)]
 pub struct TrainingCapture {
     session: SessionId,
     generation: u64,
@@ -248,6 +394,17 @@ pub struct TrainingCapture {
     state: Arc<AtomicU8>,
     deadline: Instant,
     rx: mpsc::Receiver<Shape>,
+    pending: PendingCapture,
+    closed_turns: HashSet<TurnId>,
+    legacy_used: bool,
+    closed_mode: bool,
+}
+impl std::fmt::Debug for TrainingCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrainingCapture")
+            .field("state", &self.state())
+            .finish_non_exhaustive()
+    }
 }
 impl TrainingCapture {
     pub fn binding(&self) -> (&SessionId, u64, [u8; 32], [u8; 32]) {
@@ -271,6 +428,19 @@ impl TrainingCapture {
     /// Owner must verify state and fresh consent both before consumption and
     /// publication under its authority fence. This method refuses after revoke.
     pub fn try_recv(&mut self) -> Option<Shape> {
+        if self.closed_mode {
+            return None;
+        }
+        self.legacy_used = true;
+        self.receive()
+    }
+    fn invalidate(&mut self) {
+        let _ =
+            self.state
+                .compare_exchange(ACTIVE, INCOMPLETE, Ordering::AcqRel, Ordering::Acquire);
+        self.pending = PendingCapture::default();
+    }
+    fn receive(&mut self) -> Option<Shape> {
         if self.state() != CaptureState::Active {
             return None;
         }
@@ -346,6 +516,10 @@ impl TrainingEventTap {
                 state,
                 deadline,
                 rx,
+                pending: PendingCapture::default(),
+                closed_turns: HashSet::new(),
+                legacy_used: false,
+                closed_mode: false,
             },
         ))
     }
@@ -466,6 +640,130 @@ mod tests {
             arguments: serde_json::json!({"private":"not copied"}),
         }
     }
+    #[test]
+    fn closed_capture_is_issued_only_from_its_own_queue() {
+        let session = SessionId::from_str("fixture-session");
+        let binding = ConsentBinding {
+            tenant: TenantId::from_str("tenant"),
+            workspace: WorkspaceId::from_str("workspace"),
+            subject: [1; 32],
+            session: session.clone(),
+            dataset: [4; 32],
+            generation: 1,
+            source_revision: 1,
+            registry: [2; 32],
+            recipient: [3; 32],
+            review_receipt: [5; 32],
+        };
+        let mut ledger = ConsentLedger::default();
+        ledger
+            .register(
+                binding.clone(),
+                BTreeMap::from([("fs.read".into(), ToolClass::Read)]),
+                Duration::from_secs(60),
+                |_, _, _| true,
+            )
+            .unwrap();
+        let (tap, mut capture) = ledger.mount(&binding, 16).unwrap();
+        let turn = TurnId::from_str("turn");
+        tap.record_start(&turn);
+        tap.record_user(&turn);
+        assert!(
+            ledger
+                .next_closed_turn(&binding, &mut capture)
+                .unwrap()
+                .is_none()
+        );
+        tap.observe(&request("fs.read"));
+        tap.observe(&TurnEvent::ToolCallCompleted {
+            turn_id: turn.clone(),
+            call_id: ToolCallId::from_str("call"),
+            result: harw_protocol::items::ToolCallResult::success(
+                serde_json::json!({"synthetic":true}),
+            ),
+            duration_ms: 1,
+            placement: Some(ToolPlacement::Host),
+        });
+        tap.observe(&TurnEvent::TurnCompleted {
+            turn_id: turn.clone(),
+            usage: None,
+        });
+        let closed = ledger
+            .next_closed_turn(&binding, &mut capture)
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.turn(), &turn);
+        assert_eq!(ledger.closed_shapes(&binding, &closed).unwrap().len(), 5);
+        assert!(
+            ledger
+                .next_closed_turn(&binding, &mut capture)
+                .unwrap()
+                .is_none()
+        );
+        let mut other = binding.clone();
+        other.recipient = [8; 32];
+        assert!(ledger.closed_shapes(&other, &closed).is_none());
+        ledger.revoke(&session);
+        assert!(ledger.closed_shapes(&binding, &closed).is_none());
+    }
+
+    #[test]
+    fn incomplete_success_and_legacy_drains_cannot_issue_closed_turns() {
+        let session = SessionId::from_str("fixture-session");
+        let binding = ConsentBinding {
+            tenant: TenantId::from_str("tenant"),
+            workspace: WorkspaceId::from_str("workspace"),
+            subject: [1; 32],
+            session: session.clone(),
+            dataset: [4; 32],
+            generation: 1,
+            source_revision: 1,
+            registry: [2; 32],
+            recipient: [3; 32],
+            review_receipt: [5; 32],
+        };
+        let mut ledger = ConsentLedger::default();
+        ledger
+            .register(
+                binding.clone(),
+                BTreeMap::from([("fs.read".into(), ToolClass::Read)]),
+                Duration::from_secs(60),
+                |_, _, _| true,
+            )
+            .unwrap();
+        let (tap, mut capture) = ledger.mount(&binding, 16).unwrap();
+        let turn = TurnId::from_str("turn");
+        tap.record_start(&turn);
+        tap.record_user(&turn);
+        tap.observe(&request("fs.read"));
+        tap.observe(&TurnEvent::TurnCompleted {
+            turn_id: turn.clone(),
+            usage: None,
+        });
+        assert!(ledger.next_closed_turn(&binding, &mut capture).is_err());
+        assert_eq!(capture.state(), CaptureState::Incomplete);
+        let mut next = binding.clone();
+        next.generation = 2;
+        next.review_receipt = [6; 32];
+        ledger
+            .register(
+                next.clone(),
+                BTreeMap::new(),
+                Duration::from_secs(60),
+                |_, _, _| true,
+            )
+            .unwrap();
+        let (tap, mut capture) = ledger.mount(&next, 16).unwrap();
+        tap.record_start(&turn);
+        tap.record_user(&turn);
+        assert!(capture.try_recv().is_some());
+        tap.observe(&TurnEvent::TurnCompleted {
+            turn_id: turn,
+            usage: None,
+        });
+        assert!(ledger.next_closed_turn(&next, &mut capture).is_err());
+    }
+
     #[test]
     fn owner_consent_is_exact_one_mount_and_revocable() {
         let session = SessionId::from_str("fixture-session");
