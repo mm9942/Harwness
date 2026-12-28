@@ -127,6 +127,27 @@ impl Gate {
         }
     }
 
+    /// Native model observation only. The caller must run this synchronous
+    /// read on the existing isolated worker, outside the UI/reactor. Start
+    /// with directly bound rounds; prerequisite reconciliation has separate
+    /// progress evidence and is not representable by this initial reader.
+    /// A caller must re-read after inference and compare all three fences.
+    pub(super) fn native_work_fence(&self, input: &WorkDriveInput<'_>, plan: &Plan)
+        -> Result<harw_plan_bridge::native_work_state::NativeWorkFence, String> {
+        self.current()?;
+        let parent=self.goals.parent.as_ref().ok_or(CHANGED)?;
+        let row=parent.jobs.get(&parent.token.work_id).map_err(|_|CHANGED)?;
+        let WorkDriverRunInput::Goal(admitted)=WorkDriverRunInput::from_job(&row).map_err(|_|CHANGED)? else {return Err(CHANGED.into());};
+        if admitted.prerequisites.is_some()||admitted.admitted_plan.is_none()||admitted.plan_revision.is_none()||
+            admitted.goal_id!=input.goal.id.as_str()||admitted.plan_id.as_deref()!=Some(plan.id.as_str()) {return Err(CHANGED.into());}
+        harw_plan_bridge::native_work_state::read_claimed_work_fence(&parent.jobs,&parent.token,&parent.scope,input,plan,
+            ||self.current().is_ok(),||{
+                let goal=self.goals.goal(&admitted.goal_id).ok()?;
+                let plan=self.goals.plan(admitted.plan_id.as_deref()).ok()??;
+                Some((goal,plan))
+            }).map_err(|_|CHANGED.to_owned())
+    }
+
     /// Keep filesystem work off the worker's single-thread reactor. No
     /// model-facing error includes a goal, path, sidecar or approval value.
     pub(super) async fn validate(self: &Arc<Self>) -> Result<(), String> {
