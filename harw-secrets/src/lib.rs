@@ -49,7 +49,7 @@ pub use audit::mirror::{
     ChainAuditMirror, ChainBreakAlert, MirrorEntry, MirrorTransport, RecordingMirrorTransport,
 };
 pub use dek_wrapper::{
-    DekWrapper, LOCAL_HPKE_PROFILE_ID, LocalHpkeDekWrapper, crypt_guard_key_version,
+    DekWrapper, LOCAL_HPKE_PROFILE_ID, LocalHpkeDekWrapper, PublicHpkeDekWrapper, crypt_guard_key_version,
     key_generation_from_crypt_guard,
 };
 pub use envelope::SealedSecret;
