@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod literal_translation;
 pub mod offer;
+pub mod offer_transport;
 
 pub type Digest = [u8; 32];
 

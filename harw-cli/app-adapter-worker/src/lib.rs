@@ -6,6 +6,7 @@
 mod review;
 pub mod delivery;
 pub mod page;
+pub mod offer_custody;
 pub mod translation;
 pub use harw_translation_memory::Error as MemoryError;
 pub mod execution;

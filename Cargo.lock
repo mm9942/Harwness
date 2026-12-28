@@ -3036,6 +3036,7 @@ dependencies = [
 name = "harw-app-adapter-worker"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "blake3",
  "harw-app-adapter",
  "harw-app-adapter-host",
@@ -3044,6 +3045,7 @@ dependencies = [
  "harw-extension-api",
  "harw-job-core",
  "harw-job-store",
+ "harw-node-transport",
  "harw-protocol",
  "harw-provider-http",
  "harw-secrets",
