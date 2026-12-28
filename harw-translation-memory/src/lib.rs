@@ -267,6 +267,12 @@ impl<'a, S: Custody> Memory<'a, S> {
     pub fn lookup(&self, grant: &Grant<'_>, expected: Head, now: u64,
                   target: PieceRef, subject: u64, sense: u64, frontier: Frontier,
                   link: Option<&Link>) -> Result<Option<Hint>> {
+        self.lookup_inner(grant, expected, now, target, subject, sense, frontier, link, false)
+    }
+
+    fn lookup_inner(&self, grant: &Grant<'_>, expected: Head, now: u64,
+                    target: PieceRef, subject: u64, sense: u64, frontier: Frontier,
+                    link: Option<&Link>, reviewed_only: bool) -> Result<Option<Hint>> {
         grant.check(grant.scope, now, target)?;
         if grant.subject != subject || grant.sense != sense { return Err(Error::Denied); }
         let s = &self.scope;
@@ -305,7 +311,9 @@ impl<'a, S: Custody> Memory<'a, S> {
                         >= (target.chapter_or_spine_occurrence, target.paragraph)
                 { continue; }
             }
-            if r.expires_at <= now { return Ok(None); }
+            if r.expires_at <= now || (reviewed_only && r.witness.reviewed.is_none()) {
+                return Ok(None);
+            }
             return Ok(Some(Hint { fact: r.fact, locked: r.locked, revision: r.revision,
                 evidence, span: r.witness.span, quote_hash: r.witness.quote_hash }));
         }
@@ -413,5 +421,102 @@ impl Custody for SqliteCustody<'_> {
                         expected.revision,expected.digest.as_slice()])
         }.map_err(|_| Error::Custody)?;
         if n == 1 { Ok(()) } else { Err(Error::Conflict) }
+    }
+}
+
+
+/// Native Browser and Reader bridge. Construct inside the authenticated host
+/// after resolving the live grant, series membership and owner custody.
+/// Never expose these inputs as model or application IPC arguments.
+pub mod native {
+    use super::{Custody, Error, Frontier, Grant, Head, Hint, Link, Memory, PieceRef, Result, Scope};
+    use super::review::{Approval, Confirmed, Settlement};
+
+    /// The opt-in is scoped to one owner, device, profile and series.
+    /// Work-level opt-in and all operation checks still apply through Grant.
+    fn matches_series(custody: &Scope, destination: &Scope, series: u64) -> bool {
+        series != 0 && custody.series == Some(series) && destination.series == Some(series)
+            && custody.owner == destination.owner && custody.device == destination.device
+            && custody.profile == destination.profile
+    }
+
+    pub struct SeriesMemory<'a, 'store, S> {
+        memory: &'a mut Memory<'store, S>,
+        series: u64,
+    }
+
+    impl<'a, 'store, S: Custody> SeriesMemory<'a, 'store, S> {
+        /// Pass the series selected by the native owner from live settings.
+        pub fn bind(memory: &'a mut Memory<'store, S>, opted_in_series: Option<u64>) -> Result<Self> {
+            let series = opted_in_series.ok_or(Error::Denied)?;
+            if !matches_series(&memory.scope, &memory.scope, series) {
+                return Err(Error::Denied);
+            }
+            Ok(Self { memory, series })
+        }
+
+        /// Fetch one reviewed fact for the authorized sense. For a linked
+        /// edition, reopen that edition's approved source occurrence locally.
+        /// The callback returns the live identity and original run for witness
+        /// validation. The run is dropped here and never included in the hint.
+        pub fn hint(
+            &self, grant: &Grant<'_>, expected: Head, now: u64, frontier: Frontier,
+            link: Option<&Link>,
+            reopen: impl FnOnce(PieceRef) -> Result<(PieceRef, String)>,
+        ) -> Result<Option<Hint>> {
+            if !matches_series(&self.memory.scope, grant.scope, self.series) {
+                return Err(Error::Denied);
+            }
+            let hint = self.memory.lookup_inner(
+                grant, expected, now, grant.target, grant.subject, grant.sense,
+                frontier, link, true,
+            )?;
+            if let Some(hint) = &hint {
+                let (current, run) = reopen(hint.evidence)?;
+                hint.verify_source(current, &run)?;
+            }
+            Ok(hint)
+        }
+
+        /// Call within the owner's existing settlement transaction, after
+        /// native slot and permit validation. Publish the resulting head and
+        /// receipt in that transaction using the existing owner journal.
+        pub fn retain(
+            &mut self, expected: Head, now: u64, approval: &Approval<'_>,
+            live: &Settlement<'_>, entries: Vec<Confirmed<'_>>,
+        ) -> Result<Head> {
+            if entries.iter().any(|entry| entry.grant.scope != &self.memory.scope) {
+                return Err(Error::Denied);
+            }
+            self.memory.confirm_reviewed(expected, now, approval, live, entries)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn series_access_cannot_cross_owner_device_or_profile() {
+            let scope = Scope {
+                owner: 1, device: 2, profile: 3, series: Some(4), work: 5,
+                edition: 6, source_revision: 7, incarnation: 8,
+                source_locale: "ja".into(), target_locale: "de".into(),
+            };
+            let mut other_volume = Scope { work: 9, edition: 10, ..scope.clone() };
+            assert!(matches_series(&scope, &other_volume, 4));
+            assert!(!matches_series(&scope, &other_volume, 0));
+            other_volume.series = Some(11);
+            assert!(!matches_series(&scope, &other_volume, 4));
+            other_volume.series = scope.series;
+            other_volume.owner = 11;
+            assert!(!matches_series(&scope, &other_volume, 4));
+            other_volume.owner = scope.owner;
+            other_volume.device = 11;
+            assert!(!matches_series(&scope, &other_volume, 4));
+            other_volume.device = scope.device;
+            other_volume.profile = 11;
+            assert!(!matches_series(&scope, &other_volume, 4));
+        }
     }
 }
