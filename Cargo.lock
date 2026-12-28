@@ -3279,6 +3279,8 @@ dependencies = [
  "harw-mcp-server",
  "harw-memory",
  "harw-model-catalog",
+ "harw-native-model",
+ "harw-native-model-bridge",
  "harw-node-listener",
  "harw-node-transport",
  "harw-oauth",

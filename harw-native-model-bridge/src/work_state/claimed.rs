@@ -9,6 +9,34 @@ use harw_plan_bridge::native_work_state::{
 };
 use harw_plan_bridge::work_driver::WorkDriveInput;
 
+/// Type erasure only at the statically linked host boundary. The inner
+/// engine still implements the typed WorkDriver request and response.
+pub struct ErasedWorkEngine(
+    Box<dyn Engine<Request = NativeWorkState, Response = NativeWorkAdvice>>,
+);
+impl ErasedWorkEngine {
+    pub fn new<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>>(
+        engine: E,
+    ) -> Self {
+        Self(Box::new(engine))
+    }
+}
+impl Engine for ErasedWorkEngine {
+    type Request = NativeWorkState;
+    type Response = NativeWorkAdvice;
+    fn infer(
+        &self,
+        request: NativeWorkState,
+        cancel: &harw_native_model::Cancellation,
+    ) -> Result<NativeWorkAdvice, Error> {
+        self.0.infer(request, cancel)
+    }
+}
+/// A compiled model loader, never an ambient model instance. This function
+/// pointer captures no tenant or session and must start a fresh verified
+/// NativeModel for the independently authenticated scope it receives.
+pub type CompiledWorkFactory = fn(ContentDigest) -> Result<NativeModel<ErasedWorkEngine>, Error>;
+
 /// The model cannot outlive or rebind its original claimed job lease. The
 /// trusted host reads the actual current owner and store fence before loading,
 /// after loading, and before/after inference. Success is merely a typed review

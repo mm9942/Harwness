@@ -119,6 +119,9 @@ mod plan_only;
 
 #[path = "job_worker_work_driver_revision.rs"]
 mod revision;
+#[cfg(feature = "native-work-advice")]
+#[path = "job_worker_work_driver_native_advice.rs"]
+mod native_advice;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -923,6 +926,8 @@ pub(super) struct DrivePorts<'a> {
     pub(super) pacer: &'a dyn Pacer,
     /// Provider-Taktung vor jedem Worker-Block.
     pub(super) pacing: &'a dyn ProviderPacing,
+    #[cfg(feature = "native-work-advice")]
+    pub(super) native_advice: Option<&'a native_advice::ClaimAdvice>,
 }
 
 /// Ende einer Runde.
@@ -1353,6 +1358,12 @@ pub(super) async fn drive_round(
         Some(plan) => WorkDriver::decide_with_plan(&decision_input, plan),
         None => WorkDriver::decide(&decision_input),
     };
+    #[cfg(feature = "native-work-advice")]
+    if progress.is_none() && let (Some(advisor), Some(plan)) = (ports.native_advice, plan.as_ref()) {
+        // Bounded shadow observation only. The already computed deterministic
+        // decision and all independent effect gates remain unchanged.
+        advisor.observe(&decision_input, plan).await;
+    }
     if let Some(view) = progress.as_ref() {
         let terminal = matches!(
             goal.status,
@@ -2927,6 +2938,8 @@ pub(super) async fn execute_work_driver_claim(
     // Derselbe Provider wie die Worker (die Budget-Hülle reicht durch).
     let pacing = ModelPacing(Arc::clone(&budgeted));
     let guarded_verifier = gate.verifier(verifier);
+    #[cfg(feature = "native-work-advice")]
+    let native_advice = native_advice::ClaimAdvice::new(Arc::clone(&gate));
     let ports = DrivePorts {
         goals: goal_access.as_ref(),
         workers: &spawner,
@@ -2935,6 +2948,8 @@ pub(super) async fn execute_work_driver_claim(
         scope_guard: &guard,
         pacer: &pacer,
         pacing: &pacing,
+        #[cfg(feature = "native-work-advice")]
+        native_advice: native_advice.as_ref(),
     };
     let cancellation = control.cancellation();
     let cancelled = move || *cancellation.borrow();
@@ -5411,6 +5426,8 @@ mod tests {
                 scope_guard: &self.guard,
                 pacer: &self.pacer,
                 pacing: &self.pacing,
+                #[cfg(feature = "native-work-advice")]
+                native_advice: None,
             }
         }
     }
@@ -6863,6 +6880,8 @@ mod tests {
             scope_guard: &guard,
             pacer: &pacer,
             pacing: &pacing,
+            #[cfg(feature = "native-work-advice")]
+            native_advice: None,
         };
         let end = execute_wave(&mut state, &mut memory, &ports, requests).await;
         assert_eq!(end, None);
@@ -7643,6 +7662,8 @@ mod tests {
             scope_guard: &guard,
             pacer: &pacer,
             pacing: &pacing,
+            #[cfg(feature = "native-work-advice")]
+            native_advice: None,
         };
         let requests_len = requests.len();
         let end = execute_wave(&mut state, &mut memory, &ports, requests).await;

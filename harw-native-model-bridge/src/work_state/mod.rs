@@ -11,7 +11,7 @@ use harw_plan_bridge::native_work_state::{
 };
 use harw_plan_bridge::work_driver::WorkDriveInput;
 mod claimed;
-pub use claimed::ClaimedWorkModel;
+pub use claimed::{ClaimedWorkModel, CompiledWorkFactory, ErasedWorkEngine};
 
 /// The nine learned labels request review, never execution or acceptance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

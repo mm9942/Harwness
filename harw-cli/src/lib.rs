@@ -190,6 +190,12 @@ mod web;
 mod worker_cancellation;
 
 pub use embedded_uia::{HomeChoice, run_with_embedded_uia};
+#[cfg(feature = "native-work-advice")]
+mod native_work_model_entry;
+#[cfg(feature = "native-work-advice")]
+pub use native_work_model_entry::run_with_embedded_uia_and_work_model;
+#[cfg(feature = "native-work-advice")]
+pub use harw_native_model_bridge::work_state::{CompiledWorkFactory, ErasedWorkEngine};
 
 use std::ffi::OsString;
 use std::future::Future;
