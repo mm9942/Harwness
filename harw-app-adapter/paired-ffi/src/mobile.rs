@@ -42,6 +42,53 @@ impl MobileVisit {
         Some(visit)
     }
 
+    /// Native-only pre-job source transfer on this exact live enrolled
+    /// MobileVisit, independent of the job registry/approval. The protected
+    /// owner supplies a current one-use disclosure service, not a generic
+    /// signer. No reconnect, retry, plaintext RPC, or provider execution.
+    #[cfg(feature = "companion")]
+    pub async fn send_browser_offer(
+        &self,visit:[u8;32],
+        source:harw_protocol::app_adapter::page::offer::BrowserSourceOffer,
+        service:Arc<dyn crate::offer::BrowserOfferService>,
+    )->Result<[u8;32],PortError>{
+        use harw_protocol::app_adapter::page::offer_transport::{OfferCall,OfferReply};
+        let port=self.live()?;
+        let association=self.registry.offer_association().ok_or(PortError::Revoked)?;
+        let claimed=crate::offer::OfferPermit::pin(association,visit,&source,service)?.claim()?;
+        let live=||{
+            claimed.current() && self.live().is_ok_and(|active|Arc::ptr_eq(&active,&port))
+        };
+        let mut pending=std::pin::pin!(async{
+            tokio::select!{
+                biased;
+                _=self.stop.cancelled()=>Err(PortError::Revoked),
+                _=tokio::time::sleep_until(claimed.deadline().into())=>Err(PortError::Revoked),
+                result=async{
+                    if !live(){return Err(PortError::Revoked);}
+                    let OfferReply::Challenge{challenge}=port.app_browser_offer(OfferCall::Challenge{visit}).await?
+                        else{return Err(PortError::Revoked);};
+                    if !live(){return Err(PortError::Revoked);}
+                    let signed=claimed.seal_signed(challenge,&source).await?;
+                    let wire=signed.encode().ok_or(PortError::Revoked)?;
+                    let expected=blake3::derive_key("harwness.browser-offer.queued.v1",&wire);
+                    if !live(){return Err(PortError::Revoked);}
+                    let OfferReply::Accepted{receipt}=port.app_browser_offer(OfferCall::Submit{visit,wire}).await?
+                        else{return Err(PortError::Revoked);};
+                    if receipt!=expected||!live(){return Err(PortError::Revoked);}
+                    Ok(receipt)
+                }=>result,
+            }
+        });
+        let result=poll_fn(|cx|{
+            let _entered=self.runtime.enter();
+            if !live(){return std::task::Poll::Ready(Err(PortError::Revoked));}
+            pending.as_mut().poll(cx)
+        }).await;
+        if !live(){return Err(PortError::Revoked);}
+        result
+    }
+
     pub(super) fn matches(&self, i: &node::Installation) -> bool {
         i == &self.installation && self.live().is_ok()
     }

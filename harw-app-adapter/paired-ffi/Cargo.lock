@@ -2511,12 +2511,24 @@ name = "harw-app-adapter"
 version = "0.1.0"
 
 [[package]]
+name = "harw-app-offer-crypto"
+version = "0.1.0"
+dependencies = [
+ "harw-protocol",
+ "harw-secrets",
+ "secrecy 0.8.0",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "harw-app-paired-ffi"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "blake3",
  "harw-app-adapter",
+ "harw-app-offer-crypto",
  "harw-job-store",
  "harw-node-transport",
  "harw-protocol",

@@ -13,6 +13,7 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 harw-app-adapter = { path = ".." }
+harw-app-offer-crypto = { path = "../offer-crypto" }
 harw-node-transport = { path = "../../harw-node-transport" }
 harw-session-remote = { path = "../../harw-session-remote" }
 tokio = { version = "1", features = ["rt", "macros", "time"] }
