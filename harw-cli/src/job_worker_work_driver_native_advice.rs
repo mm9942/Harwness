@@ -5,64 +5,85 @@ use super::{
     BudgetUsageSnapshot, Goal, JudgeVerdict, Plan, VerificationState, WorkDriveInput,
     WorkDriveLimits, WorkerState, revision::Gate,
 };
-use harw_native_model_bridge::work_state::{
-    ClaimedWorkModel, CompiledWorkFactory, ErasedWorkEngine, WorkRefusal,
-};
+use crate::native_work_claim::{ClaimStatus, NativeWorkClaim, WorkRefusal};
 use harw_plan::goal::GoalReport;
 use harw_plan_bridge::work_driver::WorkScope;
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::watch;
 
 const ADVICE_WAIT: Duration = Duration::from_secs(2);
-type Model = ClaimedWorkModel<ErasedWorkEngine>;
 
 pub(super) struct ClaimAdvice {
     gate: Arc<Gate>,
-    factory: CompiledWorkFactory,
-    model: Arc<Mutex<Option<Model>>>,
+    cancellation: watch::Receiver<bool>,
+    claim: Arc<NativeWorkClaim>,
 }
+
 impl ClaimAdvice {
-    pub(super) fn new(gate: Arc<Gate>) -> Option<Self> {
-        Some(Self {
+    pub(super) fn new(
+        gate: Arc<Gate>,
+        cancellation: watch::Receiver<bool>,
+        factory: crate::CompiledWorkFactory,
+    ) -> Self {
+        Self {
             gate,
-            factory: crate::native_work_model_entry::factory()?,
-            model: Arc::new(Mutex::new(None)),
-        })
+            cancellation,
+            claim: Arc::new(NativeWorkClaim::new(factory)),
+        }
     }
+
     pub(super) async fn observe(&self, input: &WorkDriveInput<'_>, plan: &Plan) {
+        if *self.cancellation.borrow() {
+            self.claim.interrupt();
+            return;
+        }
+        if !matches!(self.claim.status(), ClaimStatus::Idle | ClaimStatus::Ready) {
+            return;
+        }
+
         let owned = OwnedRound::capture(input, plan);
         let gate = Arc::clone(&self.gate);
-        let model = Arc::clone(&self.model);
-        let factory = self.factory;
+        let claim = Arc::clone(&self.claim);
+        let mut interrupt = InterruptOnDrop(Some(&self.claim));
         let pending = tokio::task::spawn_blocking(move || {
-            // A timed-out previous call cannot accumulate another inference on
-            // this claim. The worker's existing lane bounds concurrent claims.
-            let mut slot = model
-                .try_lock()
-                .map_err(|_| WorkRefusal::Model(harw_native_model::Error::Busy))?;
             let input = owned.input();
-            let read = || {
+            claim.review(&input, &owned.plan, || {
                 gate.native_work_fence(&input, &owned.plan)
                     .map_err(|_| WorkRefusal::Denied)
-            };
-            if slot.is_none() {
-                *slot = Some(ClaimedWorkModel::start(&input, &owned.plan, read, factory)?);
-            }
-            slot.as_ref()
-                .ok_or(WorkRefusal::Denied)?
-                .advise(&input, &owned.plan, read)
+            })
         });
-        match tokio::time::timeout(ADVICE_WAIT, pending).await {
-            Ok(Ok(Ok(advice))) => tracing::debug!(?advice, "work_driver.native_work_advice"),
+        let result = tokio::select! {
+            biased;
+            () = super::cancellation_requested(self.cancellation.clone()) => return,
+            result = tokio::time::timeout(ADVICE_WAIT, pending) => result,
+        };
+        match result {
+            Ok(Ok(Ok(advice))) if !*self.cancellation.borrow() => {
+                interrupt.0 = None;
+                tracing::debug!(?advice, "work_driver.native_work_advice");
+            }
             Ok(Ok(Err(reason))) => {
-                tracing::debug!(?reason, "work_driver.native_work_advice_refused")
+                tracing::debug!(?reason, "work_driver.native_work_advice_refused");
             }
             _ => tracing::debug!("work_driver.native_work_advice_unavailable"),
         }
-        // No plan/evidence/logical completion mutation; the deterministic
-        // WorkDrivePlan and independent existing currentness checks proceed.
+    }
+}
+
+impl Drop for ClaimAdvice {
+    fn drop(&mut self) {
+        self.claim.interrupt();
+    }
+}
+
+// Dropping a blocking JoinHandle alone leaves its inference running.
+struct InterruptOnDrop<'a>(Option<&'a Arc<NativeWorkClaim>>);
+
+impl Drop for InterruptOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(claim) = self.0 {
+            claim.interrupt();
+        }
     }
 }
 

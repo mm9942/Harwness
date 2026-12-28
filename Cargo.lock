@@ -3255,6 +3255,7 @@ dependencies = [
  "harw-completions",
  "harw-config",
  "harw-context",
+ "harw-context-ledger",
  "harw-core",
  "harw-dod-client",
  "harw-dod-encrypt",
