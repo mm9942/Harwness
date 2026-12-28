@@ -3040,6 +3040,7 @@ dependencies = [
  "blake3",
  "harw-app-adapter",
  "harw-app-adapter-host",
+ "harw-app-offer-crypto",
  "harw-config",
  "harw-core",
  "harw-extension-api",
@@ -3058,6 +3059,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "harw-app-offer-crypto"
+version = "0.1.0"
+dependencies = [
+ "harw-protocol",
+ "harw-secrets",
+ "secrecy 0.8.0",
+ "serde_json",
  "zeroize",
 ]
 

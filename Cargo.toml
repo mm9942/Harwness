@@ -9,6 +9,7 @@ exclude = [
 members = [
     "harw-app-adapter",
     "harw-app-adapter/host",
+    "harw-app-adapter/offer-crypto",
     "harw-cli/app-adapter-worker",
     "harw-translation-memory",
     # R10 Wave 2A: agent-artifact-v1 container + executable footer (leaf crate).

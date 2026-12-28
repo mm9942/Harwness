@@ -1,0 +1,18 @@
+[package]
+name = "harw-app-offer-crypto"
+description = "Shared recipient-sealed Browser IR offer body, without runtime or provider authority"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+harw-protocol = { path = "../../harw-protocol" }
+harw-secrets = { path = "../../harw-secrets" }
+secrecy = "0.8"
+serde_json.workspace = true
+zeroize = "1"
+
+[lints]
+workspace = true

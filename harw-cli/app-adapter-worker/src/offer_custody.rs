@@ -12,15 +12,13 @@ use harw_protocol::app_adapter::page::{
     Digest,
     offer::BrowserSourceOffer,
     offer_transport::{
-        MAX_CIPHERTEXT_BYTES, OfferChallenge, OfferCiphertext, SIGNATURE_BYTES, SealedBrowserOffer,
+        OfferChallenge, OfferCiphertext, SIGNATURE_BYTES, SealedBrowserOffer,
     },
 };
-use harw_secrets::{CryptoPolicy, DekWrapper, PublicHpkeDekWrapper, SecretId, SecretRecord, envelope};
+use harw_secrets::{DekWrapper, PublicHpkeDekWrapper};
+use harw_app_offer_crypto::OfferCryptoError;
 use harw_translation_memory::{Error, Result};
-use secrecy::ExposeSecret;
 use std::time::{Duration, Instant};
-use zeroize::Zeroizing;
-const BODY: &[u8] = b"harwness.browser-offer.body.v1\0";
 
 /// Derived independently by the owner from a live authenticated installation.
 /// The owner intake recipient is separate from the installation result key.
@@ -136,27 +134,8 @@ impl PendingOffer {
         if !live() {
             return Err(Error::Stale);
         }
-        let raw = signed.ciphertext().bytes();
-        let record: SecretRecord = serde_json::from_slice(raw).map_err(|_| Error::Invalid)?;
-        let policy = CryptoPolicy::strongest();
-        if record.kem_algo != policy.kem
-            || record.aead_algo != policy.aead
-            || record.key_generation != Some(wrapper.key_generation())
-            || serde_json::to_vec(&record).map_err(|_| Error::Invalid)? != raw
-        {
-            return Err(Error::Denied);
-        }
-        let plaintext = envelope::open_v3(wrapper, &record).map_err(|_| Error::Custody)?;
-        let plain = plaintext
-            .expose_secret()
-            .strip_prefix(BODY)
-            .ok_or(Error::Denied)?;
-        let pin = self.challenge.commitment().ok_or(Error::Invalid)?;
-        if plain.len() < 65 || plain[..32] != pin {
-            return Err(Error::Denied);
-        }
-        let expected: Digest = plain[32..64].try_into().map_err(|_| Error::Invalid)?;
-        let offer = BrowserSourceOffer::decode(&plain[64..], expected).ok_or(Error::Denied)?;
+        let offer=harw_app_offer_crypto::open_candidate(self.challenge,signed.ciphertext(),wrapper)
+            .map_err(crypto_error)?;
         if !live() {
             return Err(Error::Stale);
         }
@@ -171,23 +150,12 @@ pub fn seal_candidate(
     offer: &BrowserSourceOffer,
     wrapper: &PublicHpkeDekWrapper,
 ) -> Result<OfferCiphertext> {
-    let pin = challenge.commitment().ok_or(Error::Invalid)?;
-    if wrapper.public_wrap_pin() != Some(challenge.recipient) {
-        return Err(Error::Denied);
+    harw_app_offer_crypto::seal_candidate(challenge,offer,wrapper).map_err(crypto_error)
+}
+fn crypto_error(error:OfferCryptoError)->Error{
+    match error{
+        OfferCryptoError::Invalid=>Error::Invalid,
+        OfferCryptoError::Denied=>Error::Denied,
+        OfferCryptoError::Custody=>Error::Custody,
     }
-    let source = Zeroizing::new(offer.encode().ok_or(Error::Invalid)?);
-    let mut body = Zeroizing::new(Vec::with_capacity(BODY.len() + 64 + source.len()));
-    body.extend(BODY);
-    body.extend(pin);
-    body.extend(offer.commitment());
-    body.extend_from_slice(&source);
-    let record = envelope::seal_v3(wrapper, &CryptoPolicy::strongest(), SecretId::new(), &body)
-        .map_err(|_| Error::Custody)?;
-    let sealed = serde_json::to_vec(&record).map_err(|_| Error::Custody)?;
-    if sealed.len() > MAX_CIPHERTEXT_BYTES
-        || wrapper.public_wrap_pin() != Some(challenge.recipient)
-    {
-        return Err(Error::Denied);
-    }
-    OfferCiphertext::new(sealed).ok_or(Error::Invalid)
 }

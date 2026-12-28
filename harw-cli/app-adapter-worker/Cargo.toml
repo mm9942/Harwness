@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 harw-app-adapter = { path = "../../harw-app-adapter" }
 harw-app-adapter-host = { path = "../../harw-app-adapter/host" }
+harw-app-offer-crypto = { path = "../../harw-app-adapter/offer-crypto" }
 harw-translation-memory = { path = "../../harw-translation-memory" }
 harw-secrets = { path = "../../harw-secrets" }
 # Reuse the workspace-pinned installation signature verifier and fingerprint.
