@@ -14,6 +14,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import java.io.Closeable
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import uniffi.harw_mobile_ffi.ConnectionRoute
@@ -47,6 +48,7 @@ internal class IncomingApp private constructor(
     private val updatedAt: Long,
 ) {
     private val claimed = AtomicBoolean()
+    internal val observation = InstalledAppObservation(uid, packageName, signer, installedAt, updatedAt)
 
     companion object {
         // The expected digest must come from owner-controlled installation policy.
@@ -57,6 +59,17 @@ internal class IncomingApp private constructor(
             return inspect(app.packageManager, uid, owner)
         }
 
+        // A foreground owner can pin the installed package before it receives
+        // a Binder call. This observation is deliberately not a claimable caller.
+        @Suppress("DEPRECATION")
+        fun observeReviewedInstall(app: HarwApplication, owner: InstalledAppPin): InstalledAppObservation? {
+            val pm = app.packageManager
+            val uid = try { pm.getPackageInfo(owner.packageName, 0).applicationInfo?.uid }
+                catch (_: Exception) { null } ?: return null
+            if (uid == Process.myUid() || UserHandle.getUserHandleForUid(uid) != Process.myUserHandle()) return null
+            return inspect(pm, uid, owner)?.observation
+        }
+
         @Suppress("DEPRECATION")
         private fun inspect(pm: PackageManager, uid: Int, owner: InstalledAppPin): IncomingApp? {
             val packageName = owner.packageName
@@ -65,12 +78,16 @@ internal class IncomingApp private constructor(
             return try {
                 val names = pm.getPackagesForUid(uid)?.toList() ?: return null
                 if (names.singleOrNull() != packageName) return null
-                val info = pm.getPackageInfo(packageName, 0)
-                val identity = vpnAppIdentity(pm, packageName) ?: return null
-                if (info.applicationInfo?.uid != uid || !matchesAppCaller(
-                        uid, names, info.sharedUserId != null, identity.uid, identity.signer, pin, packageName,
-                    )
-                ) return null
+                // Use one PackageInfo snapshot for signer, UID and install epoch.
+                val info = pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                val installedUid = info.applicationInfo?.uid ?: return null
+                val signers = info.signingInfo?.apkContentsSigners ?: return null
+                val current = signers.map { signer ->
+                    MessageDigest.getInstance("SHA-256").digest(signer.toByteArray()).joinToString("") { "%02x".format(it) }
+                }.sorted().joinToString(",")
+                if (!matchesAppCaller(uid, names, info.sharedUserId != null, installedUid, current, pin, packageName) ||
+                    info.firstInstallTime <= 0L || info.lastUpdateTime < info.firstInstallTime ||
+                    pm.getPackagesForUid(uid)?.toList() != names) return null
                 IncomingApp(uid, packageName, pin, info.firstInstallTime, info.lastUpdateTime)
             } catch (_: PackageManager.NameNotFoundException) {
                 null
@@ -83,8 +100,7 @@ internal class IncomingApp private constructor(
     internal fun claim(): Boolean = claimed.compareAndSet(false, true)
 
     internal fun sameInstall(other: IncomingApp): Boolean =
-        uid == other.uid && packageName == other.packageName && signer == other.signer &&
-            installedAt == other.installedAt && updatedAt == other.updatedAt
+        observation == other.observation
 
     internal fun unchanged(app: HarwApplication): Boolean {
         val now = inspect(app.packageManager, uid, InstalledAppPin(packageName, signer)) ?: return false
