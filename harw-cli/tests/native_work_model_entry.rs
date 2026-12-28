@@ -208,6 +208,7 @@ mod turn {
         owner: Owner,
         jobs: JobStore,
         token: LeaseToken,
+        issued: harw_job_runtime::JobClaim,
         session: AgentSession,
         turn: TurnHandle,
         _dir: tempfile::TempDir,
@@ -285,15 +286,22 @@ mod turn {
                 cancellation: None,
                 revision: 0,
                 trace: None,
-            }).map_err(|_| "admit")?;
-            let token = jobs.claim(&work_id, &ClaimRequest {
-                worker_id: "fixture-worker".into(),
-                lease_ttl: SignedDuration::from_secs(60),
-                now,
-            }).map_err(|_| "claim")?.token;
-            let admission = ContextAdmission::new(
-                ContentDigest::of(b"fixture session scope"), &session, &turn,
-            ).ok_or("admission")?;
+            })
+            .map_err(|_| "admit")?;
+            let issued = jobs
+                .claim(
+                    &work_id,
+                    &ClaimRequest {
+                        worker_id: "fixture-worker".into(),
+                        lease_ttl: SignedDuration::from_secs(60),
+                        now,
+                    },
+                )
+                .map_err(|_| "claim")?;
+            let token = issued.token.clone();
+            let admission =
+                ContextAdmission::new(ContentDigest::of(b"fixture session scope"), &session, &turn)
+                    .ok_or("admission")?;
             let owner = Owner {
                 grant: TurnBinding {
                     admission,
@@ -314,13 +322,45 @@ mod turn {
                 revised: AtomicBool::new(false),
                 fixture,
             };
-            Ok(Self { owner, jobs, token, session, turn, _dir: dir })
+            Ok(Self {
+                owner,
+                jobs,
+                token,
+                issued,
+                session,
+                turn,
+                _dir: dir,
+            })
         }
 
         fn bind(&self, load: CompiledWorkFactory) -> ResultOf<NativeTurnClaim<'_>> {
             NativeTurnClaim::bind(&self.owner, &self.jobs, &self.token, Some(load))
                 .map_err(|_| "bind".into())
         }
+    }
+
+    #[test]
+    fn hosted_claim_cannot_be_reconstructed_by_a_restarted_driver() -> ResultOf<()> {
+        use harw_cli::native_work_claim::turn::HostedTurnOwner;
+        use harw_session_driver::{CoreDriverConfig, CoreTurnDriver};
+        let live = Live::new()?;
+        let driver = CoreTurnDriver::new(CoreDriverConfig::new(live._dir.path().to_owned()))?;
+        let before = live.jobs.get(&live.token.work_id)?;
+        let f = &live.owner.fixture;
+        let expected = WorkDriver::decide_with_plan(&f.input(), &f.plan);
+        assert!(
+            HostedTurnOwner::from_claim(
+                &driver,
+                &live.session,
+                &live.turn,
+                &live.jobs,
+                &live.issued,
+            )
+            .is_none()
+        );
+        assert_eq!(live.jobs.get(&live.token.work_id)?, before);
+        assert_eq!(WorkDriver::decide_with_plan(&f.input(), &f.plan), expected);
+        Ok(())
     }
 
     #[test]

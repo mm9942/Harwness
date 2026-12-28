@@ -119,8 +119,10 @@ use serde::{Deserialize, Serialize};
 use crate::memory_job::{effective_job, released_sources_of, wrap_released_source};
 use crate::project_memory::unavailable_text;
 
+mod approved_work;
 pub mod personal;
 pub mod task_control;
+pub use approved_work::ApprovedWork;
 
 /// `JobKind::Custom` discriminator of a WorkDriver job. Must equal
 /// `harw_runtime::job_ledger::WORK_DRIVER_JOB_KIND` (see module docs).
@@ -249,7 +251,7 @@ fn admit_driver_job(
     ctx: &OpContext,
     jobs: &JobStore,
     mut record: StoredJob,
-) -> Result<(), OpError> {
+) -> Result<StoredJob, OpError> {
     let unavailable = || OpError::NotAvailable("WorkDriver launch is unavailable".to_owned());
     let digest = jobs
         .work_driver_launch_digest(&record.job.id)
@@ -292,7 +294,8 @@ fn admit_driver_job(
             OpError::Execution("WorkDriver admission conflict".to_owned())
         }
         _ => OpError::Execution(format!("could not admit the work_driver job: {error}")),
-    })
+    })?;
+    Ok(record)
 }
 
 // The contained run of a released-source job; any other row stays as it is.
@@ -1756,7 +1759,14 @@ async fn work_driver_enqueue(
         }
     }
     let work_id = record.job.id.clone();
-    admit_driver_job(ctx, jobs, record)?;
+    let admitted = admit_driver_job(ctx, jobs, record)?;
+    harw_core::turn_loop::work_turn::observe_enqueue(
+        ctx.session_id(),
+        ctx.turn_id(),
+        ctx.sandbox(),
+        principal,
+        |arguments| ApprovedWork::capture(ctx, arguments, admitted, &input, goal.revision),
+    );
 
     Ok(OpOutput {
         text: format!(
@@ -5297,6 +5307,46 @@ judge_role = "critic"
             revision: 0,
             trace: None,
         }
+    }
+
+    #[test]
+    fn hosted_work_only_accepts_the_first_unchanged_durable_claim() -> TestResult {
+        use harw_session_store::job_store::{ClaimRequest, RenewalRequest};
+        let fx = fixture(true, GoalStatus::Active)?;
+        let ready = foreign_active_job("direct-work", "test-tenant", GOAL);
+        fx.jobs.admit(&ready).map_err(ctx("admit"))?;
+        let request = ClaimRequest {
+            worker_id: "worker".into(),
+            lease_ttl: SignedDuration::from_secs(60),
+            now: Timestamp::now(),
+        };
+        let claim = fx
+            .jobs
+            .claim_exact(&ready, &request)
+            .map_err(ctx("claim"))?;
+        let read = || fx.jobs.get(&ready.job.id).map_err(ctx("claim read"));
+        let first = read()?;
+        let admits =
+            |row: &StoredJob| approved_work::first_claim(&ready, row, &claim, Timestamp::now());
+        assert!(admits(&first));
+        assert!(!approved_work::first_claim(
+            &ready,
+            &first,
+            &claim,
+            claim.lease.expires_at
+        ));
+        let mut changed = first.clone();
+        changed.input["goal_id"] = serde_json::json!("other");
+        assert!(!admits(&changed));
+        fx.jobs
+            .renew(&RenewalRequest {
+                token: claim.token.clone(),
+                now: Timestamp::now(),
+            })
+            .map_err(ctx("renew"))?;
+        assert!(!admits(&read()?));
+        assert_eq!(read()?.job.state, JobState::Running);
+        Ok(())
     }
 
     #[test]

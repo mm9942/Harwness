@@ -1,0 +1,345 @@
+//! One optional observation on the original turn control. Only the approved
+//! executor future sees the scope. Direct calls, spawned tasks and recovery
+//! with a fresh control cannot populate it.
+
+use super::TurnControl;
+use crate::session::{AgentSession, PendingApproval, TurnHandle};
+use harw_authority::SandboxSpec;
+use harw_context_ledger::LedgerSink;
+use harw_session_store::ApprovalResolutionRecord;
+use harw_types::{Principal, SessionId, TurnId};
+use std::{
+    any::Any,
+    num::NonZeroU64,
+    sync::{Arc, OnceLock, Weak},
+};
+
+type Verify =
+    dyn Fn(&PendingApproval, &TurnId, &Principal) -> Option<ApprovalResolutionRecord> + Send + Sync;
+
+/// The host supplies a live check against its own execution and approval records.
+pub struct WorkTurn {
+    generation: NonZeroU64,
+    verify: Box<Verify>,
+    enqueue: OnceLock<Enqueue>,
+    bound: OnceLock<()>,
+}
+
+#[derive(Clone)]
+struct Origin {
+    session: SessionId,
+    turn: TurnId,
+    pending: PendingApproval,
+    sandbox: SandboxSpec,
+    ledger: Weak<dyn LedgerSink>,
+    revision: NonZeroU64,
+}
+
+struct Enqueue {
+    origin: Origin,
+    principal: Principal,
+    decision: ApprovalResolutionRecord,
+    // Concrete admission and scoped stores belong to the downstream operation.
+    work: Box<dyn Any + Send + Sync>,
+}
+
+tokio::task_local! {
+    static APPROVED: Box<(TurnControl, Origin)>;
+}
+
+impl TurnControl {
+    /// Install on the original driver leg only. Clones share the one slot.
+    #[must_use]
+    pub fn with_work_turn(mut self, work: Option<Arc<WorkTurn>>) -> Self {
+        self.work_turn = work;
+        self
+    }
+
+    /// Match the actual parked/resumed control and its live ledger.
+    #[must_use]
+    pub fn current_work(
+        &self,
+        session: &AgentSession,
+        handle: &TurnHandle,
+    ) -> Option<Arc<WorkTurn>> {
+        let work = self.work_turn.as_ref()?;
+        let active = session.active_turn_control()?;
+        if !Arc::ptr_eq(work, active.work_turn.as_ref()?) || !active.work_live() {
+            return None;
+        }
+        let enqueue = work.enqueue.get()?;
+        let origin = &enqueue.origin;
+        let spawn = session.spawn_context()?;
+        session.native_context_activity(handle)?;
+        (origin.session == handle.session_id
+            && origin.turn == handle.turn_id
+            && origin.sandbox == spawn.sandbox
+            && spawn.approval_actor.as_ref() == Some(&origin.pending.actor)
+            && Arc::ptr_eq(session.context_ledger()?, &origin.ledger.upgrade()?)
+            && (work.verify)(&origin.pending, &origin.turn, &enqueue.principal)?
+                == enqueue.decision
+            && origin.live()
+            && active.work_live())
+        .then(|| Arc::clone(work))
+    }
+}
+
+impl WorkTurn {
+    /// One generation of the runtime execution admission.
+    #[must_use]
+    pub fn new(generation: NonZeroU64, verify: Box<Verify>) -> Self {
+        Self {
+            generation,
+            verify,
+            enqueue: OnceLock::new(),
+            bound: OnceLock::new(),
+        }
+    }
+
+    /// Consume at most once. A stopped or dropped native claim must not be
+    /// restarted on the same control, even if its lease is still live.
+    #[must_use]
+    pub fn take_advice(&self) -> bool {
+        self.enqueue.get().is_some() && self.bound.set(()).is_ok()
+    }
+
+    /// Typed, process-local admission. Use only after current_work succeeds.
+    #[must_use]
+    pub fn observation<T: Any>(&self) -> Option<(&T, NonZeroU64, NonZeroU64, jiff::Timestamp)> {
+        let e = self.enqueue.get()?;
+        Some((
+            e.work.downcast_ref()?,
+            self.generation,
+            e.origin.revision,
+            e.origin.pending.timeout_at,
+        ))
+    }
+}
+
+impl Origin {
+    fn live(&self) -> bool {
+        !self.pending.is_timed_out(jiff::Timestamp::now())
+            && self.ledger.upgrade().and_then(|ledger| {
+                ledger.observed_turn_revision(self.session.as_str(), self.turn.as_str())
+            }) == Some(self.revision)
+    }
+
+    fn capture(
+        session: &AgentSession,
+        handle: &TurnHandle,
+        pending: &PendingApproval,
+    ) -> Option<(TurnControl, Self)> {
+        if pending.call.name.as_str() != "work_driver.enqueue" {
+            return None;
+        }
+        let control = session.active_turn_control()?;
+        control.work_turn.as_ref()?;
+        let spawn = session.spawn_context()?;
+        if spawn.approval_actor.as_ref() != Some(&pending.actor) || !control.work_live() {
+            return None;
+        }
+        session.native_context_activity(handle)?;
+        let ledger = session.context_ledger()?;
+        let revision =
+            ledger.observed_turn_revision(handle.session_id.as_str(), handle.turn_id.as_str())?;
+        Some((
+            control.clone(),
+            Self {
+                session: handle.session_id.clone(),
+                turn: handle.turn_id.clone(),
+                pending: pending.clone(),
+                sandbox: spawn.sandbox.clone(),
+                ledger: Arc::downgrade(ledger),
+                revision,
+            },
+        ))
+    }
+}
+
+pub(super) fn approved<F: std::future::Future>(
+    session: &AgentSession,
+    handle: &TurnHandle,
+    pending: &PendingApproval,
+    call: F,
+) -> impl std::future::Future<Output = F::Output> + use<F> {
+    let scope = Origin::capture(session, handle, pending).map(Box::new);
+    async move {
+        match scope {
+            Some(scope) => APPROVED.scope(scope, call).await,
+            None => call.await,
+        }
+    }
+}
+
+/// Called only after the durable no-clobber enqueue succeeds. Failure loses
+/// the optional observation without changing the result of the operation.
+pub fn observe_enqueue<T: Any + Send + Sync>(
+    session: &SessionId,
+    turn: &TurnId,
+    sandbox: &SandboxSpec,
+    principal: &Principal,
+    capture: impl FnOnce(&serde_json::Value) -> Option<T>,
+) {
+    let _ = APPROVED.try_with(|scope| {
+        let (control, origin) = scope.as_ref();
+        let work = control.work_turn.as_ref()?;
+        if work.enqueue.get().is_some()
+            || session != &origin.session
+            || turn != &origin.turn
+            || sandbox != &origin.sandbox
+            || !origin.live()
+            || !control.work_live()
+        {
+            return None;
+        }
+        let decision = (work.verify)(&origin.pending, turn, principal)?;
+        let data = capture(&origin.pending.call.arguments)?;
+        if (work.verify)(&origin.pending, turn, principal)? != decision
+            || decision.resolved_at > jiff::Timestamp::now()
+            || decision.tenant.as_ref() != Some(sandbox.workspace().tenant())
+            || !origin.live()
+            || !control.work_live()
+        {
+            return None;
+        }
+        work.enqueue
+            .set(Enqueue {
+                origin: origin.clone(),
+                principal: principal.clone(),
+                decision,
+                work: Box::new(data),
+            })
+            .ok()
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cancel::CancelReason;
+    use crate::session::SpawnContext;
+    use harw_agent_dsl::roles::AgentRoleId;
+    use harw_authority::{PermissionSet, WorkspaceRegistration, WorkspaceRegistry};
+    use harw_context_ledger::{FileLedger, LedgerEntry, LedgerKind};
+    use harw_extension_api::ExtensionRegistryBuilder;
+    use harw_tools::{ToolCall, ToolName};
+    use harw_types::{
+        AgentRole, ApprovalActor, IngressSurface, ItemId, PermissionTier, PrincipalKind,
+        ReviewDecision, TenantId, ToolCallId, WorkspaceId,
+    };
+
+    #[tokio::test]
+    async fn approved_enqueue_is_turn_local_and_revoked_by_stop_or_new_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let tenant = TenantId::from_str("test-tenant");
+            let workspace = WorkspaceId::from_str("test-workspace");
+            std::fs::create_dir(dir.path().join("project"))?;
+            let registry = WorkspaceRegistry::build(
+                dir.path(),
+                [WorkspaceRegistration {
+                    tenant: tenant.clone(),
+                    workspace: workspace.clone(),
+                    root: "project".into(),
+                }],
+            )?;
+            let actor = ApprovalActor::Operator {
+                id: "creator".into(),
+            };
+            let spawn = SpawnContext {
+                sandbox: SandboxSpec::from_resolved(
+                    registry.resolve(&tenant, &workspace)?,
+                    PermissionSet::empty(),
+                ),
+                approval_actor: Some(actor.clone()),
+                suggestions: None,
+                capability_snapshot: None,
+                organizational_role: AgentRoleId::RootOrchestrator,
+                allowed_child_orchestrators: Vec::new(),
+                trace: None,
+                ceiling: None,
+            };
+            let ledger = Arc::new(FileLedger::open(dir.path(), 4096)?);
+            let (events, _) = tokio::sync::mpsc::unbounded_channel();
+            let mut session = AgentSession::new(
+                AgentRole::Assistant,
+                None,
+                ExtensionRegistryBuilder::default().build(),
+                events,
+            )
+            .with_spawn_context(spawn)
+            .with_context_ledger(Some(ledger.clone()));
+            let handle = session.try_start_turn().map_err(|_| "turn")?;
+            let log = || {
+                ledger.record(&[LedgerEntry::new(
+                    handle.session_id.as_str(),
+                    handle.turn_id.as_str(),
+                    LedgerKind::Used,
+                    "same",
+                )])
+            };
+            log();
+            let now = jiff::Timestamp::now();
+            let pending = PendingApproval {
+                call: ToolCall {
+                    id: ToolCallId::new(),
+                    name: ToolName::new("work_driver.enqueue"),
+                    arguments: serde_json::json!({}),
+                },
+                actor: actor.clone(),
+                request: ItemId::new(),
+                requested_at: now,
+                timeout_at: now.checked_add(jiff::SignedDuration::from_secs(60))?,
+            };
+            let decision = ApprovalResolutionRecord {
+                request: pending.request.clone(),
+                session: session.id().clone(),
+                call_id: pending.call.id.clone(),
+                actor,
+                decision: ReviewDecision::Approved,
+                comment: None,
+                resolved_at: now,
+                tenant: Some(tenant),
+            };
+            let work = Arc::new(WorkTurn::new(
+                NonZeroU64::MIN,
+                Box::new(move |_, _, _| Some(decision.clone())),
+            ));
+            let control = TurnControl::new().with_work_turn(Some(work));
+            control.start();
+            session.set_active_turn_control(control.clone());
+            let principal = Principal::trusted_ingress(
+                PrincipalKind::Human,
+                "creator",
+                IngressSurface::Gateway,
+                PermissionTier::Operator,
+            );
+            let sandbox = &session.spawn_context().ok_or("spawn")?.sandbox;
+            let note = |value: u32| {
+                observe_enqueue(session.id(), &handle.turn_id, sandbox, &principal, |_| {
+                    Some(value)
+                })
+            };
+            let read = || control.current_work(&session, &handle);
+            note(1);
+            assert!(read().is_none());
+            approved(&session, &handle, &pending, async {
+                note(2);
+                note(3);
+            })
+            .await;
+            let captured = read().ok_or("missing observation")?;
+            assert_eq!(captured.observation::<u32>().map(|v| *v.0), Some(2));
+            assert!(captured.take_advice());
+            assert!(!captured.take_advice());
+            if cancel {
+                control.cancel_token().cancel(CancelReason::User);
+            } else {
+                log();
+            }
+            assert!(read().is_none());
+        }
+        Ok(())
+    }
+}

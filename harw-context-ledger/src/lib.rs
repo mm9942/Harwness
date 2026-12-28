@@ -131,6 +131,12 @@ pub trait LedgerSink: Send + Sync {
     fn observed_turn(&self, _session_id: &str, _turn_id: &str) -> Option<TurnActivity> {
         None
     }
+
+    /// Sequence of the last successful observation for this exact turn.
+    /// Only comparable within the same live sink. Counts can repeat after eviction.
+    fn observed_turn_revision(&self, _session: &str, _turn: &str) -> Option<std::num::NonZeroU64> {
+        None
+    }
 }
 
 /// In-memory sink for tests and for readers that aggregate in process.
@@ -186,7 +192,8 @@ const MAX_OBSERVED_ID_BYTES: usize = 128;
 #[derive(Debug, Default)]
 struct FileState {
     file: Option<File>,
-    recent: VecDeque<(String, String, TurnActivity)>,
+    sequence: u64,
+    recent: VecDeque<(String, String, TurnActivity, u64)>,
 }
 
 impl FileState {
@@ -198,10 +205,15 @@ impl FileState {
         {
             return;
         }
+        let Some(next) = self.sequence.checked_add(1) else {
+            self.recent.clear();
+            return;
+        };
+        self.sequence = next;
         let existing = self
             .recent
             .iter()
-            .position(|(session, turn, _)| session == &entry.session_id && turn == &entry.turn_id);
+            .position(|(session, turn, ..)| session == &entry.session_id && turn == &entry.turn_id);
         let mut row = existing
             .and_then(|index| self.recent.remove(index))
             .unwrap_or_else(|| {
@@ -209,9 +221,11 @@ impl FileState {
                     entry.session_id.clone(),
                     entry.turn_id.clone(),
                     TurnActivity::default(),
+                    next,
                 )
             });
         row.2.observe(entry.kind);
+        row.3 = next;
         if self.recent.len() == MAX_OBSERVED_TURNS {
             self.recent.pop_front();
         }
@@ -303,8 +317,17 @@ impl LedgerSink for FileLedger {
         state
             .recent
             .iter()
-            .find(|(session, turn, _)| session == session_id && turn == turn_id)
-            .map(|(_, _, counts)| *counts)
+            .find(|(session, turn, ..)| session == session_id && turn == turn_id)
+            .map(|(_, _, counts, _)| *counts)
+    }
+
+    fn observed_turn_revision(&self, session: &str, turn: &str) -> Option<std::num::NonZeroU64> {
+        let state = self.state.try_lock().ok()?;
+        let row = state
+            .recent
+            .iter()
+            .find(|(s, t, ..)| s == session && t == turn)?;
+        std::num::NonZeroU64::new(row.3)
     }
 }
 
@@ -353,6 +376,32 @@ mod tests {
         std::fs::create_dir(dir.path().join(LEDGER_FILE)).map_err(ctx("block file"))?;
         ledger.record(&[entry(LedgerKind::Used, "not-persisted")]);
         assert_eq!(ledger.observed_turn("s1", "t1"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn turn_revision_cannot_repeat_after_eviction_or_count_replay() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ledger = FileLedger::open(dir.path(), DEFAULT_MAX_BYTES).map_err(ctx("open"))?;
+        let revision = || ledger.observed_turn_revision("s1", "t1");
+        assert_eq!(revision(), None);
+        ledger.record(&[entry(LedgerKind::Used, "same")]);
+        let first = revision();
+        assert!(first.is_some());
+        for i in 0..MAX_OBSERVED_TURNS {
+            ledger.record(&[LedgerEntry::new(
+                "other",
+                &format!("turn-{i}"),
+                LedgerKind::Used,
+                "other",
+            )]);
+            if i == 0 {
+                assert_eq!(revision(), first);
+            }
+        }
+        assert_eq!(revision(), None);
+        ledger.record(&[entry(LedgerKind::Used, "same")]);
+        assert!(revision() > first);
         Ok(())
     }
 

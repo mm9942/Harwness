@@ -27,7 +27,11 @@ use harw_plan_bridge::{
 use harw_session_store::JobStore;
 use harw_types::{ApprovalActor, ContentDigest, WorkId};
 use jiff::Timestamp;
+
 use std::num::{NonZeroU32, NonZeroU64};
+
+mod hosted;
+pub use hosted::HostedTurnOwner;
 
 /// Non-wire correlation only. The lease field is the token's endpoint commitment.
 #[derive(Clone, PartialEq, Eq)]
@@ -84,6 +88,14 @@ impl TurnBinding {
 /// token-keyed cancellation registry cannot reconstruct that association.
 /// No detached worker implements this interface.
 pub trait TurnOwner: Sync {
+    /// A hosted owner pins its exact in-process references as well as IDs.
+    fn take_advice(&self, _jobs: &JobStore) -> bool {
+        true
+    }
+    fn admits_session(&self, _session: &AgentSession) -> bool {
+        true
+    }
+
     fn current(&self) -> Option<TurnBinding>;
     /// Fresh, scoped store read under the same owner admission.
     fn latest(&self) -> Option<(Goal, Plan)>;
@@ -122,6 +134,7 @@ impl<'a> NativeTurnClaim<'a> {
             || bound.live_job(jobs, token).is_none()
             || owner.current().as_ref() != Some(&bound)
             || Timestamp::now() >= bound.expires_at
+            || !owner.take_advice(jobs)
         {
             return Err(WorkRefusal::Denied);
         }
@@ -214,7 +227,8 @@ impl<'a> NativeTurnClaim<'a> {
         self.claim.check_open()?;
         let b = &self.bound;
         let session_scope = b.admission.scope();
-        if self.owner.current().as_ref() != Some(b)
+        if !self.owner.admits_session(session)
+            || self.owner.current().as_ref() != Some(b)
             || ContextAdmission::new(session_scope, session, handle).as_ref() != Some(&b.admission)
         {
             return Err(WorkRefusal::Stale);

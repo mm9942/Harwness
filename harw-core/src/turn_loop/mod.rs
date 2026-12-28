@@ -565,6 +565,7 @@ use round_context::*;
 
 #[cfg(test)]
 mod tests;
+pub mod work_turn;
 
 use crate::cancel::{CancelReason, CancelToken};
 use crate::capture::{ToolOutcome, ToolOutcomeStatus};
@@ -4034,9 +4035,14 @@ async fn resume_after_approval_with_store(
                                             let started = std::time::Instant::now();
                                             let (placed, stopped) = run_call_until_stop(
                                                 control.cancel_token(),
-                                                executor.traced_execute_placed(
-                                                    &execution_context,
-                                                    &pending.call,
+                                                work_turn::approved(
+                                                    session,
+                                                    &handle,
+                                                    &pending,
+                                                    executor.traced_execute_placed(
+                                                        &execution_context,
+                                                        &pending.call,
+                                                    ),
                                                 ),
                                                 |reason| {
                                                     cancel_owned_background_children(
