@@ -47,6 +47,7 @@ fn pin(layout: Layout) -> PackagePin {
 struct Probe {
     calls: Arc<AtomicUsize>,
     context: bool,
+    stored_update: i128,
 }
 
 impl Engine for Probe {
@@ -58,7 +59,7 @@ impl Engine for Probe {
         assert_eq!(row.layout, layout());
         let mut expected = [Value::Missing; WIDTH];
         expected[1] = Value::Kind(FactType::Fact);
-        expected[4] = Value::UnixNanos(0);
+        expected[4] = Value::UnixNanos(self.stored_update);
         expected[7] = Value::Confidence(0.75);
         if self.context {
             expected[8] = Value::Records(1);
@@ -185,7 +186,12 @@ fn exercise(scenario: Scenario) -> (Result<Option<ContextAdvice>, ContextRefusal
     }
     let calls = Arc::new(AtomicUsize::new(0));
     let advisor = Advisor::start(spec, scope, pin(spec), WEIGHTS, |_| {
-        Ok(Probe { calls: calls.clone(), context })
+        Ok(Probe {
+            calls: calls.clone(),
+            context,
+            // FactStore stamps the write. Use the independent mounted read.
+            stored_update: metadata.updated.unix_timestamp_nanos(),
+        })
     }).unwrap();
     let mut changed = false;
     let outcome = advisor.infer(&selection, |binding, source, name, requested| {
