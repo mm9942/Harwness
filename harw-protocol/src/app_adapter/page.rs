@@ -5,6 +5,7 @@ use harw_types::WorkId;
 use serde::{Deserialize, Serialize};
 
 pub mod literal_translation;
+pub mod offer;
 
 pub type Digest = [u8; 32];
 

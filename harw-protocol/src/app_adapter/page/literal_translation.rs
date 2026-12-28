@@ -31,7 +31,7 @@ struct Output {
     values: Vec<String>,
 }
 
-fn valid_locale(s: &str) -> bool {
+pub(super) fn valid_locale(s: &str) -> bool {
     s.len() <= 35 && s.split('-').all(|part|
         !part.is_empty() && part.len() <= 8 && part.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
