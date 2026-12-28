@@ -3,6 +3,7 @@
 //! pinned wrapping key. No raw seed import/export, generic signature, job
 //! admission or automatic replacement of lost/corrupt custody.
 use super::{EnrollmentDecision, sign_reviewed};
+mod wrapping;
 use crate::registry::AndroidCaller;
 use aws_lc_rs::{
     rand,
@@ -14,6 +15,7 @@ use harw_secrets::{CryptoPolicy, DekWrapper, SecretId, SecretRecord, envelope};
 use secrecy::{ExposeSecret, SecretVec};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+pub use wrapping::{InstallationWrappingContext, PreparedInstallationWrapper};
 type Digest = [u8; 32];
 const BODY: &[u8] = b"harwness.companion.installation-key.v1\0";
 

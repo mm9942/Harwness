@@ -199,3 +199,66 @@ fn reopened_native_key_proves_only_the_exact_review_and_never_repairs_corruption
         b"synthetic corrupt record"
     );
 }
+
+#[test]
+fn native_pre_wrapper_binding_and_key_material_are_domain_separated_and_restorable() {
+    let domain = InstallationWrappingContext::from_scope(&scope(&wrapper(8)));
+    let binding = domain.binding_hex().unwrap();
+    assert_eq!(binding.len(), 64);
+    assert!(
+        binding
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    let seed = || SecretBox::new(vec![42; 32].into_boxed_slice());
+    let prepared = domain
+        .prepare_wrapper(seed(), || Some(domain.clone()))
+        .unwrap();
+    let pin = prepared.scope().wrap_pin;
+    assert_ne!(pin, domain.carrier_key);
+    let restored = domain
+        .restore_wrapper(seed(), pin, || Some(domain.clone()))
+        .unwrap();
+    assert!(restored.scope() == prepared.scope());
+    assert_eq!(restored.public_key(), prepared.public_key());
+    assert!(
+        domain
+            .restore_wrapper(seed(), [99; 32], || Some(domain.clone()))
+            .is_none()
+    );
+    let mut other = domain.clone();
+    other.caller.instance = [99; 32];
+    assert_ne!(other.binding_hex(), Some(binding));
+    let changed = other
+        .prepare_wrapper(seed(), || Some(other.clone()))
+        .unwrap();
+    assert_ne!(changed.scope().wrap_pin, pin);
+    assert_ne!(changed.public_key(), prepared.public_key());
+    assert!(
+        domain
+            .prepare_wrapper(seed(), || Some(other.clone()))
+            .is_none()
+    );
+    let mut invalid = domain.clone();
+    invalid.partition = [0; 32];
+    assert!(invalid.binding_hex().is_none());
+    let dir = Temp::new();
+    let s = prepared.scope().clone();
+    let installed = prepared
+        .create_installation(&dir.0, || Some(s.clone()), || true)
+        .unwrap();
+    let original = installed.fingerprint();
+    drop(installed);
+    assert_eq!(
+        restored
+            .open_installation(&dir.0, original, || Some(s.clone()))
+            .unwrap()
+            .fingerprint(),
+        original
+    );
+    assert!(
+        changed
+            .open_installation(&dir.0, original, || Some(s.clone()))
+            .is_none()
+    );
+}
