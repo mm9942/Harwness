@@ -1236,6 +1236,29 @@ impl AgentSession {
         self.context_ledger.as_ref()
     }
 
+    /// Current-process context activity for this exact running turn, for a
+    /// trusted host's native experience processing. An absent, paused, failed,
+    /// completed, foreign or stale turn cannot select ledger observations.
+    /// The caller must own the admitted session; a TurnHandle itself is not
+    /// authorization. Counts describe recent records, not facts, proof or a
+    /// completed turn. Recheck admission and the same turn before using any
+    /// result after inference. Missing activity is not a fabricated zero.
+    #[must_use]
+    pub fn native_context_activity(
+        &self,
+        handle: &TurnHandle,
+    ) -> Option<harw_context_ledger::TurnActivity> {
+        if self.state != SessionState::Running
+            || self.id != handle.session_id
+            || self.current_turn.as_ref() != Some(&handle.turn_id)
+        {
+            return None;
+        }
+        self.context_ledger
+            .as_ref()?
+            .observed_turn(self.id.as_str(), handle.turn_id.as_str())
+    }
+
     /// Attaches the per-session triggered skill injector (PL-95 S3). `None`
     /// leaves the session without triggered skill excerpts.
     #[must_use]
@@ -3849,6 +3872,42 @@ pass_on_tools = ["fs.write"]
     // -----------------------------------------------------------------------
     // Zustandsautomat (W4a/A-SESS: F-151, F-152)
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn native_context_activity_requires_the_running_own_turn() -> TestResult {
+        use harw_context_ledger::{FileLedger, LedgerEntry, LedgerKind, LedgerSink, TurnActivity};
+        let root = tempfile::tempdir().map_err(ctx("ledger tempdir"))?;
+        let ledger = std::sync::Arc::new(
+            FileLedger::open(root.path(), 4096).map_err(ctx("ledger open"))?,
+        );
+        let mut session = test_session().with_context_ledger(Some(ledger.clone()));
+        let mut foreign = test_session().with_context_ledger(Some(ledger.clone()));
+        let handle = session.try_start_turn().map_err(ctx("active turn"))?;
+        let other = foreign.try_start_turn().map_err(ctx("foreign turn"))?;
+        let own = LedgerEntry::new(session.id().as_str(), handle.turn_id.as_str(),
+            LedgerKind::Offered, "own synthetic fragment");
+        let stray = LedgerEntry::new(foreign.id().as_str(), handle.turn_id.as_str(),
+            LedgerKind::Used, "foreign synthetic fragment");
+        ledger.record(&[own, stray]);
+        let expected = TurnActivity { offered_records: 1, omitted_records: 0, used_records: 0 };
+        assert_eq!(session.native_context_activity(&handle), Some(expected));
+        assert_eq!(session.native_context_activity(&other), None);
+        let wrong_session = TurnHandle { session_id: foreign.id().clone(), turn_id: handle.turn_id.clone() };
+        assert_eq!(session.native_context_activity(&wrong_session), None);
+        let stale = TurnHandle { session_id: session.id().clone(), turn_id: TurnId::new() };
+        assert_eq!(session.native_context_activity(&stale), None);
+        // A paused turn retains its ID but is not eligible for new inference.
+        session.state = SessionState::WaitingForApproval;
+        assert_eq!(session.native_context_activity(&handle), None);
+        session.state = SessionState::Running;
+        session.complete_turn(TurnHandle { session_id: handle.session_id.clone(), turn_id: handle.turn_id.clone() },
+            TokenUsage::default()).map_err(ctx("complete"))?;
+        assert_eq!(session.native_context_activity(&handle), None);
+        let next = session.try_start_turn().map_err(ctx("next turn"))?;
+        assert_eq!(session.native_context_activity(&handle), None);
+        assert_eq!(session.native_context_activity(&next), None);
+        Ok(())
+    }
 
     #[test]
     fn test_complete_turn_accepts_the_active_turn() -> TestResult {
