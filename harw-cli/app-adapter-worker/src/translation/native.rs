@@ -7,11 +7,12 @@ use harw_app_adapter_host::{Admission, Cost, Principal, VerifiedOutput};
 use harw_config::{ResolvedConfig, app_models::AppModelBindings};
 use harw_core::ModelRequest;
 use harw_provider_http::SecretResolver;
-use harw_types::{TokenUsage, cancel::CancelToken};
+use harw_types::cancel::CancelToken;
 
 use super::{
     PreparedTranslation,
-    route::{self, ExactRoute, RouteStamps},
+    route::{self, ExactRoute},
+    tariff::ReviewedTariff,
 };
 use crate::{
     execution::{
@@ -38,23 +39,16 @@ pub trait Owner {
         assignment: &Assignment<'_>,
     ) -> Result<Admission, Error>;
     fn current(&self, assignment: &Assignment<'_>) -> Result<u64, Error>;
-    /// Capture the exact current grant/claim/account/route/model fence. It
+    /// Capture the exact current grant/claim/account/route/model/tariff fence. It
     /// must immediately fail on revocation and must never re-enter job/SQL.
     fn fence(
         &self,
         assignment: &Assignment<'_>,
     ) -> Result<Arc<dyn Fn() -> bool + Send + Sync>, Error>;
-    /// Check the independently retained reviewed tariff before reserving.
-    fn check_tariff(&self, assignment: &Assignment<'_>) -> Result<(), Error>;
+    /// The exact independent owner-reviewed tariff commitment. Do not derive
+    /// it from a catalog price or from the Invocation's supplied object.
+    fn tariff_commitment(&self, assignment: &Assignment<'_>) -> Result<Digest, Error>;
     fn input_bound(&self, request: &ModelRequest) -> Option<u64>;
-    /// Actual measured charge against that exact retained tariff. Unknown
-    /// charge is not a zero charge or the reviewed maximum.
-    fn verified_charge(
-        &self,
-        assignment: &Assignment<'_>,
-        stamps: &RouteStamps,
-        usage: &TokenUsage,
-    ) -> Option<u64>;
 }
 
 /// Supplied only by the retained native owner, not deserialized from a client.
@@ -71,6 +65,7 @@ pub struct Invocation<'a> {
     pub account_scope: Option<&'a str>,
     pub output_tokens: u32,
     pub batch_id: u64,
+    pub tariff: &'a ReviewedTariff,
     pub stop: CancelToken,
 }
 
@@ -105,7 +100,17 @@ impl<'a, O: Owner> RouteNative<'a, O> {
             return Err(Error::Stale);
         }
         let now = self.owner.current(task)?;
-        self.owner.check_tariff(task)?;
+        if self.owner.tariff_commitment(task)? != r.tariff.commitment() {
+            return Err(Error::Revoked);
+        }
+        let a = task.stage.admission;
+        r.tariff.check(
+            r.route.stamps,
+            now,
+            a.request.deadline,
+            a.ceiling.tokens,
+            a.ceiling.micros,
+        )?;
         // Validate without encoding model input before any reservation.
         PreparedTranslation::check(task.stage, r.live, r.approved, now)
             .map_err(|_| Error::Denied)?;
@@ -143,6 +148,7 @@ impl<O: Owner> Native for RouteNative<'_, O> {
         if self.request.stop.is_cancelled()
             || !self.request.route.matches(task)
             || task.stage.review_commitment().ok() != Some(self.request.approved)
+            || self.owner.tariff_commitment(task)? != self.request.tariff.commitment()
         {
             return Err(Error::Revoked);
         }
@@ -186,9 +192,14 @@ impl<O: Owner> Native for RouteNative<'_, O> {
         candidate.verify_for_settlement(
             task,
             r.batch_id,
-            || !r.stop.is_cancelled() && fence() && owner.current(task).is_ok(),
+            || {
+                !r.stop.is_cancelled()
+                    && fence()
+                    && owner.current(task).is_ok()
+                    && owner.tariff_commitment(task).ok() == Some(r.tariff.commitment())
+            },
             || owner.now(),
-            |stamps, usage| owner.verified_charge(task, stamps, usage),
+            |stamps, usage| r.tariff.charge(*stamps, owner.now(), usage),
         )
     }
 }

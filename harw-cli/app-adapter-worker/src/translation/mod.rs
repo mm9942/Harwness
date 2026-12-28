@@ -3,6 +3,7 @@
 //! The existing owner dispatch supplies live authorization and handles charges.
 pub mod route;
 pub mod native;
+pub mod tariff;
 
 use crate::{Stage, page::LivePage};
 use harw_app_adapter::{Dialect, private_job::{Access, Digest}};
@@ -65,3 +66,6 @@ impl PreparedTranslation {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tariff_tests;

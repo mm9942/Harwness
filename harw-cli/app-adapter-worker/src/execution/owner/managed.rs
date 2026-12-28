@@ -292,8 +292,7 @@ mod tests {
     struct OwnerProof<'a> {
         admission: &'a Admission,
         stamps: crate::translation::route::RouteStamps,
-        charge: Option<u64>,
-        charge_reads: Cell<usize>,
+        tariff: [u8;32],
     }
 
     impl crate::translation::native::Owner for OwnerProof<'_> {
@@ -319,18 +318,12 @@ mod tests {
             self.current(task)?;
             Ok(std::sync::Arc::new(||true))
         }
-        fn check_tariff(&self, task: &Assignment<'_>) -> Result<(), Error> { self.current(task).map(|_| ()) }
+        fn tariff_commitment(&self, task: &Assignment<'_>) -> Result<[u8;32], Error> { self.current(task)?; Ok(self.tariff) }
         fn input_bound(&self, request: &harw_core::ModelRequest) -> Option<u64> {
             assert!(request.tools.is_empty());
             Some(40)
         }
-        fn verified_charge(&self, task: &Assignment<'_>, stamps: &crate::translation::route::RouteStamps, usage: &harw_types::TokenUsage) -> Option<u64> {
-            self.current(task).ok()?;
-            assert_eq!(stamps.resolution, self.stamps.resolution);
-            assert_eq!(usage.total(), 5);
-            self.charge_reads.set(self.charge_reads.get()+1);
-            self.charge
-        }
+
     }
 
     fn exercise_http_candidate(case: u8) -> Result<(),Error> {
@@ -375,7 +368,8 @@ mod tests {
             let body=serde_json::json!({"id":"fixture","object":"chat.completion","created":0,
                 "model":"offline-test","choices":[{"index":0,"message":{"role":"assistant",
                     "content":r#"{"values":["Hallo"]}"#},"finish_reason":"stop"}],
-                "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}).to_string();
+                "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,
+                    "prompt_tokens_details":{"cached_tokens":if case==7 {1} else {0}}}}).to_string();
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body)
                 .map_err(|_|Error::Invalid)?;
             Ok(request)
@@ -436,14 +430,18 @@ mod tests {
             }).collect(), ||Ok(()))?;
             tx.commit().map_err(|_|Error::Unknown)?;
             let floor = Floor(Cell::new(head));
-            let mut proof = OwnerProof { admission:&admission,stamps:route.stamps,
-                charge:if case==6 { Some(1) } else {None},charge_reads:Cell::new(0) };
+            use crate::translation::tariff::{Terms,ReviewedTariff};
+            let terms=Terms { stamps:route.stamps,source:[83;32],revision:1,valid_from:1,valid_until:100,
+                input_per_mtok_micros:100_000,output_per_mtok_micros:100_000,
+                cache_read_per_mtok_micros:None,cache_write_per_mtok_micros:None,reasoning_in_output:false };
+            let tariff=ReviewedTariff::open(terms,terms.commitment()?)?;
+            let mut proof = OwnerProof { admission:&admission,stamps:route.stamps,tariff:tariff.commitment() };
             if case==6 {
                 let mut stale_config=config.clone();
                 stale_config.providers.get_mut("fixture").ok_or(Error::Invalid)?.base_url="http://127.0.0.1:1/v1".into();
                 let invocation = Invocation { runtime:&rt,live:&live,approved,route:&route,config:&stale_config,
                     bindings:&bindings,home:home.path(),resolver:None,account_scope:None,
-                    output_tokens:8,batch_id:10,stop:harw_types::cancel::CancelToken::new() };
+                    output_tokens:8,batch_id:10,tariff:&tariff,stop:harw_types::cancel::CancelToken::new() };
                 let mut stale=RouteNative::new(&mut proof,invocation);
                 for caller in [41,42] {
                     let mut a=assignment(&stage,&claim);
@@ -453,9 +451,23 @@ mod tests {
                     assert!(floor.0.get()==head);
                 }
             }
+            if case==6 {
+                proof.tariff=[99;32];
+                let request = Invocation { runtime:&rt,live:&live,approved,route:&route,config:&config,
+                    bindings:&bindings,home:home.path(),resolver:None,account_scope:None,
+                    output_tokens:8,batch_id:10,tariff:&tariff,stop:harw_types::cancel::CancelToken::new() };
+                let mut stale=RouteNative::new(&mut proof,request);
+                let mut a=assignment(&stage,&claim);
+                a.account=route.stamps.account;a.route=route.stamps.route;a.model=route.stamps.model;
+                let mut managed=Managed::new(&mut stale,&floor,&book,&mut db,a);
+                assert!(matches!(stage.execute_managed(&claim,&mut managed,&42,&17,|_|Ok(claim.lease.expires_at)),Dispatch::Refused));
+                assert!(floor.0.get()==head);
+                drop(managed);drop(stale);
+                proof.tariff=tariff.commitment();
+            }
             let invocation = Invocation { runtime:&rt,live:&live,approved,route:&route,config:&config,
                 bindings:&bindings,home:home.path(),resolver:None,account_scope:None,
-                output_tokens:8,batch_id:10,stop:harw_types::cancel::CancelToken::new() };
+                output_tokens:8,batch_id:10,tariff:&tariff,stop:harw_types::cancel::CancelToken::new() };
             let mut native=RouteNative::new(&mut proof,invocation);
             for i in 0..2 {
                 let mut a=assignment(&stage,&claim);
@@ -479,7 +491,6 @@ mod tests {
                 }
             }
             drop(native);
-            assert_eq!(proof.charge_reads.get(),1);
             let tx=db.transaction().map_err(|_|Error::Invalid)?;
             let stored=book.load(&tx,floor.0.get())?;
             let expected=if case==6 {(95,39,1)}else{(36,30,1)};
