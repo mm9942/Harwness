@@ -47,6 +47,7 @@
 //! assert!(packed.selected.is_empty());
 //! ```
 
+pub mod adaptive;
 mod bm25;
 mod collapse;
 mod fuse;
