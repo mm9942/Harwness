@@ -332,3 +332,171 @@ impl<'a> TrainingStageVault<'a> {
         Ok(())
     }
 }
+
+/// A fresh local review of one exact staged metadata candidate and an
+/// independently authorized destination. It is not a network/export job,
+/// and cannot be reconstructed from a persisted approval or receipt ID.
+#[must_use]
+pub struct TrainingProjectionReview {
+    review: Review,
+    binding: ConsentBinding,
+    id: String,
+    material: [u8; 32],
+    events: usize,
+    destination: [u8; 32],
+    digest: [u8; 32],
+}
+
+/// ID-free metadata released to the trusted local owner after review. No
+/// source text, transport handle, tool grant, or serializable bearer proof.
+pub struct ReviewedTrainingMetadata {
+    destination: [u8; 32],
+    events: serde_json::Value,
+}
+impl ReviewedTrainingMetadata {
+    pub fn destination(&self) -> [u8; 32] {
+        self.destination
+    }
+    pub fn events(&self) -> &serde_json::Value {
+        &self.events
+    }
+}
+
+impl TrainingStageVault<'_> {
+    /// Verify the actual sealed record before presenting a fresh decision.
+    /// The destination is an opaque identity from the trusted local owner,
+    /// not an endpoint URL or permission supplied by a model.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_projection(
+        &self,
+        ctx: &OpContext,
+        ledger: &ConsentLedger,
+        binding: &ConsentBinding,
+        closed: &ClosedCapture,
+        journal: &TranscriptStateStore,
+        receipt: &StagedTrainingReceipt,
+        revision: ContentDigest,
+        expected_root: &Path,
+        destination: [u8; 32],
+        source_current: impl Fn(&ConsentBinding, [u8; 32]) -> bool,
+    ) -> Result<TrainingProjectionReview> {
+        if destination == [0; 32] {
+            return Err(StageError::Denied);
+        }
+        self.verify(ctx, ledger, binding, closed, journal, receipt, |b| {
+            source_current(b, destination)
+        })?;
+        let expires = Timestamp::now()
+            .checked_add(jiff::SignedDuration::from_secs(90))
+            .map_err(|_| StageError::Invalid)?;
+        let digest = *ContentDigest::of(
+            &serde_json::to_vec(&(
+                "harw.training.projection-review.v1",
+                (&binding.tenant, &binding.workspace, &binding.session),
+                binding.subject,
+                binding.dataset,
+                binding.source_revision,
+                binding.generation,
+                binding.registry,
+                binding.recipient,
+                binding.review_receipt,
+                (&receipt.id, receipt.digest, receipt.events),
+                destination,
+                revision,
+                expires,
+                ItemId::new().as_str(),
+            ))
+            .map_err(|_| StageError::Invalid)?,
+        )
+        .as_bytes();
+        let review = Review::begin_kind(
+            ctx,
+            Scope {
+                binding: digest,
+                tenant: binding.tenant.clone(),
+                workspace: binding.workspace.clone(),
+                session: binding.session.clone(),
+                revision,
+                expires,
+            },
+            expected_root,
+            "workbench.training-export.v1",
+        )
+        .ok_or(StageError::Denied)?;
+        Ok(TrainingProjectionReview {
+            review,
+            binding: binding.clone(),
+            id: receipt.id.clone(),
+            material: receipt.digest,
+            events: receipt.events,
+            destination,
+            digest,
+        })
+    }
+}
+
+impl TrainingProjectionReview {
+    /// The presenter shows the exact candidate and destination before approval.
+    pub fn scope(&self) -> (&ItemId, [u8; 32], [u8; 32], usize) {
+        (self.review.request(), self.digest, self.destination, self.events)
+    }
+
+    /// The review is consumed even on a mismatch. Actual ciphertext and source
+    /// are checked outside the Workbench lock, again after the approval. This
+    /// releases only local ID-free event metadata, never performs an export.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide(
+        self,
+        vault: &TrainingStageVault<'_>,
+        ctx: &OpContext,
+        ledger: &ConsentLedger,
+        binding: &ConsentBinding,
+        closed: &ClosedCapture,
+        journal: &TranscriptStateStore,
+        receipt: &StagedTrainingReceipt,
+        request: &ItemId,
+        digest: [u8; 32],
+        destination: [u8; 32],
+        decision: ReviewDecision,
+        source_current: impl Fn(&ConsentBinding, [u8; 32]) -> bool,
+    ) -> Result<ReviewedTrainingMetadata> {
+        if self.binding != *binding
+            || self.id != receipt.id
+            || self.material != receipt.digest
+            || self.events != receipt.events
+            || self.destination != destination
+            || self.digest != digest
+        {
+            return Err(StageError::Denied);
+        }
+        vault.verify(ctx, ledger, binding, closed, journal, receipt, |b| {
+            source_current(b, destination)
+        })?;
+        if self.review.decide(ctx, request, digest, decision, |proof| proof.matches(digest))
+            != Some(true)
+        {
+            return Err(StageError::Denied);
+        }
+        vault.verify(ctx, ledger, binding, closed, journal, receipt, |b| {
+            source_current(b, destination)
+        })?;
+        let candidate = vault.candidate(ctx, ledger, binding, closed, journal, &|b| {
+            source_current(b, destination)
+        })?;
+        if candidate.id != receipt.id || candidate.digest != receipt.digest
+            || candidate.events != receipt.events
+        {
+            return Err(StageError::Denied);
+        }
+        let mut body: serde_json::Value =
+            serde_json::from_slice(candidate.body.expose_secret()).map_err(|_| StageError::Invalid)?;
+        let events = body.get_mut("events").ok_or(StageError::Invalid)?.take();
+        if events.as_array().map(Vec::len) != Some(receipt.events)
+            || !vault.current(ctx,ledger,binding,closed,&|b| source_current(b,destination))
+            || ledger.reconcile_closed(binding,closed,journal).is_err()
+        {
+            return Err(StageError::Denied);
+        }
+        Ok(ReviewedTrainingMetadata { destination, events })
+    }
+}

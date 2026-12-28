@@ -289,7 +289,27 @@ mod tests {
         let wrong=LocalHpkeDekWrapper::new("fixture/training",1,CryptoPolicy::strongest(),SecretBox::new(vec![8;32].into_boxed_slice())).map_err(map("different key"))?;
         let other_vault=TrainingStageVault::create(&temp.path().join("staging"),&wrong).map_err(|_|TestError::Missing("wrong-key vault"))?;
         assert!(other_vault.verify(&ctx,&ledger,&binding,&closed,&journal,&receipt,|_|true).is_err());
+        // A separate local review binds the verified candidate to an exact
+        // destination. No raw text, transcript IDs or bearer export proof.
+        let destination=[9;32];
+        assert!(vault.begin_projection(&ctx,&ledger,&binding,&closed,&journal,&receipt,scope.revision,knowledge.root(),destination,|_,_|false).is_err());
+        for case in ["rejected","generic","swapped","wrong-destination","revoked-source","approved"] {
+            let review=vault.begin_projection(&ctx,&ledger,&binding,&closed,&journal,&receipt,scope.revision,knowledge.root(),destination,|_,_|true).map_err(|_|TestError::Missing("projection review"))?;
+            let (request,digest,actual_destination,count)=review.scope();
+            assert_eq!(actual_destination,destination);
+            assert_eq!(count,3);
+            let request=request.clone();
+            let decision=match case{"rejected"=>ReviewDecision::Rejected,"generic"=>ReviewDecision::Approved,_=>ReviewDecision::ApprovedOnce};
+            let result=review.decide(&vault,&ctx,&ledger,&binding,&closed,&journal,&receipt,&request,if case=="swapped"{[8;32]}else{digest},if case=="wrong-destination"{[10;32]}else{destination},decision,|_,_|case!="revoked-source");
+            assert_eq!(result.is_ok(),case=="approved", "{case}");
+            if let Ok(projection)=result {
+                assert_eq!(projection.events(),&serde_json::json!([{"kind":"user_message"},{"kind":"assistant_message"},{"kind":"terminal","state":"completed"}]));
+            }
+        }
+        let review=vault.begin_projection(&ctx,&ledger,&binding,&closed,&journal,&receipt,scope.revision,knowledge.root(),destination,|_,_|true).map_err(|_|TestError::Missing("projection review before revoke"))?;
+        let (request,digest,_,_)=review.scope();let request=request.clone();
         ledger.revoke(&binding.session);
+        assert!(review.decide(&vault,&ctx,&ledger,&binding,&closed,&journal,&receipt,&request,digest,destination,ReviewDecision::ApprovedOnce,|_,_|true).is_err());
         assert!(vault.verify(&ctx,&ledger,&binding,&closed,&journal,&receipt,|_|true).is_err());
         Ok(())
     }
