@@ -69,6 +69,8 @@ members = [
     "harw-model-catalog",
     # Compiled model lifecycle: no scheduler, storage or provider authority.
     "harw-native-model",
+    # Native model program links the existing host memory/evidence interfaces.
+    "harw-native-model-bridge",
     "harw-install",
     # Phase 1 — new crates (dependency-ordered):
     "harw-secrets",
