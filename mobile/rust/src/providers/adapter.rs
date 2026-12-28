@@ -1,14 +1,17 @@
 //! Embedded, process-local adapter. Registration limits this handle only.
 //! It authenticates neither an Android package nor a remote device.
 use super::analysis::{self, AnalysisInput, AnalysisPartition, AnalysisPermit, ExternalAnalysisRoute};
+use super::app_models::ExternalRolePin;
+use super::local_translation::{Pin, unavailable};
 use super::local_document::{ExternalDocumentReview, HINT_BYTES, LocalDocumentReview};
 use super::content::{ContentFrame, ContentPermit, ContentSource};
 use super::{
     ExternalChatPermit, ExternalDocumentPermit, LocalChatPermit, LocalDocumentPermit,
-    LocalPageFrame, ProviderStore,
+    AppFunction, LocalPageFrame, ProviderStore, ROUTE_WRITES, ensure_outside_runtime,
 };
-use crate::types::MobileError;
-use std::sync::{Arc, Mutex, Weak};
+use crate::{secrets::KeystoreSecretResolver, types::MobileError};
+use harw_config::app_models::{AppModelSelection, profile};
+use std::sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}};
 
 const VERSION: u16 = 1;
 const MAX_PENDING: usize = 64;
@@ -99,6 +102,7 @@ macro_rules! stoppable {
     )+};
 }
 stoppable!(
+    RoleFence,
     AnalysisPermit,
     ContentPermit,
     LocalChatPermit,
@@ -106,6 +110,34 @@ stoppable!(
     ExternalChatPermit,
     ExternalDocumentPermit
 );
+
+/// Invalidation only. This handle cannot issue a request or grant access.
+#[derive(uniffi::Object)]
+pub struct RoleFence {
+    local: Vec<Pin>,
+    external: Vec<ExternalRolePin>,
+    secrets: KeystoreSecretResolver,
+    cancelled: AtomicBool,
+}
+
+#[uniffi::export]
+impl RoleFence {
+    /// Check a single coherent view, including assignments for later stages.
+    /// Fail closed permanently on any error or change.
+    pub fn is_current(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) { return false; }
+        let valid = ROUTE_WRITES.lock().is_ok_and(|_guard| {
+            self.external.iter().all(ExternalRolePin::current_locked)
+                && self.local.iter().all(|pin| pin.current_locked(&self.secrets))
+        });
+        if !valid { self.cancel(); }
+        !self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
 
 #[derive(Default)]
 struct Active {
@@ -172,7 +204,10 @@ impl AppAdapterSession {
     ) -> Result<Arc<T>, MobileError> {
         self.check(capability)?;
         // Keystore callbacks can re-enter; never hold session state across preparation.
-        let permit = prepare(&self.store)?;
+        self.track(prepare(&self.store)?)
+    }
+
+    fn track<T: Stop + 'static>(&self, permit: Arc<T>) -> Result<Arc<T>, MobileError> {
         let error = {
             let mut state = self.active.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(active) = state.as_mut() {
@@ -201,6 +236,50 @@ impl AppAdapterSession {
             Ok(state) if state.is_some() => self.grants.clone(),
             _ => Vec::new(),
         }
+    }
+
+    /// Capture once before quoting the workflow. Disabled or implicit choices
+    /// cannot participate. Every requested role needs its usual session grant.
+    pub fn capture_role_fence(&self, roles: Vec<AppFunction>) -> Result<Arc<RoleFence>, MobileError> {
+        use AdapterCapability::*;
+        if !(1..=4).contains(&roles.len()) || roles.iter().enumerate().any(|(i, role)| {
+            *role == AppFunction::Chat || roles[..i].contains(role)
+        }) {
+            return Err(denied());
+        }
+        let local_translation = self.grants.contains(&TranslateDocument)
+            || self.grants.contains(&TranslateContent);
+        if roles.contains(&AppFunction::Translation) {
+            self.check([TranslateDocument, TranslateContent, ExternalDocument].into_iter()
+                .find(|grant| self.grants.contains(grant)).ok_or_else(denied)?)?;
+        }
+        if roles.iter().any(|r| *r != AppFunction::Translation) { self.check(AnalyzeContent)?; }
+        ensure_outside_runtime()?;
+        let store = &self.store;
+        let mut local = Vec::new();
+        let mut external = Vec::new();
+        {
+            let _lock = ROUTE_WRITES.lock().map_err(|_| unavailable())?;
+            let selections = profile::load(store.home.profile_dir()).map_err(|_| unavailable())?;
+            for role in roles {
+                let translation = role == AppFunction::Translation;
+                match selections.selection(role.into()) {
+                    AppModelSelection::Exact { .. } => {
+                        if translation && !local_translation { return Err(denied()); }
+                        local.push(Pin::capture(&store.home, &store.secrets, role.into())?.0);
+                    }
+                    selected @ AppModelSelection::External { .. } => {
+                        let grant = if translation { ExternalDocument } else { ExternalAnalysis };
+                        if !self.grants.contains(&grant) { return Err(denied()); }
+                        external.push(ExternalRolePin::capture(&store.home, role.into(), selected)?);
+                    }
+                    _ => return Err(unavailable()),
+                }
+            }
+        }
+        self.track(Arc::new(RoleFence {
+            local, external, secrets: store.secrets.clone(), cancelled: AtomicBool::new(false),
+        }))
     }
 
     /// Independent grant. Translation or selection access alone cannot run these calls.
@@ -402,6 +481,74 @@ impl Drop for AppAdapterSession {
 mod tests {
     use super::*;
     use AdapterCapability::*;
+
+    #[test]
+    fn role_fence_rejects_restored_assignments_between_permits()
+        -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    {
+        use crate::{
+            AppModelChoice, secrets::test_support::MemoryKeystore, types::{ProviderKind, ProviderRoute},
+        };
+        use AppFunction::{Translation, Verification};
+        let dir = tempfile::tempdir()?;
+        let store = ProviderStore::new(dir.path().to_str().ok_or("path")?.into(), MemoryKeystore::new())?;
+        let route = ProviderRoute {
+            id: "fence-fixture".into(), kind: ProviderKind::OpenAiCompatible,
+            base_url: "https://example.invalid/v1".into(), default_model: "first".into(),
+            has_secret: false, active: false,
+        };
+        {
+            let _lock = ROUTE_WRITES.lock().map_err(|_| "lock")?;
+            let prepared = store.prepare(&route, b"synthetic-fixture-key", &[])?;
+            store.persist_prepared(prepared)?;
+        }
+        store.set_route_models(route.id.clone(), vec!["first".into(), "second".into()])?;
+        let local = |model: &str| AppModelChoice::Exact {
+            provider: route.id.clone(), model: model.into(),
+        };
+        let external = |model: &str| AppModelChoice::External {
+            provider: "chatgpt-plan".into(), account: "a".repeat(64), model: model.into(),
+        };
+        store.set_app_model_assignment(Translation, local("first"))?;
+        store.set_app_model_assignment(Verification, external("gpt-a"))?;
+        let grants = vec![TranslateDocument, AnalyzeContent, ExternalAnalysis];
+        let manifest = || AdapterManifest {
+            contract_version: 1, app_id: "dev.harw.fixture".into(), requested: grants.clone(),
+        };
+        let limited = store.clone().register_app_adapter(manifest(), vec![TranslateDocument, AnalyzeContent])?;
+        assert!(limited.capture_role_fence(vec![Translation, Verification]).is_err());
+        let session = store.clone().register_app_adapter(manifest(), grants.clone())?;
+        for roles in [vec![], vec![AppFunction::Chat], vec![Verification, Verification]] {
+            assert!(session.capture_role_fence(roles).is_err());
+        }
+
+        // No verification permit exists yet. A fresh snapshot alone would
+        // see the original name after each of these assignment round trips.
+        let capture = || session.capture_role_fence(vec![Translation, Verification]);
+        let quoted = capture()?;
+        let translation_only = session.capture_role_fence(vec![Translation])?;
+        assert!(quoted.is_current());
+        store.set_app_model_assignment(Verification, external("gpt-b"))?;
+        store.set_app_model_assignment(Verification, external("gpt-a"))?;
+        assert!(!quoted.is_current());
+        assert!(translation_only.is_current());
+        let next = capture()?;
+        assert!(next.is_current());
+        store.set_app_model_assignment(Translation, local("second"))?;
+        store.set_app_model_assignment(Translation, local("first"))?;
+        assert!(!next.is_current() && !translation_only.is_current());
+        let config = capture()?;
+        store.set_route_models(route.id.clone(), vec!["first".into()])?;
+        assert!(!config.is_current());
+        let cancelled = capture()?;
+        cancelled.cancel();
+        assert!(!cancelled.is_current());
+        let last = capture()?;
+        assert!(last.is_current());
+        session.revoke();
+        assert!(!last.is_current() && capture().is_err());
+        Ok(())
+    }
 
     #[test]
     fn declarations_are_not_grants() {

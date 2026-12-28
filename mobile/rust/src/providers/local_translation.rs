@@ -201,6 +201,11 @@ impl Pin {
     }
     pub(super) fn current(&self, secrets: &KeystoreSecretResolver) -> bool {
         let Ok(_lock) = ROUTE_WRITES.lock() else { return false; };
+        self.current_locked(secrets)
+    }
+
+    /// Caller holds ROUTE_WRITES across the entire role set.
+    pub(super) fn current_locked(&self, secrets: &KeystoreSecretResolver) -> bool {
         Self::capture(&self.home, secrets,self.role).is_ok_and(|(fresh, _)| self.matches(&fresh))
     }
 }

@@ -122,6 +122,24 @@ The native text filter rejects common markers but cannot identify every secret.
    ordinal, slotId and verdict. Findings are untrusted advice. No writes to
    series memory, automatic correction or renderer effects occur.
 
+### Keep the same roles across the workflow
+
+Before preparing the first quote, call
+`val fence: RoleFence = session.captureRoleFence(roles)` with a
+`List<AppFunction>` containing TRANSLATION and each enabled auxiliary role
+once, including VERIFICATION even if its candidate does not exist yet.
+Use the existing grants for those exact local or external assignments.
+Keep this handle for the entire approval, execution and apply sequence.
+
+Check `fence.isCurrent()` before review, before preparing or executing each
+stage, at each external send and immediately before applying the candidate.
+This synchronous check reads local settings and may consult the keystore.
+Keep independent live account, renderer, consent and permit checks in place.
+A false result is permanent. Cancel all work and discard the candidate.
+Never recapture under the old approval, even if the original model name
+has returned. Call `fence.cancel()` and `fence.close()` on disposal.
+Revoking the session also invalidates the fence. It grants no send or write.
+
 ### External auxiliary calls (Kotlin UniFFI)
 
 Use `session.prepareExternalAnalysis(sourceLocale, targetLocale, input, tasks, routes)`

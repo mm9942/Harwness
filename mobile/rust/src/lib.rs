@@ -51,7 +51,7 @@ mod projection;
 mod provider;
 mod providers;
 #[cfg(feature = "app-provider-management")]
-pub use providers::adapter::{AdapterCapability, AdapterManifest, AppAdapterSession, ReviewedSelection, SelectionError};
+pub use providers::adapter::{AdapterCapability, AdapterManifest, AppAdapterSession, ReviewedSelection, RoleFence, SelectionError};
 #[cfg(feature = "app-provider-management")]
 pub use providers::analysis::{
     AnalysisFinding, AnalysisInput, AnalysisPartition, AnalysisPermit, AnalysisRequestReview,
