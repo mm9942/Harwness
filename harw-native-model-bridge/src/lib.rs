@@ -114,3 +114,7 @@ pub mod session_context;
 /// Opt-in advisory model input for the admitted WorkDriver state.
 #[cfg(feature = "work-state")]
 pub mod work_state;
+
+/// Linux prerequisites and native engine lifecycle on an isolated job worker.
+#[cfg(feature = "os-lifecycle")]
+pub mod os_lifecycle;
