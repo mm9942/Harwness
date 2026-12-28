@@ -460,3 +460,118 @@ fn exact_evidence_and_worker_revision_change_even_when_features_and_owner_stamp_
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn claimed_model_load_and_each_round_are_tied_to_the_exact_live_lease() {
+    use harw_plan_bridge::native_work_state::{NativeWorkFence, exact_work_source_receipt};
+    let f = Fixture::new();
+    let input = f.input();
+    let fence = NativeWorkFence {
+        scope: scope(),
+        lease: lease(),
+        source: exact_work_source_receipt(&input, &f.plan).unwrap(),
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut loads = 0;
+    let session = ClaimedWorkModel::start(
+        &input,
+        &f.plan,
+        || Ok(fence),
+        |owner| {
+            loads += 1;
+            assert_eq!(owner, scope());
+            Ok(model(calls.clone()))
+        },
+    )
+    .unwrap();
+    assert_eq!(loads, 1);
+    assert_eq!(
+        session.advise(&input, &f.plan, || Ok(fence)),
+        Ok(NativeWorkAdvice::ReviewCompletion)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let mut next = f.input();
+    next.iteration += 1;
+    let next_fence = NativeWorkFence {
+        source: exact_work_source_receipt(&next, &f.plan).unwrap(),
+        ..fence
+    };
+    assert_eq!(
+        session.advise(&next, &f.plan, || Ok(next_fence)),
+        Ok(NativeWorkAdvice::ReviewCompletion)
+    );
+    let new_lease = NativeWorkFence {
+        lease: ContentDigest::of(b"replacement lease"),
+        ..fence
+    };
+    assert_eq!(
+        session.advise(&input, &f.plan, || Ok(new_lease)),
+        Err(WorkRefusal::Stale)
+    );
+    assert_eq!(
+        session.advise(&input, &f.plan, || Ok(next_fence)),
+        Err(WorkRefusal::Stale)
+    );
+    let mut reads = 0;
+    assert_eq!(
+        session.advise(&input, &f.plan, || {
+            reads += 1;
+            if reads == 4 {
+                Err(WorkRefusal::Denied)
+            } else {
+                Ok(fence)
+            }
+        }),
+        Err(WorkRefusal::Denied)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn claimed_model_never_loads_unsupported_or_stale_state_and_discards_replaced_start() {
+    use harw_plan_bridge::native_work_state::{NativeWorkFence, exact_work_source_receipt};
+    let f = Fixture::new();
+    let input = f.input();
+    let fence = NativeWorkFence {
+        scope: scope(),
+        lease: lease(),
+        source: exact_work_source_receipt(&input, &f.plan).unwrap(),
+    };
+    let wrong = NativeWorkFence {
+        source: stamp(),
+        ..fence
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    assert!(matches!(
+        ClaimedWorkModel::<FixtureEngine>::start(
+            &input,
+            &f.plan,
+            || Ok(wrong),
+            |_| panic!("stale must not load")
+        ),
+        Err(WorkRefusal::Stale)
+    ));
+    assert!(matches!(
+        ClaimedWorkModel::<FixtureEngine>::start(
+            &input,
+            &f.plan,
+            || Err(WorkRefusal::Denied),
+            |_| panic!("denied must not load")
+        ),
+        Err(WorkRefusal::Denied)
+    ));
+    let mut reads = 0;
+    assert!(matches!(
+        ClaimedWorkModel::start(
+            &input,
+            &f.plan,
+            || {
+                reads += 1;
+                Ok(if reads == 2 { wrong } else { fence })
+            },
+            |_| Ok(model(calls.clone()))
+        ),
+        Err(WorkRefusal::Stale)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
