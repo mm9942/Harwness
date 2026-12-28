@@ -1,8 +1,9 @@
 //! Adapter projection for one approved Browser or Reader piece. No URL, DOM
 //! selector, markup or app-selected target enters model output.
-use harw_app_adapter::{Dialect, Snapshot, private_job::{Charge, Role, Value}, translation::Scope};
+use harw_app_adapter::{Dialect, Snapshot, SourceRef, TextSlot, private_job::{Charge, Role, Value}, translation::Scope};
 use harw_app_adapter_host::{Admission, VerifiedOutput};
-use harw_protocol::app_adapter::page::{Literal, PageBatch, PageProjection, ReaderPiece};
+use harw_protocol::app_adapter::page::{Digest, Literal, PageBatch, PageProjection, ReaderPiece, offer::BrowserSourceOffer};
+use zeroize::Zeroize;
 use harw_translation_memory::{Error, Result};
 
 /// Fresh compiler state supplied by the trusted owner on the current visit.
@@ -14,7 +15,54 @@ pub struct LivePage<'a> {
 }
 
 #[derive(PartialEq, Eq)]
-pub struct ReviewedPage(PageProjection, Option<ReaderPiece>);
+struct BrowserOfferPin { commitment:Digest,target_locale:String }
+
+#[derive(PartialEq, Eq)]
+pub struct ReviewedPage(PageProjection, Option<ReaderPiece>, Option<BrowserOfferPin>);
+
+struct PrivateSnapshot(Snapshot);
+impl Drop for PrivateSnapshot {
+    fn drop(&mut self){for slot in &mut self.0.slots{slot.text.zeroize();}}
+}
+
+/// One owner-local intake of an already authenticated recipient-decrypted
+/// Browser offer. The expected commitment, scope and projection must come
+/// from the independent owner review; never synthesize them from the offer.
+/// This does not authenticate transport or grant a model/job/URL.
+pub struct ReviewedBrowserSource {
+    source:PrivateSnapshot,
+    page:ReviewedPage,
+}
+
+impl ReviewedBrowserSource {
+    pub fn capture(
+        offer:BrowserSourceOffer,expected:Digest,scope:&harw_translation_memory::Scope,
+        admission:&Admission,approved:&PageProjection,
+    )->Result<Self>{
+        let commitment=offer.commitment();
+        let target_locale=offer.target_locale().to_owned();
+        let source=PrivateSnapshot(Snapshot{
+            source:SourceRef{dialect:Dialect::Browser,document:offer.document(),revision:offer.revision()},
+            slots:offer.into_slots().into_iter().map(|slot|TextSlot{id:slot.id,text:slot.text}).collect(),
+        });
+        let p=&admission.principal;
+        if expected==[0;32]||expected!=commitment||!scope.valid()||scope.source_locale!="und"
+            || scope.target_locale!=target_locale||scope.source_revision!=source.0.source.revision
+            || scope.owner!=p.owner||scope.device!=p.device||scope.profile!=p.profile
+            || scope.edition!=admission.request.piece_ref.edition_or_work{
+            return Err(Error::Denied);
+        }
+        let mut page=ReviewedPage::capture(&source.0,admission,approved)?;
+        page.2=Some(BrowserOfferPin{commitment,target_locale});
+        page.check_scope(admission,scope)?;
+        Ok(Self{source,page})
+    }
+
+    /// The caller still verifies the actual live foreground visit and
+    /// independent owner authorization before stage dispatch/application.
+    pub fn snapshot(&self)->&Snapshot{&self.source.0}
+    pub fn reviewed_page(&self)->&ReviewedPage{&self.page}
+}
 
 impl ReviewedPage {
     /// The owner supplies the independently frozen compiler projection.
@@ -29,7 +77,7 @@ impl ReviewedPage {
         {
             return Err(Error::Denied);
         }
-        let page = Self(approved.clone(), None);
+        let page = Self(approved.clone(), None, None);
         page.check(admission)?;
         Ok(page)
     }
@@ -52,7 +100,7 @@ impl ReviewedPage {
         {
             return Err(Error::Denied);
         }
-        let page = Self(approved.clone(), Some(piece));
+        let page = Self(approved.clone(), Some(piece), None);
         page.check(admission)?;
         Ok(page)
     }
@@ -61,6 +109,10 @@ impl ReviewedPage {
         &self, admission: &Admission, scope: &harw_translation_memory::Scope,
     ) -> Result<()> {
         self.check(admission)?;
+        if let Some(offer)=&self.2 {
+            if scope.source_locale!="und"||scope.target_locale!=offer.target_locale||
+                scope.source_revision!=self.0.revision{return Err(Error::Stale);}
+        }
         // Work-only memory remains work-only. A series association, when
         // granted separately, must agree with the approved Reader scope.
         if let Some(piece) = self.1 {
@@ -76,6 +128,9 @@ impl ReviewedPage {
 
     #[must_use]
     pub fn projection(&self) -> &PageProjection { &self.0 }
+
+    pub(super) fn offer_commitment(&self)->Option<Digest>{self.2.as_ref().map(|pin|pin.commitment)}
+
 
     pub(super) fn check(&self, admission: &Admission) -> Result<()> {
         let p = &self.0;

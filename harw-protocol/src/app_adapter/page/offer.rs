@@ -117,6 +117,13 @@ impl BrowserSourceOffer {
         &self.wire.slots
     }
 
+    /// Transfer the sensitive literal data into the owner-local adapter
+    /// without making a second copy. Does not grant execution authority.
+    pub fn into_slots(self) -> Vec<Literal> {
+        self.wire.slots
+    }
+
+
     /// Recheck live literals after review. Does not prove a native capture
     /// actually occurred or that a user granted disclosure.
     pub fn matches_source<'a>(

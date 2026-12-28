@@ -72,3 +72,51 @@ fn shared_request_and_result_compiler() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn authenticated_browser_offer_is_bound_to_owner_source_locale_and_stage_review() -> Result<()> {
+    use crate::page::ReviewedBrowserSource;
+    use harw_protocol::app_adapter::page::offer::BrowserSourceOffer;
+    let (a,mut plan,mut scope)=inputs();
+    plan.permissions=Access::AuthorizedSnapshot;
+    scope.source_locale="und".into();
+    let r=&a.request;
+    let projection=PageProjection{
+        document:7,revision:4,slot_ids:vec![77,18],
+        originals:source_digest(7,4,[(77,"Café"),(18,"Yes")]).ok_or(Error::Invalid)?,
+        manifest:r.job_ref.manifest,source_hash:r.piece_ref.source_hash,
+        protected_group:r.piece_ref.protected_group_digest,input:r.input_digest,
+        projection:a.projection,route:r.budget_reservation.resolution,
+    };
+    let offer=||BrowserSourceOffer::capture(7,4,"de",[(77,"Café"),(18,"Yes")]).ok_or(Error::Invalid);
+    let commitment=offer()?.commitment();
+    assert!(ReviewedBrowserSource::capture(offer()?,[99;32],&scope,&a,&projection).is_err());
+    let mut foreign_scope=scope.clone();foreign_scope.target_locale="fr".into();
+    assert!(ReviewedBrowserSource::capture(offer()?,commitment,&foreign_scope,&a,&projection).is_err());
+    foreign_scope=scope.clone();foreign_scope.source_locale="en".into();
+    assert!(ReviewedBrowserSource::capture(offer()?,commitment,&foreign_scope,&a,&projection).is_err());
+    let reordered=BrowserSourceOffer::capture(7,4,"de",[(18,"Yes"),(77,"Café")]).ok_or(Error::Invalid)?;
+    let reordered_commitment=reordered.commitment();
+    assert!(ReviewedBrowserSource::capture(reordered,reordered_commitment,&scope,&a,&projection).is_err());
+
+    let source=ReviewedBrowserSource::capture(offer()?,commitment,&scope,&a,&projection)?;
+    let snapshot=source.snapshot();
+    let review=source.reviewed_page();
+    let live=LivePage{snapshot,projection:&projection,reader:None};
+    let mut stage=fixture(&a,&plan,&scope,false);stage.page=Some(review);
+    let approved=stage.review_commitment()?;
+    let old=ReviewedPage::capture(snapshot,&a,&projection)?;
+    let mut legacy=fixture(&a,&plan,&scope,false);legacy.page=Some(&old);
+    let old_commitment=legacy.review_commitment()?;
+    assert_ne!(approved,old_commitment,"offer and legacy approvals must not be interchangeable");
+    assert!(PreparedTranslation::prepare(&stage,&live,old_commitment,1).is_err());
+    let prepared=PreparedTranslation::prepare(&stage,&live,approved,1)?;
+    let data:serde_json::Value=serde_json::from_str(prepared.input()).map_err(|_|Error::Invalid)?;
+    assert_eq!(data,serde_json::json!({"source_locale":"und","target_locale":"de","values":["Café","Yes"]}));
+    let batch=prepared.bind_result(&stage,&live,1,r#"{"values":["Kaffee","Ja"]}"#)?;
+    assert_eq!(batch.slots.iter().map(|slot|slot.id).collect::<Vec<_>>(),vec![77,18]);
+    let mut changed_scope=scope.clone();changed_scope.target_locale="fr".into();
+    let mut changed=fixture(&a,&plan,&changed_scope,false);changed.page=Some(review);
+    assert!(PreparedTranslation::prepare(&changed,&live,approved,1).is_err());
+    Ok(())
+}

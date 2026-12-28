@@ -107,7 +107,14 @@ impl Stage<'_> {
         let bytes = zeroize::Zeroizing::new(
             serde_json::to_vec(&reviewed).map_err(|_| Error::Invalid)?,
         );
-        Ok(blake3::derive_key("harwness.app-adapter.reviewed-translation.v2", &bytes))
+        let original=blake3::derive_key("harwness.app-adapter.reviewed-translation.v2", &bytes);
+        // Retain the exact old v2 commitment for pre-offer Browser/Reader
+        // paths. A new authenticated offer cannot inherit a legacy grant.
+        if let Some(offer)=self.page.and_then(|page|page.offer_commitment()){
+            let mut input=[0u8;64];
+            input[..32].copy_from_slice(&original);input[32..].copy_from_slice(&offer);
+            Ok(blake3::derive_key("harwness.app-adapter.reviewed-browser-offer.v3",&input))
+        }else{Ok(original)}
     }
 }
 
