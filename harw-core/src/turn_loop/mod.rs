@@ -3156,7 +3156,7 @@ async fn run_turn_with_approvals(
             transition_after_turn_failure(session, store, &ctx, &error).await;
             return Err(error);
         }
-        session.record_training_user(&ctx.turn_id);
+        session.record_training_user(&ctx.turn_id,store);
     }
 
     if !personal_compose {
@@ -5862,6 +5862,7 @@ async fn drive_turn(
     }
 
     // 7. Observer + Turn-Ende.
+    session.record_training_source_end(&handle.turn_id,store);
     emit(
         session,
         TurnEvent::TurnCompleted {

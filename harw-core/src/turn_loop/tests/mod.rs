@@ -4032,7 +4032,7 @@ async fn training_capture_actual_turn_without_ui_observer() -> TestResult {
         review_receipt:[5;32],
     };
     let mut consent=ConsentLedger::default();
-    let classes=std::collections::BTreeMap::from([("lookup".into(), ToolClass::Read)]);
+    let classes=std::collections::BTreeMap::from([("lookup".into(), ToolClass::Read),("other-read".into(),ToolClass::Read)]);
     let ttl=std::time::Duration::from_secs(60);
     consent.register(binding.clone(),classes.clone(),ttl,|seen,map,time|seen==&binding&&map==&classes&&time==ttl)
         .expect("synthetic independently verified consent");
@@ -4040,7 +4040,8 @@ async fn training_capture_actual_turn_without_ui_observer() -> TestResult {
     assert!(consent.current(&binding,&capture));
     assert!(session.set_training_event_tap(Some(tap)).is_ok());
     assert!(!session.live_emitter().is_observed(), "training must not trigger raw provider streaming");
-    let store = crate::state_store::InMemoryStateStore::new();
+    let temp=tempfile::tempdir().map_err(ctx("synthetic training journal"))?;
+    let store=crate::state_store::TranscriptStateStore::new(harw_session_store::TranscriptStore::new(temp.path()), |_|harw_types::ThreadRef::from_str("fixture-thread"));
     let model = ScriptedModel::new(vec![
         response_with(vec![call(&only, "lookup")]),
         crate::model::ModelResponse::text("synthetic answer"),
@@ -4058,6 +4059,18 @@ async fn training_capture_actual_turn_without_ui_observer() -> TestResult {
     assert!(matches!((requested, completed), (Some(a), Some(b)) if a < b));
     assert!(events.iter().any(|e| matches!(e, Shape::AssistantMessage { turn: got } if got == turn)));
     assert!(matches!(events.last(), Some(Shape::Terminal { turn: got, state: Terminal::Completed }) if got == turn));
+    assert!(consent.reconcile_closed(&binding,&closed,&store).is_ok(),"actual persisted user, assistant, tool request and result must reconcile");
+    let archive=harw_session_store::TranscriptStore::new(temp.path());
+    let mut records=archive.reader(session.id()).map_err(ctx("open synthetic journal"))?.collect::<Result<Vec<_>,_>>().map_err(ctx("read synthetic journal"))?;
+    let mut renamed=records.clone();
+    let request=renamed.iter_mut().find(|r|r.payload.get("type").and_then(|v|v.as_str())==Some("tool_call")).expect("durable tool call");
+    request.payload["tool_name"]=serde_json::json!("other-read");
+    archive.rewrite(session.id(),&renamed).map_err(ctx("rename synthetic journal tool"))?;
+    assert!(consent.reconcile_closed(&binding,&closed,&store).is_err(),"same-class tool substitution must not pass");
+    let result=records.iter_mut().find(|r|r.payload.get("type").and_then(|v|v.as_str())==Some("tool_result")).expect("durable tool result");
+    result.payload["result"]=serde_json::json!({"status":"error","message":"synthetic mismatch"});
+    archive.rewrite(session.id(),&records).map_err(ctx("rewrite synthetic journal"))?;
+    assert!(consent.reconcile_closed(&binding,&closed,&store).is_err(),"rewritten outcome must not pass source reconciliation");
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert_eq!(capture.state(), CaptureState::Active);
     let stale = session.live_emitter();

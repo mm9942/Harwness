@@ -1636,9 +1636,16 @@ impl AgentSession {
     }
 
     /// Called only after canonical UserMessage persistence succeeds.
-    pub(crate) fn record_training_user(&self, turn: &TurnId) {
-        if self.current_turn.as_ref() == Some(turn) {
-            if let Some(tap) = &self.training_event_tap { tap.record_user(turn); }
+    pub(crate) fn record_training_user(&self,turn:&TurnId,store:&dyn crate::state_store::StateStore) {
+        if self.current_turn.as_ref()==Some(turn) {
+            if let (Some(tap),Some(harw_protocol::items::TurnItem::UserMessage(user)))=(&self.training_event_tap,self.history().last()) {
+                tap.record_user_committed(turn,&user.id,store);
+            }
+        }
+    }
+    pub(crate) fn record_training_source_end(&self,turn:&TurnId,store:&dyn crate::state_store::StateStore) {
+        if self.current_turn.as_ref()==Some(turn) {
+            if let Some(tap)=&self.training_event_tap {tap.record_source_end(turn,store);}
         }
     }
 

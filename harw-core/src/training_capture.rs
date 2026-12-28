@@ -5,7 +5,10 @@ use harw_protocol::{
     TurnEvent,
     items::{ToolPlacement, TurnItem},
 };
-use harw_types::{SessionId, TenantId, ToolCallId, TurnId, WorkspaceId};
+use harw_types::{ItemId, SessionId, TenantId, ToolCallId, TurnId, WorkspaceId};
+mod source;
+pub use source::DurableCaptureSource;
+use source::{ArchiveCursor, UserAnchor};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
@@ -217,7 +220,7 @@ impl ConsentLedger {
             return Err(MountError::Invalid);
         }
         capture.closed_mode = true;
-        while let Some(row) = capture.receive() {
+        while let Some(row) = capture.receive_row() {
             if capture.pending.rows.len() >= MAX_QUEUE || !capture.pending.push(row) {
                 capture.invalidate();
                 return Err(MountError::Invalid);
@@ -241,6 +244,10 @@ impl ConsentLedger {
                     binding: binding.clone(),
                     turn,
                     rows: pending.rows,
+                    user_source: pending.user_source,
+                    assistant_ids: pending.assistant_ids,
+                    source_end: pending.source_end,
+                    tool_names: pending.tool_names,
                     state: capture.state.clone(),
                 }));
             }
@@ -309,7 +316,7 @@ pub struct TrainingEventTap {
     classes: Arc<BTreeMap<String, ToolClass>>,
     state: Arc<AtomicU8>,
     deadline: Instant,
-    tx: mpsc::Sender<Shape>,
+    tx: mpsc::Sender<CaptureRow>,
 }
 /// A live, nonserializable owner-local turn issued only by the actual capture
 /// receiver. No public constructor or clone, and no implication of durable
@@ -318,6 +325,10 @@ pub struct ClosedCapture {
     binding: ConsentBinding,
     turn: TurnId,
     rows: Vec<Shape>,
+    user_source: Option<UserAnchor>,
+    assistant_ids: Vec<Option<ItemId>>,
+    source_end: Option<ArchiveCursor>,
+    tool_names: HashMap<ToolCallId, String>,
     state: Arc<AtomicU8>,
 }
 impl ClosedCapture {
@@ -325,15 +336,50 @@ impl ClosedCapture {
         &self.turn
     }
 }
+enum CaptureRow {
+    Event(Shape, Option<UserAnchor>, Option<ItemId>, Option<String>),
+    End(TurnId, ArchiveCursor),
+}
 #[derive(Default)]
 struct PendingCapture {
     turn: Option<TurnId>,
     user: bool,
     calls: HashMap<ToolCallId, bool>,
     rows: Vec<Shape>,
+    user_source: Option<UserAnchor>,
+    assistant_ids: Vec<Option<ItemId>>,
+    source_end: Option<ArchiveCursor>,
+    tool_names: HashMap<ToolCallId, String>,
 }
 impl PendingCapture {
-    fn push(&mut self, row: Shape) -> bool {
+    fn push(&mut self, row: CaptureRow) -> bool {
+        let (row, user_source, assistant, tool_name) = match row {
+            CaptureRow::Event(row, user_source, assistant, tool_name) => {
+                (row, user_source, assistant, tool_name)
+            }
+            CaptureRow::End(turn, cursor) => {
+                if self.turn.as_ref() != Some(&turn)
+                    || !self.user
+                    || self.source_end.is_some()
+                    || self.terminal()
+                {
+                    return false;
+                }
+                self.source_end = Some(cursor);
+                return true;
+            }
+        };
+        if self.source_end.is_some()
+            && !matches!(
+                &row,
+                Shape::Terminal {
+                    state: Terminal::Completed,
+                    ..
+                }
+            )
+        {
+            return false;
+        }
         let id = match &row {
             Shape::Started { turn }
             | Shape::UserMessage { turn }
@@ -354,7 +400,12 @@ impl PendingCapture {
                 self.user = true;
                 true
             }
-            Shape::AssistantMessage { .. } if self.user => true,
+            Shape::AssistantMessage { .. } if self.user => assistant.as_ref().is_none_or(|id| {
+                !self
+                    .assistant_ids
+                    .iter()
+                    .any(|old| old.as_ref() == Some(id))
+            }),
             Shape::Requested { call, .. } if self.user && self.calls.len() < MAX_TOOLS => {
                 if self.calls.contains_key(call) {
                     false
@@ -376,6 +427,16 @@ impl PendingCapture {
             _ => false,
         };
         if valid {
+            match &row {
+                Shape::UserMessage { .. } => self.user_source = user_source,
+                Shape::AssistantMessage { .. } => self.assistant_ids.push(assistant),
+                Shape::Requested { call, .. } => {
+                    if let Some(name) = tool_name {
+                        self.tool_names.insert(call.clone(), name);
+                    }
+                }
+                _ => {}
+            }
             self.rows.push(row);
         }
         valid
@@ -393,7 +454,7 @@ pub struct TrainingCapture {
     recipient: [u8; 32],
     state: Arc<AtomicU8>,
     deadline: Instant,
-    rx: mpsc::Receiver<Shape>,
+    rx: mpsc::Receiver<CaptureRow>,
     pending: PendingCapture,
     closed_turns: HashSet<TurnId>,
     legacy_used: bool,
@@ -432,7 +493,12 @@ impl TrainingCapture {
             return None;
         }
         self.legacy_used = true;
-        self.receive()
+        while let Some(row) = self.receive_row() {
+            if let CaptureRow::Event(shape, _, _, _) = row {
+                return Some(shape);
+            }
+        }
+        None
     }
     fn invalidate(&mut self) {
         let _ =
@@ -440,7 +506,7 @@ impl TrainingCapture {
                 .compare_exchange(ACTIVE, INCOMPLETE, Ordering::AcqRel, Ordering::Acquire);
         self.pending = PendingCapture::default();
     }
-    fn receive(&mut self) -> Option<Shape> {
+    fn receive_row(&mut self) -> Option<CaptureRow> {
         if self.state() != CaptureState::Active {
             return None;
         }
@@ -538,6 +604,9 @@ impl TrainingEventTap {
                 .compare_exchange(ACTIVE, INCOMPLETE, Ordering::AcqRel, Ordering::Acquire);
     }
     fn send_shape(&self, value: Shape) {
+        self.send_row(CaptureRow::Event(value, None, None, None));
+    }
+    fn send_row(&self, value: CaptureRow) {
         if effective_state(&self.state, self.deadline) == ACTIVE && self.tx.try_send(value).is_err()
         {
             self.invalidate();
@@ -546,8 +615,35 @@ impl TrainingEventTap {
     pub(crate) fn record_start(&self, turn: &TurnId) {
         self.send_shape(Shape::Started { turn: turn.clone() });
     }
+    #[cfg(test)]
     pub(crate) fn record_user(&self, turn: &TurnId) {
         self.send_shape(Shape::UserMessage { turn: turn.clone() });
+    }
+    pub(crate) fn record_user_committed(
+        &self,
+        turn: &TurnId,
+        item: &ItemId,
+        store: &dyn crate::state_store::StateStore,
+    ) {
+        let anchor = ArchiveCursor::capture(store, &self.session).map(|cursor| UserAnchor {
+            item: item.clone(),
+            cursor,
+        });
+        self.send_row(CaptureRow::Event(
+            Shape::UserMessage { turn: turn.clone() },
+            anchor,
+            None,
+            None,
+        ));
+    }
+    pub(crate) fn record_source_end(
+        &self,
+        turn: &TurnId,
+        store: &dyn crate::state_store::StateStore,
+    ) {
+        if let Some(cursor) = ArchiveCursor::capture(store, &self.session) {
+            self.send_row(CaptureRow::End(turn.clone(), cursor));
+        }
     }
     /// Synchronous cheap projection; try_send is never a wait. Unknown tool or
     /// channel full/closed invalidates capture instead of silently losing rows.
@@ -561,9 +657,17 @@ impl TrainingEventTap {
             TurnEvent::ItemAdded { turn_id, item } => match item {
                 // User messages are recorded only after canonical persistence.
                 TurnItem::UserMessage(_) => return,
-                TurnItem::AssistantMessage(_) => Shape::AssistantMessage {
-                    turn: turn_id.clone(),
-                },
+                TurnItem::AssistantMessage(item) => {
+                    self.send_row(CaptureRow::Event(
+                        Shape::AssistantMessage {
+                            turn: turn_id.clone(),
+                        },
+                        None,
+                        Some(item.id.clone()),
+                        None,
+                    ));
+                    return;
+                }
                 _ => return,
             },
             TurnEvent::ToolCallRequested {
@@ -576,11 +680,17 @@ impl TrainingEventTap {
                     self.invalidate();
                     return;
                 };
-                Shape::Requested {
-                    turn: turn_id.clone(),
-                    call: call_id.clone(),
-                    class,
-                }
+                self.send_row(CaptureRow::Event(
+                    Shape::Requested {
+                        turn: turn_id.clone(),
+                        call: call_id.clone(),
+                        class,
+                    },
+                    None,
+                    None,
+                    Some(tool_name.clone()),
+                ));
+                return;
             }
             TurnEvent::ToolCallCompleted {
                 turn_id,
