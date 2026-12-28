@@ -222,7 +222,7 @@ impl Drop for OfferTicket {
     fn drop(&mut self) { self.0.life.retire(); }
 }
 impl Issuer {
-    fn source_current(
+    pub(super) fn source_current(
         &self,
         visit: &AppJobVisit,
         session: &SessionId,

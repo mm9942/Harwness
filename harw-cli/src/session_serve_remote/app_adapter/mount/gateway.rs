@@ -259,6 +259,22 @@ impl Gateway {
         Ok(Self { issuer, worker })
     }
 
+    /// Begin the separate installation key proof and local human review. The
+    /// protected installer supplies authenticated OS/custody inspection.
+    pub(in crate::session_serve_remote) fn present_companion_enrollment(
+        &self, ctx: &OpContext, visit: AppJobVisit, public: Vec<u8>, generation: u32,
+        revision: harw_types::ContentDigest, inspect: Arc<companion::InstallationInspect>,
+    ) -> Result<companion::EnrollmentPresentation, HostError> {
+        self.issuer.present_companion_enrollment(ctx,visit,public,generation,revision,inspect)
+    }
+
+    pub(in crate::session_serve_remote) fn decide_companion_enrollment(
+        &self, ctx: &OpContext, presented: companion::EnrollmentPresentation,
+        request: &ItemId, answer: ReviewDecision, signature: &[u8],
+    ) -> Result<Arc<companion::Enrollment>,HostError> {
+        self.issuer.approve_companion_enrollment(ctx,presented,request,answer,signature)
+    }
+
     /// First source-disclosure review on the existing authenticated owner
     /// visit. The local presenter must display the actual association, scope
     /// and recipient metadata; it may not synthesize approval from a job.

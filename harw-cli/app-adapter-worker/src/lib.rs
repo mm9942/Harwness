@@ -201,3 +201,6 @@ impl Stage<'_> {
         Ok(next)
     }
 }
+
+/// Proof of possession for separately reviewed installation enrollment.
+pub mod installation_proof;
