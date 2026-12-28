@@ -180,7 +180,9 @@ pub(in crate::session_serve_remote) struct OfferTicket(Arc<Entry>);
 pub(in crate::session_serve_remote) struct OfferDelivery {
     pub association: harw_protocol::app_adapter::companion::Association,
     pub visit: Digest,
-    pub recipient: Arc<PublicHpkeDekWrapper>,
+    /// Independently authenticated pin; not an authority from descriptor bytes.
+    pub recipient_pin: Digest,
+    pub recipient_descriptor: Vec<u8>,
 }
 impl OfferTicket {
     /// A failed or cancelled handoff cannot be retried. The callback must be
@@ -201,8 +203,10 @@ impl OfferTicket {
             let public = PublicHpkeDekWrapper::from_pinned(recipient.key_id(), recipient.key_generation(),
                 recipient.policy(), recipient.public_key_bytes().to_vec(), pin).map_err(|_| HostError::Revoked)?;
             if !current() || !e.live() || !e.scope.recipient_matches(&public) { return Err(HostError::Revoked); }
+            let descriptor=public.encode_public_descriptor().map_err(|_|HostError::Revoked)?;
+            if !current() || !e.live() { return Err(HostError::Revoked); }
             deliver(OfferDelivery { association: e.owner.registered_association().clone(),
-                visit: e.challenge.visit, recipient: Arc::new(public) })?;
+                visit: e.challenge.visit, recipient_pin:pin, recipient_descriptor:descriptor })?;
             if !current() || !e.live() || !e.life.delivered() { return Err(HostError::Revoked); }
             Ok(())
         };
