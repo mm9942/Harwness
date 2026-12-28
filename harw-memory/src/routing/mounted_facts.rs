@@ -46,6 +46,46 @@ pub struct NativeRecallMetadata {
     pub confidence: f32,
 }
 
+/// Outcome of an independent trusted runtime recheck of this exact fact
+/// revision. Model confidence and repeated usage are not evidence. The
+/// verifier must resolve the actual result and its content digest rather than
+/// grant truth from a claim, user/model-supplied digest or a cached verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeFactRevalidation {
+    Corroborated {
+        revision: harw_types::ContentDigest,
+        evidence: harw_types::ContentDigest,
+    },
+    Contradicted {
+        revision: harw_types::ContentDigest,
+        evidence: harw_types::ContentDigest,
+    },
+    Unverified,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeReviewRefusal {
+    Unreadable,
+    Stale,
+    Contradicted,
+    Unverified,
+}
+/// A currently corroborated observation can be presented for review. This is
+/// NOT a write permit or a persistent learning receipt. A later accept path
+/// must repeat the same currentness/authority checks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeReviewCandidate {
+    revision: harw_types::ContentDigest,
+    evidence: harw_types::ContentDigest,
+}
+impl NativeReviewCandidate {
+    pub fn revision(&self) -> harw_types::ContentDigest {
+        self.revision
+    }
+    pub fn evidence(&self) -> harw_types::ContentDigest {
+        self.evidence
+    }
+}
+
 #[derive(Debug)]
 pub enum MountedFactError {
     ScopeMismatch,
@@ -133,6 +173,52 @@ impl<'store> MountedFactSource<'store> {
                 updated: s.fact().updated,
                 confidence: s.fact().confidence,
             }))
+    }
+
+    /// A native advisor may propose a previously observed fact revision, but
+    /// only a current, independently corroborated result reaches review.
+    /// Both fact reads use the existing exact same-node mount and current
+    /// caller checks. The host-provided verifier is the independent evidence
+    /// boundary; it may not be implemented by the model itself. No writes,
+    /// grants, promotion, or claims of truth are made here.
+    pub fn review_native_observation<'turn>(
+        &self,
+        name: &str,
+        execution_node: &str,
+        observed: harw_types::ContentDigest,
+        mut current_access: impl FnMut(MemorySpaceRef<'store>, &str) -> Option<CurrentFactAccess<'turn>>,
+        verify: impl FnOnce(&NativeRecallMetadata) -> NativeFactRevalidation,
+    ) -> Result<NativeReviewCandidate, NativeReviewRefusal> {
+        let load = |access: &mut _| {
+            self.read_native_metadata(name, execution_node, access)
+                .map_err(|_| NativeReviewRefusal::Unreadable)?
+                .ok_or(NativeReviewRefusal::Unreadable)
+        };
+        let before = load(&mut current_access)?;
+        if before.revision != observed {
+            return Err(NativeReviewRefusal::Stale);
+        }
+        let result = verify(&before);
+        let after = load(&mut current_access)?;
+        if after.revision != observed {
+            return Err(NativeReviewRefusal::Stale);
+        }
+        match result {
+            NativeFactRevalidation::Corroborated { revision, evidence }
+                if revision == observed && evidence != observed =>
+            {
+                Ok(NativeReviewCandidate {
+                    revision: observed,
+                    evidence,
+                })
+            }
+            NativeFactRevalidation::Contradicted { revision, evidence }
+                if revision == observed && evidence != observed =>
+            {
+                Err(NativeReviewRefusal::Contradicted)
+            }
+            _ => Err(NativeReviewRefusal::Unverified),
+        }
     }
 
     /// Gets one selected record after checking the read grant and processor
@@ -312,6 +398,170 @@ mod tests {
                 .map_err(ctx("hidden"))?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn native_review_denies_contradiction_stale_revision_and_revoked_access() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("store"))?;
+        let origin = crate::project_part::OriginLabel::Project(
+            crate::project_part::ProjectId::parse(&"a".repeat(32)).map_err(ctx("id"))?,
+        );
+        let store = FactStore::open(root.path(), FactScope::Project)
+            .map_err(ctx("open"))?
+            .with_origin(origin.clone());
+        let mut fact = Fact {
+            name: "allowed-note".into(),
+            description: "hypothesis A".into(),
+            fact_type: FactType::Fact,
+            scope: FactScope::Project,
+            created: OffsetDateTime::UNIX_EPOCH,
+            updated: OffsetDateTime::UNIX_EPOCH,
+            confidence: 0.99,
+            sources: vec!["synthetic-source".into()],
+            tags: vec![],
+            body: "A".into(),
+        };
+        use crate::facts::{FactTerms, Sensitivity};
+        let terms = FactTerms {
+            sensitivity: Sensitivity::Normal,
+            valid_until: None,
+        };
+        store
+            .write_with_terms(&fact, terms)
+            .map_err(ctx("write A"))?;
+        let mounted =
+            MountedFactSource::from_verified_mount(SOURCE, &store).map_err(ctx("mount"))?;
+        fn allow<'a>(source: MemorySpaceRef<'a>, name: &str) -> Option<CurrentFactAccess<'a>> {
+            (source == SOURCE && name == "allowed-note")
+                .then_some(CurrentFactAccess { processor: None })
+        }
+        let observed = mounted
+            .read_native_metadata("allowed-note", SOURCE.storage_node, allow)
+            .map_err(ctx("read A"))?
+            .ok_or(TestError::Missing("A"))?
+            .revision;
+        let evidence = harw_types::ContentDigest::of(b"synthetic independently checked outcome");
+        let review = mounted
+            .review_native_observation("allowed-note", SOURCE.storage_node, observed, allow, |_| {
+                NativeFactRevalidation::Corroborated {
+                    revision: observed,
+                    evidence,
+                }
+            })
+            .map_err(|_| TestError::Missing("corroborated control"))?;
+        assert_eq!(review.revision(), observed);
+        assert_eq!(review.evidence(), evidence);
+        assert_eq!(
+            mounted.review_native_observation(
+                "allowed-note",
+                SOURCE.storage_node,
+                observed,
+                allow,
+                |_| NativeFactRevalidation::Contradicted {
+                    revision: observed,
+                    evidence
+                }
+            ),
+            Err(NativeReviewRefusal::Contradicted)
+        );
+        assert_eq!(
+            mounted.review_native_observation(
+                "allowed-note",
+                SOURCE.storage_node,
+                observed,
+                allow,
+                |_| NativeFactRevalidation::Unverified
+            ),
+            Err(NativeReviewRefusal::Unverified)
+        );
+        assert_eq!(
+            mounted.review_native_observation(
+                "allowed-note",
+                SOURCE.storage_node,
+                observed,
+                allow,
+                |_| NativeFactRevalidation::Corroborated {
+                    revision: evidence,
+                    evidence
+                }
+            ),
+            Err(NativeReviewRefusal::Unverified)
+        );
+        assert_eq!(
+            mounted.review_native_observation(
+                "allowed-note",
+                SOURCE.storage_node,
+                observed,
+                allow,
+                |_| NativeFactRevalidation::Corroborated {
+                    revision: observed,
+                    evidence: observed
+                }
+            ),
+            Err(NativeReviewRefusal::Unverified)
+        );
+        let live = std::cell::Cell::new(true);
+        assert_eq!(
+            mounted.review_native_observation(
+                "allowed-note",
+                SOURCE.storage_node,
+                observed,
+                |source, name| if live.get() {
+                    allow(source, name)
+                } else {
+                    None
+                },
+                |_| {
+                    live.set(false);
+                    NativeFactRevalidation::Corroborated {
+                        revision: observed,
+                        evidence,
+                    }
+                }
+            ),
+            Err(NativeReviewRefusal::Unreadable)
+        );
+        let changed = mounted.review_native_observation(
+            "allowed-note",
+            SOURCE.storage_node,
+            observed,
+            allow,
+            |_| {
+                fact.body = "B".into();
+                if store.write_with_terms(&fact, terms).is_err() {
+                    return NativeFactRevalidation::Unverified;
+                }
+                NativeFactRevalidation::Corroborated {
+                    revision: observed,
+                    evidence,
+                }
+            },
+        );
+        assert_eq!(changed, Err(NativeReviewRefusal::Stale));
+        assert_eq!(
+            mounted.review_native_observation(
+                "allowed-note",
+                SOURCE.storage_node,
+                observed,
+                allow,
+                |_| panic!("old revision must not be re-used")
+            ),
+            Err(NativeReviewRefusal::Stale)
+        );
+        drop(mounted);
+        drop(store);
+        let reopened = FactStore::open_existing(root.path(), FactScope::Project)
+            .map_err(ctx("reopen"))?
+            .with_origin(origin);
+        let mounted =
+            MountedFactSource::from_verified_mount(SOURCE, &reopened).map_err(ctx("remount"))?;
+        let b = mounted
+            .read_native_metadata("allowed-note", SOURCE.storage_node, allow)
+            .map_err(ctx("read B"))?
+            .ok_or(TestError::Missing("B"))?;
+        assert_ne!(b.revision, review.revision());
+        assert_eq!(review.revision(), observed);
         Ok(())
     }
 
