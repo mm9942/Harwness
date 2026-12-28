@@ -946,6 +946,31 @@ impl ToolMemory {
         self.own_knowledge(store)
     }
 
+    /// Native experience processing is restricted to the currently bound
+    /// project's own explicitly labelled knowledge. Do not reuse the much
+    /// broader shared/released project-read filter for this purpose.
+    pub(crate) fn native_diary_filter(&self, store: &KnowledgeStore) -> Result<OriginFilter, String> {
+        self.check_knowledge_read(store)?;
+        self.recheck()?;
+        self.require_active_part()?;
+        if !self.is_isolated()
+            && !self.shared_knowledge.as_ref().is_some_and(|shared| shared.root() == store.root())
+        {
+            return Err("unbound knowledge store".to_owned());
+        }
+        let project = self.own_project()
+            .and_then(|id| harw_knowledge::OriginProjectId::parse(id.as_str()))
+            .ok_or_else(|| "unknown project origin".to_owned())?;
+        if store.write_origin() != &KnowledgeOrigin::Project(project.clone()) {
+            return Err("unbound knowledge origin".to_owned());
+        }
+        Ok(OriginFilter {
+            general: false,
+            unknown: false,
+            projects: OriginProjects::Only(std::iter::once(project).collect()),
+        })
+    }
+
     /// Ob diese Sitzung in ihren Wissensspeicher schreiben darf.
     pub(crate) fn check_knowledge_write(
         &self,
