@@ -10,7 +10,7 @@ use harw_job_store::{RecordStore, StoreError, StoreRecord};
 use harw_secrets::{CryptoPolicy, DekWrapper, SecretId, SecretRecord, envelope};
 use secrecy::{ExposeSecret, SecretVec};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 const MAX_STAGED_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +351,7 @@ pub struct TrainingProjectionReview {
 /// source text, transport handle, tool grant, or serializable bearer proof.
 pub struct ReviewedTrainingMetadata {
     destination: [u8; 32],
+    lineage: TrajectoryLineage,
     events: serde_json::Value,
 }
 impl ReviewedTrainingMetadata {
@@ -497,7 +498,20 @@ impl TrainingProjectionReview {
         {
             return Err(StageError::Denied);
         }
-        Ok(ReviewedTrainingMetadata { destination, events })
+        // Preserve only private commitments. All versions of a session in
+        // this dataset remain in the same cohort independently of the turn,
+        // renewed consent, or source revision. Do not expose raw session IDs.
+        let cohort=*ContentDigest::of(&serde_json::to_vec(&(
+            "harw.training.session-cohort.v1",&binding.tenant,&binding.workspace,
+            &binding.session,binding.dataset,
+        )).map_err(|_|StageError::Invalid)?).as_bytes();
+        let record=*ContentDigest::of(&serde_json::to_vec(&(
+            "harw.training.corpus-record.v1",&receipt.id,
+        )).map_err(|_|StageError::Invalid)?).as_bytes();
+        Ok(ReviewedTrainingMetadata {
+            destination,events,
+            lineage:TrajectoryLineage{dataset:binding.dataset,cohort,record},
+        })
     }
 }
 
@@ -515,8 +529,15 @@ pub enum TrajectoryEvent {
 /// One compact sequence and target offsets. No quadratic prefix copies.
 /// This is a local supervised next-tool-class dataset candidate, not an
 /// executable instruction, network export, or verified optimal policy.
+#[derive(Clone,Copy)]
+struct TrajectoryLineage {
+    dataset:[u8;32],
+    cohort:[u8;32],
+    record:[u8;32],
+}
 pub struct ToolTrajectory {
     destination: [u8;32],
+    lineage: TrajectoryLineage,
     sequence: Vec<TrajectoryEvent>,
     targets: Vec<(usize,ToolClass)>,
 }
@@ -594,17 +615,91 @@ impl ReviewedTrainingMetadata {
                 _=>return Err(StageError::Invalid),
             }
         }
-        Ok(ToolTrajectory{destination:self.destination,sequence,targets})
+        Ok(ToolTrajectory{destination:self.destination,lineage:self.lineage,sequence,targets})
+    }
+}
+
+/// Fixed cohort partition. The observed class is a supervised label only;
+/// the split does not prove independence of different sessions or quality.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum TrainingSplit { Train, Validation, Test }
+
+/// Owner-local bounded corpus of already reviewed turns for one exact
+/// dataset and destination. The seed is immutable, cohorts are sticky,
+/// and private lineage commitments and raw session IDs are never emitted.
+/// Durable seed selection, cross-session near-duplicate checks, revocation
+/// across snapshots, and training/export remain separate owner duties.
+pub struct ToolTrajectoryCorpus {
+    dataset:[u8;32],
+    destination:[u8;32],
+    seed:[u8;32],
+    records:HashSet<[u8;32]>,
+    rows:Vec<(TrainingSplit,ToolTrajectory)>,
+    examples:usize,
+}
+impl ToolTrajectoryCorpus {
+    const MAX_TURNS:usize=256;
+    const MAX_EXAMPLES:usize=4096;
+    pub fn new(dataset:[u8;32],destination:[u8;32],seed:[u8;32])->Result<Self>{
+        if [dataset,destination,seed].contains(&[0;32]){return Err(StageError::Invalid);}
+        Ok(Self{dataset,destination,seed,records:HashSet::new(),rows:Vec::new(),examples:0})
+    }
+    fn partition(&self,cohort:[u8;32])->TrainingSplit{
+        let mut bytes=Vec::with_capacity(96);
+        bytes.extend_from_slice(b"harw.training.cohort-partition.v1\0");
+        bytes.extend(self.seed);
+        bytes.extend(cohort);
+        match ContentDigest::of(&bytes).as_bytes()[0]{
+            0..=204=>TrainingSplit::Train,
+            205..=229=>TrainingSplit::Validation,
+            _=>TrainingSplit::Test,
+        }
+    }
+    /// Consumes the approved turn, rejects repeated records even if a new
+    /// review or cohort assignment is attempted, and checks all limits
+    /// before mutation. Zero-label turns are retained as deduplication
+    /// records, not invented negative/terminal examples.
+    pub fn add(&mut self,trajectory:ToolTrajectory)->Result<TrainingSplit>{
+        let lineage=trajectory.lineage;
+        if lineage.dataset!=self.dataset || trajectory.destination!=self.destination
+            || [lineage.cohort,lineage.record].contains(&[0;32])
+            || self.records.contains(&lineage.record){
+            return Err(StageError::Denied);
+        }
+        let count=self.examples.checked_add(trajectory.len()).ok_or(StageError::Invalid)?;
+        if self.rows.len()>=Self::MAX_TURNS || count>Self::MAX_EXAMPLES{return Err(StageError::Invalid);}
+        let split=self.partition(lineage.cohort);
+        self.records.insert(lineage.record);
+        self.rows.push((split,trajectory));
+        self.examples=count;
+        Ok(split)
+    }
+    fn examples(&self,split:TrainingSplit)->impl Iterator<Item=ToolTrajectoryExample<'_>>+'_{
+        self.rows.iter().filter(move |(actual,_)|*actual==split)
+            .flat_map(|(_,trajectory)|(0..trajectory.len()).filter_map(move |i|trajectory.example(i)))
+    }
+    pub fn training_examples(&self)->impl Iterator<Item=ToolTrajectoryExample<'_>>+'_{
+        self.examples(TrainingSplit::Train)
+    }
+    pub fn validation_examples(&self)->impl Iterator<Item=ToolTrajectoryExample<'_>>+'_{
+        self.examples(TrainingSplit::Validation)
+    }
+    pub fn test_examples(&self)->impl Iterator<Item=ToolTrajectoryExample<'_>>+'_{
+        self.examples(TrainingSplit::Test)
     }
 }
 
 #[cfg(test)]
 mod trajectory_tests {
     use super::*;
+    fn lineage()->TrajectoryLineage{
+        TrajectoryLineage{dataset:[7;32],cohort:[5;32],record:[3;32]}
+    }
     #[test]
     fn supervised_examples_never_see_future_events_or_infer_unobserved_labels() {
         let input=ReviewedTrainingMetadata{
             destination:[9;32],
+            lineage:lineage(),
             events:serde_json::json!([
                 {"kind":"user_message"},
                 {"kind":"tool_request","ordinal":0,"class":"read"},
@@ -631,6 +726,44 @@ mod trajectory_tests {
         assert!(trajectory.example(3).is_none());
     }
     #[test]
+    fn corpus_keeps_cohorts_together_and_rejects_duplicate_or_foreign_turns() {
+        let make=|cohort:u8,turn:u8,dataset:u8,destination:u8| ToolTrajectory{
+            destination:[destination;32],
+            lineage:TrajectoryLineage{dataset:[dataset;32],cohort:[cohort;32],record:[turn;32]},
+            sequence:vec![TrajectoryEvent::UserMessage],
+            targets:vec![(1,ToolClass::Read)],
+        };
+        let mut corpus=ToolTrajectoryCorpus::new([7;32],[9;32],[1;32]).unwrap();
+        let a=corpus.add(make(2,3,7,9)).unwrap();
+        assert_eq!(a,corpus.add(make(2,4,7,9)).unwrap(),"same session must stay in the same split");
+        assert!(corpus.add(make(5,3,7,9)).is_err(),"replayed record even with changed cohort");
+        assert!(corpus.add(make(5,6,8,9)).is_err(),"foreign dataset");
+        assert!(corpus.add(make(5,6,7,8)).is_err(),"foreign recipient");
+        for i in 10..110 { corpus.add(make(i,i,7,9)).unwrap(); }
+        let count=corpus.training_examples().count()+corpus.validation_examples().count()+corpus.test_examples().count();
+        assert_eq!(count,102);
+        assert!(corpus.training_examples().count()>0 && corpus.validation_examples().count()>0 && corpus.test_examples().count()>0);
+        let mut other=ToolTrajectoryCorpus::new([7;32],[9;32],[1;32]).unwrap();
+        assert_eq!(a,other.add(make(2,4,7,9)).unwrap(),"same frozen seed is reproducible");
+        assert!(ToolTrajectoryCorpus::new([7;32],[9;32],[0;32]).is_err());
+    }
+    #[test]
+    fn corpus_limits_are_atomic_and_do_not_create_partial_rows() {
+        let make=|turn:u16,labels:usize| {
+            let mut record=[0;32];record[..2].copy_from_slice(&turn.to_be_bytes());
+            ToolTrajectory{destination:[9;32],lineage:TrajectoryLineage{dataset:[7;32],cohort:[5;32],record},
+                sequence:vec![TrajectoryEvent::UserMessage],targets:vec![(1,ToolClass::Read);labels]}
+        };
+        let mut corpus=ToolTrajectoryCorpus::new([7;32],[9;32],[1;32]).unwrap();
+        for i in 1..=16 { corpus.add(make(i,256)).unwrap(); }
+        assert!(corpus.add(make(17,1)).is_err());
+        assert_eq!(corpus.training_examples().count()+corpus.validation_examples().count()+corpus.test_examples().count(),4096);
+        for i in 17..=256 { corpus.add(make(i,0)).unwrap(); }
+        assert!(corpus.add(make(257,0)).is_err());
+        assert_eq!(corpus.rows.len(),256);
+        assert_eq!(corpus.records.len(),256);
+    }
+    #[test]
     fn malformed_or_unsupported_trajectories_never_produce_training_rows() {
         for events in [
             serde_json::json!([{"kind":"user_message","text":"do not accept"}]),
@@ -641,9 +774,9 @@ mod trajectory_tests {
             serde_json::json!([{"kind":"user_message"},{"kind":"terminal","state":"completed"},{"kind":"assistant_message"}]),
             serde_json::json!([{"kind":"user_message"},{"kind":"terminal","state":"failed"}]),
         ] {
-            assert!(ReviewedTrainingMetadata{destination:[9;32],events}.into_tool_trajectory().is_err());
+            assert!(ReviewedTrainingMetadata{destination:[9;32],lineage:lineage(),events}.into_tool_trajectory().is_err());
         }
-        let no_tools=ReviewedTrainingMetadata{destination:[9;32],events:serde_json::json!([{"kind":"user_message"},{"kind":"assistant_message"},{"kind":"terminal","state":"completed"}])}.into_tool_trajectory().unwrap();
+        let no_tools=ReviewedTrainingMetadata{destination:[9;32],lineage:lineage(),events:serde_json::json!([{"kind":"user_message"},{"kind":"assistant_message"},{"kind":"terminal","state":"completed"}])}.into_tool_trajectory().unwrap();
         assert_eq!(no_tools.len(),0);
     }
 }

@@ -307,6 +307,9 @@ mod tests {
                 let trajectory=projection.into_tool_trajectory().map_err(|_|TestError::Missing("approved trajectory"))?;
                 assert_eq!(trajectory.destination(),destination);
                 assert!(trajectory.is_empty(),"a real completed turn without tools must not invent a training label");
+                let mut corpus=super::training_stage::ToolTrajectoryCorpus::new(binding.dataset,destination,[5;32]).map_err(|_|TestError::Missing("corpus"))?;
+                corpus.add(trajectory).map_err(|_|TestError::Missing("actual reviewed corpus"))?;
+                assert_eq!(corpus.training_examples().count()+corpus.validation_examples().count()+corpus.test_examples().count(),0);
             }
         }
         let review=vault.begin_projection(&ctx,&ledger,&binding,&closed,&journal,&receipt,scope.revision,knowledge.root(),destination,|_,_|true).map_err(|_|TestError::Missing("projection review before revoke"))?;
