@@ -141,6 +141,22 @@ pub(super) fn recipient(wrapper: &dyn DekWrapper) -> Option<[u8; 32]> {
 }
 
 impl NodeEnrollment {
+    /// Burn one registration inside the existing encrypted intent. The
+    /// SDK must also hold the independent owner selection. A lost reply
+    /// or revocation after the write cannot re-arm the registration.
+    #[cfg(feature = "companion")]
+    pub fn claim_series_page(&self, reference: u64, expected: &registry::Decision) -> bool {
+        if !self.current_series_page(reference, expected) { return false; }
+        let (vault, lease) = {
+            let Ok(entries) = self.entries.try_read() else { return false; };
+            let Some(entry) = entries.get(&reference) else { return false; };
+            let Some(vault) = &entry.approval.vault else { return false; };
+            if entry.approval.binding != expected.issued.binding { return false; }
+            (vault.clone(), entry.lease.clone())
+        };
+        vault.claim_series(lease.as_ref()) && self.current_series_page(reference, expected)
+    }
+
     /// Narrow native guard. Re-open the exact enrolled page lease without
     /// consuming, arming or restoring an operation. Never hold the entries
     /// lock across a foreground capture or owner callback.

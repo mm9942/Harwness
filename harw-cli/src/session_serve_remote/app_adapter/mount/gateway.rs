@@ -1,5 +1,6 @@
 //! Only the gateway composition owns this registration. No serve poller,
 //! transport handler, model tool or alternate approval surface.
+pub(in crate::session_serve_remote) mod series;
 use super::completion::{Completion, checkpoint::Checkpoint};
 use super::*;
 use harw_app_adapter_worker::execution::owner::managed::{Admission, Cost, JobRef, Principal};
@@ -137,6 +138,7 @@ fn wall_seconds() -> Option<u64> {
 /// owner inspection. The provider cannot select account, model, or tariff.
 /// The gateway's existing claim/member fences still run outside inference.
 struct GatewayOwner<'a> {
+    series: Option<series::Gate>,
     installed: &'a Installed,
     admission: &'a Admission,
     host: &'a SessionHost,
@@ -145,7 +147,8 @@ struct GatewayOwner<'a> {
 impl GatewayOwner<'_> {
     fn live(&self) -> bool {
         let i = self.installed;
-        self.host.epoch() == i.registration.host_epoch
+        self.series.as_ref().is_none_or(series::Gate::live)
+            && self.host.epoch() == i.registration.host_epoch
             && !self.host.is_draining()
             && Timestamp::now() < i.registration.expires
             && (i.inspect)() == Some(i.auth)
@@ -208,6 +211,7 @@ impl Owner for GatewayOwner<'_> {
         self.current(task)?;
         let i = self.installed;
         let inspect = Arc::clone(&i.inspect);
+        let series = self.series.clone();
         let expected = i.auth;
         let expires = i.registration.expires.min(task.claim.lease.expires_at);
         let deadline = task
@@ -220,7 +224,8 @@ impl Owner for GatewayOwner<'_> {
         let host = self.host.clone();
         let epoch = i.registration.host_epoch;
         Ok(Arc::new(move || {
-            host.epoch() == epoch
+            series.as_ref().is_none_or(series::Gate::live)
+                && host.epoch() == epoch
                 && !host.is_draining()
                 && Timestamp::now() < expires
                 && wall_seconds().is_some_and(|now| now < deadline)
@@ -460,6 +465,23 @@ impl Gateway {
         ledger: &Ledger<'_>,
         db: &mut OwnerConnection,
     ) -> Result<Option<Completion>, HostError> {
+        self.run_reviewed_translation(installed, revision, stage, invocation, input_bound,
+            recipient, ledger, db, None)
+    }
+
+    /// Native presenter only. The ordinary entry above never selects memory.
+    pub(in crate::session_serve_remote) fn run_reviewed_translation(
+        &self,
+        installed: &Installed,
+        revision: u64,
+        stage: &Stage<'_>,
+        invocation: Invocation<'_>,
+        input_bound: &dyn Fn(&ModelRequest) -> Option<u64>,
+        recipient: &dyn harw_secrets::DekWrapper,
+        ledger: &Ledger<'_>,
+        db: &mut OwnerConnection,
+        review: Option<series::Review<'_>>,
+    ) -> Result<Option<Completion>, HostError> {
         let expected = installed.auth;
         if invocation.approved != installed.stage
             || invocation.tariff.commitment() != expected.tariff
@@ -470,7 +492,10 @@ impl Gateway {
         {
             return Err(HostError::Revoked);
         }
+        let live = invocation.live;
+        let book = series::Bound::attach(installed, stage, review, live)?;
         let mut owner = GatewayOwner {
+            series: book.gate(),
             installed,
             admission: stage.admission,
             host: &self.issuer.1,
@@ -478,6 +503,7 @@ impl Gateway {
         };
         let mut native = RouteNative::new(&mut owner, invocation);
         self.run(
+            &book,
             installed,
             revision,
             stage,
@@ -495,6 +521,7 @@ impl Gateway {
     /// keeps the lane and issuer within the ingress lifetime.
     fn run<N: Native>(
         &self,
+        book: &series::Bound<'_>,
         installed: &Installed,
         revision: u64,
         stage: &Stage<'_>,
@@ -537,7 +564,7 @@ impl Gateway {
             route: expected.route,
             model: expected.model,
         };
-        let mut owner = Managed::new(native, installed.retained.as_ref(), ledger, db, assignment);
+        let mut owner = Managed::new(native, book, ledger, db, assignment);
         let outcome = self.issuer.run_managed(
             &installed.member,
             r.binding,
@@ -548,17 +575,30 @@ impl Gateway {
             grant,
             recipient,
             &installed.retained,
-            |owner, claim, _, _| {
+            |owner, claim, commit, _| {
                 if claim != admitted.claim() {
                     return Err(ExecutionError::Stale);
                 }
+                // The receipt is now authoritative. Run no new provider
+                // operation on a missing approval, failed CAS or lost reply.
+                book.settle(owner, stage, commit, || {
+                    let request = Request::Result { job: r.job.clone() };
+                    self.issuer.local_job(Origin::Dispatch(&installed.member), &request, |job| {
+                        if job.binding != r.binding || job.reviewed_stage != installed.stage {
+                            return Err(HostError::Revoked);
+                        }
+                        job.check_claim(&self.issuer.0.records, claim)
+                    }).is_ok()
+                })?;
                 let row = owner.reopen()?;
                 // The retained head is pinned inside run_managed at the
                 // final store write. Check the same independent authorization
                 // here, even if the job outlived the originating connection.
                 let inspect = installed.inspect.clone();
+                let series = book.gate();
                 Ok((row, move |domain: Domain, _: Head| {
                     domain == expected.domain && inspect() == Some(expected)
+                        && series.as_ref().is_none_or(series::Gate::live)
                 }))
             },
         );

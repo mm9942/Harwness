@@ -267,8 +267,12 @@ mod tests {
         tx.commit().map_err(|_| Error::Custody)?;
         let stage_pin = stage.review_commitment()?;
         let wrapping_pin = key.public_wrap_pin().ok_or(Error::Custody)?;
-        let vault = Vault { key: &key, partition: [9;32], head: Head::EMPTY, scope: &scope };
-        for case in 0..9 {
+        let mut acknowledged = Head::EMPTY;
+        for case in 0..10 {
+            // Simulate an exact reconciliation from the independently
+            // acknowledged head. Never run a second reserve or invocation.
+            let vault = Vault { key: &key, partition: [9;32], head: acknowledged, scope: &scope };
+            let access = if case == 9 { Access { context: [7;32], ..access } } else { access };
             let decision = Decision { subject: 1, sense: 1, piece: r.piece_ref, span: (0, 3),
                 fact: Fact::Alias { name: "abc".into() }, expires_at: 40, locked: false };
             let approved_commitment = stage.fact_commitment(&receipt, &slots[0], &Review::Confirm, &decision)?;
@@ -280,7 +284,7 @@ mod tests {
                 if case == 3 && checks.get() > 4 { return None; }
                 Some(ReviewRecord {
                     access, book, source: scope.clone(), partition: vault.partition,
-                    memory_head: Head::EMPTY, wrapping_pin, stages: vec![stage_pin],
+                    memory_head: vault.head, wrapping_pin, stages: vec![stage_pin],
                     selected: Some(OwnerSelection {
                         binding: [1;32], account: [3;32], owner: 1, device: 8, profile: 9,
                         tenant: 1, workspace: 1, installation: 1, channel_epoch: 1, instance: 20,
@@ -315,10 +319,16 @@ mod tests {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|_| Error::Custody)?;
             let result = stage.confirm_series_reviewed(tx, &vault, &lease, 1, &approval, &settled,
-                &current, facts, |_, _, _, _| { assert_eq!(case, 8); Ok(()) });
+                &current, facts, |_, _, before, after| {
+                    assert!(case >= 8);
+                    if case == 9 { assert_eq!(before, after); }
+                    Ok(())
+                });
             let head = SqliteCustody::attach(&db, vault.partition, scope.clone())?.load(&scope)?.0;
-            if case == 8 {
+            if case >= 8 {
                 assert_eq!(result?, head);
+                if case == 9 { assert_eq!(head, acknowledged); }
+                acknowledged = head;
                 assert_eq!(head.revision, 1);
             } else {
                 assert_eq!(result, Err(Error::Denied));

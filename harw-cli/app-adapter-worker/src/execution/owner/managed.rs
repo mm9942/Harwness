@@ -8,6 +8,12 @@ use harw_app_adapter_host::Authority;
 /// Implemented by the retained gateway checkpoint. There is no in-memory
 /// default, SQL-derived floor or provisioning path in the runner.
 pub trait Custody {
+    /// Optional local inspection of the durable assignment before reserving.
+    /// The ordinary owner has no series access. The enrolled owner may run
+    /// one scoped read here. No provider permit exists at this boundary.
+    fn assigned<N: Native>(&self, _owner: &mut Managed<'_, '_, N, Self>) -> Result<(), Error>
+    where Self: Sized { Ok(()) }
+
     fn head(&self, domain: Domain) -> Result<Head, Error>;
     fn advance_book(
         &self, ledger: &Ledger<'_>, db: &mut OwnerConnection, assignment: &Assignment<'_>,
@@ -49,6 +55,7 @@ pub trait Native {
 
 enum Phase {
     Fresh,
+    Assigned,
     Reserved(u64),
     Returned(u64, Opened),
     Settled,
@@ -101,7 +108,7 @@ impl<N: Native, C: super::series::SeriesCustody> Managed<'_, '_, N, C> {
         ) -> harw_translation_memory::Result<T>,
     ) -> harw_translation_memory::Result<T> {
         use harw_translation_memory::{Error as MemoryError, native::{SeriesPartition, SeriesSelection}};
-        if !matches!(self.phase, Phase::Fresh | Phase::Reserved(_) | Phase::Settled)
+        if !matches!(self.phase, Phase::Assigned | Phase::Reserved(_) | Phase::Settled)
             || !self.db.is_autocommit()
         {
             return Err(MemoryError::Denied);
@@ -152,6 +159,11 @@ impl<N: Native, C: Custody> Authority for Managed<'_, '_, N, C> {
         }
         self.phase = Phase::Uncertain;
         let assigned = self.write(Write::Assign)?;
+        self.phase = Phase::Assigned;
+        let custody = self.custody;
+        let inspected = custody.assigned(self);
+        self.phase = Phase::Uncertain;
+        inspected?;
         let held = self.write(Write::Change {
             allocation_revision: assigned, change: Change::Reserve,
         })?;

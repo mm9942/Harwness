@@ -33,6 +33,10 @@ struct Identity {
 pub(super) struct State {
     identity: Identity,
     pub(super) sent: bool,
+    // Independent, one-use attachment to this approved page. Never use the
+    // ordinary submission bit to infer memory rights or to re-arm a claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    series_claimed: Option<bool>,
     #[serde(default)]
     pub(super) turn: Option<[u8; 32]>,
     pub(super) revision: u64,
@@ -73,7 +77,7 @@ impl Vault {
         };
         let this = Self { store, keys, id, identity };
         if fresh {
-            let state = State { identity: this.identity.clone(), sent: false, turn: None,
+            let state = State { identity: this.identity.clone(), sent: false, series_claimed: None, turn: None,
                 revision: 0, last_control: None, commitment: None };
             this.store.create_once(&this.seal(&state)?).ok()?;
         }
@@ -110,6 +114,11 @@ impl Vault {
             Ok(())
         }, || grant.current().then_some(()).ok_or(Lost)).is_ok() && grant.current()
     }
+    #[cfg(feature = "companion")]
+    pub(super) fn claim_series(&self, grant: &dyn CurrentGrant) -> bool {
+        self.change(grant, State::claim_series)
+    }
+
     pub(super) fn consume(&self, grant: &dyn CurrentGrant) -> bool {
         self.change(grant, |s| {
             if s.sent || s.revision != 0 || s.commitment.is_some() { return false; }
@@ -119,9 +128,50 @@ impl Vault {
     }
 }
 
+#[cfg(feature = "companion")]
+impl State {
+    fn claim_series(&mut self) -> bool {
+        if self.identity.kind != 1 || self.identity.slot.is_some()
+            || !self.identity.page.as_ref().is_some_and(|p| p.valid())
+            || self.series_claimed.is_some() || self.last_control.is_some()
+            || self.commitment.is_some() || self.revision != 0 || self.sent
+        {
+            return false;
+        }
+        self.series_claimed = Some(true);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "companion")]
+    #[test]
+    fn series_claim_is_single_use_even_after_reopen_and_never_submits() {
+        let page = harw_protocol::app_adapter::page::PageProjection {
+            document: 1, revision: 2, slot_ids: vec![3], originals: [4;32],
+            manifest: [5;32], source_hash: [6;32], protected_group: [7;32],
+            input: [8;32], projection: [9;32], route: [10;32],
+        };
+        let mut state = State {
+            identity: Identity { owner: [1;32], operation: "fixture".into(), kind: 1,
+                slot: None, page: None, binding: [2;32] },
+            sent: false, series_claimed: None, turn: None, revision: 0, last_control: None,
+            commitment: None,
+        };
+        assert!(!state.claim_series());
+        state.identity.page = Some(page);
+        let old = serde_json::to_vec(&state).unwrap();
+        let mut fresh: State = serde_json::from_slice(&old).unwrap();
+        assert!(fresh.claim_series());
+        assert!(!fresh.sent && !fresh.claim_series());
+        let mut reopened: State = serde_json::from_slice(&serde_json::to_vec(&fresh).unwrap()).unwrap();
+        assert!(!reopened.claim_series() && !reopened.sent);
+        state.sent = true;
+        assert!(!state.claim_series());
+    }
 
     #[test]
     fn encrypted_identity_cannot_promote_an_old_or_different_slot() {

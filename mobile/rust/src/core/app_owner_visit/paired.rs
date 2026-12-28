@@ -26,7 +26,7 @@ pub(crate) trait CurrentOwner: Send + Sync + 'static {
     // Optional protected translation journal. A job grant alone never
     // enables a memory disclosure. No Binder-supplied numeric identity.
     #[cfg(feature = "app-provider-management")]
-    fn series_journal(&self) -> Option<&dyn series::Journal> { None }
+    fn series_snapshot(&self, _reference: u64) -> Option<series::Snapshot> { None }
 
     fn installed(&self) -> Option<AndroidCaller>;
     // Resolve the local profile selection to its independently approved remote scope.
@@ -440,7 +440,7 @@ mod offer_tests {
     #[cfg(feature = "app-provider-management")]
     #[test]
     fn series_job_only_owner_has_no_memory_authority() {
-        assert!(JobOnly.series_journal().is_none());
+        assert!(JobOnly.series_snapshot(1).is_none());
     }
 
     // Existing job-only owners must never implicitly authorize source disclosure.

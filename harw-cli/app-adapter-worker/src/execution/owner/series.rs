@@ -4,7 +4,11 @@
 //! access. The independent checkpoint service must support series review.
 use super::{Assignment, Digest, Domain, Head, Ledger, Status, managed::{Custody, Native}};
 use crate::{Frontier, Link, Stage, Transaction, Vault, delivery, series::{SeriesOwner, private}};
-use harw_app_adapter::private_job::PieceReceipt;
+pub use harw_app_adapter::private_job::{PieceReceipt, PieceRef};
+pub use harw_translation_memory::Hint;
+pub use harw_translation_memory::{Head as MemoryHead, review::SourceSlot};
+use super::managed::Managed;
+use crate::execution::settlement::Commit;
 use harw_protocol::app_adapter::series::{Access, OwnerSelection};
 use harw_translation_memory::{Error, Result, Scope, review::Settlement};
 
@@ -154,5 +158,47 @@ impl<N: Native, C: SeriesCustody> SeriesOwner for Authenticated<'_, '_, N, C> {
             return Err(Error::Denied);
         }
         Ok(())
+    }
+}
+
+/// One synchronous owner review, borrowed only for the settlement call.
+/// original_run is the existing native source view. Never journal or
+/// transport it. Each assertion retains its own independent stage grant.
+pub struct Publication<'a> {
+    pub original_run: &'a str,
+    pub slots: &'a [SourceSlot],
+    pub facts: Vec<crate::ReviewedFact<'a>>,
+}
+
+impl<N: Native, C: SeriesCustody> Managed<'_, '_, N, C> {
+    /// Invoked by the installed gateway after Dispatch::Committed and
+    /// before one-shot reopen. A provider cannot construct a Commit.
+    pub fn retain_series(
+        &mut self, key: &dyn harw_secrets::DekWrapper, commit: &Commit,
+        page: &crate::page::LivePage<'_>, review: Publication<'_>,
+        current: impl FnOnce(&Access, MemoryHead, MemoryHead) -> bool,
+    ) -> Result<(Access, MemoryHead, MemoryHead)> {
+        let receipt = commit.receipt();
+        self.with_series(key, |tx, stage, vault, lease| {
+            let access = lease.approved;
+            let admission = stage.admission;
+            let slots = review.slots;
+            let approval = harw_translation_memory::review::Approval {
+                job: stage.job, request: &admission.request, projection: admission.projection,
+                grant_epoch: admission.grant_epoch, slots,
+            };
+            let settled = Settlement {
+                receipt, claim_epoch: stage.claim_epoch, grant_epoch: admission.grant_epoch,
+                result_digest: receipt.result_digest, live_slots: slots,
+                original_run: review.original_run,
+            };
+            let next = stage.confirm_series_reviewed(
+                tx, vault, lease, lease.owner.now()?, &approval, &settled, page, review.facts,
+                |_, _, before, after| {
+                    if current(&access, before, after) { Ok(()) } else { Err(Error::Denied) }
+                },
+            )?;
+            Ok((access, vault.head, next))
+        })
     }
 }

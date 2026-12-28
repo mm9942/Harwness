@@ -16,15 +16,41 @@ use std::sync::{Arc, Weak};
 pub(crate) struct Enrollment {
     pub selection: OwnerSelection,
     pub association: Digest,
+    /// Independently issued login incarnation. A second login to the same
+    /// named account must invalidate every previously registered projection.
+    pub login_epoch: u64,
     pub reader: Option<ReaderPiece>,
     pub capabilities: Vec<AdapterCapability>,
+}
+
+/// Protected projection of the installed native owner. No foreign constructor.
+/// Access appears only after the exact role review. The evidence reader
+/// returns its own access stamp and cannot accept a name, slot or query.
+pub(crate) struct Snapshot {
+    pub enrollment: Enrollment,
+    pub store: Weak<ProviderStore>,
+    pub access: Option<Access>,
+    pub evidence: Option<Arc<dyn Fn() -> Option<(Access, Vec<SeriesValue>)> + Send + Sync>>,
+}
+
+fn same_registration(expected: &Enrollment, live: Option<&Enrollment>) -> bool {
+    live.is_some_and(|s| s == expected && s.selection.opted_in && s.login_epoch != 0
+        && s.association != [0;32] && s.selection.binding != [0;32] && s.selection.account != [0;32])
+}
+
+fn permits_roles(grants: &[AdapterCapability]) -> bool {
+    use AdapterCapability::{AnalyzeContent, ExternalAnalysis, ExternalDocument, TranslateDocument};
+    grants.contains(&AnalyzeContent)
+        && (grants.contains(&TranslateDocument) ^ grants.contains(&ExternalDocument))
+        && grants.iter().enumerate().all(|(i,g)| !grants[..i].contains(g)
+            && matches!(g, AnalyzeContent | ExternalAnalysis | TranslateDocument | ExternalDocument))
 }
 
 /// Nonblocking, local reads of the authenticated owner journal only.
 /// Resolve the actual account, route and opt-in on each call. No caller
 /// document is supplied to echo. Lack of an authenticated host projection,
 /// expiry, contention, loss of focus or revoked access must return None.
-pub(crate) trait Journal: Send + Sync {
+trait Journal: Send + Sync {
     fn enrollment(&self, reference: u64) -> Option<(Enrollment, Arc<ProviderStore>)>;
     /// Atomically consume this foreground registration. Failure after claim
     /// never re-arms a grant. It does not consume the underlying page job.
@@ -43,6 +69,38 @@ struct PairedOwner {
     approved: Enrollment,
     store: Weak<ProviderStore>,
     decision: Decision,
+}
+
+impl Journal for PairedOwner {
+    fn enrollment(&self, reference: u64) -> Option<(Enrollment, Arc<ProviderStore>)> {
+        if self.reference != reference { return None; }
+        let snapshot = self.snapshot()?;
+        Some((snapshot.enrollment, snapshot.store.upgrade()?))
+    }
+
+    fn claim(&self, reference: u64, approved: &Enrollment) -> bool {
+        if self.reference != reference || !same_registration(approved, Some(&self.approved))
+            || self.active().is_none() { return false; }
+        self.service.active().is_some_and(|pin| pin.enrollment.get().is_some_and(|node|
+            node.claim_series_page(reference, &self.decision))) && self.active().is_some()
+    }
+
+    fn access(&self, binding: Digest) -> Option<Access> {
+        let s = self.snapshot()?;
+        let a = s.access?;
+        (s.enrollment.selection.binding == binding && s.enrollment.selection.permits(&a))
+            .then_some(a)
+    }
+
+    fn reviewed(&self, binding: Digest) -> Option<(Access, Vec<SeriesValue>)> {
+        let s = self.snapshot()?;
+        let a = s.access?;
+        if a.session != binding || !s.enrollment.selection.permits(&a) { return None; }
+        let reader = s.evidence?;
+        let (stamp, values) = reader()?;
+        if stamp != a || values.len() > 8 || self.access(binding)? != stamp { return None; }
+        Some((stamp, values))
+    }
 }
 
 fn matches_page(
@@ -68,9 +126,16 @@ fn matches_page(
 }
 
 impl PairedOwner {
+    fn snapshot(&self) -> Option<Snapshot> {
+        let s = self.service.source.series_snapshot(self.reference)?;
+        if !same_registration(&self.approved, Some(&s.enrollment))
+            || !s.store.ptr_eq(&self.store) || s.store.upgrade().is_none() { return None; }
+        Some(s)
+    }
+
     fn active(&self) -> Option<&dyn Journal> {
         let pin = self.service.active()?;
-        let journal = self.service.source.series_journal()?;
+        let journal: &dyn Journal = self;
         let (live, store) = journal.enrollment(self.reference)?;
         let binding = live.selection.binding;
         if !live.selection.opted_in || live != self.approved
@@ -134,17 +199,12 @@ impl MobileCore {
         if reference == 0 || !Arc::ptr_eq(&self.app_owner_for_review()?, &pin) { return None; }
         let service = pin.series_service.get()?.clone();
         if !Arc::ptr_eq(&service.active()?, &pin) { return None; }
-        let (approved, registered) = service.source.series_journal()?.enrollment(reference)?;
-        if !Arc::ptr_eq(&registered, &store) { return None; }
-        use AdapterCapability::{AnalyzeContent, ExternalAnalysis, ExternalDocument, TranslateDocument};
+        let snapshot = service.source.series_snapshot(reference)?;
+        let approved = snapshot.enrollment;
+        if !Arc::ptr_eq(&snapshot.store.upgrade()?, &store)
+            || !same_registration(&approved, Some(&approved))
+            || !permits_roles(&approved.capabilities) { return None; }
         let grants = approved.capabilities.clone();
-        if !approved.selection.opted_in || !grants.contains(&AnalyzeContent)
-            || !grants.contains(&TranslateDocument)
-            || grants.iter().any(|g| !matches!(g,
-                AnalyzeContent | ExternalAnalysis | TranslateDocument | ExternalDocument))
-        {
-            return None;
-        }
         let decision = InstallationService::current(service.as_ref(), &approved.selection.binding)?.decision;
         let owner = PairedOwner {
             service, reference, approved, store: Arc::downgrade(&store), decision,
@@ -163,6 +223,44 @@ mod tests {
     use super::*;
     use crate::{LocalPageLiteral, LocalPageRole};
     use harw_protocol::app_adapter::page::{reader_source_digest, source_digest};
+
+    #[test]
+    fn series_revocation_logout_repair_and_route_rights() {
+        use AdapterCapability::{AnalyzeContent, ExternalDocument, TranslateDocument, Chat};
+        let pinned = Enrollment {
+            selection: OwnerSelection {
+                binding: [1;32], account: [2;32], owner: 1, device: 2, profile: 3,
+                tenant: 4, workspace: 5, installation: 6, channel_epoch: 1, instance: 7,
+                project: 8, series: 9, work: 10, edition: 11, incarnation: 1, grant_epoch: 1,
+                opted_in: true, allow_retention: false,
+            },
+            association: [3;32], login_epoch: 1, reader: None,
+            capabilities: vec![AnalyzeContent, ExternalDocument],
+        };
+        assert!(permits_roles(&pinned.capabilities));
+        assert!(permits_roles(&[AnalyzeContent, TranslateDocument]));
+        assert!(!permits_roles(&[AnalyzeContent, ExternalDocument, TranslateDocument]));
+        assert!(!permits_roles(&[AnalyzeContent, ExternalDocument, Chat]));
+        assert!(same_registration(&pinned, Some(&pinned)));
+        assert!(!same_registration(&pinned, None));
+        let mut live = pinned.clone();
+        live.login_epoch += 1;
+        assert!(!same_registration(&pinned, Some(&live)));
+        live = pinned.clone();
+        live.association[0] ^= 1;
+        assert!(!same_registration(&pinned, Some(&live)));
+        for changed in [
+            OwnerSelection { opted_in: false, ..pinned.selection },
+            OwnerSelection { device: 42, ..pinned.selection },
+            OwnerSelection { project: 42, ..pinned.selection },
+            OwnerSelection { installation: 42, ..pinned.selection },
+            OwnerSelection { channel_epoch: 42, ..pinned.selection },
+        ] {
+            live = pinned.clone();
+            live.selection = changed;
+            assert!(!same_registration(&pinned, Some(&live)));
+        }
+    }
 
     #[test]
     fn series_owner_binds_enrollment_role_and_exact_reader_occurrence() {
