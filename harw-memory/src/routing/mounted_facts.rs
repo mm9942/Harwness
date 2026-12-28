@@ -69,6 +69,62 @@ pub enum NativeReviewRefusal {
     Contradicted,
     Unverified,
 }
+/// A normal outcome that independent current evidence corroborated or
+/// contradicted. Missing evidence is deliberately not a third learned label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeEvidenceVerdict {
+    Corroborated,
+    Contradicted,
+}
+
+/// In-process experience observation of one exact mounted fact revision.
+/// Both the positive and negative outcome are useful for later review. The
+/// mount/record binding is kept private, not logged or serialized, and the
+/// digests are revision/evidence references, not grants. This is historical
+/// once returned; a consumer must revalidate current authorization, binding,
+/// revision and evidence before accepting it. No fact or confidence is changed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeEvidenceObservation {
+    scope: MemoryStorageScope,
+    owner: String,
+    space: String,
+    storage_node: String,
+    selector: String,
+    revision: harw_types::ContentDigest,
+    evidence: harw_types::ContentDigest,
+    verdict: NativeEvidenceVerdict,
+}
+impl fmt::Debug for NativeEvidenceObservation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NativeEvidenceObservation")
+            .field("verdict", &self.verdict)
+            .finish_non_exhaustive()
+    }
+}
+impl NativeEvidenceObservation {
+    pub fn revision(&self) -> harw_types::ContentDigest {
+        self.revision
+    }
+    pub fn evidence(&self) -> harw_types::ContentDigest {
+        self.evidence
+    }
+    pub fn verdict(&self) -> NativeEvidenceVerdict {
+        self.verdict
+    }
+
+    /// Exact mount and selector comparison for a trusted consumer, not an
+    /// authorization check. Even identical revision bytes in two scopes
+    /// cannot carry one another's observation.
+    pub fn matches_source(&self, source: MemorySpaceRef<'_>, selector: &str) -> bool {
+        self.scope == source.scope
+            && self.owner == source.owner
+            && self.space == source.space
+            && self.storage_node == source.storage_node
+            && self.selector == selector
+    }
+}
+
 /// A currently corroborated observation can be presented for review. This is
 /// NOT a write permit or a persistent learning receipt. A later accept path
 /// must repeat the same currentness/authority checks.
@@ -176,19 +232,20 @@ impl<'store> MountedFactSource<'store> {
     }
 
     /// A native advisor may propose a previously observed fact revision, but
-    /// only a current, independently corroborated result reaches review.
+    /// both independently corroborated and contradicted results can inform
+    /// experience processing, but neither itself authorizes a write.
     /// Both fact reads use the existing exact same-node mount and current
     /// caller checks. The host-provided verifier is the independent evidence
     /// boundary; it may not be implemented by the model itself. No writes,
     /// grants, promotion, or claims of truth are made here.
-    pub fn review_native_observation<'turn>(
+    pub fn observe_native_revalidation<'turn>(
         &self,
         name: &str,
         execution_node: &str,
         observed: harw_types::ContentDigest,
         mut current_access: impl FnMut(MemorySpaceRef<'store>, &str) -> Option<CurrentFactAccess<'turn>>,
         verify: impl FnOnce(&NativeRecallMetadata) -> NativeFactRevalidation,
-    ) -> Result<NativeReviewCandidate, NativeReviewRefusal> {
+    ) -> Result<NativeEvidenceObservation, NativeReviewRefusal> {
         let load = |access: &mut _| {
             self.read_native_metadata(name, execution_node, access)
                 .map_err(|_| NativeReviewRefusal::Unreadable)?
@@ -203,22 +260,55 @@ impl<'store> MountedFactSource<'store> {
         if after.revision != observed {
             return Err(NativeReviewRefusal::Stale);
         }
-        match result {
+        let (evidence, verdict) = match result {
             NativeFactRevalidation::Corroborated { revision, evidence }
                 if revision == observed && evidence != observed =>
             {
-                Ok(NativeReviewCandidate {
-                    revision: observed,
-                    evidence,
-                })
+                (evidence, NativeEvidenceVerdict::Corroborated)
             }
             NativeFactRevalidation::Contradicted { revision, evidence }
                 if revision == observed && evidence != observed =>
             {
-                Err(NativeReviewRefusal::Contradicted)
+                (evidence, NativeEvidenceVerdict::Contradicted)
             }
-            _ => Err(NativeReviewRefusal::Unverified),
+            _ => return Err(NativeReviewRefusal::Unverified),
+        };
+        Ok(NativeEvidenceObservation {
+            scope: self.source.scope,
+            owner: self.source.owner.to_owned(),
+            space: self.source.space.to_owned(),
+            storage_node: self.source.storage_node.to_owned(),
+            selector: name.to_owned(),
+            revision: observed,
+            evidence,
+            verdict,
+        })
+    }
+
+    /// Preserve the existing positive review gate. A verified contradiction
+    /// is an observation to investigate, never a positive review candidate.
+    pub fn review_native_observation<'turn>(
+        &self,
+        name: &str,
+        execution_node: &str,
+        observed: harw_types::ContentDigest,
+        current_access: impl FnMut(MemorySpaceRef<'store>, &str) -> Option<CurrentFactAccess<'turn>>,
+        verify: impl FnOnce(&NativeRecallMetadata) -> NativeFactRevalidation,
+    ) -> Result<NativeReviewCandidate, NativeReviewRefusal> {
+        let observation = self.observe_native_revalidation(
+            name,
+            execution_node,
+            observed,
+            current_access,
+            verify,
+        )?;
+        if observation.verdict() != NativeEvidenceVerdict::Corroborated {
+            return Err(NativeReviewRefusal::Contradicted);
         }
+        Ok(NativeReviewCandidate {
+            revision: observation.revision(),
+            evidence: observation.evidence(),
+        })
     }
 
     /// Gets one selected record after checking the read grant and processor
@@ -452,6 +542,70 @@ mod tests {
             .map_err(|_| TestError::Missing("corroborated control"))?;
         assert_eq!(review.revision(), observed);
         assert_eq!(review.evidence(), evidence);
+        // Preserve actual negative evidence for experience processing without
+        // making it eligible for positive review or rewriting the claim.
+        let negative = mounted
+            .observe_native_revalidation(
+                "allowed-note",
+                SOURCE.storage_node,
+                observed,
+                allow,
+                |_| NativeFactRevalidation::Contradicted {
+                    revision: observed,
+                    evidence,
+                },
+            )
+            .map_err(|_| TestError::Missing("verified contradiction"))?;
+        assert_eq!(negative.verdict(), NativeEvidenceVerdict::Contradicted);
+        assert_eq!(negative.revision(), observed);
+        assert_eq!(negative.evidence(), evidence);
+        assert!(negative.matches_source(SOURCE, "allowed-note"));
+        assert!(!negative.matches_source(SOURCE, "other-note"));
+        assert!(!negative.matches_source(
+            MemorySpaceRef {
+                owner: "foreign",
+                ..SOURCE
+            },
+            "allowed-note"
+        ));
+        assert!(!format!("{negative:?}").contains("allowed-note"));
+        let positive = mounted
+            .observe_native_revalidation(
+                "allowed-note",
+                SOURCE.storage_node,
+                observed,
+                allow,
+                |_| NativeFactRevalidation::Corroborated {
+                    revision: observed,
+                    evidence,
+                },
+            )
+            .map_err(|_| TestError::Missing("verified corroboration"))?;
+        assert_eq!(positive.verdict(), NativeEvidenceVerdict::Corroborated);
+        assert_eq!(positive.revision(), observed);
+        assert_eq!(
+            mounted.observe_native_revalidation(
+                "allowed-note",
+                SOURCE.storage_node,
+                observed,
+                allow,
+                |_| NativeFactRevalidation::Contradicted {
+                    revision: observed,
+                    evidence: observed
+                }
+            ),
+            Err(NativeReviewRefusal::Unverified)
+        );
+        assert_eq!(
+            mounted.observe_native_revalidation(
+                "allowed-note",
+                SOURCE.storage_node,
+                observed,
+                allow,
+                |_| NativeFactRevalidation::Unverified
+            ),
+            Err(NativeReviewRefusal::Unverified)
+        );
         assert_eq!(
             mounted.review_native_observation(
                 "allowed-note",
@@ -562,6 +716,18 @@ mod tests {
             .ok_or(TestError::Missing("B"))?;
         assert_ne!(b.revision, review.revision());
         assert_eq!(review.revision(), observed);
+        assert_eq!(negative.revision(), observed);
+        assert_ne!(negative.revision(), b.revision);
+        assert_eq!(
+            mounted.observe_native_revalidation(
+                "allowed-note",
+                SOURCE.storage_node,
+                observed,
+                allow,
+                |_| panic!("historical negative does not authorize a new revision")
+            ),
+            Err(NativeReviewRefusal::Stale)
+        );
         Ok(())
     }
 
