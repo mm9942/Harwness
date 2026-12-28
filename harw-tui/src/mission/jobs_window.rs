@@ -2,7 +2,7 @@
 //!
 //! Its own bordered window next to Active Agents (portrait stack from
 //! `PHONE_DOCK_SPLIT_MIN_COLS` columns) with its own selection and scroll
-//! ([`WindowUi`]). Rows come from [`job_window_rows`] and are drawn with the
+//! ([`WindowUi`]). Rows come from [`display_rows`] and are drawn with the
 //! same single-line renderer as the legacy jobs group
 //! ([`crate::jobs_panel::job_line`]): never wrapped, clipped with `…`. The
 //! selection is anchored by job id ([`row_keys`]), so it stays on the same
@@ -21,7 +21,8 @@
 //!
 //! # Keys (focused)
 //! `↑`/`↓`, `k`/`j` select (`k` stays "up", as in every list), PgUp/PgDn,
-//! Home/End, `Enter` opens the job detail, `x` asks to stop the selected
+//! Home/End, `h` toggles recent completions, `c` hides them again,
+//! `Enter` opens the job detail, `x` asks to stop the selected
 //! running job ([`super::stop_job`]: confirmation, then the literal line
 //! `/jobs stop <id>` through the regular command path).
 //!
@@ -41,35 +42,17 @@ use ratatui::widgets::{
 };
 
 use super::WindowUi;
-use super::projection::{job_window_rows, running_job_count};
-use crate::jobs_panel::{ChildRunLink, JobRow};
+use super::projection::{attention_rows, job_window_rows, requires_attention, running_job_count};
+use crate::jobs_panel::JobRow;
 use crate::status_line::fit_width;
 use crate::style::{self, Theme};
 
-/// A terminal row whose linked run or suspension is unresolved remains visible:
-/// the absence of a terminal event is not permission to hide a live divergence.
-fn requires_attention(row: &JobRow) -> bool {
-    row.active
-        || row.suspension_unresolved
-        || matches!(
-            row.child_link,
-            ChildRunLink::Pending | ChildRunLink::RunActive
-        )
-}
-
 fn display_rows<'a>(jobs: &'a [JobRow], ui: &WindowUi) -> Vec<&'a JobRow> {
-    let mut rows: Vec<_> = jobs
-        .iter()
-        .filter(|row| row.is_listed() && requires_attention(row))
-        .collect();
     if ui.job_history_expanded() {
-        rows.extend(
-            job_window_rows(jobs)
-                .into_iter()
-                .filter(|row| !requires_attention(row)),
-        );
+        job_window_rows(jobs)
+    } else {
+        attention_rows(jobs)
     }
-    rows
 }
 
 /// Draws the Active Jobs window into `area` (bordered, title with the number
@@ -208,7 +191,8 @@ pub(crate) fn selected_row<'a>(jobs: &'a [JobRow], ui: &WindowUi) -> Option<&'a 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mission::projection::tests::job;
+    use crate::jobs_panel::ChildRunLink;
+    use crate::mission::projection::{older_job_count, tests::job};
     use crate::test_support::{TestError, TestResult, ctx};
 
     fn screen(jobs: &[JobRow], ui: &WindowUi, focused: bool) -> TestResult<Vec<String>> {
@@ -308,6 +292,45 @@ mod tests {
         let jobs = vec![job("old", false, true, "failed"), pending];
         let ui = WindowUi::default();
         assert_eq!(row_keys(&jobs, &ui), ["unresolved"]);
+    }
+
+    #[test]
+    fn unresolved_rows_do_not_consume_recent_history_slots() -> TestResult {
+        let mut pending = job("pending", false, true, "failed");
+        pending.child_link = ChildRunLink::Pending;
+        let mut linked = job("linked", false, true, "failed");
+        linked.child_link = ChildRunLink::RunActive;
+        let mut unresolved = job("held", false, true, "failed");
+        unresolved.suspension_unresolved = true;
+        // No timestamps: the final three snapshot entries used to fill the
+        // entire history budget before the window removed duplicates.
+        let jobs = vec![
+            job("old", false, true, "failed"),
+            job("a", false, true, "failed"),
+            job("b", false, true, "failed"),
+            job("c", false, true, "failed"),
+            pending,
+            linked,
+            unresolved,
+        ];
+        let mut ui = WindowUi::default();
+        let attention = ["pending", "linked", "held"];
+        assert_eq!(row_keys(&jobs, &ui), attention);
+        assert_eq!(older_job_count(&jobs), 1);
+        ui.toggle_job_history();
+        let keys = row_keys(&jobs, &ui);
+        assert_eq!(keys, ["pending", "linked", "held", "c", "b", "a"]);
+        ui.select_edge(true, &keys);
+        assert_eq!(selected_job(&jobs, &ui).as_deref(), Some("a"));
+        let view = screen(&jobs, &ui, true)?.join("\n");
+        assert!(
+            view.contains("name-a") && !view.contains("name-old"),
+            "{view}"
+        );
+        ui.hide_job_history();
+        assert_eq!(row_keys(&jobs, &ui), attention);
+        assert_eq!(selected_job(&jobs, &ui).as_deref(), Some("held"));
+        Ok(())
     }
 
     /// The selection is anchored by job id: when the job above it finishes
