@@ -78,6 +78,8 @@
 //! - [`OpError::Execution`] — Index-/Ein-/Ausgabefehler, gescheiterter oder
 //!   bereits laufender Traum.
 
+pub mod episode;
+
 use std::sync::Arc;
 
 use harw_config::ResolvedConfig;
