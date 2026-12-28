@@ -78,6 +78,29 @@ pub enum PageResult {
     Denied, Revoked, Stale, Invalid, Unavailable,
 }
 
+impl PairedJob {
+    /// Native-only comparison for a first-issue page. No new lookup,
+    /// grant, signing action or plaintext projection.
+    #[must_use]
+    pub fn matches_series_review(
+        &self, job: &WorkId, binding: [u8; 32],
+        expected: &PageProjection, reader: Option<ReaderPiece>, recipient: [u8; 32],
+    ) -> bool {
+        let Some(page) = &self.rights.page else { return false; };
+        let same_capture = match &page.observe {
+            ObservePage::Browser(_) => reader.is_none(),
+            ObservePage::Reader { approved, .. } => reader == Some(*approved),
+        };
+        same_capture && &page.reviewed == expected && job == &self.job
+            && binding == self.binding && binding == page.binding
+            && recipient != [0; 32] && self.rights.recipient_pin == Some(recipient)
+            && self.rights.literal_slot.is_none() && self.vault.slot().is_none()
+            && self.rights.submit.is_some() && self.allowed(&self.rights.result)
+            && self.vault.page() == Some(expected) && page.current()
+            && self.allowed(&self.rights.resolve)
+    }
+}
+
 #[uniffi::export]
 impl PairedJob {
     /// Recheck on the same job after an asynchronous UI handoff. Retain the

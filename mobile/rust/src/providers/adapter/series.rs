@@ -11,6 +11,9 @@ use harw_protocol::app_adapter::series::{Access, Document};
 use serde::Serialize;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
+#[cfg(feature = "paired-app-owner")]
+pub(crate) mod handoff;
+
 /// One instance per authenticated session. Resolve from the approved owner
 /// journal and the current local foreground capture, never from request
 /// fields alone. No network or UI callbacks on the provider admission path.
