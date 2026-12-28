@@ -100,10 +100,15 @@ impl Attribution {
     }
 
     pub(super) fn matches(&self, d: &Decision) -> bool {
-        let ApprovedAction::Job { .. } = &d.action else { return false; };
-        let Some(a) = self.service.current(&d.issued.binding) else { return false; };
-        d.association.companion_commitment() == Some(a.association) && &a.decision == d
-            && node_key_fingerprint(&a.public_key) == Some(d.issued.installation.installation_key)
+        self.attachment(d).is_some()
+    }
+
+    pub(super) fn attachment(&self, d: &Decision) -> Option<Attachment> {
+        let ApprovedAction::Job { .. } = &d.action else { return None; };
+        let a = self.service.current(&d.issued.binding)?;
+        (d.association.companion_commitment()? == a.association && &a.decision == d
+            && node_key_fingerprint(&a.public_key)? == d.issued.installation.installation_key)
+            .then_some(a)
     }
 
     pub(super) async fn call(&self, port: &RemotePort, lease: &node::Lease,

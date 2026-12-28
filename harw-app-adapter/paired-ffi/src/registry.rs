@@ -118,6 +118,23 @@ impl CallerRegistry {
         !self.retired.load(Ordering::Acquire)
     }
 
+    /// Native installer only. Re-read both the live registry and the
+    /// independent companion attachment. Never upgrade dedicated, restored,
+    /// chat or single-literal grants to a reviewed foreground page.
+    #[cfg(feature = "companion")]
+    pub fn reviewed_page(&self, binding: &[u8; 32])
+        -> Option<companion::Attachment>
+    {
+        if self.pinned.member_key == self.pinned.installation.installation_key { return None; }
+        let d = self.lookup(binding)?;
+        let ApprovedAction::Job { first_issue: true, rights, page: Some(page) } = &d.action
+            else { return None; };
+        if !rights.result || !rights.resolve || rights.single_literal_slot.is_some()
+            || !page.valid() { return None; }
+        let a = self.companion.get()?.attachment(&d)?;
+        (self.current() && d.issued.expires > std::time::SystemTime::now()).then_some(a)
+    }
+
     pub(super) fn matches_keys(&self, custody: &Custody) -> bool {
         custody.intent.key_id() != custody.recipient.key_id()
             && self.pinned.intent_pin != self.pinned.recipient_pin
@@ -248,6 +265,79 @@ mod tests {
             membership: Box::new(|| Some(association())), decision: Box::new(f),
             retired: AtomicBool::new(false),
         })
+    }
+
+    #[cfg(feature = "companion")]
+    #[test]
+    fn series_reviewed_page_needs_live_independent_attachment_and_fresh_rights() {
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        use harw_node_transport::SignFuture;
+        use harw_protocol::app_adapter::page::source_digest;
+
+        struct Installer(Decision, Vec<u8>, Arc<AtomicBool>);
+        impl companion::InstallationService for Installer {
+            fn current(&self, binding: &[u8; 32]) -> Option<companion::Attachment> {
+                if self.2.load(Ordering::Acquire) || binding != &self.0.issued.binding {
+                    return None;
+                }
+                Some(companion::Attachment {
+                    association: self.0.association.companion_commitment()?,
+                    decision: self.0.clone(), public_key: self.1.clone(),
+                })
+            }
+            fn sign<'a>(&'a self, _: &'a companion::InstallationChallenge<'a>) -> SignFuture<'a> {
+                panic!("registration must never sign")
+            }
+        }
+
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[23; 32]).unwrap();
+        let public = key.public_key().as_ref().to_vec();
+        let mut member = association();
+        member.installation.installation_key = node_key_fingerprint(&public).unwrap();
+        let binding = [12; 32];
+        let page = PageProjection {
+            document: 4, revision: 8, slot_ids: vec![9, 2],
+            originals: source_digest(4, 8, [(9, "A"), (2, "B")]).unwrap(),
+            manifest: [1; 32], source_hash: [2; 32], protected_group: [3; 32],
+            input: [4; 32], projection: [5; 32], route: [6; 32],
+        };
+        let expected = Decision {
+            association: member.clone(),
+            issued: Issued { installation: member.installation.clone(), job: WorkId::new(),
+                session: SessionId::new(), generation: 1, binding,
+                expires: SystemTime::now() + Duration::from_secs(60) },
+            action: ApprovedAction::Job { first_issue: true, page: Some(page),
+                rights: JobPermissions { result: true, resolve: true,
+                    recipient: member.recipient_pin, ..Default::default() } },
+        };
+        let revoked = Arc::new(AtomicBool::new(false));
+        let make = |decision: Decision, attached: Decision| {
+            let membership = member.clone();
+            let mut source = registry(move |_| Some(decision.clone()));
+            let raw = Arc::get_mut(&mut source).unwrap();
+            raw.pinned = member.clone();
+            raw.membership = Box::new(move || Some(membership.clone()));
+            assert!(source.reviewed_page(&binding).is_none());
+            assert!(source.attach_companion(Arc::new(Installer(
+                attached, public.clone(), revoked.clone(),
+            ))));
+            source
+        };
+
+        let mut restored = expected.clone();
+        if let ApprovedAction::Job { first_issue, .. } = &mut restored.action { *first_issue = false; }
+        assert!(make(restored.clone(), restored).reviewed_page(&binding).is_none());
+        let mut replaced = expected.clone();
+        replaced.issued.session = SessionId::new();
+        assert!(make(expected.clone(), replaced).reviewed_page(&binding).is_none());
+        let source = make(expected.clone(), expected.clone());
+        assert!(source.reviewed_page(&binding).is_some_and(|a| a.decision == expected));
+        assert!(source.reviewed_page(&[13; 32]).is_none());
+        revoked.store(true, Ordering::Release);
+        assert!(source.reviewed_page(&binding).is_none());
+        source.retire();
+        revoked.store(false, Ordering::Release);
+        assert!(source.reviewed_page(&binding).is_none());
     }
 
     #[test]

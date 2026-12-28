@@ -58,15 +58,35 @@ start another inference on lost acknowledgement.
 ## Android owner
 
 Enable `paired-app-owner` and `app-provider-management` in the same native SDK.
-Keep the pinned `MobileAppOwnerVisit` and the original `ProviderStore` in the
-owner process. Inside `ReviewedRegistration.attach`, the protected native
-implementation must install the approved page on that visit with
-`MobileCore::install_approved_app` and a live Browser or Reader observer.
-A source offer alone has no job approval. `CurrentOwner::series_snapshot`
-must independently map the registered reference to the protected selection,
-login epoch, association, original weak store handle, optional current access
-and a bounded evidence reader. The default returns no snapshot. Only the
-reviewed native owner may supply this mapping. Nothing on Binder can fill it.
+The native installer calls `MobileCore::prepare_reviewed_job` in
+`rust/src/core/app_owner_visit/paired/job_owner.rs` on the already connected
+owner. Keep the independent `CallerRegistry` alive with its attached
+`InstallationService`. Supply the local profile mapping, exact issuer binding,
+native reference, existing intent and recipient custody, live `ObservePage`
+and a protected one-use action claim for the exact visit and installation
+challenge. The registry must read independent OS, membership and issuer state
+without locks that wait, network I/O or re-entry into this owner. A browser
+offer cannot supply that approval.
+
+For ordinary page jobs pass no series review. For a separately approved read,
+supply the same `Arc<ProviderStore>` and the protected owner's live
+`Arc<RwLock<Option<Snapshot>>>`. Keep both alive in that owner. Publish
+the reviewed enrollment before registration. Only after the matching role
+review publish access and its evidence reader together. Clear the projection
+before revoking or replacing any grant, login or selection. The registration
+holds weak references, pins the first access and never initializes a journal.
+Missing or changed authority denies the optional read.
+
+The installer hands the opaque `MobileJobRegistration` once to
+`PairedJobRegistration.offer(app, ui, scope, handle)` on Main. Retain the
+returned window and exact registration for independently reviewed actions.
+Only the public correlation goes to the client. On OPEN the Binder service
+checks the OS identity. `AndroidAppOwnerVisit.attachJob` invokes
+`attachReviewedJob` on the original connection and rechecks foreground and
+package before and after admission. Native attachment consumes the observer
+and existing keys, installs the page, resolves the sealed intent through
+`lookup_registered_app` and rechecks the page capture and lease. This step
+neither submits the job nor proves result delivery.
 
 After an authenticated OPEN, the Android owner schedules the question outside
 the synchronous Binder transaction. Only the unlocked foreground activity that
@@ -90,8 +110,23 @@ snapshot means no prompt. Leaving the foreground retires the visit.
    death, revoke the registration and session, cancel permits, then close the
    visit. Missing approval must block this operation without a silent retry.
 
-The current Binder job wire does not carry SDK objects, validated hint bundles
-or a private journal. Separate applications need an independently approved
-owner-side execution and typed result handoff before this path can be enabled.
+### Separate protected handoff still required
+
+* The gateway's `mount/gateway/series/approval.rs` owns the Workbench decision
+  and synchronous witnessed hint. A protected installer still has to provision
+  the current association, issued decision and exact review projection above.
+  The existing `harw-protocol/src/app_adapter/companion.rs` challenge and proof
+  authenticate actions only. No issuer-to-app projection is implemented here.
+* The installer must deliver the opaque handle to the local owner UI and
+  implement `ReviewedAction` in the process running `PairedOwnerService.kt`.
+  Bind each action to its immutable request, visit and one-use incoming proof.
+  Keep the native reference and provider store there. The callback for
+  `SeriesReadDialog.kt` must select the same session after confirmation.
+* Keep delivery on `harw-app-adapter/paired-ffi/src/{extension,projection}.rs`
+  and the existing `dev/harw/paired/OwnerWire.kt` receipt and ordered literal
+  checks. The current Binder job wire does not carry SDK objects, validated
+  hint bundles or a private journal.
+
+Separate applications need an independently approved owner-side execution and typed result handoff before this path can be enabled.
 Do not transfer provider handles, credentials, snapshots or raw source in a
 new IPC field. Local list translation cannot yield a paired settlement receipt.

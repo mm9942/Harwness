@@ -1,6 +1,7 @@
 //! In-process Android owner only. No signer, session or approval crosses UniFFI.
 use super::{MobileAppOwnerVisit, MobileCore, pinned_onion};
 mod browser_review;
+pub(super) mod job_owner;
 mod wrapping_owner;
 #[cfg(feature = "app-provider-management")]
 pub(crate) mod series;

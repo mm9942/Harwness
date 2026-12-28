@@ -7,6 +7,9 @@ use std::sync::{Arc, Weak};
 
 #[cfg(feature = "paired-app-owner")]
 pub(crate) mod paired;
+mod job_registration;
+#[cfg(feature = "paired-app-owner")]
+pub(crate) use job_registration::MobileJobRegistration;
 
 #[derive(uniffi::Object)]
 pub struct MobileAppOwnerVisit {

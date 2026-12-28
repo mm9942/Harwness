@@ -26,11 +26,80 @@ pub(crate) struct Enrollment {
 /// Protected projection of the installed native owner. No foreign constructor.
 /// Access appears only after the exact role review. The evidence reader
 /// returns its own access stamp and cannot accept a name, slot or query.
+#[derive(Clone)]
 pub(crate) struct Snapshot {
     pub enrollment: Enrollment,
     pub store: Weak<ProviderStore>,
     pub access: Option<Access>,
     pub evidence: Option<Arc<dyn Fn() -> Option<(Access, Vec<SeriesValue>)> + Send + Sync>>,
+}
+
+/// Borrow only the producer's current review. Its owner must clear the
+/// record synchronously on revocation and before replacing the login,
+/// work, review or provider. A weak pointer never keeps that owner alive.
+pub(super) struct JobReview {
+    journal: Weak<std::sync::RwLock<Option<Snapshot>>>,
+    registration: Enrollment,
+    store: Weak<ProviderStore>,
+    first_access: std::sync::OnceLock<Access>,
+    retired: std::sync::atomic::AtomicBool,
+}
+
+impl JobReview {
+    pub(super) fn pin(
+        store: &Arc<ProviderStore>, journal: &Arc<std::sync::RwLock<Option<Snapshot>>>,
+        attachment: &super::Attachment, observe: &super::ObservePage,
+    ) -> Option<Self> {
+        let registration = journal.try_read().ok()?.as_ref()?.enrollment.clone();
+        let reader = match observe {
+            super::ObservePage::Browser(_) => None,
+            super::ObservePage::Reader { approved, .. } => Some(*approved),
+        };
+        if registration.reader != reader || !permits_roles(&registration.capabilities)
+            || registration.selection.allow_retention { return None; }
+        let review = Self {
+            journal: Arc::downgrade(journal), registration, store: Arc::downgrade(store),
+            first_access: std::sync::OnceLock::new(),
+            retired: std::sync::atomic::AtomicBool::new(false),
+        };
+        review.current(attachment)?;
+        Some(review)
+    }
+
+    pub(super) fn current(&self, attachment: &super::Attachment) -> Option<Snapshot> {
+        if self.retired.load(Ordering::Acquire) { return None; }
+        let read = || {
+            let journal = self.journal.upgrade()?;
+            let s = journal.try_read().ok()?.as_ref()?.clone();
+            let d = &attachment.decision;
+            let ApprovedAction::Job { first_issue: true, page: Some(page), rights } = &d.action
+                else { return None; };
+            if !rights.result || !rights.resolve || rights.single_literal_slot.is_some()
+                || !same_registration(&self.registration, Some(&s.enrollment))
+                || self.registration.association != attachment.association
+                || self.registration.selection.binding != d.issued.binding
+                || !s.store.ptr_eq(&self.store) || self.store.upgrade().is_none()
+            { return None; }
+            // The role review can arrive after registration. Once observed,
+            // bind all subsequent reads to that exact receipt and frontier.
+            if !self.matches_access(page, s.access) { return None; }
+            Some(s)
+        };
+        let snapshot = read();
+        if snapshot.is_none() { self.retired.store(true, Ordering::Release); }
+        snapshot.filter(|_| !self.retired.load(Ordering::Acquire))
+    }
+
+    fn matches_access(&self, page: &PageProjection, access: Option<Access>) -> bool {
+        let Some(a) = access else { return self.first_access.get().is_none(); };
+        let s = self.registration.selection;
+        if !s.permits(&a) || a.retain_reviewed || a.source_revision != page.revision
+            || a.manifest != page.manifest || a.projection != page.projection
+            || a.execution != page.route || self.registration.reader.is_some_and(|piece|
+                piece.series != s.series || piece.work != s.work || piece.edition != s.edition)
+        { return false; }
+        *self.first_access.get_or_init(|| a) == a
+    }
 }
 
 fn same_registration(expected: &Enrollment, live: Option<&Enrollment>) -> bool {
@@ -398,6 +467,25 @@ mod tests {
             opted_in: true, allow_retention: false,
         };
         assert!(selected.permits(&access));
+        let review = JobReview {
+            journal: Weak::new(), store: Weak::new(),
+            registration: Enrollment {
+                selection: selected, association: [3; 32], login_epoch: 1, reader: None,
+                capabilities: vec![AdapterCapability::AnalyzeContent, AdapterCapability::TranslateDocument],
+            },
+            first_access: std::sync::OnceLock::new(),
+            retired: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert!(review.matches_access(&page, None));
+        assert!(!review.matches_access(&page, Some(Access { source_revision: 3, ..access })));
+        assert!(review.matches_access(&page, Some(access)));
+        assert!(review.matches_access(&page, Some(access)));
+        assert!(!review.matches_access(&page, None));
+        for changed in [
+            Access { claim_epoch: 2, ..access }, Access { context: [42; 32], ..access },
+            Access { session: [42; 32], ..access }, Access { project: 11, ..access },
+            Access { execution: [42; 32], ..access }, Access { retain_reviewed: true, ..access },
+        ] { assert!(!review.matches_access(&page, Some(changed))); }
         for wrong in [
             OwnerSelection { opted_in: false, ..selected },
             OwnerSelection { instance: 2, ..selected },

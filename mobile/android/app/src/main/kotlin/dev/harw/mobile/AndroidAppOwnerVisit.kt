@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import uniffi.harw_mobile_ffi.ConnectionRoute
 import uniffi.harw_mobile_ffi.MobileAppOwnerVisit
+import uniffi.harw_mobile_ffi.MobileJobRegistration
 
 // Both values must come from a reviewed owner record, never from the intent.
 internal data class InstalledAppPin(val packageName: String, val currentSigner: String)
@@ -198,6 +199,17 @@ internal class AndroidAppOwnerVisit private constructor(
 
     private fun foreground(): Boolean = !closed && lifecycle.currentState == Lifecycle.State.RESUMED &&
         app.existingConnection === connection && connection.state.value.appOwnerScope() == scope
+
+    // Run admission and sealed intent lookup on the existing connection's IO
+    // path. The native owner rechecks the actual link, app and job itself.
+    internal suspend fun attachJob(expected: OverviewVisit, handle: MobileJobRegistration): Boolean {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        if (expected != scope || !stillCurrent() || !foreground()) return false
+        val installed = connection.overviewCall(scope) { native, _ ->
+            caller.unchanged(app) && native.attachReviewedJob(pin, handle) && caller.unchanged(app)
+        }.getOrNull() == true
+        return installed && stillCurrent()
+    }
 
     // A veto on an independently approved, current installation and job.
     // No Binder argument selects the work, the reference or the destination.
