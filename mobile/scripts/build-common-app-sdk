@@ -48,7 +48,7 @@ cargo run --locked --no-default-features --features bindgen --jobs "$jobs" \
 cp -- "$library" "$stage/jni/arm64-v8a/"
 "$bin/llvm-strip" --strip-unneeded "$stage/jni/arm64-v8a/libharw_mobile_ffi.so"
 "$bin/llvm-readelf" -h "$stage/jni/arm64-v8a/libharw_mobile_ffi.so" | grep -q AArch64
-for symbol in app_model_catalog app_model_assignment set_app_model_assignment refresh_route_catalog prepare_local_translation prepare_local_page_translation prepare_local_chat prepare_local_document_translation; do
+for symbol in app_model_catalog app_model_assignment set_app_model_assignment refresh_route_catalog prepare_local_translation prepare_local_page_translation prepare_local_chat prepare_local_document_translation register_app_adapter prepare_content_translation; do
     "$bin/llvm-readelf" --dyn-syms --wide "$stage/jni/arm64-v8a/libharw_mobile_ffi.so" |
         awk -v name="uniffi_harw_mobile_ffi_fn_method_providerstore_$symbol" '$4 == "FUNC" && $5 == "GLOBAL" && $7 != "UND" && $NF == name { found=1 } END { exit !found }'
 done
@@ -61,6 +61,9 @@ done
 [[ $(git -C "$repo" rev-parse HEAD) == "$revision" && -z $(git -C "$repo" status --porcelain --untracked-files=normal) ]] ||
     { echo "Build source changed during SDK export." >&2; exit 1; }
 printf '%s\n' "$revision" > "$stage/HARW_SOURCE_REVISION"
-(cd "$stage"; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+manifest="$mobile_root/scripts/common_app_sdk.py"
+pin=$(python3 "$manifest" create "$stage")
+python3 "$manifest" verify "$stage" "$pin"
 mv -T -- "$stage" "$output"
 trap - EXIT
+printf 'harw-sdk.json SHA-256: %s\n' "$pin"

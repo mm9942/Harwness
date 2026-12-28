@@ -7,6 +7,10 @@
 
 mod app_models;
 #[cfg(feature = "app-provider-management")]
+pub mod adapter;
+#[cfg(feature = "app-provider-management")]
+pub mod content;
+#[cfg(feature = "app-provider-management")]
 mod local_translation;
 #[cfg(feature = "app-provider-management")]
 mod local_chat;
@@ -2166,6 +2170,42 @@ mod tests {
         let files = dir.path().to_str().ok_or("non-utf8 temp path")?.to_owned();
         let store = ProviderStore::new(files, keystore.clone())?;
         Ok((dir, keystore, store))
+    }
+
+    #[test]
+    #[cfg(feature = "app-provider-management")]
+    fn adapter_selection_is_single_use_and_revocable() -> TestResult {
+        use super::adapter::{AdapterCapability::*, AdapterManifest, SelectionError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Refused(AtomicUsize);
+        impl super::adapter::ReviewedSelection for Refused {
+            fn take_selection(&self) -> Result<super::content::ContentFrame, SelectionError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(SelectionError::Unavailable)
+            }
+        }
+        let (_dir, _keys, store) = store()?;
+        let grants = vec![TranslateContent, ReviewedSelection];
+        let session = store.register_app_adapter(AdapterManifest {
+            app_id: "dev.harw.fixture".into(),
+            contract_version: 1,
+            requested: grants.clone(),
+        }, grants)?;
+        assert!(matches!(session.prepare_chat("test".into()), Err(MobileError::Denied { .. })));
+        let selection = Arc::new(Refused(AtomicUsize::new(0)));
+        session.offer_selection(selection.clone())?;
+        assert!(session.offer_selection(selection.clone()).is_err());
+        let prepare = || session.prepare_selection(super::content::ContentSource::Passage,
+            "en".into(), "de".into());
+        assert!(prepare().is_err());
+        assert!(prepare().is_err());
+        session.offer_selection(selection.clone())?;
+        session.revoke();
+        session.revoke();
+        assert!(matches!(prepare(), Err(MobileError::Revoked)));
+        assert!(session.capabilities().is_empty());
+        assert_eq!(selection.0.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[test]

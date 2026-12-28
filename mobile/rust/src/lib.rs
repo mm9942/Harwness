@@ -50,6 +50,10 @@ mod private_library_owner;
 mod projection;
 mod provider;
 mod providers;
+#[cfg(feature = "app-provider-management")]
+pub use providers::adapter::{AdapterCapability, AdapterManifest, AppAdapterSession, ReviewedSelection, SelectionError};
+#[cfg(feature = "app-provider-management")]
+pub use providers::content::{ContentCandidate, ContentFrame, ContentPermit, ContentSource};
 mod qr;
 mod secrets;
 mod session_title;
