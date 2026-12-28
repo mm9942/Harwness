@@ -737,11 +737,30 @@ pub enum NativeExpectation {
 pub struct NativeCommandObservation {
     pub step_index: usize,
     pub evidence: ContentDigest,
+    /// Identity of the approved command and expected exit, separate from the observed result.
+    pub step: ContentDigest,
     pub expectation: NativeExpectation,
     pub expected_exit: i32,
     pub actual_exit: i32,
     pub output_truncated: bool,
 }
+/// Stable identity for a host-approved command expectation before a run.
+/// No execution or permission; the exact scope and receipt are independent.
+#[must_use]
+pub fn native_command_step_digest(step: &VerificationStep) -> Option<ContentDigest> {
+    let VerificationStep::Command { cmd, expect_exit } = step else {
+        return None;
+    };
+    if cmd.is_empty() || cmd.len() > 16 * 1024 {
+        return None;
+    }
+    let mut bytes = b"harw.native-command-step/v1\0".to_vec();
+    bytes.extend_from_slice(&(cmd.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(cmd.as_bytes());
+    bytes.extend_from_slice(&expect_exit.to_be_bytes());
+    Some(ContentDigest::of(&bytes))
+}
+
 impl StepReport {
     /// Projects an actual trusted verifier report into an observation the
     /// native experience engine may consume. No command, output bytes or
@@ -792,6 +811,7 @@ impl StepReport {
         Some(NativeCommandObservation {
             step_index: self.index,
             evidence: digest,
+            step: native_command_step_digest(&self.step)?,
             expectation,
             expected_exit: *expect_exit,
             actual_exit: actual,
@@ -2081,6 +2101,15 @@ mod tests {
         assert_eq!(f.expectation, NativeExpectation::Violated);
         assert_eq!((f.expected_exit, f.actual_exit), (0, 2));
         assert_ne!(g.evidence, f.evidence);
+        assert_eq!(g.step, f.step);
+        assert_eq!(
+            Some(g.step),
+            native_command_step_digest(&command("cargo test", 0))
+        );
+        assert_ne!(
+            Some(g.step),
+            native_command_step_digest(&command("cargo test", 2))
+        );
         assert_eq!(
             g.evidence,
             ContentDigest::of(

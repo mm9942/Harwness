@@ -4863,8 +4863,11 @@ name = "harw-native-model-bridge"
 version = "0.11.0"
 dependencies = [
  "harw-digest",
+ "harw-job-runtime",
  "harw-memory",
  "harw-native-model",
+ "harw-plan",
+ "harw-plan-bridge",
  "tempfile",
  "time",
 ]

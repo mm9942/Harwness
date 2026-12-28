@@ -102,3 +102,7 @@ impl<'a, 'store, E: Engine<Request = NativeRecallMetadata, Response = NativeMemo
         }
     }
 }
+
+/// Optional directly linked verifier adapters, shared with the WorkDriver.
+#[cfg(feature = "verification")]
+pub mod verification;

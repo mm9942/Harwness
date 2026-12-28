@@ -8,12 +8,19 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+verification = ["dep:harw-plan-bridge"]
+
 [dependencies]
 harw-digest = { path = "../harw-digest" }
 harw-memory = { path = "../harw-memory" }
 harw-native-model = { path = "../harw-native-model" }
+harw-plan-bridge = { path = "../harw-plan-bridge", optional = true }
 
 [dev-dependencies]
+harw-plan = { path = "../harw-plan" }
+harw-job-runtime = { path = "../harw-job-runtime" }
 tempfile = { workspace = true }
 time = { version = "0.3.55" }
 
