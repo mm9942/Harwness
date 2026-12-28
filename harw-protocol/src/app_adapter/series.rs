@@ -19,6 +19,8 @@ pub struct Document {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Access {
     pub document: Document,
+    /// For paired jobs this is the exact issuer binding carried by both
+    /// Issued and the host Assignment, never a hash of a session label.
     pub session: Digest,
     pub account: Digest,
     pub owner: u64,
@@ -63,5 +65,47 @@ impl Access {
                 self.job, self.operation, self.claim_epoch, self.permit_ref].contains(&0)
             && ![expected.source, expected.roles, expected.recipient, self.session,
                 self.account, self.manifest, self.projection, self.execution, self.context].contains(&[0; 32])
+    }
+}
+
+/// Protected host mapping for an explicit, revocable series selection.
+/// The operation binding includes the issuer's exact account/session lease.
+/// A package name, UI grouping, job identifier or model cannot mint this.
+/// Only compare against the separate reviewed access record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OwnerSelection {
+    pub binding: Digest,
+    pub account: Digest,
+    pub owner: u64,
+    pub device: u64,
+    pub profile: u64,
+    pub tenant: u64,
+    pub workspace: u64,
+    pub installation: u64,
+    pub channel_epoch: u64,
+    pub instance: u64,
+    pub project: u64,
+    pub series: u64,
+    pub work: u64,
+    pub edition: u64,
+    pub incarnation: u64,
+    pub grant_epoch: u64,
+    pub opted_in: bool,
+    pub allow_retention: bool,
+}
+
+impl OwnerSelection {
+    #[must_use]
+    pub fn permits(&self, access: &Access) -> bool {
+        self.opted_in && access.matches(&access.document)
+            && (!access.retain_reviewed || self.allow_retention)
+            && self.binding == access.session && self.account == access.account
+            && self.owner == access.owner && self.device == access.device
+            && self.profile == access.profile && self.tenant == access.tenant
+            && self.workspace == access.workspace && self.installation == access.installation
+            && self.channel_epoch == access.channel_epoch && self.instance == access.instance
+            && self.project == access.project && self.series == access.series
+            && self.work == access.work && self.edition == access.edition
+            && self.incarnation == access.incarnation && self.grant_epoch == access.grant_epoch
     }
 }

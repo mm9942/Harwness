@@ -89,6 +89,47 @@ impl<'a, 's, N: Native, C: Custody> Managed<'a, 's, N, C> {
     }
 }
 
+impl<N: Native, C: super::series::SeriesCustody> Managed<'_, '_, N, C> {
+    /// The host holds its approval guard through this call. Reuse the
+    /// admitted assignment, live authority, checkpoint and book connection.
+    /// A hint borrows the transaction. Only confirm_series_reviewed consumes
+    /// it for publication, after settlement and before one-shot reopen.
+    pub fn with_series<T>(
+        &mut self, key: &dyn DekWrapper,
+        operation: impl FnOnce(
+            Transaction<'_>, &Stage<'_>, &crate::Vault<'_>, &crate::series::SeriesLease<'_>,
+        ) -> harw_translation_memory::Result<T>,
+    ) -> harw_translation_memory::Result<T> {
+        use harw_translation_memory::{Error as MemoryError, native::{SeriesPartition, SeriesSelection}};
+        if !matches!(self.phase, Phase::Fresh | Phase::Reserved(_) | Phase::Settled)
+            || !self.db.is_autocommit()
+        {
+            return Err(MemoryError::Denied);
+        }
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| MemoryError::Custody)?;
+        let owner = super::series::Authenticated {
+            native: &*self.native, custody: self.custody, ledger: self.ledger,
+            assignment: &self.assignment, settled: matches!(self.phase, Phase::Settled),
+        };
+        let stage = self.assignment.stage;
+        let record = owner.live(stage)?;
+        let approved = record.access;
+        let vault = crate::Vault {
+            key, partition: record.partition, head: record.memory_head, scope: &record.source,
+        };
+        let lease = crate::series::SeriesLease {
+            owner: &owner, approved, journal: SeriesPartition {
+                selection: SeriesSelection {
+                    instance: approved.instance, project: approved.project, series: approved.series,
+                },
+                partition: record.partition, scope: &record.source,
+            },
+        };
+        operation(tx, stage, &vault, &lease)
+    }
+}
+
 impl<N: Native, C: Custody> Authority for Managed<'_, '_, N, C> {
     type Caller = N::Caller;
     type Grant = N::Grant;
@@ -166,6 +207,9 @@ impl<N: Native, C: Custody> Authority for Managed<'_, '_, N, C> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::series_native;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use super::super::tests::{assignment, fresh_claim, ledger};
@@ -188,6 +232,10 @@ mod tests {
             self.0.set(next);
             Ok(next)
         }
+    }
+
+    pub(crate) fn series_native(approved: &Admission) -> impl Native + '_ {
+        Fixture { approved, calls: 0, lost: false }
     }
 
     struct Fixture<'a> {

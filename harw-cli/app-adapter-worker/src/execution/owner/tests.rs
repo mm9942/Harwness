@@ -6,7 +6,7 @@ use harw_types::{ApprovalActor, TenantId, WorkspaceId};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, TransactionBehavior};
 
-pub(super) fn fresh_claim() -> Result<JobClaim, Error> {
+pub(crate) fn fresh_claim() -> Result<JobClaim, Error> {
     let now = Timestamp::now();
     let mut job = Job::new(
         WorkId::new(), JobKind::Custom("app-adapter.private-translate.v1".into()),
@@ -30,7 +30,7 @@ pub(super) fn fresh_claim() -> Result<JobClaim, Error> {
     Ok(claim)
 }
 
-pub(super) fn assignment<'a>(stage: &'a Stage<'a>, claim: &'a JobClaim) -> Assignment<'a> {
+pub(crate) fn assignment<'a>(stage: &'a Stage<'a>, claim: &'a JobClaim) -> Assignment<'a> {
     Assignment {
         stage, claim, binding: [1; 32], recipient: [2; 32],
         account: [3; 32], route: [4; 32], model: [5; 32],
@@ -47,9 +47,14 @@ fn setup(a: &Assignment<'_>) -> Result<(Connection, LocalHpkeDekWrapper, Head), 
 fn setup_with_limits(
     a: &Assignment<'_>, limits: Vec<Limit>,
 ) -> Result<(Connection, LocalHpkeDekWrapper, Head), Error> {
+    setup_on(a, limits, Connection::open_in_memory().map_err(|_| Error::Invalid)?)
+}
+
+pub(crate) fn setup_on(
+    a: &Assignment<'_>, limits: Vec<Limit>, mut db: Connection,
+) -> Result<(Connection, LocalHpkeDekWrapper, Head), Error> {
     let key = LocalHpkeDekWrapper::new("fixture/owner", 1, CryptoPolicy::strongest(),
         secrecy::SecretBox::new(vec![7; 32].into_boxed_slice())).map_err(|_| Error::Invalid)?;
-    let mut db = Connection::open_in_memory().map_err(|_| Error::Invalid)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| Error::Invalid)?;
     let ledger = ledger(&key);
@@ -64,7 +69,7 @@ fn setup_with_limits(
     Ok((db, key, assigned))
 }
 
-pub(super) fn ledger(key: &dyn DekWrapper) -> Ledger<'_> {
+pub(crate) fn ledger(key: &dyn DekWrapper) -> Ledger<'_> {
     Ledger { domain: Domain { owner: 1, incarnation: [42; 32], generation: 2 }, key }
 }
 
@@ -125,7 +130,7 @@ fn the_last_exhausted_limit_prevents_all_debits() -> Result<(), Error> {
 }
 
 #[test]
-fn settlement_and_refund_are_one_commit_and_only_the_exact_result_reopens() -> Result<(), Error> {
+fn series_settlement_and_refund_are_one_commit_and_only_the_exact_result_reopens() -> Result<(), Error> {
     let (admission, plan, scope) = inputs();
     let stage = fixture(&admission, &plan, &scope, false);
     let claim = fresh_claim()?;
@@ -170,6 +175,25 @@ fn settlement_and_refund_are_one_commit_and_only_the_exact_result_reopens() -> R
     tx.commit().map_err(|_| Error::Unknown)?;
     let tx = db.transaction().map_err(|_| Error::Invalid)?;
     assert!(ledger.compare_exchange(&tx, done, &a, done.revision, settle("fixture literal"), || Ok(3)).is_err());
+    // Reopen inside the *same* transaction as a series publication. A
+    // structurally valid receipt alone cannot establish charge or output.
+    let verify = |head, receipt: &PieceReceipt| {
+        super::series::checked_book(&tx, &ledger, head, &a, Some(receipt))
+    };
+    assert!(verify(done, &receipt).is_ok());
+    assert!(verify(held, &receipt).is_err());
+    let mut changed = receipt;
+    changed.result_digest[0] ^= 1;
+    assert!(verify(done, &changed).is_err());
+    changed = receipt;
+    changed.usage = Some(1);
+    assert!(verify(done, &changed).is_err());
+    changed = receipt;
+    changed.claim_epoch += 1;
+    assert!(verify(done, &changed).is_err());
+    let mut wrong_account = assignment(&stage, &claim);
+    wrong_account.account[0] ^= 1;
+    assert!(super::series::checked_book(&tx, &ledger, done, &wrong_account, Some(&receipt)).is_err());
     let book = ledger.load(&tx, done)?;
     assert!(book.balances.iter().all(|b| (b.tokens, b.micros, b.admissions) == (98, 39, 1)));
     drop(tx);

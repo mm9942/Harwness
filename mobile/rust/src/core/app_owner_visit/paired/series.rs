@@ -1,0 +1,228 @@
+//! Paired, foreground-only composition. No owner record is decoded from
+//! Android, stored in the renderer or read through a general memory query.
+use super::{AppAttribution, Decision, InstallationService, MobileAppOwnerVisit, MobileCore};
+use crate::{AdapterCapability, AdapterManifest, AppAdapterSession, ContentSource,
+    LocalPageFrame, ProviderStore, SeriesOwner, SeriesValue};
+use harw_app_paired_ffi::registry::ApprovedAction;
+use harw_protocol::app_adapter::{
+    page::{Digest, PageProjection, ReaderPiece},
+    series::{Access, Document, OwnerSelection},
+};
+use std::sync::{Arc, Weak};
+
+/// Native session issuance. Pin the actual store object, not a path or a
+/// preference key. Reader occurrence and capabilities come from review.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Enrollment {
+    pub selection: OwnerSelection,
+    pub association: Digest,
+    pub reader: Option<ReaderPiece>,
+    pub capabilities: Vec<AdapterCapability>,
+}
+
+/// Nonblocking, local reads of the authenticated owner journal only.
+/// Resolve the actual account, route and opt-in on each call. No caller
+/// document is supplied to echo. Lack of an authenticated host projection,
+/// expiry, contention, loss of focus or revoked access must return None.
+pub(crate) trait Journal: Send + Sync {
+    fn enrollment(&self, reference: u64) -> Option<(Enrollment, Arc<ProviderStore>)>;
+    /// Atomically consume this foreground registration. Failure after claim
+    /// never re-arms a grant. It does not consume the underlying page job.
+    fn claim(&self, reference: u64, approved: &Enrollment) -> bool;
+    /// Independently approved native series_document and job scope, including
+    /// the current context revision, progress and translation destination.
+    fn access(&self, binding: Digest) -> Option<Access>;
+    /// Read only the bounded, authenticated Stage::series_hint projection
+    /// for this exact review. Neither a query string nor a fallback cache.
+    fn reviewed(&self, binding: Digest) -> Option<(Access, Vec<SeriesValue>)>;
+}
+
+struct PairedOwner {
+    service: Arc<AppAttribution>,
+    reference: u64,
+    approved: Enrollment,
+    store: Weak<ProviderStore>,
+    decision: Decision,
+}
+
+fn matches_page(
+    page: &PageProjection, reader: Option<ReaderPiece>, access: &Access,
+    source: ContentSource, frame: &LocalPageFrame,
+) -> bool {
+    if access.source_revision != page.revision || access.manifest != page.manifest
+        || access.projection != page.projection || access.execution != page.route
+        || frame.revision != page.revision || frame.literals.len() != page.slot_ids.len()
+    {
+        return false;
+    }
+    let slots = frame.literals.iter().map(|row| (row.id, row.text.as_str()));
+    match (source, reader) {
+        (ContentSource::Page, None) =>
+            page.matches_source(page.document, frame.revision, slots),
+        (ContentSource::Passage, Some(piece)) =>
+            piece.series == access.series && piece.work == access.work
+                && piece.edition == access.edition
+                && page.matches_reader_source(&piece, page.document, frame.revision, slots),
+        _ => false,
+    }
+}
+
+impl PairedOwner {
+    fn active(&self) -> Option<&dyn Journal> {
+        let pin = self.service.active()?;
+        let journal = self.service.source.series_journal()?;
+        let (live, store) = journal.enrollment(self.reference)?;
+        let binding = live.selection.binding;
+        if !live.selection.opted_in || live != self.approved
+            || !self.store.ptr_eq(&Arc::downgrade(&store)) { return None; }
+        let attachment = InstallationService::current(self.service.as_ref(), &binding)?;
+        if attachment.association != live.association || attachment.decision != self.decision
+            || !pin.enrollment.get()?.current_series_page(self.reference, &self.decision)
+        {
+            return None;
+        }
+        self.service.active()?;
+        Some(journal)
+    }
+
+    fn page(&self) -> Option<&PageProjection> {
+        match &self.decision.action {
+            ApprovedAction::Job { first_issue: true, page: Some(page), .. } => Some(page),
+            _ => None,
+        }
+    }
+}
+
+impl SeriesOwner for PairedOwner {
+    fn current(&self, expected: &Document) -> Option<Access> {
+        let selection = self.approved.selection;
+        let access = self.active()?.access(selection.binding)?;
+        let page = self.page()?;
+        if !selection.permits(&access) || !access.matches(expected)
+            || page.manifest != access.manifest || page.projection != access.projection
+            || page.route != access.execution || page.revision != access.source_revision
+        {
+            return None;
+        }
+        (self.active()?.access(selection.binding)? == access).then_some(access)
+    }
+
+    fn permits_frame(&self, access: &Access, source: ContentSource, frame: &LocalPageFrame) -> bool {
+        self.page().is_some_and(|page|
+            matches_page(page, self.approved.reader, access, source, frame))
+            && self.current(&access.document) == Some(*access)
+    }
+
+    fn reviewed(&self, access: &Access) -> Option<Vec<SeriesValue>> {
+        if self.current(&access.document)? != *access { return None; }
+        let (proof, values) = self.active()?.reviewed(self.approved.selection.binding)?;
+        if proof != *access || values.len() > 8 || self.current(&access.document)? != *access {
+            return None;
+        }
+        Some(values)
+    }
+}
+
+#[uniffi::export]
+impl MobileCore {
+    /// Only a native, already installed and reviewed operation can be
+    /// selected. The caller must already hold that same provider store.
+    /// Neither store identity nor an opaque reference authorizes a read.
+    pub fn register_paired_series_adapter(
+        &self, pin: Arc<MobileAppOwnerVisit>, reference: u64, store: Arc<ProviderStore>,
+    ) -> Option<Arc<AppAdapterSession>> {
+        if reference == 0 || !Arc::ptr_eq(&self.app_owner_for_review()?, &pin) { return None; }
+        let service = pin.series_service.get()?.clone();
+        if !Arc::ptr_eq(&service.active()?, &pin) { return None; }
+        let (approved, registered) = service.source.series_journal()?.enrollment(reference)?;
+        if !Arc::ptr_eq(&registered, &store) { return None; }
+        use AdapterCapability::{AnalyzeContent, ExternalAnalysis, ExternalDocument, TranslateDocument};
+        let grants = approved.capabilities.clone();
+        if !approved.selection.opted_in || !grants.contains(&AnalyzeContent)
+            || !grants.contains(&TranslateDocument)
+            || grants.iter().any(|g| !matches!(g,
+                AnalyzeContent | ExternalAnalysis | TranslateDocument | ExternalDocument))
+        {
+            return None;
+        }
+        let decision = InstallationService::current(service.as_ref(), &approved.selection.binding)?.decision;
+        let owner = PairedOwner {
+            service, reference, approved, store: Arc::downgrade(&store), decision,
+        };
+        let manifest = AdapterManifest {
+            contract_version: 1, app_id: pin.caller_package.clone(), requested: grants.clone(),
+        };
+        if !owner.active()?.claim(reference, &owner.approved) { return None; }
+        owner.active()?;
+        store.register_app_adapter_with_series(manifest, grants, Box::new(owner)).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LocalPageLiteral, LocalPageRole};
+    use harw_protocol::app_adapter::page::{reader_source_digest, source_digest};
+
+    #[test]
+    fn series_owner_binds_enrollment_role_and_exact_reader_occurrence() {
+        let mut frame = LocalPageFrame {
+            surface: "fixture".into(), navigation: "selection".into(), epoch: 1, revision: 2,
+            literals: vec![LocalPageLiteral {
+                id: 41, group: 1, role: LocalPageRole::Prose, text: "abc".into(),
+            }],
+        };
+        let mut page = PageProjection {
+            document: 1, revision: 2, slot_ids: vec![41],
+            originals: source_digest(1, 2, [(41, "abc")]).unwrap(),
+            manifest: [3;32], source_hash: [7;32], protected_group: [8;32],
+            input: [9;32], projection: [4;32], route: [5;32],
+        };
+        let access = Access {
+            document: Document { review_id: 1, source: [1;32], roles: [2;32], recipient: [3;32] },
+            session: [1;32], account: [2;32], owner: 1, device: 2, profile: 3,
+            tenant: 4, workspace: 5, installation: 6, channel_epoch: 1, instance: 7,
+            project: 8, series: 9, work: 10, edition: 11, incarnation: 1, source_revision: 2,
+            graph_revision: 1, grant_epoch: 1, job: 3, operation: 4, claim_epoch: 1,
+            permit_ref: 5, manifest: [3;32], projection: [4;32], execution: [5;32],
+            context: [6;32], read_reviewed: true, retain_reviewed: false,
+        };
+        let selected = OwnerSelection {
+            binding: [1;32], account: [2;32], owner: 1, device: 2, profile: 3,
+            tenant: 4, workspace: 5, installation: 6, channel_epoch: 1, instance: 7,
+            project: 8, series: 9, work: 10, edition: 11, incarnation: 1, grant_epoch: 1,
+            opted_in: true, allow_retention: false,
+        };
+        assert!(selected.permits(&access));
+        for wrong in [
+            OwnerSelection { opted_in: false, ..selected },
+            OwnerSelection { instance: 2, ..selected },
+            OwnerSelection { project: 2, ..selected },
+            OwnerSelection { device: 3, ..selected },
+            OwnerSelection { profile: 4, ..selected },
+            OwnerSelection { account: [4;32], ..selected },
+            OwnerSelection { grant_epoch: 2, ..selected },
+            OwnerSelection { binding: [2;32], ..selected },
+            OwnerSelection { series: 10, ..selected },
+        ] { assert!(!wrong.permits(&access)); }
+        assert!(!selected.permits(&Access { retain_reviewed: true, ..access }));
+        assert!(!access.matches(&Document { roles: [7;32], ..access.document }));
+        assert!(matches_page(&page, None, &access, ContentSource::Page, &frame));
+        let piece = ReaderPiece {
+            series: 9, work: 10, edition: 11, spine_occurrence: 1, paragraph: 2,
+            utf8_range: (0, 3), chunker_version: 1,
+        };
+        let reader = |page: &PageProjection, piece, frame: &LocalPageFrame|
+            matches_page(page, Some(piece), &access, ContentSource::Passage, frame);
+        assert!(!reader(&page, piece, &frame));
+        page.originals = reader_source_digest(&piece, 1, 2, [(41, "abc")]).unwrap();
+        assert!(reader(&page, piece, &frame));
+        assert!(!reader(&page, ReaderPiece { paragraph: 3, ..piece }, &frame));
+        assert!(!matches_page(&page, None, &access, ContentSource::Page, &frame));
+        page.route[0] ^= 1;
+        assert!(!reader(&page, piece, &frame));
+        page.route[0] ^= 1;
+        frame.literals[0].text = "xyz".into();
+        assert!(!reader(&page, piece, &frame));
+    }
+}
