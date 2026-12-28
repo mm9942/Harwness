@@ -7,7 +7,7 @@ use harw_plan::Plan;
 use harw_plan_bridge::native_work_state::{
     NativeWorkFence, NativeWorkState, exact_work_source_receipt,
 };
-use harw_plan_bridge::work_driver::WorkDriveInput;
+use harw_plan_bridge::work_driver::{WorkDriveInput, WorkDrivePlan, WorkDriver};
 
 /// Type erasure only at the statically linked host boundary. The inner
 /// engine still implements the typed WorkDriver request and response.
@@ -89,8 +89,36 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
         &self,
         input: &WorkDriveInput<'_>,
         plan: &Plan,
-        mut read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
+        read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
     ) -> Result<NativeWorkAdvice, WorkRefusal> {
+        self.checked_advice(input, plan, read).map(|(hint, _)| hint)
+    }
+
+    /// Return one deterministic plan and a separate hint. The fifth live
+    /// read covers planning too. The host must still authorize each effect.
+    pub fn decide_round(
+        &self,
+        input: &WorkDriveInput<'_>,
+        plan: &Plan,
+        mut read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
+    ) -> Result<(WorkDrivePlan, NativeWorkAdvice), WorkRefusal> {
+        let (hint, expected) = self.checked_advice(input, plan, &mut read)?;
+        let decision = WorkDriver::decide_with_plan(input, plan);
+        if read()? != expected {
+            return Err(WorkRefusal::Stale);
+        }
+        if self.model.status() != Status::Ready {
+            return Err(WorkRefusal::Model(Error::NotRunning));
+        }
+        Ok((decision, hint))
+    }
+
+    fn checked_advice(
+        &self,
+        input: &WorkDriveInput<'_>,
+        plan: &Plan,
+        mut read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
+    ) -> Result<(NativeWorkAdvice, NativeWorkFence), WorkRefusal> {
         let source = exact_work_source_receipt(input, plan).map_err(WorkRefusal::Projection)?;
         let first = read()?;
         if first.scope != self.scope || first.lease != self.lease || first.source != source {
@@ -98,12 +126,13 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
         }
         let admission =
             WorkAdmission::new(self.scope, self.lease, input, plan).ok_or(WorkRefusal::Denied)?;
-        infer_work_advice(&self.model, &admission, |a| {
+        let hint = infer_work_advice(&self.model, &admission, |a| {
             if read()? != first {
                 return Err(WorkRefusal::Stale);
             }
             a.observe(input, plan, first.source)
-        })
+        })?;
+        Ok((hint, first))
     }
 
     /// A host-side supervisor may stop the native instance; any concurrent

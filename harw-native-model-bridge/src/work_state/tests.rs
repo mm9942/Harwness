@@ -575,3 +575,5 @@ fn claimed_model_never_loads_unsupported_or_stale_state_and_discards_replaced_st
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+
+mod rounds;
