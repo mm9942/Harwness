@@ -274,6 +274,16 @@ mod tests {
 
     #[test]
     fn exact_http_translation_uses_one_reviewed_model_and_measured_candidate() -> Result<(),Error> {
+        exercise_http_candidate(0)
+    }
+
+    #[test]
+    fn exact_http_candidate_denies_unknown_charge_and_revoked_or_mismatched_settlement() -> Result<(),Error> {
+        for case in 1..=5 { exercise_http_candidate(case)?; }
+        Ok(())
+    }
+
+    fn exercise_http_candidate(case: u8) -> Result<(),Error> {
         use crate::{page::{LivePage,ReviewedPage}, translation::route::{self,ExactRoute}};
         use harw_app_adapter::{Dialect,SourceRef,Snapshot,TextSlot};
         use harw_config::{ResolvedConfig,ProviderToml,ModelToml,app_models::{AppModelBindings,AppModelRole,AppModelSelection}};
@@ -370,9 +380,44 @@ mod tests {
                 assert_eq!(request.max_output_tokens,Some(8));
                 Some(40)
             },current.clone(),||2,harw_types::cancel::CancelToken::new())).map_err(|_|Error::Unknown)?;
-        assert_eq!(candidate.batch.slots[0].id,11);
-        assert_eq!(candidate.batch.slots[0].text,"Hallo");
-        assert_eq!(candidate.usage.total(),5);
+        assert_eq!(candidate.batch().slots[0].id,11);
+        assert_eq!(candidate.batch().slots[0].text,"Hallo");
+        assert_eq!(candidate.usage().total(),5);
+        let expected = candidate.batch().digest().ok_or(Error::Invalid)?;
+        let current_settlement = Cell::new(true);
+        let mut other = assignment(&stage, &claim);
+        other.account = route.stamps.account;
+        other.route = route.stamps.route;
+        other.model = route.stamps.model;
+        other.binding = [99; 32];
+        let candidate_assignment = if case == 5 { &other } else { &task };
+        let outcome = candidate.verify_for_settlement(candidate_assignment,
+            if case == 4 { 0 } else { 10 }, || current_settlement.get(), || 2,
+            |stamps, usage| {
+                assert_eq!(stamps.resolution, route.stamps.resolution);
+                assert_eq!(usage.total(), 5);
+                match case {
+                    1 => None,
+                    2 => Some(admission.ceiling.micros.saturating_add(1)),
+                    3 => { current_settlement.set(false); Some(1) },
+                    4 | 5 => panic!("stale candidate must not request charge"),
+                    _ => Some(1),
+                }
+            });
+        match case {
+            0 => {
+                let (output, value) = outcome?;
+                assert_eq!(output.digest, expected);
+                assert_eq!(output.actual.tokens, 5);
+                assert_eq!(output.actual.micros, 1);
+                assert!(matches!(value, Opened::Page(b) if b.digest()==Some(expected)));
+            }
+            1 => assert!(matches!(outcome, Err(Error::Unknown))),
+            2 => assert!(matches!(outcome, Err(Error::Busy))),
+            3 => assert!(matches!(outcome, Err(Error::Revoked))),
+            4 | 5 => assert!(matches!(outcome, Err(Error::Stale))),
+            _ => panic!("unexpected case"),
+        }
         assert!(rt.block_on(route::invoke(&task,&permit,&live,approved,&route,&config,&bindings,
             home.path(),None,None,8,|_|Some(40),current,||2,harw_types::cancel::CancelToken::new())).is_err());
         let request=server.join().map_err(|_|Error::Unknown)??;

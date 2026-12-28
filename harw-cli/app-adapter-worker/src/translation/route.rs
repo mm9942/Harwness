@@ -1,7 +1,9 @@
 //! Exact Harwness provider route for a previously approved private job.
 //! The caller is the retained owner worker, not a wire request or UI.
 use std::{collections::BTreeMap, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}};
-use harw_app_adapter::private_job::Digest;
+use harw_app_adapter::private_job::{Charge, Digest, StageResult, State, Value};
+use harw_app_adapter_host::{Admission, Cost, VerifiedOutput};
+use harw_job_core::JobClaim;
 use harw_config::{ModelRef, ResolvedConfig, app_models::{AppModelBindings, AppModelRole}};
 use harw_core::{ConversationHistory, ModelRequest, model::StopReason};
 use harw_extension_api::LoadedInstructions;
@@ -10,7 +12,7 @@ use harw_types::{ModelId, ProviderId, TokenUsage, cancel::CancelToken};
 use harw_protocol::app_adapter::page::PageBatch;
 use harw_translation_memory::{Error, Result};
 use zeroize::Zeroizing;
-use crate::{execution::owner::{Assignment, managed::ReservedInvocation}, page::LivePage};
+use crate::{execution::{owner::{Assignment, managed::ReservedInvocation}, settlement::Opened}, page::LivePage};
 use super::{PreparedTranslation, INSTRUCTION};
 
 /// Bind named account, effective endpoint, provider and model before review.
@@ -78,8 +80,63 @@ impl ExactRoute {
 /// Candidate and actual provider-reported token usage only. Never a
 /// VerifiedOutput, charge, settlement, or permission to apply a page.
 pub struct Candidate {
-    pub batch: PageBatch,
-    pub usage: TokenUsage,
+    batch: PageBatch,
+    usage: TokenUsage,
+    claim: JobClaim,
+    admission: Admission,
+    binding: Digest,
+    approved: Digest,
+    stamps: RouteStamps,
+}
+
+/// A candidate is only constructed by the exact provider response path.
+/// The native owner is responsible for a independently verified charge for
+/// this exact account/route/model and its actual reported usage. Catalog
+/// price hints and the reserved upper bound are not actual monetary charges.
+impl Candidate {
+    pub fn batch(&self) -> &PageBatch { &self.batch }
+    pub fn usage(&self) -> &TokenUsage { &self.usage }
+
+    /// Convert one candidate into owner-side settlement inputs, not a receipt
+    /// or permission to apply a page. No retry, new reservation, or inference.
+    /// The caller must be the authenticated owner and verify the actual charge
+    /// against its independently approved tariff; None means unknown.
+    pub fn verify_for_settlement(
+        self, assignment: &Assignment<'_>, batch_id: u64,
+        current: impl Fn() -> bool, now: impl Fn() -> u64,
+        verified_charge: impl FnOnce(&RouteStamps, &TokenUsage) -> Option<u64>,
+    ) -> std::result::Result<(VerifiedOutput, Opened), harw_app_adapter::Error> {
+        use harw_app_adapter::Error as HostError;
+        let stage = assignment.stage;
+        let check = || {
+            current() && batch_id != 0 && self.binding == assignment.binding
+                && &self.claim == assignment.claim && &self.admission == stage.admission
+                && self.stamps.account == assignment.account && self.stamps.route == assignment.route
+                && self.stamps.model == assignment.model
+                && self.stamps.resolution == stage.admission.request.budget_reservation.resolution
+                && stage.review_commitment().ok() == Some(self.approved)
+                && stage.check_translation(now()).is_ok()
+                && stage.page.is_some_and(|p| p.projection() == &self.batch.page)
+        };
+        if !check() { return Err(HostError::Stale); }
+        let digest = self.batch.digest().ok_or(HostError::Invalid)?;
+        let tokens = self.usage.prompt_tokens().checked_add(self.usage.output_tokens)
+            .filter(|&n| n > 0 && n <= stage.admission.ceiling.tokens).ok_or(HostError::Busy)?;
+        let micros = verified_charge(&self.stamps, &self.usage).ok_or(HostError::Unknown)?;
+        if micros > stage.admission.ceiling.micros { return Err(HostError::Busy); }
+        if !check() { return Err(HostError::Revoked); }
+        let r = &stage.admission.request;
+        let result = StageResult {
+            operation_id: r.operation_id, status: State::Verified,
+            bounded_value: Value::ValidatedBatchRef(batch_id),
+            witnesses: vec![r.piece_ref],
+            actual_resolution_stamp: Some(self.stamps.resolution),
+            usage: Some(tokens), charge_state: Charge::Reported,
+        };
+        result.validate(r)?;
+        Ok((VerifiedOutput { result, digest, actual: Cost { tokens, micros } },
+            Opened::Page(self.batch)))
+    }
 }
 
 /// The native owner supplies independent live admission, fresh time and
@@ -129,5 +186,7 @@ pub async fn invoke(
     {return Err(Error::Limit);}
     let body=Zeroizing::new(response.message.ok_or(Error::Invalid)?);
     let batch=prepared.bind_result(assignment.stage,live,now(),body.as_str())?;
-    Ok(Candidate {batch,usage:response.usage})
+    Ok(Candidate { batch, usage: response.usage, claim: assignment.claim.clone(),
+        admission: assignment.stage.admission.clone(), binding: assignment.binding,
+        approved, stamps: route.stamps })
 }
