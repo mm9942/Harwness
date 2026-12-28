@@ -726,6 +726,80 @@ pub struct StepReport {
     pub trace: Option<CommandTrace>,
 }
 
+/// Exact outcome of one executed verification command, for native learning.
+/// A failed expectation does not by itself establish the cause of the failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeExpectation {
+    Met,
+    Violated,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCommandObservation {
+    pub step_index: usize,
+    pub evidence: ContentDigest,
+    pub expectation: NativeExpectation,
+    pub expected_exit: i32,
+    pub actual_exit: i32,
+    pub output_truncated: bool,
+}
+impl StepReport {
+    /// Projects an actual trusted verifier report into an observation the
+    /// native experience engine may consume. No command, output bytes or
+    /// locator are copied to the model. Timeout/signal/no sandbox/unknown
+    /// and malformed reports are not causally verified failed expectations.
+    /// A caller must still check the report's independently admitted scope
+    /// and freshness; this is consistency, not a new verification authority.
+    pub fn native_command_observation(&self) -> Option<NativeCommandObservation> {
+        let VerificationStep::Command { cmd, expect_exit } = &self.step else {
+            return None;
+        };
+        let trace = self.trace.as_ref()?;
+        let CommandExit::Exited(actual) = trace.exit else {
+            return None;
+        };
+        // Bound the advisory projection even when a caller configured a much
+        // larger verifier trace. Never load logs or rerun a command here.
+        if cmd.len() > 16 * 1024
+            || trace.stdout_tail.len() > 256 * 1024
+            || trace.stderr_tail.len() > 256 * 1024
+        {
+            return None;
+        }
+        let (evidence, expectation) = match &self.outcome {
+            VerifyOutcome::Passed { evidence } if actual == *expect_exit => {
+                (evidence, NativeExpectation::Met)
+            }
+            VerifyOutcome::Failed {
+                failure:
+                    StepFailure::ExitMismatch {
+                        expected,
+                        actual: failed,
+                    },
+                evidence: Some(evidence),
+            } if *expected == *expect_exit && *failed == actual && actual != *expect_exit => {
+                (evidence, NativeExpectation::Violated)
+            }
+            _ => return None,
+        };
+        let material = command_material(cmd, trace.exit, &trace.stdout_tail, &trace.stderr_tail);
+        let digest = ContentDigest::of(&material);
+        if material != trace.material
+            || evidence.digest != Some(digest)
+            || evidence.kind != infer_evidence_kind(cmd)
+        {
+            return None;
+        }
+        Some(NativeCommandObservation {
+            step_index: self.index,
+            evidence: digest,
+            expectation,
+            expected_exit: *expect_exit,
+            actual_exit: actual,
+            output_truncated: trace.truncated,
+        })
+    }
+}
+
 /// Gesamturteil eines Laufs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunVerdict {
@@ -1987,6 +2061,69 @@ mod tests {
             } if *after == Duration::from_secs(5)
         ));
         assert_eq!(exec.runner().seen()?[0].timeout, Duration::from_secs(5));
+        Ok(())
+    }
+
+    #[test]
+    fn native_command_observation_requires_consistent_execution_and_digest() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("dir"))?;
+        let runner = FakeRunner::with(vec![Ok(ran(0, b"verified")), Ok(ran(2, b"failed"))]);
+        let exec = executor(runner, dir.path());
+        let good = run_completed(&exec, &[command("cargo test", 0)])?;
+        let failed = run_completed(&exec, &[command("cargo test", 0)])?;
+        let g = good.steps[0]
+            .native_command_observation()
+            .ok_or(TestError::Missing("good evidence"))?;
+        let f = failed.steps[0]
+            .native_command_observation()
+            .ok_or(TestError::Missing("failed evidence"))?;
+        assert_eq!(g.expectation, NativeExpectation::Met);
+        assert_eq!(f.expectation, NativeExpectation::Violated);
+        assert_eq!((f.expected_exit, f.actual_exit), (0, 2));
+        assert_ne!(g.evidence, f.evidence);
+        assert_eq!(
+            g.evidence,
+            ContentDigest::of(
+                &good.steps[0]
+                    .trace
+                    .as_ref()
+                    .ok_or(TestError::Missing("trace"))?
+                    .material
+            )
+        );
+        let mut corrupt = good.steps[0].clone();
+        corrupt
+            .trace
+            .as_mut()
+            .ok_or(TestError::Missing("trace"))?
+            .material
+            .push(0);
+        assert!(corrupt.native_command_observation().is_none());
+        let mut corrupt = good.steps[0].clone();
+        corrupt
+            .trace
+            .as_mut()
+            .ok_or(TestError::Missing("trace"))?
+            .stdout_tail
+            .push(0);
+        assert!(corrupt.native_command_observation().is_none());
+        let mut corrupt = failed.steps[0].clone();
+        corrupt.outcome = VerifyOutcome::Unverifiable {
+            reason: "fixture".into(),
+        };
+        assert!(corrupt.native_command_observation().is_none());
+        let mut corrupt = failed.steps[0].clone();
+        corrupt
+            .trace
+            .as_mut()
+            .ok_or(TestError::Missing("trace"))?
+            .exit = CommandExit::TimedOut;
+        assert!(corrupt.native_command_observation().is_none());
+        let mut corrupt = failed.steps[0].clone();
+        corrupt.step = command("cargo test", 2);
+        assert!(corrupt.native_command_observation().is_none());
+        let debug = format!("{g:?} {f:?}");
+        assert!(!debug.contains("verified") && !debug.contains("cargo test"));
         Ok(())
     }
 
