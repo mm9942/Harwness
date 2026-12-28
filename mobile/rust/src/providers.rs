@@ -11,6 +11,8 @@ pub mod adapter;
 #[cfg(feature = "app-provider-management")]
 pub mod content;
 #[cfg(feature = "app-provider-management")]
+pub mod analysis;
+#[cfg(feature = "app-provider-management")]
 mod local_translation;
 #[cfg(feature = "app-provider-management")]
 mod local_chat;

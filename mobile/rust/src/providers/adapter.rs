@@ -1,5 +1,7 @@
 //! Embedded, process-local adapter. Registration limits this handle only.
 //! It authenticates neither an Android package nor a remote device.
+use super::analysis::{self, AnalysisInput, AnalysisPartition, AnalysisPermit};
+use super::local_document::{ExternalDocumentReview, HINT_BYTES, LocalDocumentReview};
 use super::content::{ContentFrame, ContentPermit, ContentSource};
 use super::{
     ExternalChatPermit, ExternalDocumentPermit, LocalChatPermit, LocalDocumentPermit,
@@ -19,6 +21,7 @@ pub enum AdapterCapability {
     ExternalChat,
     ExternalDocument,
     ReviewedSelection,
+    AnalyzeContent,
 }
 
 #[derive(uniffi::Record)]
@@ -67,8 +70,8 @@ fn negotiate(
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
         })
-        || manifest.requested.len() > 6
-        || approved.len() > 6
+        || manifest.requested.len() > 7
+        || approved.len() > 7
         || manifest
             .requested
             .iter()
@@ -95,6 +98,7 @@ macro_rules! stoppable {
     )+};
 }
 stoppable!(
+    AnalysisPermit,
     ContentPermit,
     LocalChatPermit,
     LocalDocumentPermit,
@@ -148,6 +152,18 @@ impl AppAdapterSession {
         Ok(())
     }
 
+    fn owns_analysis(&self, analysis: &Arc<AnalysisPermit>) -> Result<(), MobileError> {
+        self.check(AdapterCapability::AnalyzeContent)?;
+        let registered: Arc<dyn Stop> = analysis.clone();
+        let handle = Arc::downgrade(&registered);
+        let state = self.active.lock().map_err(|_| MobileError::Revoked)?;
+        if state.as_ref().is_some_and(|s| s.operations.iter().any(|op| op.ptr_eq(&handle))) {
+            Ok(())
+        } else {
+            Err(denied())
+        }
+    }
+
     fn issue<T: Stop + 'static>(
         &self,
         capability: AdapterCapability,
@@ -186,6 +202,19 @@ impl AppAdapterSession {
         }
     }
 
+    /// Independent grant. Translation or selection access alone cannot run these calls.
+    pub fn prepare_analysis(
+        &self,
+        source_locale: String,
+        target_locale: String,
+        input: AnalysisInput,
+        tasks: Vec<AnalysisPartition>,
+    ) -> Result<Arc<AnalysisPermit>, MobileError> {
+        self.issue(AdapterCapability::AnalyzeContent, |store| {
+            analysis::prepare(store, source_locale, target_locale, input, tasks)
+        })
+    }
+
     pub fn prepare_translation(
         &self,
         source_locale: String,
@@ -205,6 +234,54 @@ impl AppAdapterSession {
     ) -> Result<Arc<LocalDocumentPermit>, MobileError> {
         self.issue(AdapterCapability::TranslateDocument, |s| {
             s.prepare_local_document_translation(source_locale, target_locale, frame)
+        })
+    }
+
+    /// No dispatch. Compare the eventual document review to this reservation
+    /// and re-confirm if any approved destination, budget or scope changes.
+    pub fn preview_document_with_hints(
+        &self, content: ContentFrame, analysis: Arc<AnalysisPermit>,
+    ) -> Result<LocalDocumentReview, MobileError> {
+        self.check(AdapterCapability::TranslateDocument)?;
+        self.owns_analysis(&analysis)?;
+        let (source, target, frame, _) = analysis.document_hints(content, true)?;
+        let mut review = self.store.local_document(source, target, frame, Some(&[]))?.review();
+        review.total_input_bytes += review.planned_requests * HINT_BYTES;
+        Ok(review)
+    }
+
+    pub fn prepare_document_with_hints(
+        &self, content: ContentFrame, analysis: Arc<AnalysisPermit>,
+    ) -> Result<Arc<LocalDocumentPermit>, MobileError> {
+        self.owns_analysis(&analysis)?;
+        self.issue(AdapterCapability::TranslateDocument, |store| {
+            let (source, target, frame, hints) = analysis.document_hints(content, false)?;
+            store.local_document(source, target, frame, Some(&hints))
+        })
+    }
+
+    pub fn preview_external_document_with_hints(
+        &self, provider: String, account: String, model: String,
+        content: ContentFrame, analysis: Arc<AnalysisPermit>,
+    ) -> Result<ExternalDocumentReview, MobileError> {
+        self.check(AdapterCapability::ExternalDocument)?;
+        self.owns_analysis(&analysis)?;
+        let (source, target, frame, _) = analysis.document_hints(content, true)?;
+        let mut review = self.store.external_document(
+            provider, account, model, source, target, frame, Some(&[]),
+        )?.review();
+        review.total_input_bytes += review.planned_requests * HINT_BYTES;
+        Ok(review)
+    }
+
+    pub fn prepare_external_document_with_hints(
+        &self, provider: String, account: String, model: String,
+        content: ContentFrame, analysis: Arc<AnalysisPermit>,
+    ) -> Result<Arc<ExternalDocumentPermit>, MobileError> {
+        self.owns_analysis(&analysis)?;
+        self.issue(AdapterCapability::ExternalDocument, |store| {
+            let (source, target, frame, hints) = analysis.document_hints(content, false)?;
+            store.external_document(provider, account, model, source, target, frame, Some(&hints))
         })
     }
 

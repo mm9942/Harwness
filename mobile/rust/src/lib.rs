@@ -53,6 +53,11 @@ mod providers;
 #[cfg(feature = "app-provider-management")]
 pub use providers::adapter::{AdapterCapability, AdapterManifest, AppAdapterSession, ReviewedSelection, SelectionError};
 #[cfg(feature = "app-provider-management")]
+pub use providers::analysis::{
+    AnalysisFinding, AnalysisInput, AnalysisPartition, AnalysisPermit, AnalysisRequestReview,
+    AnalysisResult, AnalysisReview, AnalysisSpan, ContinuityKind, VerificationKind,
+};
+#[cfg(feature = "app-provider-management")]
 pub use providers::content::{ContentCandidate, ContentFrame, ContentPermit, ContentSource};
 mod qr;
 mod secrets;
