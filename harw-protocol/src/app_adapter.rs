@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod companion;
 pub mod page;
+pub mod series;
 
 pub const METHOD: &str = "app_adapter.job.v1";
 

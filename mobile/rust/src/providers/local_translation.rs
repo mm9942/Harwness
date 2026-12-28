@@ -237,7 +237,7 @@ impl Pin {
         let backend=self.prepare_backend(secrets)?;
         let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()
             .map_err(|_|internal("Could not start local app-model runtime"))?;
-        runtime.block_on(self.respond_prepared(backend.as_ref(),secrets,created,cancel,input,instruction,output,review_ttl,send_ttl))
+        runtime.block_on(self.respond_prepared(backend.as_ref(),secrets,created,cancel,input,instruction,output,review_ttl,send_ttl,None))
     }
 
     /// One exact request under a caller-supplied shared backend. Every task has
@@ -245,7 +245,8 @@ impl Pin {
     /// concurrency gate and the existing process-wide budget registry.
     pub(super) async fn respond_prepared(&self,backend:&dyn ModelProvider,secrets:&KeystoreSecretResolver,
         created:Instant,cancel:&CancelToken,input:&str,instruction:&str,output:u32,
-        review_ttl:Duration,send_ttl:Duration)->Result<ModelResponse,MobileError>{
+        review_ttl:Duration,send_ttl:Duration,
+        series:Option<Arc<super::adapter::series::SeriesPermit>>)->Result<ModelResponse,MobileError>{
         if output==0||output>65536||cancel.is_cancelled()||created.elapsed()>review_ttl{return Err(unavailable());}
         let provider=ProviderId::try_from_str(self.target.provider.as_str()).map_err(|_|unavailable())?;
         let model=ModelId::try_from_str(self.target.id.as_str()).map_err(|_|unavailable())?;
@@ -258,6 +259,7 @@ impl Pin {
         let sent=Arc::new(AtomicBool::new(false));let dispatched=sent.clone();
         let response=tokio::time::timeout(send_ttl,ExactRequestAdmission::with_scope(move||{
             !stop.is_cancelled()&&created.elapsed()<=review_ttl&&pin.current(&dispatch_secrets)&&
+                series.as_ref().is_none_or(|gate| gate.current()) &&
                 dispatched.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_ok()
         },backend.respond(request))).await
             .map_err(|_|internal("Local app-model request timed out; no automatic retry"))?

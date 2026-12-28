@@ -231,7 +231,7 @@ fn snapshot(input: &AnalysisInput, verify: bool) -> Result<Binding, MobileError>
 
 // The embedder must exclude private content before review. Reject URL and
 // credential-like literals here too, including splits across inline slots.
-fn plain(s: &str) -> bool {
+pub(super) fn plain(s: &str) -> bool {
     if s.trim().is_empty() || s.contains(['<', '>', '@']) || s.chars().any(|c|
         c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' |
             '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
@@ -392,6 +392,7 @@ fn decode(input: &AnalysisInput, task: AnalysisPartition, body: &str)
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Hint {
+    Reviewed { value: super::adapter::series::SeriesValue },
     Term { source: String, rendering: String },
     Relation { subject: String, other: String, kind: ContinuityKind },
 }
@@ -400,6 +401,7 @@ impl Hint {
     pub(super) fn applies(&self, rows: &[super::LocalPageLiteral]) -> bool {
         let has = |name: &str| rows.iter().any(|s| s.text.contains(name));
         match self {
+            Self::Reviewed { value } => value.applies(rows),
             Self::Term { source, .. } => has(source),
             Self::Relation { subject, other, .. } => has(subject) && has(other),
         }
@@ -548,6 +550,11 @@ impl AnalysisPermit {
             return Err(unavailable());
         }
         Ok(())
+    }
+
+    pub(super) fn series_current(&self) -> bool {
+        !self.cancel.is_cancelled() && self.created.elapsed() <= REVIEW_TTL
+            && self.binding.candidate.is_empty()
     }
 
     /// Reserve before dispatch or consume completed findings once. Never use

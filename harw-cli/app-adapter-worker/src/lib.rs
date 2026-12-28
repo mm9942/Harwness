@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod review;
+pub mod series;
 pub mod delivery;
 pub mod page;
 pub mod offer_custody;

@@ -13,6 +13,8 @@ use crate::{secrets::KeystoreSecretResolver, types::MobileError};
 use harw_config::app_models::{AppModelSelection, profile};
 use std::sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}};
 
+pub mod series;
+
 const VERSION: u16 = 1;
 const MAX_PENDING: usize = 64;
 
@@ -150,6 +152,7 @@ pub struct AppAdapterSession {
     store: Arc<ProviderStore>,
     grants: Vec<AdapterCapability>,
     active: Mutex<Option<Active>>,
+    series_owner: Option<Arc<dyn series::SeriesOwner>>,
 }
 
 #[uniffi::export]
@@ -165,6 +168,7 @@ impl ProviderStore {
             store: self,
             grants: negotiate(&manifest, approved)?,
             active: Mutex::new(Some(Active::default())),
+            series_owner: None,
         }))
     }
 }

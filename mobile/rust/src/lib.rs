@@ -51,6 +51,8 @@ mod projection;
 mod provider;
 mod providers;
 #[cfg(feature = "app-provider-management")]
+pub use providers::adapter::series::{SeriesOwner, SeriesValue, series_document};
+#[cfg(feature = "app-provider-management")]
 pub use providers::adapter::{AdapterCapability, AdapterManifest, AppAdapterSession, ReviewedSelection, RoleFence, SelectionError};
 #[cfg(feature = "app-provider-management")]
 pub use providers::analysis::{
