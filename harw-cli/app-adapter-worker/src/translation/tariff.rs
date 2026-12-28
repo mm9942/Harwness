@@ -152,3 +152,48 @@ fn cost(tokens: u64, rate: Option<u64>) -> Option<u128> {
 fn ceil(n: u128) -> Option<u64> {
     u64::try_from(n.div_ceil(MTOK)).ok()
 }
+
+/// The exact quota owner and price contract committed into the *job review*,
+/// separately from the independently reviewed billing terms.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Allocation {
+    pub account: Digest,
+    pub route: Digest,
+    pub model: Digest,
+    pub tariff: Digest,
+}
+impl Allocation {
+    pub fn commitment(
+        self,
+        domain: crate::execution::owner::Domain,
+        approval: Digest,
+    ) -> Result<Digest, Error> {
+        if domain.owner == 0
+            || domain.generation == 0
+            || [
+                domain.incarnation,
+                approval,
+                self.account,
+                self.route,
+                self.model,
+                self.tariff,
+            ]
+            .contains(&[0; 32])
+        {
+            return Err(Error::Denied);
+        }
+        let bytes = serde_json::to_vec(&(
+            domain,
+            approval,
+            self.account,
+            self.route,
+            self.model,
+            self.tariff,
+        ))
+        .map_err(|_| Error::Invalid)?;
+        Ok(blake3::derive_key(
+            "harwness.paired.owner-allocation.v2",
+            &bytes,
+        ))
+    }
+}

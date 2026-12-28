@@ -152,3 +152,55 @@ fn rejects_unpriced_inconsistent_and_overflowing_usage_not_zero() {
         .is_err()
     );
 }
+
+#[test]
+fn owner_review_allocation_binds_the_exact_tariff_and_incarnation() {
+    use super::tariff::Allocation;
+    use crate::execution::owner::Domain;
+    let t = terms();
+    let tariff = ReviewedTariff::open(t, t.commitment().unwrap()).unwrap();
+    let domain = Domain {
+        owner: 7,
+        incarnation: [9; 32],
+        generation: 1,
+    };
+    let allocation = Allocation {
+        account: t.stamps.account,
+        route: t.stamps.route,
+        model: t.stamps.model,
+        tariff: tariff.commitment(),
+    };
+    let approved = allocation.commitment(domain, [8; 32]).unwrap();
+    for different in [
+        Allocation {
+            tariff: [99; 32],
+            ..allocation
+        },
+        Allocation {
+            model: [99; 32],
+            ..allocation
+        },
+    ] {
+        assert_ne!(approved, different.commitment(domain, [8; 32]).unwrap());
+    }
+    assert_ne!(
+        approved,
+        allocation
+            .commitment(
+                Domain {
+                    generation: 2,
+                    ..domain
+                },
+                [8; 32]
+            )
+            .unwrap()
+    );
+    assert!(
+        Allocation {
+            tariff: [0; 32],
+            ..allocation
+        }
+        .commitment(domain, [8; 32])
+        .is_err()
+    );
+}
