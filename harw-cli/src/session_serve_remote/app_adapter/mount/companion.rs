@@ -48,13 +48,13 @@ impl Enrollment {
 
     /// Pre-job offer uses the same enrolled application identity, independent
     /// of the later provider/route and Workbench job approval.
-    pub(super) fn browser_offer_scope(&self,index:&Index,member:&VerifiedUserMembership,visit:[u8;32],recipient:[u8;32])
+    pub(super) fn browser_offer_scope(&self,index:&Index,member:&VerifiedUserMembership,visit:[u8;32],recipient:[u8;32],public_pin:[u8;32])
         ->Result<(harw_app_adapter_worker::offer_custody::OwnerOfferScope,Vec<u8>,[u8;32]),HostError>{
         let a=&self.association;
         if a.gateway!=index.gateway.as_str()||a.gateway_key!=index.gateway_key||a.profile!=index.profile||a.host_epoch!=index.epoch||
             a.tenant!=member.tenant.as_str()||a.user!=member.user_id||a.member_node!=member.node.as_str()||a.member_key!=member.key_fingerprint||a.device!=member.device.as_str()||a.membership_revision!=member.issued_revision{return Err(HostError::Revoked);}
         self.current()?;
-        let scope=harw_app_adapter_worker::offer_custody::OwnerOfferScope::from_registered(a,visit,recipient).ok_or(HostError::Revoked)?;
+        let scope=harw_app_adapter_worker::offer_custody::OwnerOfferScope::from_registered(a,visit,recipient,public_pin).ok_or(HostError::Revoked)?;
         Ok((scope,self.public.clone(),self.digest))
     }
     pub(super) fn reviewed(

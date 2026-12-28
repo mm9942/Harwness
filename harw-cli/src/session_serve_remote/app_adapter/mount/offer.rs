@@ -47,8 +47,8 @@ impl Entry {
             && self.visit.current()
             && self.owner.current().is_ok()
             && (self.inspect)() == Some(self.decision)
-            && harw_app_adapter_worker::delivery::recipient(self.wrapper.as_ref()).ok()
-                == Some(self.challenge.recipient)
+            && self.scope.recipient_matches(self.wrapper.as_ref())
+            && self.wrapper.public_wrap_pin() == Some(self.challenge.recipient)
     }
 }
 impl Inbox {
@@ -153,7 +153,7 @@ impl OfferPresentation {
             &self.session,
             self.generation,
             self.revision,
-            harw_app_adapter_worker::delivery::recipient(self.wrapper.as_ref()).ok(),
+            self.wrapper.public_wrap_pin(),
         )
     }
 }
@@ -212,8 +212,9 @@ impl Issuer {
         getrandom::fill(&mut visit_pin).map_err(|_| HostError::Revoked)?;
         let recipient = harw_app_adapter_worker::delivery::recipient(wrapper.as_ref())
             .map_err(|_| HostError::Revoked)?;
+        let public_pin = wrapper.public_wrap_pin().ok_or(HostError::Revoked)?;
         let (scope, public, association) =
-            owner.browser_offer_scope(&self.0, member, visit_pin, recipient)?;
+            owner.browser_offer_scope(&self.0, member, visit_pin, recipient, public_pin)?;
         let workspace = ctx.sandbox().workspace().workspace().clone();
         let expires = Timestamp::now()
             .checked_add(SignedDuration::from_secs(90))
@@ -224,6 +225,7 @@ impl Issuer {
                 association,
                 visit_pin,
                 recipient,
+                public_pin,
                 &session,
                 generation,
                 &workspace,
@@ -288,12 +290,14 @@ impl Issuer {
                 if !proof.matches(decision)
                     || !visit.current()
                     || owner.current().is_err()
+                    || !scope.recipient_matches(wrapper.as_ref())
                     || (inspect)() != Some(decision)
                 {
                     return Err(HostError::Revoked);
                 }
                 let pending = PendingOffer::issue(scope, public, || {
-                    ((inspect)() == Some(decision) && visit.current() && owner.current().is_ok())
+                    ((inspect)() == Some(decision) && visit.current() && owner.current().is_ok()
+                        && scope.recipient_matches(wrapper.as_ref()))
                         .then_some(scope)
                 })
                 .map_err(|_| HostError::Revoked)?;

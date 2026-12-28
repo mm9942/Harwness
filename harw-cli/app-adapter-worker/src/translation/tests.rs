@@ -125,7 +125,7 @@ fn authenticated_browser_offer_is_bound_to_owner_source_locale_and_stage_review(
 fn browser_offer_transport_requires_exact_owner_scope_and_single_use() -> Result<()> {
     use crate::offer_custody::{OwnerOfferScope, PendingOffer, seal_candidate};
     use harw_protocol::app_adapter::page::offer::BrowserSourceOffer;
-    use harw_secrets::{CryptoPolicy, LocalHpkeDekWrapper};
+    use harw_secrets::{CryptoPolicy, DekWrapper, LocalHpkeDekWrapper, PublicHpkeDekWrapper};
     use secrecy::SecretBox;
     use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
     use harw_protocol::app_adapter::page::offer_transport::SealedBrowserOffer;
@@ -138,16 +138,20 @@ fn browser_offer_transport_requires_exact_owner_scope_and_single_use() -> Result
         package:"test.browser".into(),uid:10001,android_user:0,instance:[3;32],current_certificate:[4;32],signer:[5;32],
         installation_key:harw_node_transport::node_key_fingerprint(key.public_key().as_ref()).ok_or(Error::Invalid)?,partition:[6;32],revision:3,intent_pin:[7;32],recipient_pin:[8;32]};
     let recipient=crate::delivery::recipient(&wrapper)?;
-    assert!(OwnerOfferScope::from_registered(&association,[2;32],association.recipient_pin).is_none());
-    let scope=OwnerOfferScope::from_registered(&association,[2;32],recipient).ok_or(Error::Invalid)?;
+    let owner_pin=wrapper.public_wrap_pin().ok_or(Error::Custody)?;
+    let public=PublicHpkeDekWrapper::from_pinned(wrapper.key_id(),wrapper.key_generation(),wrapper.policy(),wrapper.public_key_bytes().to_vec(),owner_pin).map_err(|_|Error::Custody)?;
+    assert!(OwnerOfferScope::from_registered(&association,[2;32],association.recipient_pin,owner_pin).is_none());
+    assert!(OwnerOfferScope::from_registered(&association,[2;32],recipient,[0;32]).is_none());
+    let scope=OwnerOfferScope::from_registered(&association,[2;32],recipient,owner_pin).ok_or(Error::Invalid)?;
     let offer=||BrowserSourceOffer::capture(7,4,"de",[(77,"Café"),(18,"Yes")]).ok_or(Error::Invalid);
     let build=|pending:&PendingOffer, signing:&PqdsaKeyPair|->Result<SealedBrowserOffer>{
-        let cipher=seal_candidate(pending.challenge(),&offer()?,&wrapper)?;
+        let cipher=seal_candidate(pending.challenge(),&offer()?,&public)?;
         let mut signature=vec![0;3309];
         signing.sign(&cipher.signing_bytes(pending.challenge()).ok_or(Error::Invalid)?,&mut signature).map_err(|_|Error::Invalid)?;
         SealedBrowserOffer::new(pending.challenge(),cipher,signature).ok_or(Error::Invalid)
     };
     let pending=PendingOffer::issue(scope,key.public_key().as_ref().to_vec(),||Some(scope))?;
+    assert_eq!(pending.challenge().recipient,owner_pin);
     let wire=build(&pending,&key)?.encode().ok_or(Error::Invalid)?;
     assert!(!wire.windows("Café".len()).any(|x|x=="Café".as_bytes()));
     let result=pending.open(SealedBrowserOffer::decode(&wire).ok_or(Error::Invalid)?,&wrapper,||Some(scope))?;
@@ -159,7 +163,7 @@ fn browser_offer_transport_requires_exact_owner_scope_and_single_use() -> Result
     assert!(pending.open(wrong,&wrapper,||Some(scope)).is_err());
     let pending=PendingOffer::issue(scope,key.public_key().as_ref().to_vec(),||Some(scope))?;
     let signed=build(&pending,&key)?;
-    let stale=OwnerOfferScope::from_registered(&association,[3;32],recipient).ok_or(Error::Invalid)?;
+    let stale=OwnerOfferScope::from_registered(&association,[3;32],recipient,owner_pin).ok_or(Error::Invalid)?;
     assert!(pending.open(signed,&wrapper,||Some(stale)).is_err());
     let pending=PendingOffer::issue(scope,key.public_key().as_ref().to_vec(),||Some(scope))?;
     let mut tampered=build(&pending,&key)?.encode().ok_or(Error::Invalid)?;
@@ -170,6 +174,12 @@ fn browser_offer_transport_requires_exact_owner_scope_and_single_use() -> Result
     let pending=PendingOffer::issue(scope,key.public_key().as_ref().to_vec(),||Some(scope))?;
     let other_wrapper=LocalHpkeDekWrapper::new("fixture/owner",1,CryptoPolicy::strongest(),SecretBox::new(vec![5;32].into_boxed_slice())).map_err(|_|Error::Custody)?;
     assert_eq!(crate::delivery::recipient(&other_wrapper)?,recipient);
+    let other_pin=other_wrapper.public_wrap_pin().ok_or(Error::Custody)?;
+    assert_ne!(other_pin,owner_pin);
+    let wrong_public=PublicHpkeDekWrapper::from_pinned(other_wrapper.key_id(),other_wrapper.key_generation(),other_wrapper.policy(),other_wrapper.public_key_bytes().to_vec(),other_pin).map_err(|_|Error::Custody)?;
+    assert!(seal_candidate(pending.challenge(),&offer()?,&wrong_public).is_err(),"same label but substituted key must be denied before sealing");
+    assert!(!scope.recipient_matches(&other_wrapper));
+    assert!(scope.recipient_matches(&wrapper));
     let signed=build(&pending,&key)?;
     assert!(pending.open(signed,&other_wrapper,||Some(scope)).is_err());
     let pending=PendingOffer::issue(scope,key.public_key().as_ref().to_vec(),||Some(scope))?;

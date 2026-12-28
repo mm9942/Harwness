@@ -13,6 +13,7 @@ pub const MAX_WIRE_BYTES: usize = HEADER + MAX_CIPHERTEXT_BYTES + SIGNATURE_BYTE
 pub struct OfferChallenge {
     pub association: Digest,
     pub visit: Digest,
+    /// Exact actual owner public wrapping-key commitment, not a key label.
     pub recipient: Digest,
     pub nonce: Digest,
 }

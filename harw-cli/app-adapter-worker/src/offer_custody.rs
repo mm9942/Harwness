@@ -15,7 +15,7 @@ use harw_protocol::app_adapter::page::{
         MAX_CIPHERTEXT_BYTES, OfferChallenge, OfferCiphertext, SIGNATURE_BYTES, SealedBrowserOffer,
     },
 };
-use harw_secrets::{CryptoPolicy, DekWrapper, SecretId, SecretRecord, envelope};
+use harw_secrets::{CryptoPolicy, DekWrapper, PublicHpkeDekWrapper, SecretId, SecretRecord, envelope};
 use harw_translation_memory::{Error, Result};
 use secrecy::ExposeSecret;
 use std::time::{Duration, Instant};
@@ -29,6 +29,7 @@ pub struct OwnerOfferScope {
     association: Digest,
     visit: Digest,
     recipient: Digest,
+    recipient_identity: Digest,
     installation_key: Digest,
 }
 impl OwnerOfferScope {
@@ -39,9 +40,10 @@ impl OwnerOfferScope {
         registered: &Association,
         visit: Digest,
         owner_recipient: Digest,
+        owner_public_pin: Digest,
     ) -> Option<Self> {
         let association = registered.commitment()?;
-        if [visit, owner_recipient].contains(&[0; 32])
+        if [visit, owner_recipient, owner_public_pin].contains(&[0; 32])
             || owner_recipient == registered.recipient_pin
             || owner_recipient == registered.intent_pin
         {
@@ -50,9 +52,16 @@ impl OwnerOfferScope {
         Some(Self {
             association,
             visit,
-            recipient: owner_recipient,
+            recipient: owner_public_pin,
+            recipient_identity: owner_recipient,
             installation_key: registered.installation_key,
         })
+    }
+    /// Require both the independently registered identity and the actual
+    /// wrapping key pin. A label/generation alone is not a recipient key.
+    pub fn recipient_matches(&self, wrapper:&dyn DekWrapper) -> bool {
+        crate::delivery::recipient(wrapper).ok() == Some(self.recipient_identity)
+            && wrapper.public_wrap_pin() == Some(self.recipient)
     }
 }
 
@@ -109,7 +118,7 @@ impl PendingOffer {
         let live = || {
             Instant::now() < self.deadline
                 && current() == Some(self.scope)
-                && crate::delivery::recipient(wrapper).ok() == Some(self.scope.recipient)
+                && self.scope.recipient_matches(wrapper)
         };
         if !live()
             || signed.challenge() != self.challenge
@@ -160,10 +169,10 @@ impl PendingOffer {
 pub fn seal_candidate(
     challenge: OfferChallenge,
     offer: &BrowserSourceOffer,
-    wrapper: &dyn DekWrapper,
+    wrapper: &PublicHpkeDekWrapper,
 ) -> Result<OfferCiphertext> {
     let pin = challenge.commitment().ok_or(Error::Invalid)?;
-    if crate::delivery::recipient(wrapper)? != challenge.recipient {
+    if wrapper.public_wrap_pin() != Some(challenge.recipient) {
         return Err(Error::Denied);
     }
     let source = Zeroizing::new(offer.encode().ok_or(Error::Invalid)?);
@@ -176,7 +185,7 @@ pub fn seal_candidate(
         .map_err(|_| Error::Custody)?;
     let sealed = serde_json::to_vec(&record).map_err(|_| Error::Custody)?;
     if sealed.len() > MAX_CIPHERTEXT_BYTES
-        || crate::delivery::recipient(wrapper)? != challenge.recipient
+        || wrapper.public_wrap_pin() != Some(challenge.recipient)
     {
         return Err(Error::Denied);
     }
