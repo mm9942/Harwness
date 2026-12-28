@@ -11,7 +11,7 @@ use harw_digest::ContentDigest;
 use harw_job_runtime::{
     BackendKind, EnforcementState, HostReport, JobClaim, JobKind, JobScope, JobSpec,
     JobState, NamespaceRegistry, NamespaceRegistryError, NamespaceSegment,
-    RuntimeNamespace, SandboxReport, SandboxRequirement, StoredJob, WorkId,
+    RuntimeNamespace, SandboxProfileName, SandboxReport, SandboxRequirement, StoredJob, WorkId,
     predicted_dimensions,
 };
 use harw_native_model::{Engine, Error as ModelError, NativeModel, PackagePin, Status, VerifiedPackage};
@@ -27,6 +27,7 @@ pub enum Error {
     InvalidSpec,
     WrongScope,
     StaleClaim,
+    StillDraining,
     StaleInstance,
     Namespace(NamespaceRegistryError),
     Model(ModelError),
@@ -70,7 +71,8 @@ impl LinuxProfile {
         if host.target_os != "linux" {
             return Err(Error::LinuxRequired);
         }
-        if !backend.uses_bwrap() || !host.bwrap_available {
+        // The configured executor may pin an executable outside PATH.
+        if !backend.uses_bwrap() {
             return Err(Error::Missing("bwrap"));
         }
         if host.user_namespaces != Some(true) {
@@ -113,6 +115,9 @@ pub trait Owner: Send + Sync {
     /// Recheck the owner policy and the exact live worker, including DoD
     /// restrictions, before exposing any of its observations.
     fn current(&self, work: &WorkId) -> Option<LiveAttempt>;
+    /// Confirm actual shutdown for this exact prior attempt. A cancellation
+    /// request or a newer lease alone cannot prove the worker has drained.
+    fn drained(&self, work: &WorkId, epoch: u64, proof: ContentDigest) -> bool;
 }
 
 /// Opaque per-load identity, separate from the durable WorkId and namespace.
@@ -159,6 +164,13 @@ impl Binding {
         live.spec.validate().map_err(|_| Error::InvalidSpec)?;
         if live.spec.sandbox != SandboxRequirement::Required {
             return Err(Error::Missing("required_sandbox"));
+        }
+        if live.spec.sandbox_profile != SandboxProfileName::NoNetwork {
+            return Err(Error::Missing("no_network_profile"));
+        }
+        let limits = &live.spec.resources;
+        if limits.wall_timeout.is_none() || limits.memory_max.is_none() || limits.pids_max.is_none() {
+            return Err(Error::Missing("bounded_resources"));
         }
         if !live.os_namespace.is_enforced() {
             return Err(Error::Missing("namespace"));
@@ -318,6 +330,10 @@ impl<'a, E: Engine> NativeUnit<'a, E> {
         }
         if claim.job.id == self.binding.work && claim.token.epoch <= self.binding.epoch {
             return Err(Error::StaleClaim);
+        }
+        let prior = &self.binding;
+        if !self.owner.drained(&prior.work, prior.epoch, prior.proof) {
+            return Err(Error::StillDraining);
         }
         let owner = self.owner;
         let parent = self.binding.parent.clone();

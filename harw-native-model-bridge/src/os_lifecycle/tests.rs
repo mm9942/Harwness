@@ -33,6 +33,9 @@ fn incomplete_host_is_refused_by_dimension() {
     let mut host = facts();
     host.landlock.abi = Some(4);
     assert_eq!(profile(host).err(), Some(Error::Missing("filesystem")));
+    let mut pinned = facts();
+    pinned.bwrap_available = false;
+    assert!(profile(pinned).is_ok());
     let host = HostReport::from_facts(facts());
     assert_eq!(LinuxProfile::check(&host, BackendKind::None, true).err(),
                Some(Error::Missing("bwrap")));
@@ -64,6 +67,7 @@ struct Fixture {
     registry: NamespaceRegistry,
     parent: RuntimeNamespace,
     live: Mutex<LiveAttempt>,
+    drained: Mutex<Option<(WorkId, u64, ContentDigest)>>,
     scope: ContentDigest,
 }
 
@@ -74,6 +78,12 @@ impl Owner for Fixture {
 
     fn current(&self, _: &WorkId) -> Option<LiveAttempt> {
         Some(self.live.lock().ok()?.clone())
+    }
+
+    fn drained(&self, work: &WorkId, epoch: u64, proof: ContentDigest) -> bool {
+        self.drained.lock().is_ok_and(|drained| {
+            drained.as_ref() == Some(&(work.clone(), epoch, proof))
+        })
     }
 }
 
@@ -108,6 +118,13 @@ impl Fixture {
             profile: profile(facts())?,
             record,
             spec: JobSpec::command("fixture").scope(scope_id)
+                .sandbox(SandboxProfileName::NoNetwork)
+                .resources(harw_job_runtime::ResourceRequest {
+                    memory_max: Some(64 * 1024 * 1024),
+                    pids_max: Some(4),
+                    wall_timeout: Some(ttl),
+                    ..Default::default()
+                })
                 .sandbox_requirement(SandboxRequirement::Required).build()?,
             parent: parent.clone(),
             scope_pin: scope,
@@ -116,7 +133,7 @@ impl Fixture {
             os_namespace: EnforcementState::Enforced,
             cgroup: EnforcementState::Enforced,
         };
-        Ok(Self { registry, parent, live: Mutex::new(live), scope })
+        Ok(Self { registry, parent, live: Mutex::new(live), drained: Mutex::new(None), scope })
     }
 
     fn state(&self) -> TestResult<std::sync::MutexGuard<'_, LiveAttempt>> {
@@ -151,9 +168,12 @@ fn restart_requires_a_fresh_attempt_and_fences_old_handles() -> TestResult {
     {
         let mut live = f.state()?;
         live.record.lease_epoch = 2;
-        live.record.lease = Some(Lease::acquire_fenced(claim.job.id, "fixture", SystemClock.now(),
+        live.record.lease = Some(Lease::acquire_fenced(claim.job.id.clone(), "fixture", SystemClock.now(),
                                                        claim.lease.ttl, 2, "second")?);
     }
+    assert_eq!(unit.restart(&f.claim()?, package(), |_| Ok(Toy)), Err(Error::StillDraining));
+    *f.drained.lock().map_err(|_| "drain lock")? =
+        Some((claim.job.id, claim.token.epoch, claim.token.endpoint_commitment()));
     unit.restart(&f.claim()?, package(), |_| Ok(Toy))?;
     assert_ne!(&old, unit.id());
     assert_eq!(namespace.path(), unit.namespace().path());
@@ -209,5 +229,17 @@ fn revoked_during_inference_discards_the_result_and_allows_stop() -> TestResult 
     assert_eq!(result, Err(Error::StaleClaim));
     unit.stop(unit.id())?;
     assert_eq!(unit.status(), Status::Stopped);
+    Ok(())
+}
+
+#[test]
+fn enforced_permissive_policy_cannot_satisfy_the_offline_profile() -> TestResult {
+    let f = Fixture::new()?;
+    let claim = f.claim()?;
+    f.state()?.spec.sandbox_profile = SandboxProfileName::WorkspaceBuild;
+    assert_eq!(f.start(&claim).err(), Some(Error::Missing("no_network_profile")));
+    f.state()?.spec.sandbox_profile = SandboxProfileName::NoNetwork;
+    f.state()?.spec.resources.memory_max = None;
+    assert_eq!(f.start(&claim).err(), Some(Error::Missing("bounded_resources")));
     Ok(())
 }
