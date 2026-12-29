@@ -45,7 +45,10 @@ use harw_ops::dream_run::{
     DreamFuture, DreamLauncher, DreamReasoner, DreamRunError, DreamRunOutcome, DreamRunRequest,
     DreamSettings, DreamTrigger, run_dream,
 };
-use harw_protocol::{items::TurnItem, uia::is_personal_author_item_id};
+use harw_protocol::{
+    items::{ContentPart, TurnItem},
+    uia::is_personal_author_item_id,
+};
 use harw_session_store::{
     JobStore, PartId, RecordKind, SessionPurpose, TranscriptStore, part_sessions_root,
 };
@@ -132,6 +135,28 @@ pub fn build_recent_dream_context(transcript_root: &Path) -> Result<String, Stri
     recent_dream_context(transcript_root, None, &HashSet::new())
 }
 
+/// Reflection is a different purpose from replaying a live model turn.
+/// Admit literal conversational text only. Never resolve media or inherit
+/// workspace attachment bodies, legacy file snapshots, tool payloads or
+/// hidden reasoning through the ordinary model-history projection.
+fn reflection_text(item: TurnItem) -> Option<(&'static str, String)> {
+    let (role, content) = match item {
+        TurnItem::UserMessage(message) => ("Nutzerin", message.content),
+        TurnItem::AssistantMessage(message) => ("Assistent", message.content),
+        _ => return None,
+    };
+    let mut text = String::new();
+    for part in content {
+        if let ContentPart::Text { text: part } = part {
+            text.push_str(&part);
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    Some((role, text))
+}
+
 /// [`build_recent_dream_context`] mit wählbarem Bereich: ohne `part` die
 /// gewöhnlichen Sitzungen, sonst genau die des Teils. Sitzungen in `skip`
 /// werden nicht geöffnet.
@@ -212,7 +237,7 @@ fn recent_dream_context(
             Err(_) => continue,
         };
 
-        let mut history = harw_core::ConversationHistory::new();
+        let mut messages = Vec::new();
         let mut discard_session = false;
         for record in reader {
             examined_records = examined_records.saturating_add(1);
@@ -275,7 +300,11 @@ fn recent_dream_context(
                     discard_session = true;
                     break;
                 }
-                Ok(item) => history.push(item),
+                Ok(item) => {
+                    if let Some(message) = reflection_text(item) {
+                        messages.push(message);
+                    }
+                }
                 Err(_) => {
                     discard_session = true;
                     break;
@@ -289,14 +318,7 @@ fn recent_dream_context(
         if harw_session_store::session_part(transcript_root, &session_id)
             .map_err(|_| DREAM_CONTEXT_SAFETY_VIOLATION.to_owned())?.as_ref() != part
         { return Err(DREAM_CONTEXT_SAFETY_VIOLATION.to_owned()); }
-        for message in history.to_model_messages() {
-            let (role, text) = match message {
-                harw_core::ModelMessage::User { text, .. } => ("Nutzerin", text),
-                harw_core::ModelMessage::Assistant { text } => ("Assistent", text),
-                harw_core::ModelMessage::ToolCall { .. }
-                | harw_core::ModelMessage::ToolResult { .. }
-                | harw_core::ModelMessage::BackgroundData { .. } => continue,
-            };
+        for (role, text) in messages {
             // Geheimnisse schwärzen, bevor Transkripttext ein Modell erreicht.
             let text = harw_memory::facts::redact(&text);
             let rendered = format!("[{role} | {}]\n{text}\n\n", session_id.as_str());
@@ -845,6 +867,64 @@ mod tests {
         ).map_err(ctx("purpose"))?;
         append_user_transcript_item(dir.path(), &session, thread, 1, "internal text")?;
         assert!(build_recent_dream_context(dir.path()).map_err(ctx("filter"))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn dream_context_only_projects_literal_conversation_text() -> TestResult {
+        use harw_protocol::items::{AssistantMessageItem, ContentPart, UserMessageItem};
+        use harw_types::ItemId;
+
+        let tmp = tempfile::tempdir().map_err(ctx("profile directory"))?;
+        let session = SessionId::from_str("reflection-fixture");
+        let thread = ThreadRef::from_str("cli:reflection-fixture");
+        let store = TranscriptStore::new(tmp.path());
+        let rows = [
+            TurnItem::UserMessage(UserMessageItem {
+                id: ItemId::new(),
+                content: vec![
+                    ContentPart::Text { text: "ordinary request".into() },
+                    ContentPart::ImageUrl { url: "https://example.invalid/fixture-image".into(), detail: None },
+                ],
+                files: Vec::new(),
+                file_context: serde_json::json!([{
+                    "path": "fixture.txt",
+                    "utf8_text": "legacy fixture payload",
+                    "size_bytes": "legacy fixture payload".len(),
+                    "content_digest": harw_types::ContentDigest::of(b"legacy fixture payload"),
+                }]).to_string(),
+            }),
+            TurnItem::UserMessage(UserMessageItem {
+                id: ItemId::new(),
+                content: vec![ContentPart::Text { text: "second request".into() }],
+                files: Vec::new(),
+                file_context: "harw.workspace-files.v1\nscoped fixture payload".into(),
+            }),
+            TurnItem::AssistantMessage(AssistantMessageItem {
+                id: ItemId::new(),
+                content: vec![
+                    ContentPart::Text { text: "ordinary response".into() },
+                    ContentPart::ImageUrl { url: "https://example.invalid/assistant-image".into(), detail: None },
+                ],
+                phase: None,
+            }),
+        ];
+        for (sequence, item) in rows.iter().enumerate() {
+            store.append(&harw_session_store::TranscriptRecord::new(
+                session.clone(), thread.clone(), sequence as u64, Timestamp::now(),
+                RecordKind::Item, serde_json::to_value(item).map_err(ctx("serialize item"))?,
+            )).map_err(ctx("append item"))?;
+        }
+        let projected = build_recent_dream_context(tmp.path()).map_err(ctx("build context"))?;
+        assert!(projected.contains("ordinary request"));
+        assert!(projected.contains("second request"));
+        assert!(projected.contains("ordinary response"));
+        assert!(!projected.contains("legacy fixture payload"));
+        assert!(!projected.contains("scoped fixture payload"));
+        assert!(!projected.contains("fixture.txt"));
+        assert!(!projected.contains("example.invalid"));
+        assert!(!projected.contains("[image"));
+        assert!(!projected.contains("workspace file data unavailable"));
         Ok(())
     }
 

@@ -266,3 +266,26 @@ durable deduplication. No model-only grant, no automatic export and no
 training from an accepted Dream suggestion by default. This is a
 static source/acceptance observation; no actual disclosure, model run,
 training, compile or test execution was established.
+
+### Narrow source candidate: purpose-specific Dream text projection
+
+The subsequent source candidate changes only `harw-runtime/src/dream_run.rs`.
+Dream now selects literal text parts from user and assistant items before
+rendering. It does not call the general live-turn history projector, resolve
+media, or retain legacy/scoped attachment bodies. The existing entire-session
+exclusions, route recheck, redaction, record budget and byte budget remain
+in place. The regression fixture exercises ordinary conversation text,
+legacy and scoped file context, and URL image items. No live transcript,
+restricted data, or model output is included in the fixture.
+
+Patch preimage blob `9f44ba0d0c2451aff66105ad34d740dd01110584`, revised
+candidate blob `fa0a8af33fe2606c0af475fcd75c04f2859eb7a2`; Git patch
+application and whitespace validation succeeded against the exact
+preimage. Rust toolchain/build unavailable in the inspection checkout;
+neither the new test nor the suite was executed. This is not a full
+source-purpose/learning eligibility gate: open-thread text is still
+reflection context, not a committed learning record, and actual owner
+approval remains distinct. The earlier 809-row hash check is historical
+at its named source anchor, not a fresh receipt for this changed tree.
+Reconcile the source candidate with later unavailable work before
+product acceptance.
