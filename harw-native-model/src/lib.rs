@@ -56,18 +56,32 @@ impl<'a> VerifiedPackage<'a> {
     }
 }
 #[derive(Clone, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation {
+    requested: Arc<AtomicBool>,
+    external: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
 impl Cancellation {
     /// A native engine should check this during expensive computation. Even
     /// an engine ignoring it cannot publish a completion after cancellation.
+    /// The external probe must only observe the owner's cancellation/deadline,
+    /// without I/O, blocking, source access, or granting authority.
     pub fn requested(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        if self.latched() {
+            return true;
+        }
+        if self.external.as_ref().is_some_and(|check| check()) {
+            self.request();
+        }
+        self.latched()
+    }
+    fn latched(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
     }
     fn request(&self) {
-        self.0.store(true, Ordering::Release);
+        self.requested.store(true, Ordering::Release);
     }
     fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.requested, &other.requested)
     }
 }
 
@@ -180,7 +194,7 @@ impl<E: Engine> NativeModel<E> {
         guard.install(scope, pin, engine)
     }
     pub fn infer(&self, scope: ContentDigest, request: E::Request) -> Result<E::Response, Error> {
-        self.infer_checked(scope, None, request)
+        self.infer_checked(scope, None, request, Cancellation::default())
     }
 
     /// Check the exact package under the same slot lock that claims the
@@ -191,7 +205,25 @@ impl<E: Engine> NativeModel<E> {
         expected: PackagePin,
         request: E::Request,
     ) -> Result<E::Response, Error> {
-        self.infer_checked(scope, Some(expected), request)
+        self.infer_checked(scope, Some(expected), request, Cancellation::default())
+    }
+
+    /// Like the pinned inference boundary, additionally follows the actual
+    /// owner's live cancellation/deadline probe. No background polling thread,
+    /// and no engine slot is released until the engine actually returns.
+    /// The trusted probe is monotonic, non-blocking, and carries no source
+    /// data or permission; checked outside the slot mutex.
+    pub fn infer_pinned_cancellable(
+        &self,
+        scope: ContentDigest,
+        expected: PackagePin,
+        request: E::Request,
+        abort: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<E::Response, Error> {
+        self.infer_checked(scope, Some(expected), request, Cancellation {
+            external: Some(Arc::new(abort)),
+            ..Cancellation::default()
+        })
     }
 
     fn infer_checked(
@@ -199,12 +231,16 @@ impl<E: Engine> NativeModel<E> {
         scope: ContentDigest,
         expected: Option<PackagePin>,
         request: E::Request,
+        token: Cancellation,
     ) -> Result<E::Response, Error> {
+        if token.requested() {
+            return Err(Error::Cancelled);
+        }
         // Declare the phase before the engine: on unwind Rust drops the
         // engine first, so no restart can overlap its destructor.
         let guard = Phase {
             model: self,
-            token: Cancellation::default(),
+            token: token.clone(),
             armed: true,
         };
         let (pin, engine) = {
@@ -228,9 +264,15 @@ impl<E: Engine> NativeModel<E> {
             };
             (pin, engine)
         };
-        let result = engine.infer(request, &guard.token);
+        let result = if token.requested() {
+            Err(Error::Cancelled)
+        } else {
+            engine.infer(request, &guard.token)
+        };
+        // Probe outside the mutex, including when a native engine ignored it.
+        let _ = token.requested();
         let cancelled = guard.complete(scope, pin, engine)?;
-        if cancelled {
+        if cancelled || token.requested() {
             Err(Error::Cancelled)
         } else {
             result
@@ -306,7 +348,9 @@ impl<E: Engine> Phase<'_, E> {
     fn complete(mut self, scope: ContentDigest, pin: PackagePin, engine: E) -> Result<bool, Error> {
         let mut slot = self.model.lock()?;
         if matches!(&*slot,Slot::Running(t) if t.same(&self.token)) {
-            let cancelled = self.token.requested();
+            // Only inspect the atomic latch while holding the slot mutex.
+            // Any external probe runs outside this critical section.
+            let cancelled = self.token.latched();
             *slot = Slot::Ready { scope, pin, engine };
             self.armed = false;
             return Ok(cancelled);

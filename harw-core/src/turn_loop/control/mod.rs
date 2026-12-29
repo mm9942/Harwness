@@ -339,6 +339,12 @@ impl TurnControl {
         self
     }
 
+    pub(crate) fn retire_tool_suggestion(&self) {
+        if let Some(port) = &self.tool_suggestion_port {
+            port.retire();
+        }
+    }
+
     pub(super) fn try_offer_tool_suggestion(&self,session:&AgentSession,tools:&[ToolSpec],round_number:u32) {
         if let Some(port)=self.tool_suggestion_port.as_ref() {
             let status=port.try_offer(session,tools,round_number,self.cancel_token());

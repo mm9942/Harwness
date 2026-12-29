@@ -2366,7 +2366,9 @@ impl AgentSession {
         self.state = SessionState::Idle;
         self.current_turn = None;
         self.explorer_result = None;
-        self.active_turn_control = None;
+        if let Some(control) = self.active_turn_control.take() {
+            control.retire_tool_suggestion();
+        }
         self.pending_approval = None;
         self.pending_explorer_offer = None;
         self.pending_handoff = None;
@@ -2861,6 +2863,9 @@ impl AgentSession {
 
     /// Terminaler Fehler.
     pub fn fail(&mut self, reason: String) {
+        if let Some(control) = &self.active_turn_control {
+            control.retire_tool_suggestion();
+        }
         self.state = SessionState::Failed(reason.clone());
         self.explorer_result = None;
         self.pending_approval = None;

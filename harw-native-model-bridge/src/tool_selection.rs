@@ -69,9 +69,9 @@ where E:Engine<Request=Request,Response=Choice>,
     let intent=work.intent();
     if intent.trim().is_empty() || intent.len()>MAX_INTENT_BYTES { return Err(Refusal::InvalidInput); }
     let scope=work.round().catalog_revision();
-    let advice=model.infer_pinned(scope,package,Request {
+    let advice=model.infer_pinned_cancellable(scope,package,Request {
         intent:intent.to_owned(),offers:work.round().offers().to_vec(),
-    }).map_err(Refusal::Model)?;
+    },work.abort_probe()).map_err(Refusal::Model)?;
     if !work.is_live() || !current() { return Err(Refusal::Stale); }
     if matches!(advice,Choice::Select(index) if usize::from(index)>=work.round().offers().len()) {
         return Err(Refusal::InvalidAdvice);

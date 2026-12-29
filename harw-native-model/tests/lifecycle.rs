@@ -111,6 +111,59 @@ fn stop_drains_and_discards_late_model_output() {
     assert_eq!(m.status(), Status::Stopped);
 }
 
+struct ObserveExternal {
+    entered: Arc<Barrier>,
+    release: Arc<Barrier>,
+    observed: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Engine for ObserveExternal {
+    type Request = ();
+    type Response = u8;
+    fn infer(&self, _: (), cancel: &Cancellation) -> Result<u8, Error> {
+        self.entered.wait();
+        self.release.wait();
+        self.observed.store(cancel.requested(), Ordering::Release);
+        // Even a cooperative engine that mistakenly returns success may
+        // not publish a result for a cancelled source ticket.
+        Ok(42)
+    }
+}
+
+#[test]
+fn external_ticket_cancel_reaches_the_engine_and_fences_completion() {
+    use std::sync::atomic::AtomicBool;
+    let model = Arc::new(NativeModel::<ObserveExternal>::default());
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let external = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(AtomicBool::new(false));
+    let s = scope("actual work ticket");
+    model.start(pin(), ABI, W, s, |_| Ok(ObserveExternal {
+        entered: entered.clone(), release: release.clone(), observed: observed.clone(),
+    })).unwrap();
+    // A ticket already expired cannot enter the engine at all.
+    assert_eq!(model.infer_pinned_cancellable(s, pin(), (), || true), Err(Error::Cancelled));
+    assert_eq!(model.status(), Status::Ready);
+    let worker = {
+        let model = model.clone();
+        let external = external.clone();
+        std::thread::spawn(move || model.infer_pinned_cancellable(
+            s, pin(), (), move || external.load(Ordering::Acquire),
+        ))
+    };
+    entered.wait();
+    external.store(true, Ordering::Release);
+    // Cancellation does not pretend that the engine or reservation drained.
+    assert_eq!(model.status(), Status::Running);
+    assert_eq!(model.infer(s, ()), Err(Error::Busy));
+    release.wait();
+    assert_eq!(worker.join().unwrap(), Err(Error::Cancelled));
+    assert!(observed.load(Ordering::Acquire));
+    assert_eq!(model.status(), Status::Ready);
+    model.stop().unwrap();
+    assert_eq!(model.status(), Status::Stopped);
+}
+
 #[test]
 fn cancel_discard_does_not_unload_and_start_stop_during_load_is_fenced() {
     let model = Arc::new(NativeModel::<Blocking>::default());

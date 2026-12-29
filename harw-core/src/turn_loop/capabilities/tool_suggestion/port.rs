@@ -39,7 +39,7 @@ fn source(session:&AgentSession)->Option<IntentSource> {
 pub struct SuggestionPort {
     session:SessionId,source_digest:ContentDigest,intent:String,timeout:Duration,max_offers:u32,
     turn:OnceLock<TurnId>,last_round:AtomicU32,offered:AtomicU32,
-    busy:Arc<AtomicBool>,sender:mpsc::Sender<Work>,
+    busy:Arc<AtomicBool>,retired:Arc<AtomicBool>,sender:mpsc::Sender<Work>,
 }
 impl SuggestionPort {
     /// These are independently admitted local-owner inputs, never a self-grant
@@ -54,7 +54,12 @@ impl SuggestionPort {
         let (sender,receiver)=mpsc::channel(1);
         Some((Self { session,source_digest,intent,timeout,max_offers,
             turn:OnceLock::new(),last_round:AtomicU32::new(0),offered:AtomicU32::new(0),
-            busy:Arc::new(AtomicBool::new(false)),sender },receiver))
+            busy:Arc::new(AtomicBool::new(false)),retired:Arc::new(AtomicBool::new(false)),sender },receiver))
+    }
+    /// End this actual turn's advisory path without pretending an in-flight
+    /// worker has already released its reservation.
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
     }
     pub(crate) fn try_offer(&self,session:&AgentSession,tools:&[ToolSpec],round_number:u32,token:&CancelToken)
         ->OfferStatus {
@@ -62,6 +67,7 @@ impl SuggestionPort {
     }
     pub(super) fn try_offer_at(&self,session:&AgentSession,tools:&[ToolSpec],round_number:u32,
         token:&CancelToken,now:Instant)->OfferStatus {
+        if self.retired.load(Ordering::Acquire) { return OfferStatus::Closed; }
         if token.reason().is_some() || session.id()!=&self.session { return OfferStatus::Stale; }
         let Some(turn)=session.current_turn() else { return OfferStatus::NotEligible };
         let Some(source)=source(session).filter(|s|s.digest==self.source_digest) else { return OfferStatus::Stale };
@@ -81,12 +87,13 @@ impl SuggestionPort {
             Ok(Some(round))=>round,Ok(None)=>return OfferStatus::NotEligible,
             Err(_)=>return OfferStatus::Stale,
         };
-        if self.turn.get_or_init(||turn.clone())!=turn || token.reason().is_some() {
+        if self.turn.get_or_init(||turn.clone())!=turn || token.reason().is_some()
+            || self.retired.load(Ordering::Acquire) {
             return OfferStatus::Stale;
         }
         let Some(deadline)=now.checked_add(self.timeout) else { return OfferStatus::Budget };
         let work=Work { session:self.session.clone(),turn:turn.clone(),source,
-            round_number,round,intent:self.intent.clone(),deadline,cancel:token.clone(),_reservation:reservation };
+            round_number,round,intent:self.intent.clone(),deadline,cancel:token.clone(),retired:self.retired.clone(),_reservation:reservation };
         // Charge the bounded submission attempt before publishing the ticket;
         // a fast receiver may drop it immediately after try_send succeeds.
         self.last_round.store(round_number,Ordering::Release);
@@ -104,7 +111,7 @@ impl SuggestionPort {
 /// expiration alone does not release the reserved slot.
 pub struct Work {
     session:SessionId,turn:TurnId,source:IntentSource,round_number:u32,round:SuggestionRound,
-    intent:String,deadline:Instant,cancel:CancelToken,_reservation:Reservation,
+    intent:String,deadline:Instant,cancel:CancelToken,retired:Arc<AtomicBool>,_reservation:Reservation,
 }
 impl Work {
     pub fn round(&self)->&SuggestionRound { &self.round }
@@ -116,14 +123,24 @@ impl Work {
     pub fn intent(&self)->&str { &self.intent }
     pub fn deadline(&self)->Instant { self.deadline }
     pub fn is_live(&self)->bool { self.live_at(Instant::now()) }
-    pub(super) fn live_at(&self,now:Instant)->bool { now<self.deadline && self.cancel.reason().is_none() }
+    pub(super) fn live_at(&self,now:Instant)->bool {
+        now<self.deadline && self.cancel.reason().is_none() && !self.retired.load(Ordering::Acquire)
+    }
+    /// Minimal native-engine stop signal; no intent, tool catalog, source
+    /// identifiers, permissions, or reservation are captured in this closure.
+    pub fn abort_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let deadline = self.deadline;
+        let cancel = self.cancel.clone();
+        let retired = self.retired.clone();
+        move || Instant::now() >= deadline || cancel.reason().is_some() || retired.load(Ordering::Acquire)
+    }
     /// Called only after actual cleanup has completed. Late/cancelled advice
     /// is refused; the ticket is consumed, so the reservation is released.
     pub fn complete(self,choice:Choice)->Option<Completed> { self.complete_at(choice,Instant::now()) }
     pub(super) fn complete_at(self,choice:Choice,now:Instant)->Option<Completed> {
         if !self.live_at(now) { return None; }
         Some(Completed { session:self.session,turn:self.turn,source:self.source,
-            round_number:self.round_number,round:self.round,choice,deadline:self.deadline,cancel:self.cancel })
+            round_number:self.round_number,round:self.round,choice,deadline:self.deadline,cancel:self.cancel,retired:self.retired })
     }
 }
 
@@ -131,7 +148,7 @@ impl Work {
 /// and exact final request; an ordinary foreground model never waits for it.
 pub struct Completed {
     session:SessionId,turn:TurnId,source:IntentSource,round_number:u32,round:SuggestionRound,
-    choice:Choice,deadline:Instant,cancel:CancelToken,
+    choice:Choice,deadline:Instant,cancel:CancelToken,retired:Arc<AtomicBool>,
 }
 impl Completed {
     pub fn resolve(&self,session:&AgentSession,tools:&[ToolSpec],round_number:u32)->CoreResult<Option<Candidate>> {
@@ -139,7 +156,8 @@ impl Completed {
     }
     pub(super) fn resolve_at(&self,session:&AgentSession,tools:&[ToolSpec],round_number:u32,now:Instant)
         ->CoreResult<Option<Candidate>> {
-        if now>=self.deadline || self.cancel.reason().is_some() || session.id()!=&self.session
+        if now>=self.deadline || self.cancel.reason().is_some() || self.retired.load(Ordering::Acquire)
+            || session.id()!=&self.session
             || session.current_turn()!=Some(&self.turn) || round_number!=self.round_number
             || source(session).as_ref()!=Some(&self.source)
             || SuggestionRound::capture_for_request(session,tools)?.as_ref()!=Some(&self.round) {
