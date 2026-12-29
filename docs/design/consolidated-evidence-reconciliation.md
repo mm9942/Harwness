@@ -158,3 +158,51 @@ receipts, cancellation or epoch/scope drift, exact valid success and
 human-only criteria. Preserve the existing no-autonomous-achievement rule.
 Reconcile this with the lead's unavailable later source before editing
 the implementation. No compilation or runtime execution was performed.
+
+## Native WorkAdvice: linked product, host ownership and shutdown are separate
+
+The current source has a typed compiled-product entry, not simply a model
+name. In `harw-agent-compiler/src/backend/native.rs:308-321,510-516`, the
+generated crate embeds the IR, pack, exact weight bytes and selected
+`work_host.rs` bytes; it requires type-correct factory, availability and
+host callback functions. The generated manifest enables the native
+bridge's work-state, session-context and OS-lifecycle features. This
+proves an output shape in source, not a deployed package or isolation.
+
+`harw-cli/src/native_work_model_entry.rs:49-99,217-270` builds the link,
+verifies the embedded artifact, demands a valid named home and admitted
+transport, refuses a launch contract that requires enforced launch without
+attestation, and calls the reviewed host exactly once for an admitted
+round. `native_work_claim/turn/hosted.rs:25-101` joins the original live
+driver/session/turn, approved work and exact JobStore claim, and checks
+the association again after the advice and shutdown. It explicitly does
+not reconstruct that originating control from a detached worker.
+
+The logical model currently owned by this WorkAdvice path is
+`ClaimedWorkModel<ErasedWorkEngine>` inside `NativeWorkClaim`, not a
+`NativeUnit`. `native_work_claim.rs:118-195` loads a
+`NativeModel` through the linked product, serializes the review and
+requests cooperative stop; its status is local to that claim. Separately,
+`harw-native-model-bridge/src/os_lifecycle/mod.rs:103-120,221-295,324-353`
+requires a trusted `Owner`, exact observed worker/admission, logical
+namespace and prior-attempt drain proof before replacement. The
+repository-wide exact call-site search at this snapshot found
+`NativeUnit::start` only in its OS-lifecycle tests. No production
+`NativeUnit` invocation or matching owner implementation was located in
+the checked source; this does not establish what may exist in separately
+generated or inaccessible host products.
+
+**Integration gate:** enabling a Cargo feature, a linked factory or a
+logical stopped status must not attest that an isolated worker or
+descendant has actually drained. Keep ordinary hosted advice and an
+explicit enforced-isolation product distinct. Where the requested
+contract requires the latter, bind the model to the verified executor's
+current admission and actual namespace/cgroup/worker readback through
+the lifecycle owner, including cancellation and exact prior-attempt
+drain proof. Retain the existing host/turn/lease and package checks;
+neither the model nor a caller-supplied digest can create authority.
+Acceptance should cover an unavailable owner, unsupported host,
+revocation during load or inference, stale replacement, actual shutdown
+and the ordinary non-isolated advisory path. A factory and synthetic
+test fixture are not proof of any of these live states. No new
+implementation, compile, inference or device verification was performed.
