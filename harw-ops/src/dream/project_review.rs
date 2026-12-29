@@ -66,6 +66,7 @@ impl ProjectReviewHost {
         }
         let scope = crate::project_memory::resolve_learnable(ctx).ok()??;
         let memory = &scope.home().memory;
+        memory.recheck_pinned_policy().ok()?;
         let layout = scope.layout()?;
         let jobs = ctx.service::<Arc<JobStore>>()?;
         if !scope.is_isolated() || !scope.owns_ledger(jobs)
@@ -96,7 +97,9 @@ impl ProjectReviewHost {
             workspace.tenant(), workspace.workspace(), workspace.canonical_root(),
             project.as_str(), memory.policy_revision()?, part.as_str(), record.revision(), base,
         )).ok()?;
-        scope.check_current().ok()?;
+        scope.ensure_learnable(session.as_str()).ok()?;
+        if parts.load(&id).ok()?? != record { return None; }
+        memory.recheck_pinned_policy().ok()?;
         Some(ContentDigest::of(&bytes))
     }
 

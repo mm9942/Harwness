@@ -513,6 +513,19 @@ process fixture identities, plus missing/corrupt receipt cases; it remains a
 fake-runner/store fixture, not a run through the originating HostedTurnOwner.
 The actual end-to-end owner-positive test and Rust execution remain pending.
 
+### Revision-bound project policy versus ordinary recheck
+
+A revision-bound local review cannot reuse the ordinary scope recheck alone:
+that routine intentionally accepts policy updates that do not withdraw existing
+read rights. The new isolated-project `recheck_pinned_policy` re-resolves the
+original context and additionally requires the same project, canonical root,
+part, write root and exact registered policy revision. The narrowed read ceiling
+is preserved. Existing local Work origin/read and one-use Dream review now use
+the stricter fence; Dream also rereads the active part record after checking the
+session and scope. No automatic claim or model permission is created. A policy
+change requires a fresh revision-bound admission, even if the rights remain the
+same. One policy change fixture is authored, not run; ordinary recall unchanged.
+
 ### Mounted project claim, separate from metadata and proof
 
 A MemoryReview claim is now read from the existing `MountedFactSource` as an

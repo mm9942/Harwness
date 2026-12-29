@@ -515,6 +515,7 @@ fn local_binding(ctx: &OpContext, jobs: &JobStore, row: &StoredJob, goal: &Goal,
     let principal = crate::plan::require_principal(ctx).ok()?;
     let scope = crate::project_memory::resolve_learnable(ctx).ok()??;
     let memory = &scope.home().memory;
+    memory.recheck_pinned_policy().ok()?;
     let workspace = ctx.sandbox().workspace();
     let input = WorkDriverJobInput::from_job(row).ok()?;
     let base = input.admitted_plan.as_ref()?;
@@ -556,6 +557,7 @@ fn local_binding(ctx: &OpContext, jobs: &JobStore, row: &StoredJob, goal: &Goal,
     let pins = local_tasks(binding, row.scope.tenant(), &source, &plan, meta)?;
     let reader = ContentDigest::of(&serde_json::to_vec(&(binding, pins)).ok()?);
     scope.ensure_learnable(ctx.session_id().as_str()).ok()?;
+    memory.recheck_pinned_policy().ok()?;
     Some((reader, source, plan))
 }
 

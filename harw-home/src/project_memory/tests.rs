@@ -143,6 +143,33 @@ fn an_isolated_project_writes_only_to_its_part() -> TestResult {
 }
 
 #[test]
+fn exact_policy_pin_rejects_even_a_non_narrowing_revision_change() -> TestResult {
+    let world = World::new()?;
+    let folder = world.folder("pinned")?;
+    let record = world.isolate(&folder)?;
+    let before = resolve(&world, &folder, NEW)?;
+    before.recheck_pinned_policy_with(&world.stops)?;
+    let narrowed = before.narrowed(&ReadGrant::default());
+    narrowed.recheck_pinned_policy_with(&world.stops)?;
+    // Publishing the part does not change this owner's old read rights, but
+    // is a different policy revision. A prior literal/evidence grant dies.
+    let changed = change(&world, &record, RELEASE)?;
+    assert_ne!(record.revision, changed.revision);
+    before.recheck_with(&world.stops)?;
+    assert!(matches!(before.recheck_pinned_policy_with(&world.stops),
+        Err(ProjectMemoryError::ContextChanged)));
+    assert!(matches!(narrowed.recheck_pinned_policy_with(&world.stops),
+        Err(ProjectMemoryError::ContextChanged)));
+    let fresh = resolve(&world, &folder, NEW)?;
+    assert_eq!(fresh.policy_revision(), Some(changed.revision));
+    fresh.recheck_pinned_policy_with(&world.stops)?;
+    let ordinary = world.folder("ordinary")?;
+    assert!(matches!(resolve(&world, &ordinary, NEW)?.recheck_pinned_policy_with(&world.stops),
+        Err(ProjectMemoryError::ContextChanged)));
+    Ok(())
+}
+
+#[test]
 fn a_new_home_context_uses_the_part_or_refuses() -> TestResult {
     let world = World::new()?;
     let folder = world.folder("garden")?;

@@ -388,6 +388,38 @@ impl ProjectMemoryContext {
         }
     }
 
+    /// Re-resolve the exact registered isolated-project policy for a
+    /// revision-bound local evidence/claim handoff. Unlike `recheck`, even
+    /// a policy update that leaves the old rights available invalidates this
+    /// binding. A narrowed context stays narrowed; this never grants more.
+    /// A new admission is required after a policy change.
+    ///
+    /// # Errors
+    /// Returns `ContextChanged` for missing, changed or non-isolated policy,
+    /// or any failure of the original scope/read-right checks. Resolution
+    /// errors are propagated.
+    pub fn recheck_pinned_policy(&self) -> ProjectMemoryResult<()> {
+        self.recheck_pinned_policy_with(&Stops::system())
+    }
+
+    fn recheck_pinned_policy_with(&self, stops: &Stops) -> ProjectMemoryResult<()> {
+        if self.state != ProjectMemoryState::Isolated || self.project.is_none()
+            || self.part.is_none() || self.write_root.is_none() || self.policy_revision.is_none()
+        {
+            return Err(ProjectMemoryError::ContextChanged);
+        }
+        let now = resolve_with(&self.request, stops)?;
+        if now.state == self.state && now.project == self.project
+            && now.project_root == self.project_root && now.part == self.part
+            && now.write_root == self.write_root && now.policy_revision == self.policy_revision
+            && self.reads.is_subset_of(&now.reads)
+        {
+            Ok(())
+        } else {
+            Err(ProjectMemoryError::ContextChanged)
+        }
+    }
+
     /// Paths of the isolated part; `None` unless the project is isolated.
     #[must_use]
     pub fn part_layout(&self) -> Option<PartLayout> {
