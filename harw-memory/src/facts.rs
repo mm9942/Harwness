@@ -1219,7 +1219,7 @@ fn read_optional_no_symlink(path: &Path, mode: FactRead) -> MemoryResult<Option<
 // FactStore
 // ---------------------------------------------------------------------
 
-const MAX_RECALL_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_RECALL_BYTES: usize = 16 * 1024;
 
 /// Unlike explicit legacy reads, automatic selection must never infer a name,
 /// scope, date or classification. Round-tripping also rejects duplicate keys.

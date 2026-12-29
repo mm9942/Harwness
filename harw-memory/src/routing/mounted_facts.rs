@@ -1,6 +1,11 @@
 //! Selective inference reads from an already mounted legacy fact store.
 
 use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use crate::{FactStore, MemoryError};
 
@@ -13,6 +18,76 @@ use super::{
 pub struct MountedFactSource<'store> {
     source: MemorySpaceRef<'store>,
     store: &'store FactStore,
+    // Captured at trusted mount resolution, not on a later model request.
+    // Generic recall remains independent of this stricter claim path.
+    native_directory: Option<NativeClaimDirectory>,
+}
+
+/// Keep the actual directory descriptors alive across the selective read.
+/// The resolver still owns authorization and the ancestry of the root.
+struct NativeClaimDirectory {
+    root_path: PathBuf,
+    root: File,
+    facts: File,
+}
+impl NativeClaimDirectory {
+    fn open(store: &FactStore) -> io::Result<Self> {
+        let path = store.path_for("native-claim-mount")
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let root_path = path.parent().and_then(Path::parent)
+            .ok_or(io::ErrorKind::InvalidInput)?.to_path_buf();
+        if !root_path.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let root = File::from(harw_fsutil::open_dir_nofollow(&root_path)?);
+        harw_fsutil::ensure_owned_directory(&root)?;
+        let facts = harw_fsutil::open_dir_at(root.as_fd(), Path::new("facts"))?;
+        harw_fsutil::ensure_owned_directory(&facts)?;
+        let pinned = Self { root_path, root, facts };
+        pinned.check_current()?;
+        Ok(pinned)
+    }
+
+    fn check_current(&self) -> io::Result<()> {
+        harw_fsutil::ensure_owned_directory(&self.root)?;
+        harw_fsutil::ensure_owned_directory(&self.facts)?;
+        let current = File::from(harw_fsutil::open_dir_nofollow(&self.root_path)?);
+        harw_fsutil::ensure_owned_directory(&current)?;
+        let before = self.root.metadata()?;
+        let after = current.metadata()?;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino())
+            || !harw_fsutil::same_file_at(current.as_fd(), Path::new("facts"), &self.facts)?
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    fn check_record(&self, relative: &Path, record: &File) -> io::Result<()> {
+        self.check_current()?;
+        harw_fsutil::ensure_private_regular(record)?;
+        if record.metadata()?.nlink() != 1
+            || !harw_fsutil::same_file_at(self.facts.as_fd(), relative, record)?
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    fn read(&self, relative: &Path) -> io::Result<(File, Vec<u8>)> {
+        self.check_current()?;
+        let record = harw_fsutil::open_beneath(
+            self.facts.as_fd(), relative, harw_fsutil::OpenMode::read_only(),
+        )?;
+        self.check_record(relative, &record)?;
+        let mut bytes = Vec::new();
+        (&record).take(crate::facts::MAX_RECALL_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > crate::facts::MAX_RECALL_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.check_record(relative, &record)?;
+        Ok((record, bytes))
+    }
 }
 
 /// The pinned route and byte ceiling for a single record lookup. The ceiling
@@ -239,7 +314,9 @@ impl<'store> MountedFactSource<'store> {
         if source.scope != MemoryStorageScope::LegacyFacts(store.scope()) {
             return Err(MountedFactError::ScopeMismatch);
         }
-        Ok(Self { source, store })
+        let native_directory = (store.scope() == crate::FactScope::Project)
+            .then(|| NativeClaimDirectory::open(store).ok()).flatten();
+        Ok(Self { source, store, native_directory })
     }
 
     /// Local compiled specialist: one selected own-project record, exact
@@ -321,10 +398,18 @@ impl<'store> MountedFactSource<'store> {
         let record = harw_types::ContentDigest::of(&identity);
         let check = NativeClaimCheck { source: self.source, name, record, selection };
         if !current_claim_access(&check) { return Err(NativeClaimRefusal::Denied); }
-        let snapshot = self.store.read_mounted_native_recall(name);
+        let directory = self.native_directory.as_ref().ok_or(NativeClaimRefusal::Unreadable)?;
+        let relative = PathBuf::from(format!("{name}.md"));
+        let opened = directory.read(&relative);
         if !current_claim_access(&check) { return Err(NativeClaimRefusal::Denied); }
-        let snapshot = snapshot.map_err(|_| NativeClaimRefusal::Unreadable)?
-            .ok_or(NativeClaimRefusal::Unreadable)?;
+        let (descriptor, bytes) = opened.map_err(|_| NativeClaimRefusal::Unreadable)?;
+        // A grant callback can itself cross a scheduling boundary. Recheck
+        // the actual file and the original directory after that callback.
+        directory.check_record(&relative, &descriptor).map_err(|_| NativeClaimRefusal::Unreadable)?;
+        let origin = self.store.origin_label().ok_or(NativeClaimRefusal::Unreadable)?;
+        let snapshot = FactStore::decode_mounted_native_recall(
+            name, &bytes, origin, time::OffsetDateTime::now_utc(),
+        ).ok_or(NativeClaimRefusal::Unreadable)?;
         if snapshot.digest() != selection.revision { return Err(NativeClaimRefusal::Stale); }
         let literal = snapshot.fact().body.get(selection.start..selection.end)
             .filter(|text| !text.trim().is_empty())
@@ -652,6 +737,41 @@ mod tests {
         let oversized = NativeClaimSelection { end: 1025, ..selection };
         assert!(matches!(mount.read_native_claim("allowed-note", SOURCE.storage_node, oversized,
             |_| panic!("oversized must not read")), Err(NativeClaimRefusal::InvalidSelection)));
+        // An identical record in a replacement facts directory is not the
+        // originally admitted source, even with its unchanged revision.
+        let original = root.path().join("facts");
+        let retired = root.path().join("retired-facts");
+        std::fs::rename(&original, &retired).map_err(ctx("retire mount"))?;
+        std::fs::create_dir(&original).map_err(ctx("replacement directory"))?;
+        std::fs::copy(retired.join("allowed-note.md"), original.join("allowed-note.md"))
+            .map_err(ctx("identical replacement"))?;
+        assert!(matches!(mount.read_native_claim("allowed-note", SOURCE.storage_node, selection,
+            allowed), Err(NativeClaimRefusal::Unreadable)));
+        let replacement = MountedFactSource::from_verified_mount(SOURCE, &store)
+            .map_err(ctx("new mount"))?;
+        assert!(replacement.read_native_claim("allowed-note", SOURCE.storage_node, selection,
+            allowed).is_ok());
+        std::fs::remove_dir_all(&original).map_err(ctx("remove replacement"))?;
+        std::fs::rename(&retired, &original).map_err(ctx("restore mount"))?;
+
+        // Replace the exact file inside the post-read authorization callback.
+        // Old bytes are not a current observation even if the new copy is identical.
+        let record_path = original.join("allowed-note.md");
+        let retired_record = original.join("retired.md");
+        let mut calls = 0;
+        let mut replacement_result = Ok(());
+        let stale = mount.read_native_claim("allowed-note", SOURCE.storage_node, selection, |check| {
+            calls += 1;
+            if calls == 2 {
+                replacement_result = std::fs::rename(&record_path, &retired_record)
+                    .and_then(|_| std::fs::copy(&retired_record, &record_path).map(|_| ()));
+            }
+            allowed(check)
+        });
+        replacement_result.map_err(ctx("replace record during check"))?;
+        assert_eq!(calls, 2);
+        assert!(matches!(stale, Err(NativeClaimRefusal::Unreadable)));
+        std::fs::remove_file(&retired_record).map_err(ctx("remove retired record"))?;
         fact.body.push_str(" changed");
         store.write_with_terms(&fact, normal).map_err(ctx("revise"))?;
         assert!(matches!(mount.read_native_claim("allowed-note", SOURCE.storage_node, selection,
