@@ -437,6 +437,20 @@ fn recover(jobs: &JobStore, row: &StoredJob, goal: Option<&Goal>, plans: Option<
 pub fn claimed_history(
     jobs: &JobStore, row: &StoredJob, token: &LeaseToken, goal: &Goal, plan: &Plan,
 ) -> Option<(Vec<HistoricalCheck>, ContentDigest)> {
+    let checked=claimed_projection(jobs,row,token,goal,plan)?;
+    Some((checked.checks,checked.digest))
+}
+
+#[derive(PartialEq,Eq)]
+struct ClaimedProjection {
+    checks:Vec<HistoricalCheck>,digest:ContentDigest,entries:Vec<DriverObservation>,
+}
+
+/// Same legacy direct-claim structural fence, now retaining the precise
+/// journal rows for a separate, stronger retained-process projection.
+fn claimed_projection(
+    jobs: &JobStore, row: &StoredJob, token: &LeaseToken, goal: &Goal, plan: &Plan,
+) -> Option<ClaimedProjection> {
     let lease = token.endpoint_commitment();
     let attempt = row.job.attempts.checked_add(1)?;
     let live = || row.job.id == token.work_id
@@ -467,7 +481,7 @@ pub fn claimed_history(
     let bytes = serde_json::to_vec(&("harw.driver.claim-history/v1", &row.job.id, &row.scope,
         row.revision, attempt, token.epoch, lease, &source.goal, &source.plan, digests)).ok()?;
     if jobs.get(&token.work_id).ok()? != *row || !live() { return None; }
-    Some((summary.checks, ContentDigest::of(&bytes)))
+    Some(ClaimedProjection { checks:summary.checks,digest:ContentDigest::of(&bytes),entries:current })
 }
 
 pub(super) const LOCAL_ORIGIN: &str = "project_observation_origin";
@@ -569,7 +583,7 @@ fn local_tasks(binding: ContentDigest, tenant: &TenantId, source: &Source, plan:
 /// No model is needed for this deterministic comparison. This carries no
 /// command/output, identifiers, private learning authority, or current effect.
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
-struct ExpectationProjection {
+pub struct ExpectationProjection {
     subject:ContentDigest,
     subject_revision:ContentDigest,
     claim_record:ContentDigest,
@@ -584,7 +598,21 @@ struct ExpectationProjection {
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
 #[serde(rename_all="snake_case")]
-enum ExpectationVerdict { Met,Violated }
+pub enum ExpectationVerdict { Met,Violated }
+
+impl ExpectationProjection {
+    pub fn subject(&self)->ContentDigest { self.subject }
+    pub fn subject_revision(&self)->ContentDigest { self.subject_revision }
+    pub fn claim_record(&self)->ContentDigest { self.claim_record }
+    pub fn claim_revision(&self)->ContentDigest { self.claim_revision }
+    pub fn observation_record(&self)->ContentDigest { self.observation_record }
+    pub fn observation_revision(&self)->ContentDigest { self.observation_revision }
+    pub fn retained_completion(&self)->ContentDigest { self.retained_completion }
+    pub fn expected_exit(&self)->i32 { self.expected_exit }
+    pub fn actual_exit(&self)->i32 { self.actual_exit }
+    pub fn result(&self)->&ExpectationVerdict { &self.result }
+    pub fn output_truncated(&self)->bool { self.output_truncated }
+}
 
 /// Only constructs a projection from an already structurally checked event.
 /// The caller below must also re-read the real retained process receipt;
@@ -655,31 +683,67 @@ pub(crate) fn learning_source(ctx: &OpContext, work: &WorkId) -> Option<Verified
     // A summary or even a correctly shaped stored event cannot replace
     // the independent process owner's exact retained result.
     let project = crate::project_memory::resolve_learnable(ctx).ok()??;
-    let mut observations=Vec::with_capacity(entries.len());
-    for entry in &entries {
-        let event: Event = serde_json::from_slice(&entry.payload).ok()?;
-        let obligation = &event.obligation;
-        if obligation.kind != Kind::Criterion { return None; }
-        let criterion = goal.acceptance_criteria.get(obligation.criterion)?;
-        let step = criterion.verification.get(obligation.step)?;
-        let VerificationStep::Command { cmd, expect_exit } = step else { return None };
-        if *expect_exit != obligation.expected || native_command_step_digest(step)? != obligation.command
-            || !harw_plan_bridge::verify_exec::retained_command_matches(
-                &project.home().home, ctx.sandbox().workspace().canonical_root(), cmd,
-                &event.job, &event.attempt, event.actual, event.completion,
-            )
-        { return None; }
-        // retained_command_matches revalidates the normal exit/completion,
-        // not absent raw stdout bytes. Never label event.evidence as a
-        // separately authenticated content witness or infer its cause.
-        observations.push(expectation_projection(&event,entry)?);
-    }
+    let observations=retained_projections(&entries,&goal,&project.home().home,
+        ctx.sandbox().workspace().canonical_root(),false)?;
     let now = goals.current().ok()?;
     if goal.revision != now.revision || load()? != row
         || local_binding(ctx, jobs, &row, &now, start)?.0 != reader
         || jobs.driver_observations(&row).ok()? != entries
     { return None; }
     Some(VerifiedLocalLearning { source:digest,summary,observations })
+}
+
+/// Actual process-owner read. No reconstructing missing output or asserting
+/// a cause from a normal exit. The local Dream review remains criterion-only;
+/// the separately admitted live Work path can include declared invariants.
+fn retained_projections(entries:&[DriverObservation],goal:&Goal,home:&std::path::Path,
+    workspace:&std::path::Path,allow_invariants:bool)->Option<Vec<ExpectationProjection>> {
+    let mut observations=Vec::with_capacity(entries.len());
+    for entry in entries {
+        let event:Event=serde_json::from_slice(&entry.payload).ok()?;
+        let obligation=&event.obligation;
+        let steps=match &obligation.kind {
+            Kind::Criterion=>&goal.acceptance_criteria.get(obligation.criterion)?.verification,
+            Kind::Invariant if allow_invariants=>&goal.invariants.get(obligation.criterion)?.verification,
+            _=>return None,
+        };
+        let step=steps.get(obligation.step)?;
+        let VerificationStep::Command { cmd,expect_exit }=step else { return None };
+        if *expect_exit!=obligation.expected || native_command_step_digest(step)?!=obligation.command
+            || !harw_plan_bridge::verify_exec::retained_command_matches(
+                home,workspace,cmd,&event.job,&event.attempt,event.actual,event.completion)
+        { return None; }
+        observations.push(expectation_projection(&event,entry)?);
+    }
+    Some(observations)
+}
+
+/// Read-only deterministic system signal. Distinct from legacy journal
+/// history, which by itself cannot authenticate a retained process result.
+/// No direct model forwarding, learning, job acceptance or mutation.
+pub struct RetainedWorkProjection {
+    digest:ContentDigest,observations:Vec<ExpectationProjection>,
+}
+impl RetainedWorkProjection {
+    pub fn digest(&self)->ContentDigest { self.digest }
+    pub fn observations(&self)->&[ExpectationProjection] { &self.observations }
+}
+
+/// The real live owner supplies its independently verified current Goal,
+/// Plan, scope and issued claim. Actual process receipts are recovered from
+/// the bound JobStore's own home and the caller's authorized workspace.
+pub fn claimed_retained_expectations(jobs:&JobStore,row:&StoredJob,token:&LeaseToken,
+    goal:&Goal,plan:&Plan,sandbox:&harw_authority::SandboxSpec)->Option<RetainedWorkProjection> {
+    let workspace=sandbox.workspace();
+    if !sandbox.permissions().contains(Permission::ReadWorkspace) || row.scope.tenant()!=workspace.tenant()
+        || row.scope.workspace()!=workspace.workspace() { return None; }
+    let before=claimed_projection(jobs,row,token,goal,plan)?;
+    let observations=retained_projections(&before.entries,goal,jobs.root().parent()?,
+        workspace.canonical_root(),true)?;
+    if claimed_projection(jobs,row,token,goal,plan)?!=before { return None; }
+    let digest=ContentDigest::of(&serde_json::to_vec(&("harw.driver.retained-expectations/v1",
+        before.digest,&observations)).ok()?);
+    Some(RetainedWorkProjection { digest,observations })
 }
 
 fn project_local(entries: &[DriverObservation], source: &Source, plan: &Plan, start: &GoalPin,
@@ -856,6 +920,24 @@ mod tests {
             }
             let live = jobs.get(&work).map_err(ctx("running"))?;
             let claimed = claimed_history(&jobs, &live, &claim.token, &goal, &plan);
+            // Real retained-process recheck is stronger than the journal.
+            // These seeded rows have no verifier process receipt.
+            let registry=harw_authority::WorkspaceRegistry::build(home.path(),
+                [harw_authority::WorkspaceRegistration {
+                    tenant:tenant.clone(),workspace:WorkspaceId::from_str("ws"),
+                    root:std::path::PathBuf::from("plans"),
+                }]).map_err(ctx("fixture workspace"))?;
+            let sandbox=harw_authority::SandboxSpec::from_resolved(
+                registry.resolve(&tenant,&WorkspaceId::from_str("ws")).map_err(ctx("resolve workspace"))?,
+                harw_authority::PermissionSet::from_policy([Permission::ReadWorkspace]));
+            let retained=claimed_retained_expectations(&jobs,&live,&claim.token,&goal,&plan,&sandbox);
+            if wrapped || exit.is_some() {
+                assert!(retained.is_none());
+            } else {
+                let retained=retained.ok_or(TestError::Missing("empty verified projection"))?;
+                assert!(retained.observations().is_empty());
+                assert_ne!(retained.digest().as_bytes(),&[0;32]);
+            }
             if wrapped {
                 assert!(claimed.is_none());
             } else {

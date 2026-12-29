@@ -105,6 +105,25 @@ impl<'a> HostedTurnOwner<'a> {
         Ok(output)
     }
 
+    /// Actual current in-process WorkDriver owner can obtain the separately
+    /// retained, deterministic evidence projection. This is stronger than
+    /// journal history alone and is not an approval to invoke a model.
+    pub fn retained_command_evidence(&self)
+        ->Option<harw_ops::work_driver::observations::RetainedWorkProjection> {
+        let binding=self.current()?;
+        let (goal,plan)=self.latest()?;
+        let row=binding.live_job(self.jobs,&self.claim.token)?;
+        let sandbox=&self.session.spawn_context()?.sandbox;
+        let evidence=harw_ops::work_driver::observations::claimed_retained_expectations(
+            self.jobs,&row,&self.claim.token,&goal,&plan,sandbox)?;
+        if self.current().as_ref()!=Some(&binding)
+            || binding.live_job(self.jobs,&self.claim.token).as_ref()!=Some(&row) {
+            return None;
+        }
+        self.current_control()?;
+        Some(evidence)
+    }
+
     fn approval(&self) -> Option<harw_ops::work_driver::HostedReview> {
         self.current_control()?;
         let grant = serde_json::from_value(self.work.operator_review()?.clone()).ok()?;

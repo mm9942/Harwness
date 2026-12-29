@@ -360,6 +360,34 @@ cover distinct claim/observation revisions, same process provenance across
 copies and duplicate-attempt refusal. The seeded journal still cannot satisfy
 the independent retained-process check. Authored, not executed.
 
+### Live retained Work source on the original turn owner
+The direct claimed-history reader now also has a stronger, separate
+`claimed_retained_expectations` path. It preserves the legacy structural
+history contract; the new path additionally reads actual retained normal-exit
+proofs from the bound JobStore's own home and the owner-authorized canonical
+workspace. It accepts goal criteria and declared invariants, not foreign
+task/lease/released records; the local Dream review remains criterion-only.
+Before and after the retained-process reads it checks the exact current
+direct claim, Goal/Plan structural binding, budget, token/epoch, launch and
+journal identity. Missing process receipts refuse the stronger projection;
+a genuine empty current journal remains an empty observation set, not a
+successful goal. Per-record source/claim/revision and retained completion
+pins are returned as deterministic system evidence, without raw command or
+output bytes. This path does not replace historical summaries or declare a
+model opinion.
+
+`HostedTurnOwner::retained_command_evidence` is the actual in-process Work
+owner entry: it checks the original driver/control, current admitted row,
+real Goal and Plan stores, and session sandbox before reading; it repeats
+current binding/row/control checks after. It exposes the typed projection
+only to its calling trusted owner. It does not activate a model, transfer
+data across planes, or widen the existing approval. A future explicitly
+selected EvidenceWorkReview must bind separately reviewed junctions and
+live inference admission. Extended the existing seeded journal fixture:
+an empty real claim yields no observations, wrapped or seeded fabricated
+process rows do not satisfy the stronger retained-process read. Authored,
+not executed.
+
 ## Purpose-specific advisory products
 The two admitted native advice mechanisms now have a separate
 `model_pack::advisory_pack` V1 IR and package checker. Memory, Dream, and
