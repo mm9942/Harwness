@@ -15,7 +15,8 @@ os.environ.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
                   TOKENIZERS_PARALLELISM='false')
 os.umask(0o077)
 
-from prompt_metrics import exact_completion, route_prompt
+from prompt_metrics import classify_completion, summarize_completions, route_prompt
+from legacy_coverage import load_legacy_coverage, select_cases
 
 
 def digest(path):
@@ -52,6 +53,7 @@ def main():
     if actual != manifest['files']:
         raise ValueError('snapshot manifest mismatch')
 
+    corpus, pinned_groups, coverage = load_legacy_coverage(args.corpus, Path(__file__).with_name("upcycle.py"))
     import torch
     import transformers
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -60,16 +62,11 @@ def main():
     from upcycle import REPO, REV, LAYER, EXPERTS, GROUPS, SparseFFN
     if manifest['repo'] != REPO or manifest['revision'] != REV:
         raise ValueError('base identity mismatch')
-    corpus = json.loads(args.corpus.read_text())
-    if set(corpus) != set(GROUPS) or any(len(rows) != 8 for rows in corpus.values()):
-        raise ValueError('unexpected pilot corpus shape')
-    holdout = [(tool, i, rows[i][0]) for tool, rows in corpus.items() for i in (4, 5)]
-    if args.partition == 'legacy-diagnostic':
-        cases = [v for group in range(EXPERTS) for v in [row for row in holdout if GROUPS[row[0]] == group][:2]]
-    elif args.partition == 'legacy-holdout':
-        cases = holdout
-    else:
-        cases = [(tool, i, rows[i][0]) for tool, rows in corpus.items() for i in (6, 7)]
+    if GROUPS != pinned_groups:
+        raise ValueError('legacy group mapping mismatch')
+    cases = select_cases(corpus, GROUPS, args.partition)
+    allowed_tools = set(GROUPS) - {'none'}
+
     if not cases or len(cases) > 24 or any(not isinstance(text, str) or not text for _, _, text in cases):
         raise ValueError('invalid bounded diagnostic')
 
@@ -113,9 +110,10 @@ def main():
                 completion = output[0, len(tokens):]
                 text = tok.decode(completion, skip_special_tokens=True)
                 # Gold class is read only after the actual model prediction.
-                exact = exact_completion(text, None if tool == 'none' else tool)
+                category = classify_completion(text, None if tool == 'none' else tool, allowed_tools)
+                exact = category in ('correct_tool', 'correct_abstention')
                 rows.append({'case': ordinal, 'corpus_row': row, 'expected_tool': tool,
-                             'exact': exact, 'prompt_tokens': len(tokens),
+                             'exact': exact, 'completion_category': category, 'prompt_tokens': len(tokens),
                              'generated_tokens': int(completion.numel()), 'generation_seconds': elapsed,
                              'completion_sha256': hashlib.sha256(text.encode()).hexdigest(),
                              'prompt_route': route})
@@ -130,7 +128,7 @@ def main():
         p.requires_grad_(False)
     sparse_rows = evaluate(sparse)
     routes = [r['prompt_route'] for r in sparse_rows]
-    result = {'schema': 'harwness.moe.prompt-only-diagnostic.v1',
+    result = {'schema': 'harwness.moe.prompt-only-diagnostic.v2',
               'base': REPO, 'revision': REV, 'partition': args.partition, 'cases': len(cases),
               'manifest_sha256': args.manifest_sha, 'corpus_sha256': args.corpus_sha,
               'layer_sha256': args.layer_sha, 'torch': torch.__version__,
@@ -141,6 +139,9 @@ def main():
               'prompt_route_tokens': sum(r['tokens'] for r in routes),
               'last_prompt_route_correct': sum(r['last_correct'] for r in routes),
               'prompt_expert_counts': [sum(r['counts'][i] for r in routes) for i in range(EXPERTS)],
+              'sampling_coverage': coverage,
+              'dense_slices': summarize_completions(base_rows, set(coverage['gradient_labels'])),
+              'sparse_slices': summarize_completions(sparse_rows, set(coverage['gradient_labels'])),
               'dense_rows': base_rows, 'sparse_rows': sparse_rows,
               'quality_claim': False,
               'limitations': 'Same public synthetic tool families; author-visible legacy or unused same-family rows, not independent task-family holdout. No actual tool execution, host assignment, authorization, semantic evidence or product proof.'}

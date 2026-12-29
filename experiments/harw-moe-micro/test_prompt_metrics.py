@@ -21,6 +21,59 @@ class PromptMetricsTest(unittest.TestCase):
                     'prefix {"tool":"fs.read"}', '{"tool":null}', '{"tool":1}', '']:
             self.assertFalse(exact_completion(bad, 'fs.read'), bad)
 
+class LegacyCoverageTest(unittest.TestCase):
+    def test_pinned_gradient_coverage_and_partition_counts(self):
+        from pathlib import Path
+        from legacy_coverage import load_legacy_coverage, select_cases
+        root = Path(__file__).parent
+        corpus, groups, report = load_legacy_coverage(root / 'corpus.json', root / 'upcycle.py')
+        self.assertEqual(report['gradient_rows'], 12)
+        self.assertEqual(report['gradient_labels'], ['fs.read', 'git.status', 'job.status', 'skills.search'])
+        self.assertEqual(report['partitions']['legacy-diagnostic']['seen_label_rows'], 8)
+        self.assertEqual(report['partitions']['legacy-diagnostic']['unseen_label_rows'], 0)
+        self.assertEqual(report['partitions']['legacy-holdout']['seen_label_rows'], 8)
+        self.assertEqual(report['partitions']['legacy-holdout']['unseen_label_rows'], 16)
+        self.assertEqual(report['partitions']['legacy-holdout']['null_rows'], 2)
+        self.assertEqual(report['partitions']['legacy-diagnostic']['first_label_per_group_oracle_exact'], 8)
+        self.assertEqual(report['partitions']['legacy-holdout']['first_label_per_group_oracle_exact'], 8)
+        self.assertEqual(report['evaluated_language'], 'en')
+        self.assertEqual(len(select_cases(corpus, groups, 'legacy-holdout')), 24)
+
+    def test_output_categories_and_slice_counts(self):
+        from prompt_metrics import classify_completion, summarize_completions
+        allowed = {'fs.read', 'fs.list'}
+        examples = [
+            ('{"tool":"fs.read"}', 'fs.read', 'correct_tool'),
+            ('{"tool":"fs.list"}', 'fs.read', 'wrong_tool'),
+            ('{"tool":null}', 'fs.read', 'wrong_abstention'),
+            ('{"tool":null}', None, 'correct_abstention'),
+            ('{"tool":"fs.read"}', None, 'wrong_tool'),
+            ('{"tool":"unknown"}', 'fs.read', 'invalid'),
+            ('{"tool":"fs.read","tool":"fs.read"}', 'fs.read', 'invalid'),
+        ]
+        rows = []
+        for raw, gold, expected in examples:
+            got = classify_completion(raw, gold, allowed)
+            self.assertEqual(got, expected)
+            rows.append({'expected_tool': 'none' if gold is None else gold, 'completion_category': got})
+        summary = summarize_completions(rows, {'fs.read'})
+        self.assertEqual(summary['seen_label']['cases'], 5)
+        self.assertEqual(summary['unseen_label']['cases'], 2)
+        self.assertEqual(summary['null_target']['correct_abstention'], 1)
+        self.assertEqual(summary['all']['invalid'], 2)
+        self.assertEqual(summary['all']['exact'], 2)
+
+    def test_coverage_refuses_unpinned_corpus(self):
+        import tempfile
+        from pathlib import Path
+        from legacy_coverage import load_legacy_coverage
+        root = Path(__file__).parent
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'corpus.json'
+            path.write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'corpus pin'):
+                load_legacy_coverage(path, root / 'upcycle.py')
+
 
 if __name__ == '__main__':
     unittest.main()

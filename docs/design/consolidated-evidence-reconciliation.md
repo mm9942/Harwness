@@ -310,3 +310,7 @@ historic diagnostic cannot serve as blind held-out product evidence.
 The historical source/receipt hashes remain tied to their original
 revision. No private research, model weights, user traces, or user data
 were transferred.
+
+### MoE legacy sampling coverage – prompt-only diagnostic v2
+
+The pinned historical source and corpus reproduce 12 gradient examples from four labels (`fs.read`, `git.status`, `job.status`, `skills.search`). The eight-row legacy diagnostic contains only those four labels; an oracle given the correct group can achieve 8/8 by selecting its first label. The 24-row legacy holdout includes 8 familiar-label and 16 label-unseen examples, with 2 null targets. Neither partition is independent; all examples are author-visible and only English is selected. `legacy_coverage.py` replays the exact pinned sampling schedule without importing model code. The revised evaluator reports both arms by exposure and abstention slices, separating invalid output, wrong tool, and wrong abstention. Six local pure-Python tests passed (three existing plus three new); the static coverage replay and four Python syntax trees were verified. No weights loaded, no new model inference/training, no historical source/corpus/receipt changes, no runtime permission or product-quality claim.

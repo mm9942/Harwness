@@ -42,3 +42,44 @@ def exact_completion(text, expected):
     except (ValueError, RecursionError):
         return False
     return type(answer) is dict and set(answer) == {'tool'} and answer['tool'] == expected
+
+CATEGORIES = ('correct_tool', 'wrong_tool', 'correct_abstention', 'wrong_abstention', 'invalid')
+
+
+def classify_completion(text, expected, allowed):
+    """Distinguish protocol failure from tool/abstention decisions."""
+    if expected is not None and (type(expected) is not str or expected not in allowed):
+        raise ValueError('invalid expected class')
+    if type(text) is not str:
+        return 'invalid'
+    try:
+        answer = json.loads(text, object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError):
+        return 'invalid'
+    if type(answer) is not dict or set(answer) != {'tool'}:
+        return 'invalid'
+    choice = answer['tool']
+    if choice is None:
+        return 'correct_abstention' if expected is None else 'wrong_abstention'
+    if type(choice) is not str or choice not in allowed:
+        return 'invalid'
+    return 'correct_tool' if choice == expected else 'wrong_tool'
+
+
+def summarize_completions(rows, seen):
+    """Disjoint exposure slices, plus separate overlapping null-target slice."""
+    slices = {
+        'all': rows,
+        'seen_label': [r for r in rows if r['expected_tool'] in seen],
+        'unseen_label': [r for r in rows if r['expected_tool'] not in seen],
+        'null_target': [r for r in rows if r['expected_tool'] == 'none'],
+    }
+    result = {}
+    for name, entries in slices.items():
+        counts = {category: sum(r['completion_category'] == category for r in entries)
+                  for category in CATEGORIES}
+        if sum(counts.values()) != len(entries):
+            raise ValueError('unknown completion category')
+        result[name] = {'cases': len(entries), **counts,
+                        'exact': counts['correct_tool'] + counts['correct_abstention']}
+    return result
