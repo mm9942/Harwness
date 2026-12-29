@@ -90,6 +90,47 @@ impl NativeClaimDirectory {
     }
 }
 
+/// Physical custody of an actual local project store installed by the
+/// runtime. No node name is synthesized, and no read, disclosure, processor
+/// or learning grant is implied. This proof deliberately exposes no fact.
+pub struct LocalFactMountCustody {
+    store: std::sync::Arc<FactStore>,
+    directory: NativeClaimDirectory,
+    expected_root: PathBuf,
+    expected_origin: crate::project_part::OriginLabel,
+}
+impl LocalFactMountCustody {
+    /// Capture the exact already opened store, independently identified by
+    /// its owner. No directory is created or remounted on later checks.
+    pub fn pin(
+        store: std::sync::Arc<FactStore>,
+        expected_root: &Path,
+        expected_origin: &crate::project_part::OriginLabel,
+    ) -> Option<Self> {
+        if store.scope() != crate::FactScope::Project
+            || !matches!(expected_origin, crate::project_part::OriginLabel::Project(_))
+            || store.origin_label() != Some(expected_origin)
+        {
+            return None;
+        }
+        let directory = NativeClaimDirectory::open(&store).ok()?;
+        if directory.root_path.as_path() != expected_root {
+            return None;
+        }
+        Some(Self { store, directory, expected_root: expected_root.to_path_buf(),
+            expected_origin: expected_origin.clone() })
+    }
+
+    /// Check that the originally mounted store remains attached. A caller
+    /// still needs its own live session, part, permission and model lease.
+    pub fn is_current(&self) -> bool {
+        self.store.scope() == crate::FactScope::Project
+            && self.store.origin_label() == Some(&self.expected_origin)
+            && self.directory.root_path == self.expected_root
+            && self.directory.check_current().is_ok()
+    }
+}
+
 /// The pinned route and byte ceiling for a single record lookup. The ceiling
 /// covers the on-disk record including metadata, before parsing or projection.
 pub struct FactProcessingRequest<'turn> {

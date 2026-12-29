@@ -676,6 +676,80 @@ fn run_sweep(spec: &MemoryMaintenanceSpec, ledger: Option<(Arc<JobStore>, WorkId
 // Fakten-Stores für jeden Einstieg
 // ---------------------------------------------------------------------
 
+/// Local source custody for the actual isolated project store of one root
+/// runtime. This is intentionally not an authenticated network node or a
+/// general MemoryReview grant. No selected fact or private bytes leave here.
+pub(crate) struct LocalProjectFactSource {
+    context: Arc<ResolvedHomeContext>,
+    sessions_root: PathBuf,
+    session: SessionId,
+    mount: harw_memory::routing::mounted_facts::LocalFactMountCustody,
+}
+impl LocalProjectFactSource {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pin(
+        context: Arc<ResolvedHomeContext>,
+        sessions_root: PathBuf,
+        session: SessionId,
+        store: Arc<FactStore>,
+    ) -> Option<Self> {
+        context.memory.recheck_pinned_policy().ok()?;
+        let origin = fact_label(&write_origin(&context))?;
+        let mount = harw_memory::routing::mounted_facts::LocalFactMountCustody::pin(
+            store, &context.project_home.memories_dir(), &origin,
+        )?;
+        let source = Self { context, sessions_root, session, mount };
+        source.current_revision()?;
+        Some(source)
+    }
+
+    /// Local source revision only. Recheck before any separate admission;
+    /// this is neither evidence truth nor a model-dispatch authorization.
+    pub(crate) fn current_revision(&self) -> Option<harw_types::ContentDigest> {
+        use harw_memory::{PartId, PartState, ProjectPartStore};
+        let memory = &self.context.memory;
+        memory.recheck_pinned_policy().ok()?;
+        if !self.mount.is_current() {
+            return None;
+        }
+        let layout = memory.part_layout()?;
+        let part = memory.part()?;
+        let project = memory.project()?;
+        if harw_session_store::session_part(&self.sessions_root, &self.session)
+            .ok()??.as_str() != part.as_str()
+            || harw_session_store::TranscriptStore::new(&self.sessions_root)
+                .catalog_session_purpose(&self.session).ok()?.is_some()
+        {
+            return None;
+        }
+        let parts = ProjectPartStore::new(layout.root.parent()?);
+        let id = PartId::parse(part.as_str()).ok()?;
+        let record = parts.load(&id).ok()??;
+        if parts.part_dir(&id) != layout.root
+            || record.part() != &id || record.state() != PartState::Active
+            || record.project().as_str() != project.as_str()
+            || !record.bound_sessions().contains(self.session.as_str())
+        {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&("harw.memory.local-source-custody/v1",
+            &self.session, project.as_str(), memory.project_root(),
+            memory.policy_revision()?, part.as_str(), record.revision(), &self.sessions_root,
+        )).ok()?;
+        if parts.load(&id).ok()?? != record
+            || harw_session_store::session_part(&self.sessions_root, &self.session)
+                .ok()??.as_str() != part.as_str()
+            || harw_session_store::TranscriptStore::new(&self.sessions_root)
+                .catalog_session_purpose(&self.session).ok()?.is_some()
+            || !self.mount.is_current()
+        {
+            return None;
+        }
+        memory.recheck_pinned_policy().ok()?;
+        Some(harw_types::ContentDigest::of(&bytes))
+    }
+}
+
 /// Die Fakten-Stores einer Sitzung, siehe [`open_session_fact_stores`].
 #[derive(Default)]
 pub struct SessionFactStores {

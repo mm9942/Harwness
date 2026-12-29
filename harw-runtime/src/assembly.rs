@@ -3076,6 +3076,23 @@ impl RuntimeAssemblyBuilder {
                 None,
             )
         };
+        // Capture at the real mounted root, never by looking up a model's
+        // claimed node or opening its requested path. No new tool or grant.
+        #[cfg(target_os = "linux")]
+        let local_project_fact_source = if isolated_project && local_read_eligible
+            && config.harness.memory.enabled
+            && rustix::process::getuid() == rustix::process::geteuid()
+            && spec.principal.id() == format!("uid:{}", rustix::process::getuid().as_raw())
+        {
+            project_facts.clone().and_then(|store|
+                crate::memory_wiring::LocalProjectFactSource::pin(
+                    Arc::clone(&home_context), sessions_root.clone(), root_session_id.clone(), store,
+                ))
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let local_project_fact_source = None;
         let pitfall_advisor: Option<Arc<dyn PitfallAdvisor>> = project_facts.clone().map(|store| {
             Arc::new(crate::guard_wiring::MemoryPitfallAdvisor::new(store))
                 as Arc<dyn PitfallAdvisor>
@@ -5221,6 +5238,7 @@ impl RuntimeAssemblyBuilder {
             home_project_root,
             home_project,
             home_context,
+            local_project_fact_source,
             sandbox,
             ceiling,
             spawn_context,
@@ -9526,6 +9544,7 @@ pub struct RuntimeAssembly {
     /// Das eine aufgelöste Projektgedächtnis des Laufs; [`Self::home_project`]
     /// stammt daraus.
     home_context: Arc<harw_home::ResolvedHomeContext>,
+    local_project_fact_source: Option<crate::memory_wiring::LocalProjectFactSource>,
     sandbox: SandboxSpec,
     ceiling: ContextCeiling,
     spawn_context: SpawnContext,
@@ -9743,6 +9762,13 @@ impl RuntimeAssembly {
     #[must_use]
     pub const fn home_context(&self) -> &Arc<harw_home::ResolvedHomeContext> {
         &self.home_context
+    }
+
+    /// Current source-custody revision of the actual local root mount.
+    /// No text, node identity, permission or inference admission is returned.
+    #[must_use]
+    pub fn local_project_fact_source_revision(&self) -> Option<ContentDigest> {
+        self.local_project_fact_source.as_ref()?.current_revision()
     }
 
     /// Name des Projekts, in dessen Leserbereich die Wurzelsitzung lernt.
@@ -17006,9 +17032,13 @@ requires = ["fs.read"]"#,
         let host = slash.get::<Arc<ProjectReviewHost>>();
         if rustix::process::getuid() != rustix::process::geteuid() {
             assert!(host.is_none());
+            assert!(assembly.local_project_fact_source_revision().is_none());
             return Ok(());
         }
         let host = host.ok_or(TestError::Missing("isolated local review host"))?;
+        let source = assembly.local_project_fact_source_revision()
+            .ok_or(TestError::Missing("local isolated fact source"))?;
+        assert_eq!(assembly.local_project_fact_source_revision(), Some(source));
         assert!(assembly.approval_store().is_none());
         assert!(slash.get::<Arc<dyn PlanStore>>().is_some());
         assert!(slash.get::<Arc<dyn GoalStore>>().is_some());
@@ -17028,11 +17058,24 @@ requires = ["fs.read"]"#,
         let other = build(&isolated, local(uid), true)?;
         assert!(other.services().service_map(ServiceSurface::Slash)
             .get::<Arc<ProjectReviewHost>>().is_some_and(|second| !Arc::ptr_eq(host, second)));
-        for denied in [
-            build(&isolated, local(uid.wrapping_add(1)), true)?,
-            build(&isolated, local(uid), false)?,
-            build(&ordinary, local(uid), true)?,
-        ] {
+        let wrong_user = build(&isolated, local(uid.wrapping_add(1)), true)?;
+        let ordinary_root = build(&ordinary, local(uid), true)?;
+        assert!(wrong_user.local_project_fact_source_revision().is_none());
+        assert!(ordinary_root.local_project_fact_source_revision().is_none());
+        let no_jobs = build(&isolated, local(uid), false)?;
+        // Source custody is separate from the Work/Dream admission.
+        assert!(no_jobs.local_project_fact_source_revision().is_some());
+        // The real store attached at assembly is pinned: swapping the directory
+        // does not turn a replacement into the source of the older runtime.
+        let facts = assembly.home_context().project_home.memories_dir().join("facts");
+        let retired = facts.with_file_name("facts-retired");
+        std::fs::rename(&facts, &retired).map_err(ctx("retire mounted facts"))?;
+        std::fs::create_dir(&facts).map_err(ctx("replacement facts"))?;
+        assert!(assembly.local_project_fact_source_revision().is_none());
+        std::fs::remove_dir(&facts).map_err(ctx("remove replacement facts"))?;
+        std::fs::rename(&retired, &facts).map_err(ctx("restore facts"))?;
+        assert!(assembly.local_project_fact_source_revision().is_some());
+        for denied in [wrong_user, no_jobs, ordinary_root] {
             assert!(denied.services().service_map(ServiceSurface::Slash)
                 .get::<Arc<ProjectReviewHost>>().is_none());
         }
