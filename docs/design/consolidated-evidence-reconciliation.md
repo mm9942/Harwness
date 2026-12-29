@@ -116,3 +116,45 @@ explicitly unknown or refused; no implicit grant widening. Test reattachment,
 reused worker sessions, changed attempt/epoch, revoked grants and Ready-plan
 revision drift at the agreed later execution gate. This is a static seam
 finding, not a finding of successful unauthorized execution.
+
+## WorkDriver: automatic rediscovery versus terminal acceptance
+
+A source audit of the same integrated source tree identifies two distinct
+consumers of durable verification. The worker's finalization path in
+`harw-cli/src/job_worker_work_driver.rs:3220-3240` re-reads the Goal, resolves
+`verified_batch`, inserts the exact verification marker in the result and
+compares its work ID, fencing epoch, scope fingerprint, revision and ordered
+receipts before finishing the job. The later human Goal transition in
+`harw-ops/src/goal.rs:806-840` independently checks the completed job,
+absence of cancellation and live lease, matching revision/epoch/scope,
+and `batch.matches_result`. These are actual source call paths, not an
+executed acceptance test.
+
+The automatic discovery path is weaker. In
+`harw-ops/src/work_driver.rs:2324-2383`, `completed_goal_evidence` searches
+the nearest matching admission and checks job success plus requester,
+tenant, goal, plan and result identity/revision/status. It does not resolve
+`verified_batch` or require its marker and exact receipts. A true return
+suppresses the next automatic proposal at `work_driver.rs:2220`, even though
+the separate human completion gate may refuse that outcome. This is a
+source-level consistency gap, not a bypass of the human Goal transition.
+
+The existing test
+`only_exact_success_suppresses_evidence_only_goal_reproposals`
+(`work_driver.rs:4255-4405`) explicitly creates evidence with
+`digest: None`, constructs a success result without `verification` or
+`receipts`, then expects an empty proposal list when the reported revision
+matches. Thus its fixture permits precisely the weaker discovery contract.
+It establishes the intended test behavior in source, not a successful live
+reproduction (the test has not been run).
+
+**Next acceptance boundary:** reconcile the automatic suppression decision
+with the same durable proof contract used at terminal acceptance. Keep the
+nearest-admission, principal and scope checks. Distinguish an exact verified
+success awaiting human approval from an incomplete/legacy result needing
+review or a new authorized proposal; do not silently suppress or blindly
+re-execute work. Add cases for missing or stale marker, changed ordered
+receipts, cancellation or epoch/scope drift, exact valid success and
+human-only criteria. Preserve the existing no-autonomous-achievement rule.
+Reconcile this with the lead's unavailable later source before editing
+the implementation. No compilation or runtime execution was performed.
