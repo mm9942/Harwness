@@ -9,6 +9,7 @@ use super::{
     canonical_json, check_product_inputs, relations::{CheckedLayout, RelationLayout},
 };
 use serde::{Deserialize, Serialize};
+use super::signal_graph::{BoundProfile, HostBudgetKind, Installed, Processing, ProductStrand, StrandKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelationSchema {
@@ -77,6 +78,7 @@ pub struct CheckedRelations<'a> {
     layout: CheckedLayout,
     pack: RelationPack,
     weights: &'a [u8],
+    signal_profile: BoundProfile,
 }
 
 impl<'a> CheckedRelations<'a> {
@@ -85,6 +87,8 @@ impl<'a> CheckedRelations<'a> {
     pub fn release(&self) -> ArtifactDigest { self.release }
     pub fn pack(&self) -> &RelationPack { &self.pack }
     pub fn weights(&self) -> &'a [u8] { self.weights }
+    /// Checked product declaration only; not a linked factory or grant.
+    pub fn signal_profile(&self) -> &BoundProfile { &self.signal_profile }
 }
 
 /// Inputs from an independently trusted host build, never from the wire
@@ -151,7 +155,16 @@ pub fn assemble_relations<'a>(
         &pack.product, &pack.version, &pack.target, build.target,
         Some(pack.weights), Some((build.storage, build.weights)),
     )?;
+    // The full checked layout is part of the combined relation ABI. It
+    // remains distinct from the original SessionContextV1 review interface.
+    let installed = Installed::single_abi(
+        StrandKind::Relevance, b"harwness.signal-graph/direct-context",
+        &relation_interface(layout.digest()), pack.digest()?, Processing::Unspecified,
+    );
+    let signal_profile = BoundProfile::from_product(build.owner, &[ProductStrand {
+        installed, requirement: contract.review, budget_owner: HostBudgetKind::DirectContextReviewV1,
+    }]).map_err(|_| LinkError::Contract)?;
     Ok(CheckedRelations {
-        release: build.release, owner: build.owner, layout, pack, weights: build.weights,
+        release: build.release, owner: build.owner, layout, pack, weights: build.weights, signal_profile,
     })
 }

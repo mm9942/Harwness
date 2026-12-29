@@ -1,10 +1,10 @@
 //! Shared preflight for the explicitly selected embedded WorkState product.
 //! These limits apply to this build path only. They are chosen from the
 //! compiler's artifact bounds, not imposed on arbitrary model contracts.
-use super::{ArtifactDigest, LinkError, ModelIr, ModelPack, WORK_INTERFACE_V1, canonical_json};
+use super::{ArtifactDigest, LinkError, ModelIr, ModelPack, WORK_INTERFACE_V1};
 use super::signal_graph::{
-    Activation, Binding, BudgetPolicy, CheckedGraph, GraphError, HostBudget,
-    HostBudgetKind, Installed, Processing, SignalGraph, Strand, StrandKind,
+    BoundProfile, CheckedGraph, GraphError, HostBudgetKind, Installed,
+    Processing, ProductStrand, SignalGraph, StrandKind,
 };
 
 /// Maximum bytes read from model-ir.json in this embedded build.
@@ -73,60 +73,34 @@ impl<'a> HostedProduct<'a> {
         self.pack_bytes
     }
 
-    /// Domain-separated endpoint identities derived from the exact existing
-    /// combined WorkStateV1 ABI. These are graph declarations, not two new
-    /// codecs. The only possible installed strand of this hosted product is
-    /// the already checked WorkState edge, never the other catalog names.
-    fn work_graph_inventory(&self) -> Result<Installed, GraphError> {
-        let endpoint = |domain: &[u8]| {
-            let mut bytes = domain.to_vec();
-            bytes.extend_from_slice(WORK_INTERFACE_V1);
-            ArtifactDigest::of(&bytes)
-        };
-        Ok(Installed {
-            kind: StrandKind::WorkState,
-            input_schema: endpoint(b"harwness.signal-graph/work-state/ingress/v1\0"),
-            output_schema: endpoint(b"harwness.signal-graph/work-state/egress/v1\0"),
-            port_schema: ArtifactDigest::of(b"[]"),
-            binding: Binding {
-                // Host guard + weighted engine is a hybrid contract, not
-                // proof of what computation the supplied engine performs.
-                processing: Processing::Hybrid,
-                implementation: self.pack.digest().map_err(|_| GraphError::Binding)?,
-            },
-        })
+    /// Reuse the shared default builder with the already checked hosted
+    /// WorkState manifest. The exact combined V1 interface is unchanged.
+    fn signal_profile(&self) -> Result<BoundProfile, GraphError> {
+        let installed = Installed::single_abi(
+            StrandKind::WorkState, b"harwness.signal-graph/work-state", WORK_INTERFACE_V1,
+            self.pack.digest().map_err(|_| GraphError::Binding)?, Processing::Hybrid,
+        );
+        BoundProfile::from_product(self.owner(), &[ProductStrand {
+            installed, requirement: self.ir.work_advice, budget_owner: HostBudgetKind::HostedWorkV1,
+        }])
     }
 
     /// Build-selected standard graph. No per-user or per-turn declaration.
-    /// The existing hosted admission and budget still own execution.
     pub fn default_signal_graph(&self) -> Result<SignalGraph, GraphError> {
-        let installed = self.work_graph_inventory()?;
-        let mut strand = Strand::product_default(
-            installed.kind, self.ir.work_advice,
-            BudgetPolicy::Inherited(HostBudget { inherit: HostBudgetKind::HostedWorkV1 }),
-            installed.input_schema, installed.output_schema, Some(installed.binding),
-        );
-        strand.activation = Activation::OnDemand;
-        Ok(SignalGraph::product_profile(self.owner(), vec![strand]))
+        Ok(self.signal_profile()?.graph().clone())
     }
 
-    /// Canonical immutable bytes of the compiler-owned default.
     pub fn default_signal_graph_bytes(&self) -> Result<Vec<u8>, GraphError> {
-        let value = serde_json::to_value(self.default_signal_graph()?)
-            .map_err(|_| GraphError::Declaration)?;
-        Ok(canonical_json(&value))
+        Ok(self.signal_profile()?.bytes().to_vec())
     }
 
-    /// The runtime independently reconstructs the exact graph from the
-    /// already checked release, rejects any substituted profile (even if
-    /// repinned), and validates its passive graph binding before callbacks.
+    /// Reconstructs from the actual checked release, rejects any substituted
+    /// profile even if repinned, and returns a passive topology token.
     pub fn check_default_signal_graph(&self, pin: ArtifactDigest, bytes: &[u8])
         -> Result<CheckedGraph, GraphError> {
-        let graph = self.default_signal_graph()?;
-        if bytes != self.default_signal_graph_bytes()?.as_slice() {
-            return Err(GraphError::Pin);
-        }
-        graph.check(self.owner(), pin, &[self.work_graph_inventory()?])
+        let profile = self.signal_profile()?;
+        profile.verify(pin, bytes)?;
+        Ok(profile.checked().clone())
     }
 
     /// Exact implementation bytes bound by the reviewed descriptor.

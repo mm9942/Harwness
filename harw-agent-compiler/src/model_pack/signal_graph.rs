@@ -55,7 +55,11 @@ pub enum Activation { OnSignal, OnDemand, IdleWindow }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Processing { Deterministic, Neural, Hybrid }
+pub enum Processing {
+    Deterministic, Neural, Hybrid,
+    /// Existing ABI metadata does not establish how its factory computes.
+    Unspecified,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -85,13 +89,21 @@ impl From<Budget> for BudgetPolicy {
 pub struct HostBudget { pub inherit: HostBudgetKind }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum HostBudgetKind { HostedWorkV1 }
+pub enum HostBudgetKind {
+    HostedWorkV1, LiveClaimWorkV1, RecallReviewV1, SessionContextReviewV1, DirectContextReviewV1,
+}
 impl BudgetPolicy {
     fn valid(self, kind: StrandKind, activation: Activation) -> bool {
         match self {
             Self::Fixed(b) => b.max_events_per_cycle > 0 && b.max_millis_per_event > 0,
-            Self::Inherited(HostBudget { inherit: HostBudgetKind::HostedWorkV1 }) =>
-                kind == StrandKind::WorkState && activation == Activation::OnDemand,
+            Self::Inherited(HostBudget { inherit }) => activation == Activation::OnDemand
+                && match inherit {
+                    HostBudgetKind::HostedWorkV1 | HostBudgetKind::LiveClaimWorkV1 =>
+                        kind == StrandKind::WorkState,
+                    HostBudgetKind::RecallReviewV1 => kind == StrandKind::Recall,
+                    HostBudgetKind::SessionContextReviewV1 | HostBudgetKind::DirectContextReviewV1 =>
+                        kind == StrandKind::Relevance,
+                },
         }
     }
 }
@@ -180,6 +192,7 @@ impl std::fmt::Display for GraphError {
 impl std::error::Error for GraphError {}
 
 /// Non-wire, passive topology observation; explicitly not an activation.
+#[derive(Clone)]
 pub struct CheckedGraph {
     digest: ArtifactDigest,
     order: Vec<StrandKind>,
@@ -189,6 +202,82 @@ impl CheckedGraph {
     pub fn digest(&self) -> ArtifactDigest { self.digest }
     #[must_use]
     pub fn order(&self) -> &[StrandKind] { &self.order }
+}
+
+impl Installed {
+    /// Exact existing combined ABI, with domain-separated endpoint IDs.
+    /// No new codec or representation is inferred. Only a checked product
+    /// owner may call this with its actual reviewed provider/interface.
+    pub(crate) fn single_abi(kind: StrandKind, domain: &[u8], interface: &[u8],
+        pack: ArtifactDigest, processing: Processing) -> Self {
+        let endpoint = |direction: &[u8]| {
+            let mut bytes = domain.to_vec();
+            bytes.extend_from_slice(direction);
+            bytes.extend_from_slice(interface);
+            ArtifactDigest::of(&bytes)
+        };
+        Self {
+            kind,
+            input_schema: endpoint(b"/ingress/v1\0"),
+            output_schema: endpoint(b"/egress/v1\0"),
+            port_schema: ArtifactDigest::of(b"[]"),
+            binding: Binding { processing, implementation: pack },
+        }
+    }
+}
+
+/// A real installed ABI and the existing owner fence it must inherit. This
+/// is compiler-owned input, not a deserializable user request.
+pub(crate) struct ProductStrand {
+    pub installed: Installed,
+    pub requirement: Requirement,
+    pub budget_owner: HostBudgetKind,
+}
+
+/// Passive checked build profile shared across product families. Construction
+/// requires actual independently checked inventory; no absent component is
+/// declared installed. This token has no callable, grant or scheduler.
+pub struct BoundProfile {
+    graph: SignalGraph,
+    checked: CheckedGraph,
+    bytes: Vec<u8>,
+}
+impl BoundProfile {
+    pub(crate) fn from_product(owner: ArtifactDigest, components: &[ProductStrand])
+        -> Result<Self, GraphError> {
+        let mut strands = Vec::with_capacity(components.len());
+        let mut installed = Vec::with_capacity(components.len());
+        for component in components {
+            let i = component.installed;
+            let mut strand = Strand::product_default(
+                i.kind, component.requirement,
+                BudgetPolicy::Inherited(HostBudget { inherit: component.budget_owner }),
+                i.input_schema, i.output_schema, Some(i.binding),
+            );
+            strand.activation = Activation::OnDemand;
+            strands.push(strand);
+            installed.push(i);
+        }
+        let graph = SignalGraph::product_profile(owner, strands);
+        let value = serde_json::to_value(&graph).map_err(|_| GraphError::Declaration)?;
+        let bytes = canonical_json(&value);
+        let checked = graph.check(owner, ArtifactDigest::of(&bytes), &installed)?;
+        Ok(Self { graph, checked, bytes })
+    }
+    #[must_use]
+    pub fn graph(&self) -> &SignalGraph { &self.graph }
+    #[must_use]
+    pub fn checked(&self) -> &CheckedGraph { &self.checked }
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] { &self.bytes }
+    /// Compare exact versioned profile bytes and independently selected digest.
+    /// Does not authorize the underlying read or model execution.
+    pub fn verify(&self, pin: ArtifactDigest, bytes: &[u8]) -> Result<(), GraphError> {
+        if pin != self.checked.digest() || bytes != self.bytes.as_slice() {
+            return Err(GraphError::Pin);
+        }
+        Ok(())
+    }
 }
 
 fn nonzero(pin: ArtifactDigest) -> bool { pin.as_bytes() != &[0; 32] }

@@ -325,6 +325,7 @@ impl Requirement {
 pub struct CompiledModel<'a, S, R> {
     contract: ModelIr,
     link: ModelLink<'a, S, R>,
+    signal_profile: signal_graph::BoundProfile,
 }
 
 impl<'a, S, R> CompiledModel<'a, S, R> {
@@ -337,6 +338,11 @@ impl<'a, S, R> CompiledModel<'a, S, R> {
     pub fn link(&self) -> &ModelLink<'a, S, R> {
         &self.link
     }
+
+    /// Compiler-owned default for exactly these linked providers, not a
+    /// running model or permission to schedule/activate any strand.
+    #[must_use]
+    pub fn signal_profile(&self) -> &signal_graph::BoundProfile { &self.signal_profile }
 }
 
 impl ModelIr {
@@ -384,10 +390,47 @@ impl ModelIr {
         }
         self.weights.resolve(false, observed(link.weights().is_some()))
             .map_err(|_| LinkError::Weights)?;
-        Ok(CompiledModel { contract: *self, link })
+        let signal_profile = self.bound_signal_profile(&link)?;
+        Ok(CompiledModel { contract: *self, link, signal_profile })
     }
 }
 
+
+impl ModelIr {
+    fn bound_signal_profile<S, R>(&self, link: &ModelLink<'_, S, R>)
+        -> Result<signal_graph::BoundProfile, LinkError> {
+        use signal_graph::{BoundProfile, HostBudgetKind, Installed, Processing, ProductStrand, StrandKind};
+        let mut selected = Vec::with_capacity(link.components.len());
+        for (spec, compiled) in &link.components {
+            let (kind, domain, requirement, budget, processing) = match spec.abi {
+                ModelAbi::WorkStateV1 => {
+                    let budget = match self.work_guard {
+                        WorkGuard::HostedTurnV1 => HostBudgetKind::HostedWorkV1,
+                        WorkGuard::LiveClaimV1 => HostBudgetKind::LiveClaimWorkV1,
+                        WorkGuard::Forbidden => return Err(LinkError::Contract),
+                    };
+                    let processing = if self.work_guard == WorkGuard::HostedTurnV1
+                        && compiled.interface == WORK_INTERFACE_V1 && link.weights().is_some() {
+                        Processing::Hybrid
+                    } else { Processing::Unspecified };
+                    (StrandKind::WorkState, &b"harwness.signal-graph/work-state"[..],
+                        self.work_advice, budget, processing)
+                },
+                ModelAbi::RecallMetadataV1 => (
+                    StrandKind::Recall, &b"harwness.signal-graph/recall-metadata"[..], self.memory_review,
+                    HostBudgetKind::RecallReviewV1, Processing::Unspecified),
+                ModelAbi::SessionContextV1 => (
+                    StrandKind::Relevance, &b"harwness.signal-graph/session-context"[..], self.context_review,
+                    HostBudgetKind::SessionContextReviewV1, Processing::Unspecified),
+            };
+            selected.push(ProductStrand {
+                installed: Installed::single_abi(kind, domain, compiled.interface, link.digest(), processing),
+                requirement, budget_owner: budget,
+            });
+        }
+        BoundProfile::from_product(self.owner, &selected).map_err(|_| LinkError::Contract)
+    }
+}
 
 /// Pin both the typed review and the verified constructor. A pack for a
 /// legacy loader returning a running model must be reviewed and repinned.

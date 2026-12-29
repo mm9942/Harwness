@@ -221,6 +221,9 @@ fn consumer_edges_are_total_and_pinned() -> TestResult {
     let compiled = ir.compile(release, &pack, TARGET, &entries, None)?;
     assert_eq!(compiled.contract(), ir);
     assert_eq!(compiled.link().digest(), pack.digest()?);
+    use harw_agent_compiler::model_pack::signal_graph::StrandKind;
+    assert_eq!(compiled.signal_profile().checked().order(), &[StrandKind::WorkState]);
+    assert_eq!(compiled.signal_profile().graph().strands.len(), 1);
     let absent = ModelIr { memory_review: Requirement::Required, ..ir };
     let forbidden = ModelIr {
         work_advice: Requirement::Forbidden, work_guard: WorkGuard::Forbidden, ..ir
@@ -304,7 +307,16 @@ fn each_abi_requires_its_own_provider_and_interface() -> TestResult {
         ..contract(&pack)?
     };
     let release = ir.digest()?;
-    ir.compile(release, &pack, TARGET, &entries, None)?;
+    let compiled = ir.compile(release, &pack, TARGET, &entries, None)?;
+    use harw_agent_compiler::model_pack::signal_graph::{StrandKind, Processing};
+    let profile = compiled.signal_profile();
+    assert_eq!(profile.checked().order(), &[StrandKind::Relevance, StrandKind::Recall, StrandKind::WorkState]);
+    assert_eq!(profile.graph().strands.len(), 3);
+    assert!(profile.graph().strands.iter().all(|s| s.inputs.is_empty()));
+    assert!(profile.graph().strands.iter().all(|s| s.binding.is_some_and(|b| b.processing == Processing::Unspecified)));
+    assert_eq!(profile.graph().strands.iter().map(|s| s.input_schema).collect::<std::collections::BTreeSet<_>>().len(), 3);
+    assert!(profile.verify(profile.checked().digest(), profile.bytes()).is_ok());
+    assert!(profile.verify(profile.checked().digest(), b"{}").is_err());
     for index in 0..entries.len() {
         let original = entries[index].interface;
         entries[index].interface = b"substitution";
@@ -404,6 +416,8 @@ name = "Example"
             let read = || check_relation_product(&folder, &pin, &layout.to_hex(), TARGET);
             let report = read()?;
             assert_eq!(report["owner"], serde_json::to_value(contract.owner)?);
+            assert_eq!(report["signal_strands"], serde_json::json!(["relevance"]));
+            assert_ne!(report["signal_graph"], serde_json::Value::Null);
             assert_eq!(report["factory_verified"], false);
             assert_eq!(report["activated"], false);
             assert!(check_relation_product(&folder, &pin, &pin, TARGET).is_err());
@@ -619,6 +633,15 @@ fn separate_relation_release_checks_owner_layout_constructor_and_payload() -> Te
     assert_eq!(checked.layout().digest(), layout);
     assert_eq!(checked.owner(), owner);
     assert_eq!(checked.weights(), DATA);
+    use harw_agent_compiler::model_pack::signal_graph::{StrandKind, HostBudget, HostBudgetKind, BudgetPolicy};
+    let profile = checked.signal_profile();
+    assert_eq!(profile.checked().order(), &[StrandKind::Relevance]);
+    assert_eq!(profile.graph().strands[0].budget, BudgetPolicy::Inherited(HostBudget {
+        inherit: HostBudgetKind::DirectContextReviewV1,
+    }));
+    assert_ne!(profile.graph().strands[0].input_schema, profile.graph().strands[0].output_schema);
+    assert!(profile.verify(profile.checked().digest(), profile.bytes()).is_ok());
+    assert!(profile.verify(owner, profile.bytes()).is_err());
     assert!(serde_json::from_slice::<ModelPack>(&manifest).is_err());
     assert!(serde_json::from_slice::<ModelIr>(&bytes).is_err());
     for (changed, error) in [

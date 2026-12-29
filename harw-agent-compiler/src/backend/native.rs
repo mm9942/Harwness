@@ -230,6 +230,8 @@ pub fn check_relation_product(
         "abi": checked.pack().abi, "target": checked.pack().target,
         "interface": checked.pack().interface, "implementation": checked.pack().implementation,
         "weight_bytes": checked.weights().len(),
+        "signal_graph": checked.signal_profile().checked().digest(),
+        "signal_strands": checked.signal_profile().checked().order(),
         "factory_verified": false, "built": false, "activated": false,
     }))
 }
@@ -1154,6 +1156,15 @@ mod tests {
         let assembled = crate::model_pack::assemble_hosted_product(release, owner, target,
             &ir_bytes, &pack_bytes, source, weights)?;
         assert!(assembled.check_default_signal_graph(product.report.signal_graph, &product.signal_graph).is_ok());
+        let actual: [crate::model_pack::CompiledComponent<(), ()>; 1] = [
+            crate::model_pack::CompiledComponent {
+                abi: ModelAbi::WorkStateV1, interface: WORK_INTERFACE_V1,
+                implementation: ArtifactDigest::of(source), factory: |_| panic!("no factory call"),
+            },
+        ];
+        let linked = ir.compile(release, &pack, target, &actual, Some((Storage::Embedded, weights)))?;
+        assert_eq!(linked.signal_profile().bytes(), product.signal_graph.as_slice());
+        assert_eq!(linked.signal_profile().checked().digest(), product.report.signal_graph);
         assert!(assembled.check_default_signal_graph(owner, &product.signal_graph).is_err());
         assert!(assembled.check_default_signal_graph(product.report.signal_graph, b"{}").is_err());
         let mut wrong = graph;

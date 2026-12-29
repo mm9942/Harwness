@@ -46,6 +46,14 @@ pub struct LinkedRelations<E: Engine<Request = RelationRow, Response = ContextAd
     _factory: RelationFactory<E>,
 }
 
+impl<E: Engine<Request = RelationRow, Response = ContextAdvice>> LinkedRelations<E> {
+    /// The product's checked default profile is retained with the actual
+    /// typed factory. This exposes metadata only; no constructor or grant.
+    pub fn signal_profile(&self) -> &harw_agent_compiler::model_pack::signal_graph::BoundProfile {
+        self.checked.signal_profile()
+    }
+}
+
 impl<E: Engine<Request = RelationRow, Response = ContextAdvice>> RelationFactory<E> {
     /// Compare the actual compiled entry to an independently reviewed build.
     /// The caller must derive the implementation digest from that build.
@@ -300,6 +308,56 @@ mod tests {
         RelationLayout::decode(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"), "/../harw-agent-compiler/tests/fixtures/direct-context-layout.json"
         )))
+    }
+
+    #[test]
+    fn linked_relation_factory_retains_exact_default_profile_without_activation()
+        -> Result<(), Box<dyn std::error::Error>> {
+        use harw_agent_compiler::model_pack::{
+            Storage, Weights, relation_pack::{RelationAbi, RelationIr, RelationPack, RelationSchema},
+            signal_graph::StrandKind,
+        };
+        use harw_native_model::Cancellation;
+        struct NeverRun;
+        impl Engine for NeverRun {
+            type Request = RelationRow;
+            type Response = ContextAdvice;
+            fn infer(&self, _: RelationRow, _: &Cancellation) -> Result<ContextAdvice, Error> {
+                panic!("link must never infer")
+            }
+        }
+        let source = b"fixture relation implementation";
+        let weights = b"fixture relation payload";
+        let layout = declaration()?;
+        let layout_pin = layout.digest()?;
+        let interface: &'static [u8] = relation_interface(layout_pin).leak();
+        let owner = ArtifactDigest::of(b"fixture owner");
+        let target = "fixture-target";
+        let pack = RelationPack {
+            abi: RelationAbi::DirectContextV1,
+            product: harw_agent_dsl::ids::DefinitionId::parse("fixture.model.relation@1")?,
+            version: serde_json::from_str(r#""1.0.0""#)?,
+            target: target.into(), interface: ArtifactDigest::of(interface),
+            implementation: ArtifactDigest::of(source),
+            weights: Weights { storage: Storage::Embedded, digest: ArtifactDigest::of(weights) },
+        };
+        let ir = RelationIr { schema: RelationSchema::V1, owner, layout: layout_pin,
+            pack: pack.digest()?, review: Requirement::Required };
+        let release = ir.digest()?;
+        let build = || RelationBuild { owner, release, reviewed_layout: layout_pin, target,
+            implementation: source, storage: Storage::Embedded, weights };
+        let provider = |interface| RelationFactory::<NeverRun> {
+            interface, implementation: ArtifactDigest::of(source),
+            construct: |_| panic!("link must never construct"),
+        };
+        let (ir, pack, layout) = (serde_json::to_vec(&ir)?, serde_json::to_vec(&pack)?, serde_json::to_vec(&layout)?);
+        let linked = provider(interface).link(build(), &ir, &pack, &layout)?;
+        assert_eq!(linked.signal_profile().checked().order(), &[StrandKind::Relevance]);
+        assert!(linked.signal_profile().verify(linked.signal_profile().checked().digest(),
+            linked.signal_profile().bytes()).is_ok());
+        assert_eq!(provider(b"other ABI").link(build(), &ir, &pack, &layout).err(),
+            Some(LinkError::Interface));
+        Ok(())
     }
 
     #[test]

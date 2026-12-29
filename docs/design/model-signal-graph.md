@@ -1,5 +1,5 @@
 # Model-internal signal graph: declaration phase
-Status: source candidate with native hosted WorkState product generation and entry wired in source; no native compilation or model run. Baseline PR #243 7487a747755db5b5a2cd7569e4b4b87100950c90.
+Status: source candidate with native hosted WorkState product generation/entry, shared compiled V1 profiles and DirectContext preflight/typed-link integration in source; no native compilation or model run. Baseline PR #243 82254f726a2dc7135cebc808a384e107692dc100.
 
 Harw's unit is a semantic signal pathway, not necessarily a model, process, agent,
 thread or fixed-size tensor. A model product declares its standard graph once
@@ -68,6 +68,27 @@ revision fields; keep their meaning explicit when constructing an input.
 A failed task can yield valid evidence; a successful process exit does not prove
 goal completion.
 
+## Actual product profile coverage (source only)
+| Existing independent ABI or bridge | Default strand | Current integration boundary |
+|---|---|---|
+| WorkStateV1 | WorkState | Checked generic ModelIr/link; native generated hosted product embeds profile and entry rechecks it |
+| RecallMetadataV1 | Recall | Checked generic ModelIr/link; no new native host or automatic memory read |
+| SessionContextV1 | Relevance | Checked generic ModelIr/link; distinct ABI endpoint domain |
+| DirectContextV1 | Relevance | Checked RelationIR/layout/pack; offline preflight reports profile; typed RelationFactory retains it. No model constructed or production capture established |
+| Memory/Dream FeatureRow layouts | Memory review / Dream review (purpose-specific) | Separate bridge-only layout, **not** any of the V1 rows above. Needs independently checked product/factory and separate role binding |
+| EvidenceRelation Memory/Dream/Work | EvidenceRelation | Purpose-specific bridge only; source owner and product declaration not yet wired |
+
+The shared BoundProfile builder only accepts actual already checked component
+inventory from a product owner. Each V1 component's exact combined ABI is
+domain-separated into graph endpoint IDs; these IDs do not specify new tensor
+or wire encodings. Processing remains unspecified if the reviewed legacy
+contract cannot establish it. An inherited owner policy requires that owner
+rather than inventing a fixed numerical budget or granting activation; actual
+resource bounds and live source/admission checks remain runtime obligations.
+Optional absent, forbidden and unsupported components are not declared installed.
+There are no automatic cross-strand edges in the existing V1 manifests. A
+specific future profile must explicitly declare and verify them.
+
 ## Integration plan
 1. The compiler-side signal graph types and tests are the first source layer.
    Existing ModelIR and RelationIR V1 semantics remain unchanged.
@@ -81,7 +102,7 @@ goal completion.
    before invoking the existing registry/host path. Legacy ABI remains.
    The other 25 catalog names are not declared installed. This is source
    wiring, not a general graph scheduler, and does not prove a built model.
-3. Bind first EvidenceRelation and existing WorkState/recall seams with separate
+3. Bind EvidenceRelation and the distinct Memory/Dream FeatureRow ABI with separate
    versioned schemas, verified scope and current exact producer evidence. Prove
    cold start and ordinary Goal/Plan flow without any per-turn declarations.
 4. Add per-strand test fixtures, conditional activation, same/next-cycle
@@ -96,5 +117,7 @@ the authoring environment has no Rust/Cargo toolchain. Added an inherited
 budget regression, extended the existing generator and hosted-entry fixtures
 for the exact generated default and altered graph rejection before host
 callback. The source path is wired for the existing hosted Work product
-only. No actual model execution, other provider installation or training
-is established.
+only for native generation; the other existing V1 links and DirectContext
+now share passive product declarations. Tests for all three V1 strands,
+DirectContext profile and typed factory are authored but not run. No actual
+model execution, other provider installation or training is established.
