@@ -3061,10 +3061,14 @@ impl RuntimeAssemblyBuilder {
         // Capture at the real mounted root, never by looking up a model's
         // claimed node or opening its requested path. No new tool or grant.
         #[cfg(target_os = "linux")]
-        let local_project_fact_source = if isolated_project && local_read_eligible
-            && config.harness.memory.enabled
+        let actual_local_root = local_read_eligible
             && rustix::process::getuid() == rustix::process::geteuid()
-            && spec.principal.id() == format!("uid:{}", rustix::process::getuid().as_raw())
+            && spec.principal.id() == format!("uid:{}", rustix::process::getuid().as_raw());
+        #[cfg(not(target_os = "linux"))]
+        let actual_local_root = false;
+        #[cfg(target_os = "linux")]
+        let local_project_fact_source = if isolated_project && actual_local_root
+            && config.harness.memory.enabled
         {
             project_facts.clone().and_then(|store|
                 crate::memory_wiring::LocalProjectFactSource::pin(
@@ -3076,13 +3080,24 @@ impl RuntimeAssemblyBuilder {
         #[cfg(not(target_os = "linux"))]
         let local_project_fact_source = None;
 
-        // Only now is the actual project-memory boundary known. A private
-        // project must never append its context labels to the profile-wide
-        // file ledger. If explicitly enabled, the eligible local root owns
-        // an ephemeral observation sink instead. Other isolated entries
-        // have no such sink and do not fall back to the profile ledger.
-        let local_context_ledger = if !isolated_context && isolated_project
-            && local_project_fact_source.is_some() && config.harness.memory.context_ledger
+        // Only now is the actual project-memory boundary known. An ordinary
+        // project can also select a released isolated part. Its durable
+        // release ledger controls transcript visibility, not profile-wide
+        // persistence of context labels. A former reader remains restricted
+        // even after every current release has ended. If the context cannot
+        // be resolved, never silently treat it as ordinary.
+        let ordinary_project = home_context.memory.state()
+            == harw_home::ProjectMemoryState::Ordinary;
+        let release_bound = released_reads.is_some()
+            || !home_context.memory.reads().sources.is_empty();
+        let profile_ledger_allowed = ordinary_project && !release_bound;
+        // A separate ephemeral observation sink is useful only for the actual
+        // local root. This is not a release of its source metadata or a grant
+        // to use a released part as a native own-project fact source.
+        let local_context_ledger = if !isolated_context && actual_local_root
+            && config.harness.memory.context_ledger
+            && (local_project_fact_source.is_some() || (ordinary_project && release_bound
+                && released_reads.is_some()))
         {
             Some(Arc::new(harw_context_ledger::EphemeralRootLedger::new(root_session_id.as_str())))
         } else {
@@ -3091,7 +3106,7 @@ impl RuntimeAssemblyBuilder {
         let context_ledger: Option<Arc<dyn harw_context_ledger::LedgerSink>> =
             if let Some(ledger) = &local_context_ledger {
                 Some(ledger.clone())
-            } else if !isolated_context && !isolated_project && config.harness.memory.context_ledger {
+            } else if !isolated_context && profile_ledger_allowed && config.harness.memory.context_ledger {
                 match harw_context_ledger::FileLedger::open(
                     &spec.home.join("context-ledger"),
                     harw_context_ledger::DEFAULT_MAX_BYTES,
@@ -9619,7 +9634,7 @@ pub struct RuntimeAssembly {
     /// Kontext-Ledger der Wurzelsitzung (`[memory] context_ledger`), `None`
     /// wenn abgeschaltet oder nicht öffenbar. Nur Labels und Größen.
     context_ledger: Option<Arc<dyn harw_context_ledger::LedgerSink>>,
-    // The exact in-process sink owned solely by this isolated local root.
+    // The exact in-process sink owned solely by this restricted local root.
     local_context_ledger: Option<Arc<harw_context_ledger::EphemeralRootLedger>>,
     /// Automatische Diary-Einträge der Wurzelsitzung (Plan D3), `None` ohne
     /// `KnowledgeStore`. Steht zusätzlich in [`Self::lifecycle_hooks`]
@@ -17054,6 +17069,64 @@ requires = ["fs.read"]"#,
             "{error}"
         );
         assert!(open(EntryKind::Tui, &shop)?.0.released_reads.is_some());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn released_reader_never_persists_context_metadata_in_profile_ledger() -> TestResult {
+        use harw_types::{IngressSurface, PermissionTier, PrincipalKind};
+
+        let world = World::new()?;
+        write_fixture_uia(&world.home)?;
+        let config_path = world.home.join("profiles/default/config.toml");
+        let mut config_text = std::fs::read_to_string(&config_path).map_err(ctx("profile config"))?;
+        config_text.push_str("\n[memory]\ncontext_ledger = true\n");
+        std::fs::write(&config_path, config_text).map_err(ctx("enable activity"))?;
+        let uia = harw_home::UiaPrincipal::local_definition("default", "harwness.agent.fixture-uia@1")
+            .map_err(ctx("principal"))?;
+        let source = world.released("garden", &uia)?;
+        let shop = world.reader("shop", &uia, &[&source])?;
+        let session = SessionId::new();
+        let open = |entry| {
+            let mut builder = builder_at(entry, &world.home, &shop);
+            builder.spec.principal = Principal::trusted_ingress(
+                PrincipalKind::Human, format!("uid:{}", rustix::process::getuid().as_raw()),
+                IngressSurface::Tui, PermissionTier::Operator,
+            );
+            let (events, _rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+            builder.session_events(events).root_session_id(session.clone()).build()
+        };
+        let assembly = open(EntryKind::Tui)?;
+        assert_eq!(assembly.home_context.memory.state(), harw_home::ProjectMemoryState::Ordinary);
+        let reads = assembly.released_reads.as_ref().ok_or(TestError::Missing("released reads"))?;
+        assert!(!world.home.join("context-ledger").exists());
+        if rustix::process::getuid() != rustix::process::geteuid() {
+            assert!(assembly.context_ledger.is_none());
+            return Ok(());
+        }
+        let (events, _rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+        let (turn_events, _rx_turn) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+        let root = assembly.new_root_session(session.clone(), events, turn_events, None)?;
+        let sink = root.session.context_ledger().ok_or(TestError::Missing("reader activity"))?;
+        sink.record(&[harw_context_ledger::LedgerEntry::new(
+            session.as_str(), "test-turn", harw_context_ledger::LedgerKind::Offered, "private source",
+        )]);
+        assert!(sink.observed_turn_snapshot(session.as_str(), "test-turn").is_some());
+        assert!(!world.home.join("context-ledger").exists());
+        world.start_chat(&session)?;
+        World::admit_all(reads)?;
+        assembly.close_session(&session);
+        assert!(sink.observed_turn_snapshot(session.as_str(), "test-turn").is_none());
+
+        // A release ending does not turn its historical reader into an
+        // ordinary, profile-wide context log producer.
+        world.set_released(&source, &uia, false)?;
+        let reopened = open(EntryKind::Tui)?;
+        assert!(reopened.released_reads.is_some());
+        assert!(reopened.local_context_ledger.is_some());
+        assert!(reopened.local_project_fact_source_revision().is_none());
+        assert!(!world.home.join("context-ledger").exists());
         Ok(())
     }
 
