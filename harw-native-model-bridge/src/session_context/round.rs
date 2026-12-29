@@ -63,9 +63,26 @@ impl WorkRound<'_> {
         input: &WorkDriveInput<'_>,
         plan: &Plan,
         checks: &[HistoricalCheck],
-        mut current: impl FnMut(&ContextAdmission) -> Result<RoundFence, WorkRefusal>,
+        current: impl FnMut(&ContextAdmission) -> Result<RoundFence, WorkRefusal>,
     ) -> Result<(WorkDrivePlan, Option<NativeWorkAdvice>), WorkRefusal> {
+        self.step_with_history_cancellable(model, input, plan, checks, current, || false)
+    }
+
+    /// The checked hosted owner supplies its exact live turn and claim
+    /// deadlines. This probe grants no source or execution rights; the full
+    /// independent owner/journal readback remains mandatory.
+    pub fn step_with_history_cancellable<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>>(
+        &self,
+        model: Option<&ClaimedWorkModel<E>>,
+        input: &WorkDriveInput<'_>,
+        plan: &Plan,
+        checks: &[HistoricalCheck],
+        mut current: impl FnMut(&ContextAdmission) -> Result<RoundFence, WorkRefusal>,
+        abort: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<(WorkDrivePlan, Option<NativeWorkAdvice>), WorkRefusal> {
+        let abort = std::sync::Arc::new(abort);
         let mut read = || {
+            if abort() { return Err(WorkRefusal::Model(harw_native_model::Error::Cancelled)); }
             if !self.admission.matches(self.session, self.handle)
                 || self.expected.session_scope != self.admission.scope()
                 || self.expected.session_scope.as_bytes() == &[0; 32]
@@ -87,10 +104,14 @@ impl WorkRound<'_> {
             if activity != live.activity {
                 return Err(WorkRefusal::Stale);
             }
+            if abort() { return Err(WorkRefusal::Model(harw_native_model::Error::Cancelled)); }
             Ok(live.claim)
         };
         if let Some(model) = model {
-            let (decision, hint) = model.decide_round_with_history(input, plan, checks, read)?;
+            let engine_abort = abort.clone();
+            let (decision, hint) = model.decide_round_with_history_cancellable(
+                input, plan, checks, read, move || engine_abort(),
+            )?;
             return Ok((decision, Some(hint)));
         }
 

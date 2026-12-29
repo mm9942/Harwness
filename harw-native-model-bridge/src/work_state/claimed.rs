@@ -103,6 +103,7 @@ pub struct ClaimedWorkModel<E> {
     model: NativeModel<E>,
     scope: ContentDigest,
     lease: ContentDigest,
+    package: PackagePin,
 }
 
 impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedWorkModel<E> {
@@ -150,7 +151,7 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
             Ok(())
         };
         let model = load(first.scope, &mut live)?;
-        model.ready_package(first.scope).map_err(WorkRefusal::Model)?;
+        let package = model.ready_package(first.scope).map_err(WorkRefusal::Model)?;
         if let Err(refusal) = live() {
             model.stop().map_err(WorkRefusal::Model)?;
             return Err(refusal);
@@ -159,6 +160,7 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
             model,
             scope: first.scope,
             lease: first.lease,
+            package,
         })
     }
 
@@ -173,7 +175,7 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
         plan: &Plan,
         read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
     ) -> Result<NativeWorkAdvice, WorkRefusal> {
-        self.checked_advice(input, plan, &[], read).map(|(hint, _)| hint)
+        self.checked_advice(input, plan, &[], read, || false).map(|(hint, _)| hint)
     }
 
     /// Return one deterministic plan and a separate hint. The fifth live
@@ -194,13 +196,28 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
         input: &WorkDriveInput<'_>,
         plan: &Plan,
         checks: &[HistoricalCheck],
-        mut read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
+        read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
     ) -> Result<(WorkDrivePlan, NativeWorkAdvice), WorkRefusal> {
-        let (hint, expected) = self.checked_advice(input, plan, checks, &mut read)?;
+        self.decide_round_with_history_cancellable(input, plan, checks, read, || false)
+    }
+
+    pub(crate) fn decide_round_with_history_cancellable(
+        &self,
+        input: &WorkDriveInput<'_>,
+        plan: &Plan,
+        checks: &[HistoricalCheck],
+        mut read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
+        abort: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<(WorkDrivePlan, NativeWorkAdvice), WorkRefusal> {
+        let abort = std::sync::Arc::new(abort);
+        let engine_abort = abort.clone();
+        let (hint, expected) = self.checked_advice(input, plan, checks, &mut read, move || engine_abort())?;
+        if abort() { return Err(WorkRefusal::Model(Error::Cancelled)); }
         let decision = WorkDriver::decide_with_plan(input, plan);
         if read()? != expected {
             return Err(WorkRefusal::Stale);
         }
+        if abort() { return Err(WorkRefusal::Model(Error::Cancelled)); }
         if self.model.status() != Status::Ready {
             return Err(WorkRefusal::Model(Error::NotRunning));
         }
@@ -213,7 +230,9 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
         plan: &Plan,
         checks: &[HistoricalCheck],
         mut read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
+        abort: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<(NativeWorkAdvice, NativeWorkFence), WorkRefusal> {
+        if abort() { return Err(WorkRefusal::Model(Error::Cancelled)); }
         let source = exact_work_source_receipt(input, plan).map_err(WorkRefusal::Projection)?;
         let first = NativeWorkFence { scope: self.scope, lease: self.lease, source };
         let admission =
@@ -227,8 +246,9 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
         // Only the existing linked V1 request crosses the engine boundary.
         // Never reinterpret the host's additional observations as weights,
         // new tensor columns or labels.
-        let hint = self.model.infer(first.scope, observation.state.clone())
-            .map_err(WorkRefusal::Model)?;
+        let hint = self.model.infer_pinned_cancellable(
+            first.scope, self.package, observation.state.clone(), abort,
+        ).map_err(WorkRefusal::Model)?;
         if read()? != first {
             return Err(WorkRefusal::Stale);
         }

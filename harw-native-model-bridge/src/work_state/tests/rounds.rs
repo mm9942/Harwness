@@ -11,6 +11,47 @@ fn pinned(f: &Fixture) -> NativeWorkFence {
 }
 
 #[test]
+fn work_advice_honors_external_stop_before_engine_and_planning() {
+    use std::sync::atomic::AtomicBool;
+    struct Probe(Arc<AtomicBool>);
+    impl Engine for Probe {
+        type Request = NativeWorkState;
+        type Response = NativeWorkAdvice;
+        fn infer(&self, _: NativeWorkState, cancel: &Cancellation)
+            -> Result<NativeWorkAdvice, ModelError>
+        {
+            assert!(!cancel.requested());
+            self.0.store(true, Ordering::Release);
+            assert!(cancel.requested());
+            // A successful-looking output is still refused.
+            Ok(NativeWorkAdvice::ReviewCompletion)
+        }
+    }
+    let f = Fixture::new();
+    let pin = pinned(&f);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let native = NativeModel::default();
+    let interface = b"fixture work ABI";
+    let weights = b"fixture work weights";
+    native.start(PackagePin {
+        interface: ContentDigest::of(interface), weights: ContentDigest::of(weights),
+    }, interface, weights, scope(), |_| Ok(Probe(cancel.clone()))).unwrap();
+    let claimed = ClaimedWorkModel::start(
+        &f.input(), &f.plan, || Ok(pin), |_| Ok(native),
+    ).unwrap();
+    let cancelled = cancel.clone();
+    let stop = move || cancelled.load(Ordering::Acquire);
+    assert_eq!(claimed.decide_round_with_history_cancellable(
+        &f.input(), &f.plan, &[], || Ok(pin), stop,
+    ), Err(WorkRefusal::Model(ModelError::Cancelled)));
+    // No deterministic decision or advisory hint escapes the cancelled round.
+    let stop = || true;
+    assert_eq!(claimed.decide_round_with_history_cancellable(
+        &f.input(), &f.plan, &[], || Ok(pin), stop,
+    ), Err(WorkRefusal::Model(ModelError::Cancelled)));
+}
+
+#[test]
 fn legacy_claim_cannot_skip_command_criteria_or_invariants() {
     let mut invariant = Fixture::new();
     invariant.goal.invariants.push(harw_plan::goal::Invariant {

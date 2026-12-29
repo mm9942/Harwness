@@ -1339,6 +1339,23 @@ impl AgentSession {
             .observed_turn_snapshot(self.id.as_str(), handle.turn_id.as_str())
     }
 
+    /// A native advisor may observe cancellation of the actual currently
+    /// installed turn control. No session state, source text or authority
+    /// leaves in the returned predicate. Synthetic/uncontrolled turns have
+    /// no such signal. The host still must authenticate the real owner.
+    #[must_use]
+    pub fn native_turn_abort_probe(
+        &self, handle: &TurnHandle,
+    ) -> Option<impl Fn() -> bool + Send + Sync + 'static> {
+        if self.state != SessionState::Running || self.id != handle.session_id
+            || self.current_turn.as_ref() != Some(&handle.turn_id)
+        {
+            return None;
+        }
+        let cancel = self.active_turn_control.as_ref()?.cancel_token().clone();
+        Some(move || cancel.reason().is_some())
+    }
+
     /// Current-process context activity for this exact running turn, for a
     /// trusted host's native experience processing. An absent, paused, failed,
     /// completed, foreign or stale turn cannot select ledger observations.
@@ -4187,6 +4204,26 @@ pass_on_tools = ["fs.write"]
     // -----------------------------------------------------------------------
     // Zustandsautomat (W4a/A-SESS: F-151, F-152)
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn native_work_stop_probe_uses_active_turn_control_only() -> TestResult {
+        use crate::cancel::{CancelReason, CancelToken};
+        let mut session = test_session();
+        let handle = session.try_start_turn().map_err(ctx("start turn"))?;
+        assert!(session.native_turn_abort_probe(&handle).is_none());
+        let parent = CancelToken::new();
+        session.set_active_turn_control(TurnControl::new().with_cancel(parent.child()));
+        let foreign = TurnHandle { session_id: SessionId::new(), turn_id: handle.turn_id.clone() };
+        assert!(session.native_turn_abort_probe(&foreign).is_none());
+        let probe = session.native_turn_abort_probe(&handle).ok_or(TestError::Missing("turn probe"))?;
+        assert!(!probe());
+        parent.cancel(CancelReason::User);
+        assert!(probe());
+        session.complete_turn(TurnHandle { session_id: handle.session_id.clone(), turn_id: handle.turn_id.clone() },
+            TokenUsage::default()).map_err(ctx("complete"))?;
+        assert!(session.native_turn_abort_probe(&handle).is_none());
+        Ok(())
+    }
 
     #[test]
     fn native_context_activity_requires_the_running_own_turn() -> TestResult {

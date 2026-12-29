@@ -31,6 +31,7 @@ impl<'a> HostedTurnOwner<'a> {
         claim: &'a JobClaim,
     ) -> Option<Self> {
         let work = driver.current_work(session, handle)?;
+        if session.native_turn_abort_probe(handle)?() { return None; }
         let owner = Self {
             driver,
             session,
@@ -90,12 +91,13 @@ impl<'a> HostedTurnOwner<'a> {
     ) -> Result<(WorkDrivePlan, Option<NativeWorkAdvice>), WorkRefusal> {
         let turn = self.bind(Some(product))?;
         let pending = turn.step_pending(self.session, self.handle, input, plan)?;
+        let abort = pending.abort.clone();
         let result = pending.readback(self.session, self.handle, input, plan);
         turn.stop().map_err(WorkRefusal::Model)?;
         let output = result?;
         // Destruction may block. Never hand a result back after a change
         // of owner, approval, job, goal, plan or runtime availability.
-        if self.current().as_ref() != Some(&turn.bound)
+        if abort() || self.current().as_ref() != Some(&turn.bound)
             || self.artifact() != Some(product.owner)
             || !turn.matches_job(input, plan)
         {

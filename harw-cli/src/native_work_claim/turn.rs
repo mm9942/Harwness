@@ -30,6 +30,10 @@ use harw_types::{ApprovalActor, ContentDigest, WorkId};
 use jiff::{SignedDuration, Timestamp};
 
 use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+type AbortProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
 // Exact journal projection and commitment, never serialized or sent to the model.
 type ReviewHistory = (Vec<HistoricalCheck>, ContentDigest);
@@ -268,11 +272,18 @@ impl<'a> NativeTurnClaim<'a> {
         plan: &Plan,
     ) -> Result<PendingTurnReview<'_, 'a>, WorkRefusal> {
         self.claim.exclusive(|| {
+            // This deadline begins before source reads or cold model load.
+            // A lease renewal is a different admitted row, not more time for
+            // this immutable review.
+            let abort = self.round_abort(session, handle)?;
+            if abort() { return Err(WorkRefusal::Model(Error::Cancelled)); }
             let (expected, history) = self.read(session, handle, input, plan)?;
             // The same four labels could result from a different sequence
             // of runs. Fence the exact journal as well as its projection.
             let read = || {
+                if abort() { return Err(WorkRefusal::Model(Error::Cancelled)); }
                 let (live, observed) = self.read(session, handle, input, plan)?;
+                if abort() { return Err(WorkRefusal::Model(Error::Cancelled)); }
                 if live != expected || observed != history {
                     return Err(WorkRefusal::Stale);
                 }
@@ -291,17 +302,44 @@ impl<'a> NativeTurnClaim<'a> {
                 handle,
                 expected,
             };
-            let (decision, hint) = round.step_with_history(
-                model, input, plan, &history.0, |_| read(),
+            let engine_abort = abort.clone();
+            let (decision, hint) = round.step_with_history_cancellable(
+                model, input, plan, &history.0, |_| read(), move || engine_abort(),
             )?;
             read()?;
             Ok(PendingTurnReview {
                 turn: self,
                 expected,
                 history,
+                abort,
                 output: (decision, hint),
             })
         })
+    }
+
+    /// Capture only the stop signal and the strictest remaining deadline.
+    /// No source, job token, approval data or durable-store reads occur on
+    /// the engine thread via this closure. Revocation/row changes still need
+    /// the mandatory full readback; a deadline cannot renew a lease.
+    fn round_abort(&self, session: &AgentSession, handle: &TurnHandle)
+        -> Result<AbortProbe, WorkRefusal>
+    {
+        let start = Instant::now();
+        let now = Timestamp::now();
+        let row = self.bound.live_job(self.jobs, self.token).ok_or(WorkRefusal::Stale)?;
+        if now < row.submitted_at { return Err(WorkRefusal::Stale); }
+        let lease = row.lease.as_ref().ok_or(WorkRefusal::Stale)?;
+        let expires = self.bound.expires_at.min(lease.expires_at);
+        let allowed = Duration::try_from(expires.duration_since(now))
+            .map_err(|_| WorkRefusal::Stale)?
+            .min(harw_ops::work_driver::remaining_wall_at(&row, now));
+        if allowed.is_zero() { return Err(WorkRefusal::Stale); }
+        let deadline = start.checked_add(allowed).ok_or(WorkRefusal::Denied)?;
+        // HostedTurnOwner requires the original running control. Diagnostic
+        // fixture owners without a control still have the same claim deadline.
+        let turn = session.native_turn_abort_probe(handle);
+        Ok(Arc::new(move || Instant::now() >= deadline || Timestamp::now() >= expires
+            || turn.as_ref().is_some_and(|probe| probe())))
     }
 
     fn read(
@@ -404,6 +442,7 @@ pub struct PendingTurnReview<'claim, 'host> {
     turn: &'claim NativeTurnClaim<'host>,
     expected: RoundFence,
     history: ReviewHistory,
+    abort: AbortProbe,
     output: (WorkDrivePlan, Option<NativeWorkAdvice>),
 }
 
@@ -421,7 +460,9 @@ impl PendingTurnReview<'_, '_> {
         plan: &Plan,
     ) -> Result<(WorkDrivePlan, Option<NativeWorkAdvice>), WorkRefusal> {
         self.turn.claim.exclusive(|| {
+            if (self.abort)() { return Err(WorkRefusal::Model(Error::Cancelled)); }
             let (current, history) = self.turn.read(session, handle, input, plan)?;
+            if (self.abort)() { return Err(WorkRefusal::Model(Error::Cancelled)); }
             if current != self.expected || history != self.history {
                 return Err(WorkRefusal::Stale);
             }
