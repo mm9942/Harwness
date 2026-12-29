@@ -67,6 +67,20 @@ pub enum AgentAction {
         #[arg(long, value_name = "TRIPLE")]
         target: String,
     },
+    /// Prüft ein lokales Memory/Dream-Kontextpaket ohne Build oder Aktivierung.
+    CheckMemoryContext {
+        #[arg(value_name = "VERZEICHNIS", value_hint = ValueHint::DirPath)]
+        directory: PathBuf,
+        /// Separat ausgewählter Verwendungszweck.
+        #[arg(long, value_parser = ["memory", "dream"])]
+        role: String,
+        #[arg(long, value_parser = harw_agent_compiler::commands::parse_work_release)]
+        release: String,
+        #[arg(long, value_parser = harw_agent_compiler::commands::parse_work_release)]
+        layout: String,
+        #[arg(long, value_name = "TRIPLE")]
+        target: String,
+    },
     /// Kompiliert einen Agenten nach `~/.harw/bin/<name>` (versioniert).
     Build {
         /// Definitionsname oder Pfad.
@@ -346,4 +360,38 @@ pub enum ToolGrantAction {
         #[arg(long)]
         node: String,
     },
+}
+
+#[cfg(test)]
+mod memory_context_args {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Probe {
+        #[command(subcommand)]
+        action: AgentAction,
+    }
+
+    #[test]
+    fn memory_context_preflight_requires_role_release_layout_target_and_no_build_flag() {
+        let release = "12".repeat(32);
+        let layout = "ab".repeat(32);
+        let args = ["harw", "check-memory-context", "fixture", "--role", "dream",
+            "--release", &release, "--layout", &layout, "--target", "fixture-target"];
+        let parsed = Probe::try_parse_from(args).unwrap();
+        assert!(matches!(parsed.action, AgentAction::CheckMemoryContext { role, release: r, layout: l, .. }
+            if role == "dream" && r == release && l == layout));
+        for skip in [3,5,7,9] {
+            let mut incomplete = args.to_vec();
+            incomplete.drain(skip..skip+2);
+            assert!(Probe::try_parse_from(incomplete).is_err());
+        }
+        let mut wrong = args;
+        wrong[4] = "work";
+        assert!(Probe::try_parse_from(wrong).is_err());
+        let mut native = args.to_vec();
+        native.push("--native");
+        assert!(Probe::try_parse_from(native).is_err());
+    }
 }

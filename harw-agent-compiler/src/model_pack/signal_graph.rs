@@ -21,11 +21,11 @@ pub enum StrandKind {
     EvidenceRelation, Causality, Dependency, Contradiction, Recall, Consolidation,
     Generalization, GoalProgress, PlanAdaptation, WorkState, ToolSelection,
     Resource, Delegation, OutcomeReview, ErrorLearning, Escalation, Anomaly,
-    InformationFlow, SelfEvaluation, DensityBoiling,
+    InformationFlow, SelfEvaluation, DensityBoiling, MemoryContextReview, DreamContextReview,
 }
 
 impl StrandKind {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 28] = [
         Self::SignalRecognition, Self::Intent, Self::EntityResolution,
         Self::Temporal, Self::Explorer, Self::Relevance, Self::EvidenceRelation,
         Self::Causality, Self::Dependency, Self::Contradiction, Self::Recall,
@@ -33,6 +33,7 @@ impl StrandKind {
         Self::PlanAdaptation, Self::WorkState, Self::ToolSelection, Self::Resource,
         Self::Delegation, Self::OutcomeReview, Self::ErrorLearning, Self::Escalation,
         Self::Anomaly, Self::InformationFlow, Self::SelfEvaluation, Self::DensityBoiling,
+        Self::MemoryContextReview, Self::DreamContextReview,
     ];
 
     /// Baseline activation for a product definition, not an instruction to run.
@@ -43,7 +44,8 @@ impl StrandKind {
         match self {
             Self::Consolidation | Self::Generalization | Self::SelfEvaluation
             | Self::DensityBoiling => Activation::IdleWindow,
-            Self::Explorer | Self::Recall | Self::ToolSelection => Activation::OnDemand,
+            Self::Explorer | Self::Recall | Self::ToolSelection | Self::MemoryContextReview
+            | Self::DreamContextReview => Activation::OnDemand,
             _ => Activation::OnSignal,
         }
     }
@@ -91,6 +93,7 @@ pub struct HostBudget { pub inherit: HostBudgetKind }
 #[serde(rename_all = "kebab-case")]
 pub enum HostBudgetKind {
     HostedWorkV1, LiveClaimWorkV1, RecallReviewV1, SessionContextReviewV1, DirectContextReviewV1,
+    MemoryContextReviewV1, DreamContextReviewV1,
 }
 impl BudgetPolicy {
     fn valid(self, kind: StrandKind, activation: Activation) -> bool {
@@ -103,6 +106,8 @@ impl BudgetPolicy {
                     HostBudgetKind::RecallReviewV1 => kind == StrandKind::Recall,
                     HostBudgetKind::SessionContextReviewV1 | HostBudgetKind::DirectContextReviewV1 =>
                         kind == StrandKind::Relevance,
+                    HostBudgetKind::MemoryContextReviewV1 => kind == StrandKind::MemoryContextReview,
+                    HostBudgetKind::DreamContextReviewV1 => kind == StrandKind::DreamContextReview,
                 },
         }
     }

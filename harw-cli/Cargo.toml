@@ -31,7 +31,9 @@ default = []
 reviewed-python-worker = ["dep:harw-tool-python", "harw-tool-python/supervised-worker"]
 frontend-projection-worker = ["dep:harw-tool-frontend"]
 # Explicit compiler-linked diagnostic WorkDriver model, disabled by default.
-native-work-advice = ["dep:harw-native-model", "dep:harw-native-model-bridge"]
+native-work-advice = ["dep:harw-native-model", "dep:harw-native-model-bridge", "harw-native-model-bridge/work-state", "harw-native-model-bridge/session-context"]
+# Purpose-specific Memory/Dream review adapter; does not activate a model.
+native-memory-context = ["dep:harw-native-model", "dep:harw-native-model-bridge", "harw-native-model-bridge/session-context"]
 # Linux release/source-install profile. The listener and launcher policies
 # still require explicit provisioning. Other EOP roles are separate builds.
 linux-product = ["onion-terminal", "onion-fleet-process", "eop-client"]
@@ -177,7 +179,7 @@ harw-job-store = { path = "../harw-job-store" }
 harw-plan = { path = "../harw-plan" }
 harw-plan-bridge = { path = "../harw-plan-bridge" }
 harw-native-model = { path = "../harw-native-model", optional = true }
-harw-native-model-bridge = { path = "../harw-native-model-bridge", optional = true, features = ["work-state", "session-context"] }
+harw-native-model-bridge = { path = "../harw-native-model-bridge", optional = true }
 # `sync`: watch/oneshot für den geordneten Shutdown von `harw serve`
 # (`main.rs::serve_until`); `signal`: SIGTERM/SIGINT (`lifecycle::ShutdownSignals`).
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "signal", "sync"] }

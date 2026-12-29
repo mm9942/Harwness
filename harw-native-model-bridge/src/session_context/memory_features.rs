@@ -278,6 +278,52 @@ impl<E: Engine<Request = FeatureRow, Response = ContextAdvice>> Advisor<E> {
         Ok(Some(advice))
     }
 
+    /// One product-selected review of the actual admitted source. Do not
+    /// start the model for missing or denied observations. Keep the same
+    /// independently pinned package and source snapshot across load, inference
+    /// and teardown; even a returned abstention is discarded on change.
+    /// The caller still owns the live permission, execution isolation and
+    /// resource budget. This is not a new background worker or an effect.
+    pub fn review_selected<'store, 'turn>(
+        layout: Layout,
+        pin: PackagePin,
+        weights: &[u8],
+        selection: &Selection<'_, 'store>,
+        mut current: impl FnMut(
+            &ContextAdmission, MemorySpaceRef<'store>, &str, &Layout,
+        ) -> Option<Grant<'turn>>,
+        load: impl FnOnce(VerifiedPackage<'_>) -> Result<E, ModelError>,
+    ) -> Result<Option<ContextAdvice>, ContextRefusal> {
+        if !layout.uses_context() && selection.expected.context.is_some() {
+            return Err(ContextRefusal::Denied);
+        }
+        let before = selection.snapshot(&layout, &mut current)?;
+        let Some(row) = FeatureRow::project(layout, &before.fact, before.activity.map(|r| r.0))
+            else { return Ok(None); };
+        let scope = selection.admission.scope();
+        let model = NativeModel::default();
+        model.start(pin, &layout.interface(), weights, scope, load)
+            .map_err(ContextRefusal::Model)?;
+        let result = (|| {
+            if selection.snapshot(&layout, &mut current)? != before {
+                return Err(ContextRefusal::Stale);
+            }
+            let advice = model.infer_pinned(scope, pin, row).map_err(ContextRefusal::Model)?;
+            if selection.snapshot(&layout, &mut current)? != before {
+                return Err(ContextRefusal::Stale);
+            }
+            Ok(advice)
+        })();
+        // Always stop a successfully loaded one-shot worker, including denied
+        // or failed reviews. A stop failure can never publish advice.
+        model.stop().map_err(ContextRefusal::Model)?;
+        let advice = result?;
+        if selection.snapshot(&layout, &mut current)? != before {
+            return Err(ContextRefusal::Stale);
+        }
+        Ok(Some(advice))
+    }
+
     pub fn cancel(&self) -> Result<(), ModelError> {
         self.model.cancel()
     }

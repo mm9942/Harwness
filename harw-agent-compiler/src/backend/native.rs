@@ -121,7 +121,7 @@ pub(crate) fn release_pin(raw: &str) -> Result<ArtifactDigest, CompileError> {
     raw.parse::<ArtifactDigest>().ok()
         .filter(|digest| digest.as_bytes() != &[0; 32] && digest.to_hex() == raw)
         .ok_or_else(|| CompileError::Other(
-            "native Work release must be an independent nonzero lowercase BLAKE3 digest".into(),
+            "native product pin must be an independent nonzero lowercase BLAKE3 digest".into(),
         ))
 }
 
@@ -229,6 +229,53 @@ pub fn check_relation_product(
         "layout": checked.layout().digest(), "fields": checked.layout().fields(),
         "abi": checked.pack().abi, "target": checked.pack().target,
         "interface": checked.pack().interface, "implementation": checked.pack().implementation,
+        "weight_bytes": checked.weights().len(),
+        "signal_graph": checked.signal_profile().checked().digest(),
+        "signal_strands": checked.signal_profile().checked().order(),
+        "factory_verified": false, "built": false, "activated": false,
+    }))
+}
+
+/// Offline preflight of a distinct Memory/Dream FeatureRow product.
+/// The artifact identity, role, release, layout and exact bytes must agree.
+/// This reads no memory contents, trusts no factory symbol, and runs no build.
+pub fn check_memory_context_product(
+    root: &Path, role: crate::model_pack::memory_context_pack::ContextRole,
+    release: &str, layout: &str, target: &str,
+) -> Result<serde_json::Value, CompileError> {
+    use crate::model_pack::{
+        MAX_MODEL_HOST_BYTES, MAX_MODEL_IR_BYTES, MAX_MODEL_PACK_BYTES, MAX_MODEL_WEIGHTS_BYTES,
+        Storage, memory_context_pack::{MemoryContextBuild, assemble_memory_context},
+    };
+    let release = release_pin(release)?;
+    let reviewed_layout = release_pin(layout)?;
+    if !std::fs::symlink_metadata(root)
+        .map_err(CompileError::io("inspect memory context product"))?.is_dir()
+    {
+        return Err(CompileError::Other("expected a local memory context product directory".into()));
+    }
+    let bytes = product_file(root, NATIVE_ARTIFACT_FILE, harw_agent_artifact::MAX_ARTIFACT_LEN)?;
+    let artifact = Artifact::from_bytes(&bytes)
+        .map_err(|_| CompileError::Other("invalid memory context consumer artifact".into()))?;
+    let bundle = Bundle::from_artifact(&artifact)
+        .map_err(|_| CompileError::Other("invalid memory context consumer bundle".into()))?;
+    if bundle.header.transport.is_some_and(|t| t.profile != TransportProfile::Offline) {
+        return Err(CompileError::Other("memory context review requires a local consumer".into()));
+    }
+    let ir = product_file(root, "model-ir.json", MAX_MODEL_IR_BYTES)?;
+    let manifest = product_file(root, "model-pack.json", MAX_MODEL_PACK_BYTES)?;
+    let declaration = product_file(root, "layout.json", MAX_MODEL_IR_BYTES)?;
+    let implementation = product_file(root, "host.rs", MAX_MODEL_HOST_BYTES)?;
+    let weights = product_file(root, "weights.bin", MAX_MODEL_WEIGHTS_BYTES)?;
+    let checked = assemble_memory_context(MemoryContextBuild {
+        role, owner: artifact.digest(), release, layout: reviewed_layout, target,
+        implementation: &implementation, weights: &weights, storage: Storage::Embedded,
+    }, &ir, &manifest, &declaration)
+        .map_err(|error| CompileError::Other(error.to_string()))?;
+    Ok(serde_json::json!({
+        "owner": checked.owner(), "role": checked.role(), "release": checked.release(),
+        "layout": reviewed_layout, "interface": checked.pack().interface,
+        "implementation": checked.pack().implementation, "target": checked.pack().target,
         "weight_bytes": checked.weights().len(),
         "signal_graph": checked.signal_profile().checked().digest(),
         "signal_strands": checked.signal_profile().checked().order(),

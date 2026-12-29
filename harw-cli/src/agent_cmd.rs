@@ -58,6 +58,22 @@ pub fn run(g: &GlobalArgs, a: AgentAction) -> Result<(), String> {
                 report,
             )
         }
+        AgentAction::CheckMemoryContext { directory, role, release, layout, target } => {
+            use harw_agent_compiler::model_pack::memory_context_pack::ContextRole;
+            let role = match role.as_str() {
+                "memory" => ContextRole::Memory,
+                "dream" => ContextRole::Dream,
+                _ => return Err("unbekannter Memory-Kontextzweck".into()),
+            };
+            let root = working_dir(g)?.join(directory);
+            let report = harw_agent_compiler::backend::native::check_memory_context_product(
+                &root, role, &release, &layout, &target,
+            ).map_err(|error| error.to_string())?;
+            Printer::new(g.output()).value(
+                "Kontextpaket und Verbraucher-Artefakt geprüft. Factory ungeprüft, kein Build, keine Aktivierung.",
+                report,
+            )
+        }
         AgentAction::UiaNew => {
             Printer::new(g.output()).require_text("harw agent uia-new")?;
             crate::uia_bootstrap::run_new_uia_command(g.home.clone())?;
@@ -317,6 +333,7 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
         #[cfg(all(target_os = "linux", feature = "onion"))]
         AgentAction::Tools { .. } => return Err("kein Compiler-Befehl".to_owned()),
         AgentAction::CheckRelations { .. }
+        | AgentAction::CheckMemoryContext { .. }
         | AgentAction::UiaNew
         | AgentAction::UiaExport(_)
         | AgentAction::UiaImport(_)

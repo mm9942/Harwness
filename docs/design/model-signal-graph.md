@@ -1,5 +1,5 @@
 # Model-internal signal graph: declaration phase
-Status: source candidate with native hosted WorkState product generation/entry, shared compiled V1 profiles and DirectContext preflight/typed-link integration in source; no native compilation or model run. Baseline PR #243 82254f726a2dc7135cebc808a384e107692dc100.
+Status: source candidate with native hosted WorkState product generation/entry, shared compiled V1 profiles and DirectContext preflight/typed-link integration in source; no native compilation or model run. Baseline PR #243 a7dfdc4f3560fc8b260f5fd79e2549653d1d1acd. The purpose-specific Memory/Dream package, preflight, typed link and one-shot review are now source candidates too.
 
 Harw's unit is a semantic signal pathway, not necessarily a model, process, agent,
 thread or fixed-size tensor. A model product declares its standard graph once
@@ -41,6 +41,12 @@ may be deterministic, neural or hybrid.
 | InformationFlow | admitted scope/transfer observations | warning or suspected invalid relation | authority, security hub |
 | SelfEvaluation | exact model/provider observation and benchmark revision | capability gap and measured limitations | model behavior proposal, Workbench |
 | DensityBoiling | reviewed graph, redundant or missing relationships | proposed graph revision and tests | Dream, consolidation, evaluation |
+| MemoryContextReview | role-specific admitted fact metadata and optional current counts | context review advice or abstain | native memory_features |
+| DreamContextReview | separately admitted Dream feature metadata and optional counts | context review advice or abstain, not consolidation | native memory_features |
+
+There are 26 initial semantic families plus two additional purpose-specific
+context-review strands. The existing FeatureRow has 26 slots: that width is
+unrelated to the number or identity of graph strands.
 
 ## Contract boundaries
 Each strand has independent input/output schema digest, activation condition,
@@ -75,7 +81,7 @@ goal completion.
 | RecallMetadataV1 | Recall | Checked generic ModelIr/link; no new native host or automatic memory read |
 | SessionContextV1 | Relevance | Checked generic ModelIr/link; distinct ABI endpoint domain |
 | DirectContextV1 | Relevance | Checked RelationIR/layout/pack; offline preflight reports profile; typed RelationFactory retains it. No model constructed or production capture established |
-| Memory/Dream FeatureRow layouts | Memory review / Dream review (purpose-specific) | Separate bridge-only layout, **not** any of the V1 rows above. Needs independently checked product/factory and separate role binding |
+| Memory/Dream FeatureRow layouts | MemoryContextReview / DreamContextReview | Distinct checked product and exact native layout conversion; local preflight and typed factory with explicit owner-bound one-shot review. No automatic production scheduler/host or Dream consolidation |
 | EvidenceRelation Memory/Dream/Work | EvidenceRelation | Purpose-specific bridge only; source owner and product declaration not yet wired |
 
 The shared BoundProfile builder only accepts actual already checked component
@@ -102,8 +108,20 @@ specific future profile must explicitly declare and verify them.
    before invoking the existing registry/host path. Legacy ABI remains.
    The other 25 catalog names are not declared installed. This is source
    wiring, not a general graph scheduler, and does not prove a built model.
-3. Bind EvidenceRelation and the distinct Memory/Dream FeatureRow ABI with separate
-   versioned schemas, verified scope and current exact producer evidence. Prove
+3. The distinct MemoryContextIR/Pack v1 binds layout role, version and all
+   26 slots to exact existing bridge bytes and separately reviewed owner,
+   implementation and weights. The local preflight command
+   `harw agent check-memory-context <directory> --role memory|dream --release <pin> --layout <pin> --target <triple>`
+   checks six fixed files; it never compiles a factory, starts a model or reads
+   Memory. The independent `native-memory-context` feature supports typed
+   link and a one-shot advisory review using the actual selected source and
+   session. Denial or no observation prevents model loading; the exact scope,
+   source and generation are checked after load/inference/stop. The trusted
+   host must still supply and enforce the real owner/lease/budget/isolation.
+   The current adapter is a live-turn context review, not an idle Dream
+   scheduler; persistent/reusable model lifecycle needs a separately reviewed
+   current-lease owner, not repeated unbounded loading.
+   Bind EvidenceRelation and actual production owners next. Prove
    cold start and ordinary Goal/Plan flow without any per-turn declarations.
 4. Add per-strand test fixtures, conditional activation, same/next-cycle
    execution owners, failure/abstention masks, and prove no rights are added.
@@ -119,5 +137,6 @@ for the exact generated default and altered graph rejection before host
 callback. The source path is wired for the existing hosted Work product
 only for native generation; the other existing V1 links and DirectContext
 now share passive product declarations. Tests for all three V1 strands,
-DirectContext profile and typed factory are authored but not run. No actual
+DirectContext, Memory/Dream separate package and interface, CLI parser, typed
+factory and denied/empty/revoked one-shot paths are authored but not run. No actual
 model execution, other provider installation or training is established.

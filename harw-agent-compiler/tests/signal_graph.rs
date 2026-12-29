@@ -33,9 +33,9 @@ fn check(graph: &SignalGraph) -> Result<CheckedGraph, GraphError> {
 }
 
 #[test]
-fn catalog_distinguishes_all_26_families() {
-    assert_eq!(StrandKind::ALL.len(), 26);
-    assert_eq!(StrandKind::ALL.into_iter().collect::<std::collections::BTreeSet<_>>().len(), 26);
+fn catalog_distinguishes_all_28_families() {
+    assert_eq!(StrandKind::ALL.len(), 28);
+    assert_eq!(StrandKind::ALL.into_iter().collect::<std::collections::BTreeSet<_>>().len(), 28);
     assert_eq!(StrandKind::Consolidation.default_activation(), Activation::IdleWindow);
 }
 

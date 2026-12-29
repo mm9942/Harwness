@@ -103,6 +103,7 @@ enum Scenario {
     WrongCounts,
     UnboundCounts,
     Revoke,
+    RevokeDuringLoad,
     Regrant,
     NewContextRevision,
     ReplayedCounts,
@@ -110,6 +111,11 @@ enum Scenario {
 }
 
 fn exercise(scenario: Scenario) -> (Result<Option<ContextAdvice>, ContextRefusal>, usize) {
+    let (result, calls, _) = exercise_mode(scenario, false);
+    (result, calls)
+}
+
+fn exercise_mode(scenario: Scenario, one_shot: bool) -> (Result<Option<ContextAdvice>, ContextRefusal>, usize, usize) {
     let dir = tempfile::tempdir().unwrap();
     let store = FactStore::open(dir.path(), FactScope::Project)
         .unwrap()
@@ -186,21 +192,23 @@ fn exercise(scenario: Scenario) -> (Result<Option<ContextAdvice>, ContextRefusal
         spec.slots[0] = Signal::UsedRecords;
     }
     let calls = Arc::new(AtomicUsize::new(0));
-    let advisor = Advisor::start(spec, scope, pin(spec), WEIGHTS, |_| {
+    let loads = AtomicUsize::new(0);
+    let load = |_: VerifiedPackage<'_>| {
+        loads.fetch_add(1, SeqCst);
         Ok(Probe {
             calls: calls.clone(),
             context,
             // FactStore stamps the write. Use the independent mounted read.
             stored_update: metadata.updated.unix_timestamp_nanos(),
         })
-    }).unwrap();
+    };
     let mut changed = false;
-    let outcome = advisor.infer(&selection, |binding, source, name, requested| {
+    let current = |binding: &ContextAdmission, source: MemorySpaceRef<'_>, name: &str, requested: &Layout| {
         assert_eq!(binding, &admission);
         assert_eq!(source, SOURCE);
         assert_eq!(name, "fixture");
         assert_eq!(requested, &spec);
-        if scenario == Scenario::Denied {
+        if scenario == Scenario::Denied || (scenario == Scenario::RevokeDuringLoad && loads.load(SeqCst) > 0) {
             return None;
         }
         let mut revisions = expected;
@@ -240,8 +248,24 @@ fn exercise(scenario: Scenario) -> (Result<Option<ContextAdvice>, ContextRefusal
                 used_records: 0,
             }),
         })
-    });
-    (outcome, calls.load(SeqCst))
+    };
+    let outcome = if one_shot {
+        Advisor::<Probe>::review_selected(spec, pin(spec), WEIGHTS, &selection, current, load)
+    } else {
+        let advisor = Advisor::start(spec, scope, pin(spec), WEIGHTS, load).unwrap();
+        advisor.infer(&selection, current)
+    };
+    (outcome, calls.load(SeqCst), loads.load(SeqCst))
+}
+
+#[test]
+fn one_shot_load_requires_current_nonempty_observation() {
+    assert_eq!(exercise_mode(Scenario::Denied, true), (Err(ContextRefusal::Denied), 0, 0));
+    assert_eq!(exercise_mode(Scenario::AllMissing, true), (Ok(None), 0, 0));
+    assert_eq!(exercise_mode(Scenario::WithLedger, true), (Ok(Some(ContextAdvice::Abstain)), 1, 1));
+    assert_eq!(exercise_mode(Scenario::Revoke, true), (Err(ContextRefusal::Denied), 1, 1));
+    assert_eq!(exercise_mode(Scenario::RevokeDuringLoad, true), (Err(ContextRefusal::Denied), 0, 1));
+    assert_eq!(exercise_mode(Scenario::NewFact, true), (Err(ContextRefusal::Stale), 1, 1));
 }
 
 #[test]
