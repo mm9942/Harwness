@@ -13,15 +13,29 @@ fn binding(purpose: Purpose) -> Binding {
         owner_scope: ContentDigest::of(b"owner"),
         admission: ContentDigest::of(b"live owner approval"),
         owner_generation: NonZeroU64::new(1).unwrap(),
-        claim_revision: ContentDigest::of(b"claim revision"),
-        evidence_revision: ContentDigest::of(b"source revision"),
+        subject: SubjectPin {
+            identity: ContentDigest::of(b"report identity"),
+            revision: ContentDigest::of(b"report revision"),
+        },
+        claim: RecordPin {
+            record: ContentDigest::of(b"claim record"),
+            revision: ContentDigest::of(b"claim revision"),
+            producer: ContentDigest::of(b"claim producer"),
+            origin: ContentDigest::of(b"claim origin"),
+        },
+        evidence: RecordPin {
+            record: ContentDigest::of(b"evidence record"),
+            revision: ContentDigest::of(b"source revision"),
+            producer: ContentDigest::of(b"checker producer"),
+            origin: ContentDigest::of(b"checker origin"),
+        },
         claim_content: ContentDigest::of(CLAIM.as_bytes()),
         evidence_content: ContentDigest::of(SOURCE.as_bytes()),
     }
 }
 
 fn pair(binding: Binding) -> LivePair {
-    LivePair { binding, claim: CLAIM.into(), evidence: SOURCE.into() }
+    LivePair { binding, evidence_subject: binding.subject, claim: CLAIM.into(), evidence: SOURCE.into() }
 }
 
 struct Fake {
@@ -93,5 +107,53 @@ fn rechecks_owner_generation_and_text_after_inference() {
     });
     assert!(matches!(got, Err(Refusal::Stale)));
     assert_eq!(reads.get(), 2);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn same_subject_revision_allows_distinct_independent_records() {
+    let b = binding(Purpose::WorkReview);
+    // A record revision need not be globally unique; origin and record identity
+    // are distinct from the version of the subject both producers examined.
+    let b = Binding { evidence: RecordPin { revision: b.claim.revision, ..b.evidence }, ..b };
+    let (m, pin, count) = started(b, RelationAdvice::Contradicts);
+    let result = review(&m, pin, b, || Some(pair(b))).unwrap().unwrap();
+    assert_eq!(result.advice(), RelationAdvice::Contradicts);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn reversioned_echo_wrong_subject_and_same_producer_are_not_independent() {
+    let b = binding(Purpose::MemoryReview);
+    let (m, pin, count) = started(b, RelationAdvice::Supports);
+    for evidence in [
+        RecordPin { record: b.claim.record, ..b.evidence },
+        RecordPin { origin: b.claim.origin, ..b.evidence },
+        RecordPin { producer: b.claim.producer, ..b.evidence },
+    ] {
+        let wrong = Binding { evidence, ..b };
+        assert!(matches!(review(&m, pin, wrong, || Some(pair(wrong))), Err(Refusal::Denied)));
+    }
+    assert!(matches!(review(&m, pin, b, || {
+        let mut p = pair(b);
+        p.evidence_subject.revision = ContentDigest::of(b"older report revision");
+        Some(p)
+    }), Err(Refusal::Stale)));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn changed_source_origin_after_inference_invalidates_advice() {
+    let b = binding(Purpose::DreamReview);
+    let (m, pin, count) = started(b, RelationAdvice::Supports);
+    let reads = Cell::new(0);
+    let result = review(&m, pin, b, || {
+        reads.set(reads.get() + 1);
+        let evidence = if reads.get() == 1 { b.evidence } else {
+            RecordPin { origin: ContentDigest::of(b"replacement origin"), ..b.evidence }
+        };
+        Some(pair(Binding { evidence, ..b }))
+    });
+    assert!(matches!(result, Err(Refusal::Stale)));
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }

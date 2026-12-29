@@ -25,17 +25,39 @@ pub fn interface(purpose: Purpose) -> &'static [u8] {
     }
 }
 
-/// Host-only identity and exact literal projection. The owner must resolve
-/// tenant, session, permissions, source purpose and independent origin; these
-/// digest values are revision fences, not authorization or proof of truth.
+/// Exact subject identity and version as established by its owner. This is
+/// not the revision of either observation record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubjectPin {
+    pub identity: ContentDigest,
+    pub revision: ContentDigest,
+}
+
+/// Host-only provenance of an actual admitted observation. Origin is the
+/// owner-verified provenance root, not a hash of the latest copied text.
+/// Distinct values are necessary here, but do not by themselves prove
+/// independent production. The trusted owner must verify the provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordPin {
+    pub record: ContentDigest,
+    pub revision: ContentDigest,
+    pub producer: ContentDigest,
+    pub origin: ContentDigest,
+}
+
+/// Host-only identity and exact literal projection. This review compares
+/// two independently admitted records about the same exact subject version.
+/// The owner resolves tenant, session, permissions, source purpose and
+/// provenance; digest values are fences, not authorization or proof of truth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Binding {
     pub purpose: Purpose,
     pub owner_scope: ContentDigest,
     pub admission: ContentDigest,
     pub owner_generation: NonZeroU64,
-    pub claim_revision: ContentDigest,
-    pub evidence_revision: ContentDigest,
+    pub subject: SubjectPin,
+    pub claim: RecordPin,
+    pub evidence: RecordPin,
     pub claim_content: ContentDigest,
     pub evidence_content: ContentDigest,
 }
@@ -45,6 +67,8 @@ pub struct Binding {
 /// No model-generated source IDs or unreviewed private records are accepted.
 pub struct LivePair {
     pub binding: Binding,
+    /// Independently resolved from the evidence record, never inferred from the claim.
+    pub evidence_subject: SubjectPin,
     pub claim: String,
     pub evidence: String,
 }
@@ -101,7 +125,7 @@ impl ReviewCandidate {
 }
 
 fn observe(pair: LivePair, expected: Binding) -> Result<Observation, Refusal> {
-    if pair.binding != expected {
+    if pair.binding != expected || pair.evidence_subject != expected.subject {
         return Err(Refusal::Stale);
     }
     if pair.claim.trim().is_empty()
@@ -135,10 +159,17 @@ where E: Engine<Request = Observation, Response = RelationAdvice>,
     if package.interface != ContentDigest::of(interface(expected.purpose)) {
         return Err(Refusal::InterfaceMismatch);
     }
-    if [expected.owner_scope, expected.admission, expected.claim_revision,
-        expected.evidence_revision, expected.claim_content, expected.evidence_content]
+    let claim = expected.claim;
+    let evidence = expected.evidence;
+    if [expected.owner_scope, expected.admission,
+        expected.subject.identity, expected.subject.revision,
+        claim.record, claim.revision, claim.producer, claim.origin,
+        evidence.record, evidence.revision, evidence.producer, evidence.origin,
+        expected.claim_content, expected.evidence_content]
         .iter().any(|digest| digest.as_bytes() == &[0; 32])
-        || expected.claim_revision == expected.evidence_revision
+        || claim.record == evidence.record
+        || claim.producer == evidence.producer
+        || claim.origin == evidence.origin
     {
         return Err(Refusal::Denied);
     }

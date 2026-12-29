@@ -69,8 +69,13 @@ Example: compiler success and test failure are separate outcome observations;
 a claim at subject revision R can be contradicted by an independent checker at
 the same R. Distinguish shared subject revision from source record revision,
 producer identity and evidence identity; a differently revised echo is not
-independent support. The existing EvidenceRelation bridge uses distinct record
-revision fields; keep their meaning explicit when constructing an input.
+independent support. The EvidenceRelation bridge now explicitly pins the common
+subject identity/revision, each record identity/revision, producer and provenance
+root. The host must independently resolve the evidence subject; the bridge
+rechecks every pin before and after inference. A re-versioned echo with the same record, producer
+or root is refused. Different pins are necessary, not proof of independence;
+the actual owner must verify provenance and admission. No metadata crosses the
+engine ABI. Historical cross-subject comparison is a separate future contract.
 A failed task can yield valid evidence; a successful process exit does not prove
 goal completion.
 
@@ -120,7 +125,13 @@ specific future profile must explicitly declare and verify them.
    host must still supply and enforce the real owner/lease/budget/isolation.
    The current adapter is a live-turn context review, not an idle Dream
    scheduler; persistent/reusable model lifecycle needs a separately reviewed
-   current-lease owner, not repeated unbounded loading.
+   current-lease owner, not repeated unbounded loading. Before automatic
+   activation, hold a fake engine at a barrier with a second review waiting;
+   expire or revoke the first and demonstrate the foreground path proceeds and
+   late advice is discarded. Charge load and inference to the same inherited
+   budget; retain the worker reservation until actual cleanup acknowledgement,
+   then admit the next review within its bound. Count cold-load starts and
+   prove the zero-observation and ordinary-success paths separately.
    Bind EvidenceRelation and actual production owners next. Prove
    cold start and ordinary Goal/Plan flow without any per-turn declarations.
 4. Add per-strand test fixtures, conditional activation, same/next-cycle
@@ -138,5 +149,8 @@ callback. The source path is wired for the existing hosted Work product
 only for native generation; the other existing V1 links and DirectContext
 now share passive product declarations. Tests for all three V1 strands,
 DirectContext, Memory/Dream separate package and interface, CLI parser, typed
-factory and denied/empty/revoked one-shot paths are authored but not run. No actual
-model execution, other provider installation or training is established.
+factory and denied/empty/revoked one-shot paths are authored but not run.
+Three more EvidenceRelation regression fixtures cover shared subject revision,
+re-versioned echo/wrong subject/same producer, and changed provenance after
+inference; authored, not executed. No actual model execution, other provider
+installation or training is established.
