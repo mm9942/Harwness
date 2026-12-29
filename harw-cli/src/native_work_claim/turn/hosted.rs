@@ -1,5 +1,6 @@
 //! An in-process join only. The detached worker has neither the driver's
 //! original control nor the borrowed running session. No factory is installed.
+pub mod relations;
 use super::*;
 use harw_core::turn_loop::work_turn::WorkTurn;
 use harw_job_runtime::JobClaim;
@@ -16,6 +17,7 @@ pub struct HostedTurnOwner<'a> {
     jobs: &'a JobStore,
     claim: &'a JobClaim,
     work: Arc<WorkTurn>,
+    embedded: Option<harw_agent_artifact::ArtifactDigest>,
 }
 
 impl<'a> HostedTurnOwner<'a> {
@@ -36,9 +38,32 @@ impl<'a> HostedTurnOwner<'a> {
             jobs,
             claim,
             work,
+            embedded: None,
         };
+        owner.current_control()?;
+        let (source, ..) = owner.work.observation::<ApprovedWork>()?;
+        if !source.owns_store(jobs) { return None; }
+        // Capture at revision 1 only. A host may drop this borrow while it
+        // verifies commands. The pin remains with the same live control.
+        if source.claimed(claim).is_some() && owner.approval().is_some() {
+            source.pin_first_claim(claim)?;
+        }
         owner.current()?;
         Some(owner)
+    }
+
+    /// A compiled local host has no process-global UIA. Bind its verified
+    /// executable snapshot to the actual originating session before admission.
+    pub(crate) fn for_embedded(mut self, embedded: &crate::embedded_uia::EmbeddedUia) -> Option<Self> {
+        let snapshot = harw_agent_dsl::executable::ExecutableAgentIr::from(&embedded.ir).snapshot_id();
+        if self.session.executable_snapshot_id() != Some(&snapshot)
+            || crate::embedded_uia::embedded_uia()
+                .is_some_and(|existing| existing.artifact.digest() != embedded.artifact.digest())
+        {
+            return None;
+        }
+        self.embedded = Some(embedded.artifact.digest());
+        Some(self)
     }
 
     /// Explicit opt-in from an independently authorized in-process loader.
@@ -47,9 +72,64 @@ impl<'a> HostedTurnOwner<'a> {
     /// Refuses absent advice or a stale association.
     pub fn bind(
         &self,
-        factory: Option<CompiledWorkFactory>,
+        product: Option<LinkedWorkProduct>,
     ) -> Result<NativeTurnClaim<'_>, WorkRefusal> {
-        NativeTurnClaim::bind(self, self.jobs, &self.claim.token, factory)
+        NativeTurnClaim::bind(self, self.jobs, &self.claim.token, product)
+    }
+
+    /// Consume a linked product only on this live, in-process owner. Do
+    /// not retry a refused assisted decision via the detached worker.
+    ///
+    /// # Errors
+    /// A stale grant, wrong embedded artifact or invalid model fails closed.
+    pub fn step_linked(
+        &self,
+        product: LinkedWorkProduct,
+        input: &WorkDriveInput<'_>,
+        plan: &Plan,
+    ) -> Result<(WorkDrivePlan, Option<NativeWorkAdvice>), WorkRefusal> {
+        let turn = self.bind(Some(product))?;
+        let pending = turn.step_pending(self.session, self.handle, input, plan)?;
+        let result = pending.readback(self.session, self.handle, input, plan);
+        turn.stop().map_err(WorkRefusal::Model)?;
+        let output = result?;
+        // Destruction may block. Never hand a result back after a change
+        // of owner, approval, job, goal, plan or runtime availability.
+        if self.current().as_ref() != Some(&turn.bound)
+            || self.artifact() != Some(product.owner)
+            || !turn.matches_job(input, plan)
+        {
+            return Err(WorkRefusal::Stale);
+        }
+        product.check_live().map_err(WorkRefusal::Model)?;
+        Ok(output)
+    }
+
+    fn approval(&self) -> Option<harw_ops::work_driver::HostedReview> {
+        self.current_control()?;
+        let grant = serde_json::from_value(self.work.operator_review()?.clone()).ok()?;
+        self.current_control()?;
+        Some(grant)
+    }
+
+    fn admitted_row(&self, work: &ApprovedWork, goal: &Goal, plan: &Plan)
+        -> Option<(StoredJob, Option<ContentDigest>)>
+    {
+        if !work.owns_store(self.jobs) { return None; }
+        if let Some(first) = work.claimed(self.claim) { return Some((first, None)); }
+        let grant = self.approval()?;
+        let row = self.jobs.get(&self.claim.token.work_id).ok()?;
+        if !grant.permits(grant.asset.as_bytes(), grant.release.as_bytes(), row.revision) {
+            return None;
+        }
+        let entries = self.jobs.driver_observations(&row).ok()?;
+        if work.continued(self.claim, &entries)? != row { return None; }
+        let (_, digest) = harw_ops::work_driver::observations::claimed_history(
+            self.jobs, &row, &self.claim.token, goal, plan,
+        )?;
+        if work.continued(self.claim, &entries)? != row { return None; }
+        self.current_control()?;
+        Some((row, Some(digest)))
     }
 
     fn current_control(&self) -> Option<()> {
@@ -62,11 +142,30 @@ impl<'a> HostedTurnOwner<'a> {
 }
 
 impl TurnOwner for HostedTurnOwner<'_> {
+    fn artifact(&self) -> Option<harw_agent_artifact::ArtifactDigest> {
+        self.current_control()?;
+        if let Some(digest) = self.embedded {
+            return Some(digest);
+        }
+        let ambient = crate::embedded_uia::embedded_uia()?;
+        let snapshot = harw_agent_dsl::executable::ExecutableAgentIr::from(&ambient.ir).snapshot_id();
+        (self.session.executable_snapshot_id() == Some(&snapshot)).then(|| ambient.artifact.digest())
+    }
+
     fn admits_session(&self, session: &AgentSession) -> bool {
         std::ptr::eq(self.session, session)
     }
     fn take_advice(&self, jobs: &JobStore) -> bool {
         std::ptr::eq(self.jobs, jobs) && self.work.take_advice()
+    }
+
+    fn admits_product(&self, product: &LinkedWorkProduct, bound: &TurnBinding) -> bool {
+        // A history-only request cannot silently spend its single review
+        // on revision one. Preserve the legacy path for plain enqueues.
+        if bound.job_revision.get() == 1 { return self.work.operator_review().is_none(); }
+        self.approval().is_some_and(|grant| grant.permits(
+            product.owner.as_bytes(), product.release.as_bytes(), bound.job_revision.get(),
+        )) && self.current().as_ref() == Some(bound)
     }
 
     fn current(&self) -> Option<TurnBinding> {
@@ -77,7 +176,7 @@ impl TurnOwner for HostedTurnOwner<'_> {
             return None;
         }
         let (goal, plan) = work.latest()?;
-        let row = work.claimed(self.claim)?;
+        let (row, history) = self.admitted_row(work, &goal, &plan)?;
         let lease = self.claim.token.endpoint_commitment();
         let mut bytes = b"harw/hosted-work/turn/v1\0".to_vec();
         serde_json::to_writer(
@@ -95,6 +194,11 @@ impl TurnOwner for HostedTurnOwner<'_> {
         let admission =
             ContextAdmission::new(ContentDigest::of(&bytes), self.session, self.handle)?;
         bytes.extend_from_slice(&revision.get().to_be_bytes());
+        if let Some(digest) = history {
+            bytes.extend_from_slice(b"/review-command-history/v1");
+            bytes.extend_from_slice(&row.revision.to_be_bytes());
+            bytes.extend_from_slice(digest.as_bytes());
+        }
         let binding = TurnBinding {
             admission,
             work_id: row.job.id,
@@ -118,7 +222,7 @@ impl TurnOwner for HostedTurnOwner<'_> {
         self.current_control()?;
         let (work, ..) = self.work.observation::<ApprovedWork>()?;
         let pair = work.latest()?;
-        work.claimed(self.claim)?;
+        self.admitted_row(work, &pair.0, &pair.1)?;
         self.current_control()?;
         Some(pair)
     }

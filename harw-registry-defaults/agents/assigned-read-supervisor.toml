@@ -1,0 +1,50 @@
+schema = "harwness.agent/v1"
+id = "harwness.agent.assigned-read-supervisor@1"
+version = "1.0.0"
+role = "child-orchestrator"
+specialization = "assigned-read-supervisor"
+name = "Assigned Read Supervisor"
+description = "Delegiert den ausdrücklich zugewiesenen Leseauftrag ausschließlich an assigned-reader und meldet dessen Belege oder fehlende Freigabe zurück."
+
+[work]
+mode = "orchestration"
+may_change_plan = false
+may_write_code = false
+may_research_web = false
+aggregates_child_returns = true
+
+[lifecycle]
+allow_pause = false
+allow_rerun = false
+max_attempts = 1
+
+[context]
+program = "orchestrate"
+must_include = ["task.objective", "task.read_scope", "new.trigger_return"]
+exclude = ["full_parent_transcript", "sibling_transcripts"]
+
+[tools]
+admitted = ["delegate_wave", "agent.result", "agent.message"]
+forbidden = ["fs.write", "fs.edit", "shell.exec", "web.fetch", "web.search", "web.docs_rs", "web.crates_io"]
+
+[selection]
+task_kinds = ["assigned-read"]
+keywords = ["assigned-read"]
+
+[delegation]
+targets = ["assigned-reader"]
+# Statische Obergrenze. Nur die getrennte Freigabe der konkreten Zuweisung
+# kann ein Leserecht an den Worker vermitteln.
+pass_on_tools = ["fs.read"]
+
+[spawn]
+max_depth = 1
+child_orchestrators = []
+
+[spawn.budget]
+max_tokens = 60000
+max_tool_calls = 24
+max_wall_secs = 300
+
+[return]
+contract = "harwness.return.envelope@1"

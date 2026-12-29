@@ -132,6 +132,15 @@ pub trait LedgerSink: Send + Sync {
         None
     }
 
+    /// One read of counts and their sequence from the same live sink.
+    /// Two independent getters cannot establish this binding across eviction.
+    /// A sink without a coherent projection must decline native consumption.
+    fn observed_turn_snapshot(
+        &self, _session: &str, _turn: &str,
+    ) -> Option<(TurnActivity, std::num::NonZeroU64)> {
+        None
+    }
+
     /// Sequence of the last successful observation for this exact turn.
     /// Only comparable within the same live sink. Counts can repeat after eviction.
     fn observed_turn_revision(&self, _session: &str, _turn: &str) -> Option<std::num::NonZeroU64> {
@@ -312,22 +321,20 @@ impl LedgerSink for FileLedger {
     }
 
     fn observed_turn(&self, session_id: &str, turn_id: &str) -> Option<TurnActivity> {
-        // Do not block an interactive caller behind file writes.
-        let state = self.state.try_lock().ok()?;
-        state
-            .recent
-            .iter()
-            .find(|(session, turn, ..)| session == session_id && turn == turn_id)
-            .map(|(_, _, counts, _)| *counts)
+        self.observed_turn_snapshot(session_id, turn_id).map(|row| row.0)
     }
 
     fn observed_turn_revision(&self, session: &str, turn: &str) -> Option<std::num::NonZeroU64> {
+        self.observed_turn_snapshot(session, turn).map(|row| row.1)
+    }
+
+    fn observed_turn_snapshot(
+        &self, session: &str, turn: &str,
+    ) -> Option<(TurnActivity, std::num::NonZeroU64)> {
+        // Do not block an interactive caller behind file writes.
         let state = self.state.try_lock().ok()?;
-        let row = state
-            .recent
-            .iter()
-            .find(|(s, t, ..)| s == session && t == turn)?;
-        std::num::NonZeroU64::new(row.3)
+        let row = state.recent.iter().find(|(s, t, ..)| s == session && t == turn)?;
+        Some((row.2, std::num::NonZeroU64::new(row.3)?))
     }
 }
 
@@ -387,6 +394,8 @@ mod tests {
         assert_eq!(revision(), None);
         ledger.record(&[entry(LedgerKind::Used, "same")]);
         let first = revision();
+        let initial = ledger.observed_turn_snapshot("s1", "t1");
+        assert_eq!(initial.map(|row| row.1), first);
         assert!(first.is_some());
         for i in 0..MAX_OBSERVED_TURNS {
             ledger.record(&[LedgerEntry::new(
@@ -402,6 +411,9 @@ mod tests {
         assert_eq!(revision(), None);
         ledger.record(&[entry(LedgerKind::Used, "same")]);
         assert!(revision() > first);
+        let replay = ledger.observed_turn_snapshot("s1", "t1");
+        assert_eq!(replay.map(|row| row.0), initial.map(|row| row.0));
+        assert_ne!(replay, initial);
         Ok(())
     }
 

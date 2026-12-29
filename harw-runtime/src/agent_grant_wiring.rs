@@ -112,6 +112,10 @@ fn names_property(description: &str) -> JsonSchema {
 fn grant_spec() -> ToolSpec {
     let props = BTreeMap::from([
         (
+            "distribution".to_owned(),
+            string_property("Only worker_execution. Grants cannot appoint supervisors or grant the right to issue grants."),
+        ),
+        (
             "request_id".to_owned(),
             string_property(
                 "Id of an open request for a missing right. Give either this or run, never both.",
@@ -136,7 +140,7 @@ fn grant_spec() -> ToolSpec {
             "workers".to_owned(),
             names_property(
                 "Workers the right counts for. Without them it counts for the targets, or for \
-                 every worker the orchestrator may start.",
+                 the exact eligible workers shown at review. Later additions receive nothing.",
             ),
         ),
         (
@@ -424,6 +428,7 @@ mod tests {
             (
                 grant_spec(),
                 vec![
+                    "distribution",
                     "hosts",
                     "minutes",
                     "reason",

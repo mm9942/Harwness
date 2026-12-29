@@ -2093,10 +2093,64 @@ pub(crate) fn resolve_serve_paths(
     Ok((layers, storage_root, Some(home)))
 }
 
+#[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+pub use job_worker::reviewed::{OwnerBootstrap, ReviewedOffers, ReviewedOwners};
+#[cfg(feature = "frontend-projection-worker")]
+pub use job_worker::reviewed::Consume as ProjectionConsumer;
+
+#[cfg(target_os = "linux")]
+pub use job_worker::checkout_owner::{PatchReviewBootstrap, PatchReviews, PatchTicket};
+
+#[cfg(target_os = "linux")]
+type CheckoutBootstrap = Box<
+    dyn FnOnce(Arc<JobStore>) -> Result<Arc<job_worker::checkout::Registration>, String> + Send,
+>;
+
+/// Local host bindings. Ordinary CLI, remote peers and project parts receive
+/// no executor by default. A checkout supervisor must be wired inside this crate.
+#[derive(Default)]
+pub struct WorkerBindings {
+    /// Mount the host's authenticated domain owners on this service's profile.
+    #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+    pub reviewed: Option<OwnerBootstrap>,
+    #[cfg(target_os = "linux")]
+    checkout: Option<CheckoutBootstrap>,
+    /// A review-only inbox receives a request from a live authenticated turn.
+    /// This cannot register a checkout writer.
+    #[cfg(target_os = "linux")]
+    pub patch_reviews: Option<PatchReviewBootstrap>,
+}
+
+#[cfg(test)]
+mod worker_binding_tests {
+    #[test]
+    fn ordinary_service_has_no_execution_owners() {
+        let bindings = super::WorkerBindings::default();
+        #[cfg(target_os = "linux")]
+        assert!(bindings.checkout.is_none());
+        #[cfg(target_os = "linux")]
+        assert!(bindings.patch_reviews.is_none());
+        #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+        assert!(bindings.reviewed.is_none());
+        let _ = bindings;
+    }
+}
+
 fn serve_mcp(
     layers: Vec<PathBuf>,
     storage_root: PathBuf,
     home: Option<PathBuf>,
+) -> Result<(), String> {
+    serve_mcp_with_owners(layers, storage_root, home, WorkerBindings::default())
+}
+
+/// Start the listener and worker with in-process owner registration. A failed
+/// requested registration aborts startup before opening the listener.
+pub fn serve_mcp_with_owners(
+    layers: Vec<PathBuf>,
+    storage_root: PathBuf,
+    home: Option<PathBuf>,
+    owners: WorkerBindings,
 ) -> Result<(), String> {
     let config = discover_config(&layers).map_err(|error| error.to_string())?;
     config.validate().map_err(|error| error.to_string())?;
@@ -2236,6 +2290,42 @@ fn serve_mcp(
             configured_submitters: Arc::clone(&worker_context.configured_submitters),
         });
 
+
+    // Mount once before the listener can accept work. The exact store handles
+    // also have to match when the worker consumes the offered job.
+    let _ = &owners;
+    #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+    let reviewed = owners.reviewed.map(|mount| -> Result<ReviewedOwners, String> {
+        if parts.is_none() || worker_context.runtime_root.is_none() {
+            return Err("reviewed execution requires the active local profile and runtime".into());
+        }
+        let knowledge = worker_context.knowledge.as_ref().ok_or("missing profile knowledge")?;
+        let registry = mount(Arc::clone(&store), Arc::clone(knowledge))?;
+        if !registry.matches_profile(&store, knowledge) {
+            return Err("reviewed registry belongs to another service".into());
+        }
+        Ok(registry)
+    }).transpose()?;
+    #[cfg(target_os = "linux")]
+    let checkout_review = if let Some(attach) = owners.patch_reviews {
+        if parts.is_none() {
+            return Err("patch review requires the active profile service".into());
+        }
+        let root = worker_context.runtime_root.as_ref().ok_or("missing patch review runtime")?;
+        Some(job_worker::checkout_owner::bind(Arc::clone(&store), &root.home, &root.cwd, attach)?)
+    } else { None };
+    #[cfg(target_os = "linux")]
+    let checkout = owners.checkout.map(|mount| -> Result<_, String> {
+        if parts.is_none() || worker_context.runtime_root.is_none() {
+            return Err("checkout requires the active local profile and runtime".into());
+        }
+        let registration = mount(Arc::clone(&store))?;
+        if !Arc::ptr_eq(&registration.store, &store) {
+            return Err("checkout belongs to another service".into());
+        }
+        Ok(registration)
+    }).transpose()?;
+
     // Zwei Runtimes (G-054): der Listener behält seine `current_thread`-Runtime
     // auf dem Hauptthread; der Job-Worker bekommt eine eigene auf einem eigenen
     // Thread. Beide werden vor dem Binden gebaut, damit ein Runtime-Fehler den
@@ -2285,6 +2375,12 @@ fn serve_mcp(
             shutdown_rx,
             worker_context,
             job_worker::JobWorkerService {
+                #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+                reviewed,
+                #[cfg(target_os = "linux")]
+                checkout,
+                #[cfg(target_os = "linux")]
+                checkout_review,
                 options: worker_options,
                 parts,
             },
@@ -5311,14 +5407,15 @@ mod tests {
             "das Ziel muss an eine echte Plan-Revision gebunden sein"
         );
 
-        // Der Akteur-Nachweis: derselbe Akteur dürfte das Ziel abschließen.
+        // Auch der menschliche Ersteller braucht einen aktuellen Nachweis.
         let achieve = GoalAction::SetStatus {
             status: GoalStatus::Achieved,
             reason: Some("alle Kriterien belegt".to_owned()),
         };
-        harw_plan::goal::validate_goal_action(Some(&goal), &achieve, CLI_ACTOR).map_err(ctx(
-            "ein menschlicher Akteur darf das Ziel für erreicht erklären",
-        ))?;
+        assert!(matches!(
+            harw_plan::goal::validate_goal_action(Some(&goal), &achieve, CLI_ACTOR),
+            Err(harw_plan::PlanError::GoalTransitionReserved { .. })
+        ));
         match harw_plan::goal::validate_goal_action(Some(&goal), &achieve, "model:test") {
             Err(harw_plan::PlanError::ActorNotAuthorized { .. }) => {}
             other => {

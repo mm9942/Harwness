@@ -48,7 +48,7 @@ class ManifestTests(unittest.TestCase):
     def test_unsupported_contract_even_if_pinned(self):
         path = self.root / sdk.MANIFEST
         record = json.loads(path.read_bytes())
-        record["contractVersion"] = 2
+        record["contractVersion"] = 1
         path.write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
         with self.assertRaises(ValueError):
             sdk.verify(self.root, sdk.digest(path))

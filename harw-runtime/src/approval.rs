@@ -286,6 +286,35 @@ impl ApprovalHandler for AskResolutionPolicy {
     }
 }
 
+/// Tool approval cannot stand in for the absent supervised Python job owner.
+/// Reserve the entire proposed namespace until tools with typed effect routing
+/// are installed. In particular, no mode, allow rule, classifier or child
+/// mandate can turn a plan, installer or live inspection into a process.
+struct RuntimeDefaultPolicy(Arc<DefaultApprovalPolicy>);
+
+impl ApprovalHandler for RuntimeDefaultPolicy {
+    fn review<'a>(&'a self, call: &'a ToolCall) -> ExtFuture<'a, ApprovalDecision> {
+        let name = call.name.as_str();
+        if harw_tools::discovery::execution_owner_missing(name) {
+            return Box::pin(async {
+                ApprovalDecision::Deny(
+                    "Runtime unavailable: no registered execution and publication owner"
+                        .to_owned(),
+                )
+            });
+        }
+        self.0.review(call)
+    }
+
+    fn kind(&self) -> ApprovalHandlerKind {
+        self.0.kind()
+    }
+
+    fn label(&self) -> &'static str {
+        self.0.label()
+    }
+}
+
 /// Runde 5, Teil E: die Standardpolitik eines Kindes — mit Kind-Gate, wenn
 /// die Elternkette den Auto-Modus trägt.
 ///
@@ -649,7 +678,7 @@ impl ApprovalChain {
             handlers.push(Arc::clone(config) as Arc<dyn ApprovalHandler>);
         }
         if with_default {
-            handlers.push(Arc::clone(&self.default) as Arc<dyn ApprovalHandler>);
+            handlers.push(Arc::new(RuntimeDefaultPolicy(Arc::clone(&self.default))));
         }
         if let Some(ask) = &self.ask {
             handlers.push(Arc::clone(ask) as Arc<dyn ApprovalHandler>);
@@ -896,6 +925,47 @@ mod tests {
             None,
             AllowRuleSet::new(),
         )
+    }
+
+    #[test]
+    fn missing_python_owner_denies_before_mode_rules_or_classifier() -> TestResult {
+        for mode in [ApprovalMode::FullAccess, ApprovalMode::Delegated, ApprovalMode::AlwaysAsk] {
+            let root = root_chain(&[], mode);
+            root.rules().add(ApprovalRule {
+                tool: "py3.exec".to_owned(),
+                pattern: None,
+                decision: RuleDecision::Allow,
+                scope: RuleScope::Project,
+            });
+            for chain in [root.for_child(), root] {
+                let assembled = ExtensionRegistryBuilder::default()
+                    .approval_handler(Arc::new(DefaultApprovalPolicy::new(chain.mode().clone())))
+                    .build();
+                for registry in [
+                    chain.install(ExtensionRegistryBuilder::default()).build(),
+                    chain.install_over_default(assembled).build(),
+                ] {
+                    let policy = &registry.approval_handlers()[0];
+                    for name in [
+                        "py3", "py3.exec", "py3.exec.intrp", "py3.pip", "py3.venv",
+                        "py3.source", "py3.plan.validate", "py3.result", "py3.unknown",
+                        "frontend.render", "nodejs.exec", "node.exec",
+                    ] {
+                        assert!(matches!(
+                            block_on(policy.review(&call(name)))?,
+                            ApprovalDecision::Deny(_)
+                        ));
+                    }
+                    if mode == ApprovalMode::FullAccess {
+                        assert!(matches!(
+                            block_on(policy.review(&call("py30.read")))?,
+                            ApprovalDecision::Allow
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// G-010/F-154: Die Pflichtliste wirkt ohne jeden anderen Schalter.

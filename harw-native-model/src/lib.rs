@@ -25,7 +25,10 @@ pub enum Error {
     NotRunning,
     ScopeMismatch,
     Cancelled,
+    NotInstalled,
+    Disabled,
     Unavailable,
+    UnknownAvailability,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -90,7 +93,7 @@ pub enum Status {
 enum Slot<E> {
     Stopped,
     Starting(Cancellation),
-    Ready { scope: ContentDigest, engine: E },
+    Ready { scope: ContentDigest, pin: PackagePin, engine: E },
     Running(Cancellation),
     Stopping(Cancellation),
 }
@@ -124,13 +127,23 @@ impl<E: Engine> NativeModel<E> {
             Err(_) => Status::Faulted,
         }
     }
-    pub fn start(
+    /// Read the actual package identity from the same slot as the engine.
+    /// No identity survives stop, a failed load or a restart.
+    pub fn ready_package(&self, scope: ContentDigest) -> Result<PackagePin, Error> {
+        match &*self.lock()? {
+            Slot::Ready { scope: bound, pin, .. } if *bound == scope => Ok(*pin),
+            Slot::Ready { .. } => Err(Error::ScopeMismatch),
+            _ => Err(Error::NotRunning),
+        }
+    }
+
+    pub fn start<'package>(
         &self,
         pin: PackagePin,
-        interface: &[u8],
-        weights: &[u8],
+        interface: &'package [u8],
+        weights: &'package [u8],
         scope: ContentDigest,
-        load: impl FnOnce(VerifiedPackage<'_>) -> Result<E, Error>,
+        load: impl FnOnce(VerifiedPackage<'package>) -> Result<E, Error>,
     ) -> Result<(), Error> {
         let token = Cancellation::default();
         {
@@ -145,6 +158,9 @@ impl<E: Engine> NativeModel<E> {
             token,
             armed: true,
         };
+        if scope.as_bytes() == &[0; 32] {
+            return Err(Error::ScopeMismatch);
+        }
         if weights.is_empty()
             || interface.is_empty()
             || ContentDigest::of(weights) != pin.weights
@@ -161,7 +177,7 @@ impl<E: Engine> NativeModel<E> {
             weights,
             interface,
         })?;
-        guard.install(scope, engine)
+        guard.install(scope, pin, engine)
     }
     pub fn infer(&self, scope: ContentDigest, request: E::Request) -> Result<E::Response, Error> {
         // Declare the phase before the engine: on unwind Rust drops the
@@ -171,7 +187,7 @@ impl<E: Engine> NativeModel<E> {
             token: Cancellation::default(),
             armed: true,
         };
-        let engine = {
+        let (pin, engine) = {
             let mut slot = self.lock()?;
             match &*slot {
                 Slot::Ready { scope: bound, .. } if *bound != scope => {
@@ -182,15 +198,15 @@ impl<E: Engine> NativeModel<E> {
                 _ => return Err(Error::Busy),
             }
             // Checked above under the same mutex.
-            let Slot::Ready { engine, .. } =
+            let Slot::Ready { pin, engine, .. } =
                 std::mem::replace(&mut *slot, Slot::Running(guard.token.clone()))
             else {
                 return Err(Error::Unavailable);
             };
-            engine
+            (pin, engine)
         };
         let result = engine.infer(request, &guard.token);
-        let cancelled = guard.complete(scope, engine)?;
+        let cancelled = guard.complete(scope, pin, engine)?;
         if cancelled {
             Err(Error::Cancelled)
         } else {
@@ -253,10 +269,10 @@ struct Phase<'a, E: Engine> {
     armed: bool,
 }
 impl<E: Engine> Phase<'_, E> {
-    fn install(mut self, scope: ContentDigest, engine: E) -> Result<(), Error> {
+    fn install(mut self, scope: ContentDigest, pin: PackagePin, engine: E) -> Result<(), Error> {
         let mut slot = self.model.lock()?;
         if matches!(&*slot,Slot::Starting(t) if t.same(&self.token)) && !self.token.requested() {
-            *slot = Slot::Ready { scope, engine };
+            *slot = Slot::Ready { scope, pin, engine };
             self.armed = false;
             return Ok(());
         }
@@ -264,11 +280,11 @@ impl<E: Engine> Phase<'_, E> {
         drop(engine);
         Err(Error::Cancelled)
     }
-    fn complete(mut self, scope: ContentDigest, engine: E) -> Result<bool, Error> {
+    fn complete(mut self, scope: ContentDigest, pin: PackagePin, engine: E) -> Result<bool, Error> {
         let mut slot = self.model.lock()?;
         if matches!(&*slot,Slot::Running(t) if t.same(&self.token)) {
             let cancelled = self.token.requested();
-            *slot = Slot::Ready { scope, engine };
+            *slot = Slot::Ready { scope, pin, engine };
             self.armed = false;
             return Ok(cancelled);
         }

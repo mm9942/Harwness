@@ -1066,7 +1066,7 @@ mod tests {
     fn embedded_agent(root_def: &str, root_id: &str) -> TestResult<EmbeddedAgent> {
         let ir = compile(root_def, root_id)?;
         let root = AgentInput {
-            id: "root".to_owned(),
+            id: ir.id.to_string(),
             name: "root".to_owned(),
             ir: serde_json::to_value(&ir).map_err(ctx("ir to json"))?,
             files: Vec::new(),

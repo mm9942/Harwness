@@ -3,7 +3,7 @@
 //!
 //! # Responsibility
 //! Builds the `EntryKind::CompiledAgent` [`RuntimeSpec`] for this run (cwd,
-//! a local principal, and `spec.embedded` set to [`RunnerContext::agent`])
+//! the compiled model principal, and `spec.embedded` set to [`RunnerContext::agent`])
 //! and the [`harw_tui::fixed_agent::FixedAgentOptions`] restriction policy
 //! (title, allowed models) from the embedded manifest, then hands both to
 //! [`harw_tui::fixed_agent::run_fixed_agent`] — the one seam
@@ -26,7 +26,7 @@ use harw_runtime::{ChildBackendHandle, EntryKind, RuntimeSpec};
 use harw_tui::fixed_agent::{
     FixedAgentOptions, allowed_models_from_ir, fixed_agent_title, run_fixed_agent,
 };
-use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
+use harwness_sdk::EmbeddedIngress;
 
 use crate::context::RunnerContext;
 use crate::error::EXIT_SOFTWARE;
@@ -34,12 +34,9 @@ use crate::error::EXIT_SOFTWARE;
 /// Runs the mini-TUI for `ctx`'s embedded agent.
 ///
 /// # Description
-/// 1. Resolves `cwd` (`std::env::current_dir`) and builds a local
-///    [`Principal`] the same way the interactive `harw` TUI does
-///    (`PrincipalKind::Human`, [`IngressSurface::Tui`],
-///    [`PermissionTier::Operator`]) — a compiled agent's mini-TUI is still a
-///    human sitting at a terminal, only fixed to one agent rather than a
-///    configured UIA.
+/// 1. Resolves the working directory. The running model is the verified
+///    agent on the TUI surface. A terminal or login name does not authorize
+///    that model to act as the approving human.
 /// 2. Builds an `EntryKind::CompiledAgent` [`RuntimeSpec`] with
 ///    `embedded: Some(Arc::clone(&ctx.agent))` and no mode/model/effort/
 ///    approval override — the embedded manifest is the only source of
@@ -129,9 +126,9 @@ pub fn run(ctx: RunnerContext) -> ExitCode {
         entry: EntryKind::CompiledAgent,
         home,
         cwd,
-        principal: local_principal(),
+        principal: EmbeddedIngress::Tui.principal(&ctx.agent),
         mode_override: None,
-        active_agent: None,
+        active_agent: Some(ctx.agent.root_id().to_owned()),
         reasoning_effort: None,
         approval_override: None,
         model_override: None,
@@ -145,40 +142,5 @@ pub fn run(ctx: RunnerContext) -> ExitCode {
             eprintln!("harw-agent-runner: tui: {error}");
             ExitCode::from(EXIT_SOFTWARE)
         }
-    }
-}
-
-/// Builds the local, trusted [`Principal`] for a mini-TUI run.
-///
-/// # Description
-/// Same construction the interactive `harw` TUI uses for a local caller
-/// (`harw-cli/src/runtime_entry.rs::local_principal`), restated here rather
-/// than imported: `harw-cli` is a separate composition root this crate does
-/// not depend on, and the identity string does not need to be the
-/// kernel-witnessed uid `harw-cli` uses (a compiled agent has no
-/// multi-account host session to distinguish) — the login name is enough to
-/// label the principal without adding a `rustix` dependency to this crate.
-fn local_principal() -> Principal {
-    let id = std::env::var("USER")
-        .ok()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "local".to_owned());
-    Principal::trusted_ingress(
-        PrincipalKind::Human,
-        id,
-        IngressSurface::Tui,
-        PermissionTier::Operator,
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn local_principal_is_a_human_tui_operator() {
-        let principal = local_principal();
-        assert_eq!(principal.surface(), IngressSurface::Tui);
-        assert_eq!(principal.tier(), PermissionTier::Operator);
     }
 }

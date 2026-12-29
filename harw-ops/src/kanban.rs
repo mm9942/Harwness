@@ -141,8 +141,10 @@ pub enum RoleAccess {
     ReadOnly,
     /// Schreibt in den Workspace.
     Write,
-    /// Prozess-, Geheimnis- oder Plugin-Rechte (Shell/Host) oder unbekannte Rolle.
+    /// Prozess-, Geheimnis- oder Plugin-Rechte (Shell/Host).
     Host,
+    /// Keine exakte Rollenbindung im Kanban-Backend.
+    Unknown,
 }
 
 impl RoleAccess {
@@ -152,7 +154,7 @@ impl RoleAccess {
         match self {
             Self::ReadOnly => RiskLevel::Low,
             Self::Write => RiskLevel::Medium,
-            Self::Host => RiskLevel::High,
+            Self::Host | Self::Unknown => RiskLevel::High,
         }
     }
 }
@@ -166,12 +168,12 @@ impl RoleAccess {
 /// | `ExecuteProcess`, `ReadSecrets` oder `ManagePlugins` | `Host` |
 /// | `WriteWorkspace` | `Write` |
 /// | sonst | `ReadOnly` |
-/// | unbekannte Rolle | `Host` (fail-closed) |
+/// | unbekannte Rolle | `Unknown` (gesperrt) |
 #[must_use]
 pub fn role_access(role: &str) -> RoleAccess {
     use harw_authority::Permission;
-    let Some(profile) = harw_registry_defaults::profile::profile_for_role(role.trim()) else {
-        return RoleAccess::Host;
+    let Some(profile) = harw_registry_defaults::profile::profile_for_role(role) else {
+        return RoleAccess::Unknown;
     };
     let needed = profile.required_permissions();
     if [
@@ -818,6 +820,23 @@ fn evidence(
     }))
 }
 
+/// Bind approval to the complete input the worker may consume. History
+/// changes on approval and start, and is never part of the worker prompt.
+/// The job store independently owns actor, revision, lease epoch and scope.
+///
+/// # Errors
+/// Serialization failure leaves the approval unavailable.
+pub fn approval_binding(
+    board: &BoardId, record: &CardRecord, role: &str, notes: &CardNotes,
+) -> Result<String, OpError> {
+    let digest = harw_types::ContentDigest::of_domain_stream("harw.kanban.approval.v1", |writer| {
+        serde_json::to_writer(writer, &(
+            board, record, role, &notes.comments, &notes.evidence, &notes.result,
+        ))
+    }).map_err(|error| OpError::Execution(error.to_string()))?;
+    Ok(format!("kanban-v1={digest}"))
+}
+
 /// `approve`/`reject` einer Karte, die auf Freigabe wartet.
 fn decide(
     store: &KnowledgeStore,
@@ -842,9 +861,19 @@ fn decide(
             state_text(&card.state)
         )));
     }
-    let note_ref = (!note.is_empty()).then_some(note.as_str());
     let (event, text) = if approve {
-        lifecycle::approve(jobs, &mut card, caller, note_ref).map_err(map_knowledge_error)?;
+        let (_, lanes) = board::load_board(store, board_id).map_err(map_knowledge_error)?;
+        let role = lanes.iter().find_map(|lane| match &lane.kind {
+            LaneKind::Worker { agent_role } if lane.id == record.lane_id => Some(agent_role.as_str()),
+            _ => None,
+        }).ok_or_else(|| OpError::NotAvailable("keine gebundene Worker-Lane".to_owned()))?;
+        if matches!(role_access(role), RoleAccess::Host | RoleAccess::Unknown) {
+            return Err(OpError::NotAvailable("Rolle ohne zulässigen Kanban-Worker".to_owned()));
+        }
+        let evidence = notes::load_notes(store, board_id, &card_id).map_err(map_knowledge_error)?;
+        let binding = approval_binding(board_id, &record, role, &evidence)?;
+        // Free text stays in card history, never in the machine binding.
+        lifecycle::approve(jobs, &mut card, caller, Some(&binding)).map_err(map_knowledge_error)?;
         (
             HistoryEvent::Approved,
             "freigegeben — der Worker startet den Agenten",
@@ -1423,6 +1452,9 @@ mod tests {
         assert_eq!(role_risk("memory-steward"), RiskLevel::Medium);
         assert_eq!(role_risk("executor"), RiskLevel::High);
         assert_eq!(role_risk("unbekannte-rolle"), RiskLevel::High);
+        assert_eq!(role_access("unbekannte-rolle"), RoleAccess::Unknown);
+        assert_eq!(role_access(" explorer "), RoleAccess::Unknown);
+        assert_eq!(role_access("executor"), RoleAccess::Host);
     }
 
     #[test]

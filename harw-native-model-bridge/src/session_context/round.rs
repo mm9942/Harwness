@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 
 use harw_plan::Plan;
 use harw_plan_bridge::native_work_state::{
-    NativeWorkFence, NativeWorkState, exact_work_source_receipt,
+    HistoricalCheck, NativeWorkFence, NativeWorkState, exact_work_source_receipt,
 };
 use harw_plan_bridge::work_driver::{WorkDriveInput, WorkDrivePlan, WorkDriver};
 
@@ -19,6 +19,9 @@ pub struct RoundFence {
     pub session_scope: ContentDigest,
     pub owner_generation: NonZeroU64,
     pub turn_revision: ContentDigest,
+    /// Opaque registered tool and permission revision for this visit.
+    /// No name, schema, approval or other authority enters the V1 engine.
+    pub registered_tools: ContentDigest,
     pub activity: TurnActivity,
     pub claim: NativeWorkFence,
 }
@@ -44,6 +47,22 @@ impl WorkRound<'_> {
         model: Option<&ClaimedWorkModel<E>>,
         input: &WorkDriveInput<'_>,
         plan: &Plan,
+        current: impl FnMut(&ContextAdmission) -> Result<RoundFence, WorkRefusal>,
+    ) -> Result<(WorkDrivePlan, Option<NativeWorkAdvice>), WorkRefusal> {
+        self.step_with_history(model, input, plan, &[], current)
+    }
+
+    /// The owner reads the exact current claim's journal and projection.
+    /// Each `current` call must reject any change to either, including a
+    /// replacement journal that projects to the same sequence of labels.
+    /// Neither the projection nor its commitment crosses the engine ABI.
+    /// The plain branch never infers, even on a conflicting observation.
+    pub fn step_with_history<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>>(
+        &self,
+        model: Option<&ClaimedWorkModel<E>>,
+        input: &WorkDriveInput<'_>,
+        plan: &Plan,
+        checks: &[HistoricalCheck],
         mut current: impl FnMut(&ContextAdmission) -> Result<RoundFence, WorkRefusal>,
     ) -> Result<(WorkDrivePlan, Option<NativeWorkAdvice>), WorkRefusal> {
         let mut read = || {
@@ -55,7 +74,10 @@ impl WorkRound<'_> {
                 return Err(WorkRefusal::Denied);
             }
             let live = current(self.admission)?;
-            if live != self.expected {
+            if live != self.expected
+                || harw_core::turn_loop::capabilities::registered_tool_revision(self.session).ok()
+                    != Some(self.expected.registered_tools)
+            {
                 return Err(WorkRefusal::Stale);
             }
             let activity = self
@@ -68,7 +90,7 @@ impl WorkRound<'_> {
             Ok(live.claim)
         };
         if let Some(model) = model {
-            let (decision, hint) = model.decide_round(input, plan, read)?;
+            let (decision, hint) = model.decide_round_with_history(input, plan, checks, read)?;
             return Ok((decision, Some(hint)));
         }
 

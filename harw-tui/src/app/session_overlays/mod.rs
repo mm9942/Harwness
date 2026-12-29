@@ -368,6 +368,9 @@ impl ChatApp {
             &mut seen,
             &mut rows,
         );
+        if !self.monitoring.historic_agent_events.is_empty() {
+            crate::agent_tree::order_by_parent(&mut rows);
+        }
         // Runde 5, Teil I: Live-Werte (Monitor) und Spawn-Aufträge ergänzen.
         self.enrich_agent_tree_rows(&mut rows);
         // Runde 5, Teil K: „läuft im Hintergrund" statt nur „running".

@@ -538,6 +538,7 @@ mod control;
 mod delegation;
 pub(crate) mod discovery;
 mod dispatch;
+pub(crate) mod explorer_preflight;
 mod persistence;
 mod personal;
 pub(crate) mod retrieval;
@@ -1692,9 +1693,8 @@ fn approval_actor_present(session: &AgentSession) -> bool {
 ///
 /// # Description
 /// Andere Werkzeuge und eine schon abgelehnte Bitte bleiben unverändert. Ein
-/// `Allow` (Full Access) wird ebenso geprüft: ohne geprüfte Bitte lässt sich
-/// das Recht nicht aktivieren. Ein `Allow` außerhalb von Full Access gewährt
-/// nichts, weil die Aktivierung dann die vermerkte Zustimmung verlangt.
+/// `Allow` gibt keine delegierbaren Rechte. Auch bei Full Access ist für
+/// diesen konkreten, vom Spawner geprüften Auftrag eine Antwort nötig.
 fn review_grant_call(
     session: &AgentSession,
     call: &ToolCall,
@@ -1703,9 +1703,11 @@ fn review_grant_call(
     if call.name.as_str() != AGENT_GRANT_TOOL || matches!(decision, ApprovalDecision::Deny(_)) {
         return decision;
     }
-    let asks = matches!(decision, ApprovalDecision::AskUser(_));
-    if asks
-        && !crate::policy::DodTaintPolicy::ask_answerable(
+    let decision = match decision {
+        ApprovalDecision::Allow => ApprovalDecision::AskUser(harw_types::ItemId::new()),
+        other => other,
+    };
+    if !crate::policy::DodTaintPolicy::ask_answerable(
             session.registry().approval_handlers(),
             approval_actor_present(session),
         )
@@ -1723,7 +1725,7 @@ fn review_grant_call(
         Ok(question) => question,
         Err(reason) => return ApprovalDecision::Deny(reason),
     };
-    if asks && !crate::dod_taint::note_session_question(session, &call.id, question) {
+    if !crate::dod_taint::note_session_question(session, &call.id, question) {
         note_grant_answer(session, call, GrantAnswer::TimedOut);
         return ApprovalDecision::Deny(
             "the question about this temporary right cannot be shown; nothing was granted"
@@ -1914,6 +1916,12 @@ fn collect_tool_catalog(
             if !tool_enabled(session, provider.as_ref(), &function.name) {
                 continue;
             }
+            if let Some((binding, _)) = &session.assigned_read {
+                entries.push(AdmittedTool {
+                    source: Arc::clone(provider), full: binding.spec(), projected: None,
+                });
+                continue;
+            }
             let projected = if authored_help {
                 provider
                     .model_tool_spec(&function.name)
@@ -1962,11 +1970,19 @@ fn tool_enabled(
     provider: &dyn harw_extension_api::ToolProvider,
     name: &ToolName,
 ) -> bool {
+    use harw_tools::discovery::execution_owner_missing;
     let activation = session.activation();
-    provider.tool_source_is_current()
+    if session.assigned_read.is_some() && name.as_str() != "fs.read" {
+        return false;
+    }
+    !execution_owner_missing(name.as_str())
+        && (name.as_str() != "py3.plan" || session.current_plan_owner(provider))
+        && provider.tool_source_is_current()
         && match provider.activation_name(name) {
             Some(original) => {
-                session.scoped_tool_model_current() && activation.is_tool_enabled_as(name, original)
+                original != "py3.plan" && !execution_owner_missing(original)
+                    && session.scoped_tool_model_current()
+                    && activation.is_tool_enabled_as(name, original)
             }
             None => activation.is_tool_enabled(name),
         }
@@ -2010,6 +2026,14 @@ pub fn compact_tool_spec(spec: ToolSpec) -> ToolSpec {
 /// Synchronous; safe to call from any thread while holding a shared reference
 /// to the session.
 pub fn find_executor(session: &AgentSession, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+    if let Some((_, executor)) = &session.assigned_read {
+        // Keep the registered activation gate, but never let a same-name
+        // extension substitute an executor which ignores the read mandate.
+        return (name.as_str() == "fs.read"
+            && matching_tool_providers(session.registry().tool_providers(), name).any(|p|
+                tool_enabled(session, p.as_ref(), name) && p.executor(name).is_some()))
+            .then(|| Arc::clone(executor));
+    }
     matching_tool_providers(session.registry().tool_providers(), name).find_map(|p| {
         tool_enabled(session, p.as_ref(), name)
             .then(|| p.executor(name))
@@ -2033,7 +2057,14 @@ pub fn find_executor(session: &AgentSession, name: &ToolName) -> Option<Arc<dyn 
 /// - `session` (`&AgentSession`): liefert die Werkzeugschemas.
 /// - `calls` (`&mut [ToolCall]`): die Aufrufe einer Modellantwort.
 pub(crate) fn normalize_null_string_arguments(session: &AgentSession, calls: &mut [ToolCall]) {
+    // Compiled schemas distinguish a string, JSON null and absence. Forward
+    // the exact input for validation, including explicit invalid values.
+    if session.executable_snapshot_id().is_some() {
+        return;
+    }
     for call in calls.iter_mut() {
+        // The linked Explorer validates the exact proposal, including nulls.
+        if explorer_preflight::applies(session, &call.name) { continue; }
         let has_null_string = call.arguments.as_object().is_some_and(|map| {
             map.values()
                 .any(|value| value.as_str() == Some(NULL_STRING_ARGUMENT))
@@ -2753,6 +2784,7 @@ fn tool_execution_context(
         })?;
     Ok(
         ToolExecutionContext::new(ctx.session_id.clone(), ctx.turn_id.clone(), sandbox)
+            .with_assigned_read(session.assigned_read.as_ref().map(|(binding, _)| binding.clone()))
             .with_work_audit(
                 session
                     .active_turn_control()
@@ -3616,6 +3648,9 @@ async fn resume_after_approval_with_store(
         )?;
     }
     let pending = session.resolve_approval(&actor)?;
+    // Pending calls are immutable and can be consumed only once. Never
+    // manufacture a new offer at resume from the now-current registry.
+    let explorer_offer = session.pending_explorer_offer.take();
     let turn_id = session.current_turn().cloned().ok_or_else(|| {
         CoreError::TurnRejected("approval resume without an active turn".to_owned())
     })?;
@@ -3706,6 +3741,15 @@ async fn resume_after_approval_with_store(
             ApprovalReply::Decision(ApprovalResolution::Approve) => {
                 // Die einzige Stelle, die eine Zustimmung melden darf: hier
                 // steht fest, dass genau dieser Aufruf freigegeben wurde.
+                if !explorer_preflight::allows(session, &pending.call, explorer_offer.as_ref()) {
+                    let denied = ToolCallResult::error(explorer_preflight::REFUSAL.to_owned());
+                    notify_tool_outcome(session, pending.call.name.as_str(), &pending.call.arguments, &denied);
+                    notify_tool_progress(session);
+                    session.history_mut().push_tool_result(pending.call.id.clone(), denied.clone(), 0);
+                    persist_last(session, store).await?;
+                    emit_unexecuted_completion(session, &ctx.turn_id, pending.call.id, denied);
+                    return drive_turn(session, model, store, approvals, &ctx, handle, control).await;
+                }
                 note_grant_answer(session, &pending.call, GrantAnswer::Approved);
                 // Zulassung beim `ToolCallMeter` (falls registriert): der nun
                 // genehmigte Aufruf wird gebucht, bevor er ausgeführt oder
@@ -4014,6 +4058,7 @@ async fn resume_after_approval_with_store(
                     // (`run_call_until_stop`).
                     // R18 D-D: das dritte Tupelfeld ist die Platzierung aus den
                     // Ausführer-Metadaten (`ToolExecutor::execute_placed`).
+                    let mut observed = None;
                     let executed: CoreResult<(PlacedCallResult, bool)> = async {
                         match find_executor(session, &pending.call.name) {
                             Some(executor) => {
@@ -4022,8 +4067,12 @@ async fn resume_after_approval_with_store(
                                         session,
                                         &ctx,
                                         control.cancel_token(),
-                                    ) {
-                                        Ok(execution_context) => {
+                                    )
+                                        .and_then(|ctx| {
+                                            let scope = session.open_local_dispatch_scope(&ctx, &pending.call)?;
+                                            Ok((ctx, scope))
+                                        }) {
+                                        Ok((execution_context, _dispatch_scope)) => {
                                             let (execution_context, discovered) =
                                                 prepare_tool_discovery(
                                                     session,
@@ -4032,6 +4081,11 @@ async fn resume_after_approval_with_store(
                                                 );
                                             let execution_context = execution_context
                                                 .with_lifetime_guard(permit.lifetime_guard());
+                                            if !explorer_preflight::allows(session, &pending.call, explorer_offer.as_ref()) {
+                                                return Ok::<_, CoreError>(((
+                                                    ToolCallResult::error(explorer_preflight::REFUSAL.to_owned()), 0, None,
+                                                ), false));
+                                            }
                                             let started = std::time::Instant::now();
                                             let (placed, stopped) = run_call_until_stop(
                                                 control.cancel_token(),
@@ -4067,6 +4121,7 @@ async fn resume_after_approval_with_store(
                                                 Ok(output) => output_to_result(output),
                                                 Err(e) => ToolCallResult::error(e.to_string()),
                                             };
+                                            observed = discovery::result_revision(pending.call.name.as_str(), &result);
                                             finish_tool_discovery(session, discovered, &mut result);
                                             (result, duration_ms, cancelled, placement)
                                         }
@@ -4168,7 +4223,7 @@ async fn resume_after_approval_with_store(
                             call_id: pending.call.id.clone(),
                             result: result_value.clone(),
                             duration_ms: result_duration_ms,
-                            placement: result_placement,
+                            placement: result_placement.clone(),
                         },
                     );
                     notify_tool_outcome(
@@ -4179,11 +4234,14 @@ async fn resume_after_approval_with_store(
                     );
                     notify_tool_progress(session);
                     session.history_mut().push_tool_result(
-                        pending.call.id,
+                        pending.call.id.clone(),
                         result_value,
                         result_duration_ms,
                     );
                     persist_last(session, store).await?;
+                    discovery::record_exploration(
+                        session, &pending.call, observed, result_placement.as_ref(), explorer_offer.as_ref(),
+                    );
                     drive_turn(session, model, store, approvals, &ctx, handle, control).await
                 }
             }
@@ -4511,6 +4569,9 @@ async fn drive_turn(
         // abort its own retry loop early; this `select!` is the backstop
         // for every provider, cancel-aware or not.
         let respond_session = session.id().clone();
+        let mut explorer_offer = explorer_preflight::Offer::capture(
+            session, &request, round_context.registered_tools,
+        );
         let capture = cancelled_reply::PartialReply::attach(&mut request, personal_compose);
         let response = tokio::select! {
             biased;
@@ -4522,6 +4583,9 @@ async fn drive_turn(
                 control.retry_progress(),
                 async {
                     let attempt = round_context.before_dispatch(session, ctx, &request)?;
+                    if let Some(offer) = explorer_offer.as_mut() {
+                        offer.context = attempt.clone();
+                    }
                     // A final revision check or ledger callback can itself
                     // trigger cancellation while this select arm is polled.
                     if control.cancel_token().reason().is_some() {
@@ -5221,6 +5285,10 @@ async fn drive_turn(
                 &call.arguments,
             )
             .await;
+            let session_denial = session_denial.or_else(|| {
+                (!explorer_preflight::allows(session, &call, explorer_offer.as_ref()))
+                    .then(|| explorer_preflight::REFUSAL.to_owned())
+            });
             let decision = match (session_denial, prepared.take(position)) {
                 (Some(message), _) => ApprovalDecision::Deny(message),
                 (None, Some(decision)) => decision,
@@ -5310,6 +5378,9 @@ async fn drive_turn(
                         })?;
                     }
                     session.begin_approval(call.clone(), request.clone(), actor, paused_at)?;
+                    if explorer_preflight::applies(session, &call.name) {
+                        session.pending_explorer_offer = explorer_offer.take();
+                    }
                     return Ok(TurnOutcome::AwaitingApproval {
                         call_id: call.id,
                         request,
@@ -5623,16 +5694,26 @@ async fn drive_turn(
             // normalen Tool-Fehler ans Modell zurückzuspielen.
             // R18 D-D: das dritte Tupelfeld ist die Platzierung aus den
             // Ausführer-Metadaten (`ToolExecutor::execute_placed`).
+            let mut observed = None;
             let executed: CoreResult<(PlacedCallResult, bool)> = async {
                 match find_executor(session, &call.name) {
                     Some(executor) => {
                         let (result, duration_ms, cancelled, placement) =
-                            match tool_execution_context(session, ctx, control.cancel_token()) {
-                                Ok(execution_context) => {
+                            match tool_execution_context(session, ctx, control.cancel_token())
+                                .and_then(|ctx| {
+                                    let scope = session.open_local_dispatch_scope(&ctx, &call)?;
+                                    Ok((ctx, scope))
+                                }) {
+                                Ok((execution_context, _dispatch_scope)) => {
                                     let (execution_context, discovered) =
                                         prepare_tool_discovery(session, execution_context, &call);
                                     let execution_context = execution_context
                                         .with_lifetime_guard(permit.lifetime_guard());
+                                    if !explorer_preflight::allows(session, &call, explorer_offer.as_ref()) {
+                                        return Ok::<_, CoreError>(((
+                                            ToolCallResult::error(explorer_preflight::REFUSAL.to_owned()), 0, None,
+                                        ), false));
+                                    }
                                     let started = std::time::Instant::now();
                                     // Fix B (Moduldoku „Siebter Nachtrag"): racet
                                     // den Aufruf selbst gegen `control`s
@@ -5663,6 +5744,7 @@ async fn drive_turn(
                                         Ok(output) => output_to_result(output),
                                         Err(e) => ToolCallResult::error(e.to_string()),
                                     };
+                                    observed = discovery::result_revision(call.name.as_str(), &result);
                                     finish_tool_discovery(session, discovered, &mut result);
                                     (result, duration_ms, cancelled, placement)
                                 }
@@ -5771,7 +5853,7 @@ async fn drive_turn(
                     call_id: call_id_for_event,
                     result: result_value.clone(),
                     duration_ms: result_duration_ms,
-                    placement: result_placement,
+                    placement: result_placement.clone(),
                 },
             );
             // d. ToolResult in History.
@@ -5779,7 +5861,7 @@ async fn drive_turn(
             notify_tool_progress(session);
             session
                 .history_mut()
-                .push_tool_result(call.id, result_value, result_duration_ms);
+                .push_tool_result(call.id.clone(), result_value, result_duration_ms);
             persist_last(session, store).await?;
             if let Some(abort_reason) = abort_reason {
                 let remaining: Vec<ToolCall> = tool_call_iter.map(|(_, call)| call).collect();
@@ -5793,6 +5875,9 @@ async fn drive_turn(
                 )
                 .await;
             }
+            discovery::record_exploration(
+                session, &call, observed, result_placement.as_ref(), explorer_offer.as_ref(),
+            );
         }
 
         // Runden-Ende-Beobachtung (Addendum F+G): alle Tool-Ergebnisse dieser

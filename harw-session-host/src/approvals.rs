@@ -31,6 +31,9 @@ pub struct ApprovalReplay {
 
 /// Durable approval state as the host needs it.
 pub trait ApprovalBackend: Send + Sync {
+    /// Only the mounted durable backend can issue a patch continuation.
+    fn durable(&self) -> Option<&crate::DurableApprovals> { None }
+
     /// Strict read of the pending requests of one session.
     fn pending(&self, session: &SessionId) -> Result<Vec<ApprovalRequest>, HostError>;
 
@@ -74,6 +77,17 @@ pub trait ApprovalBackend: Send + Sync {
         actor: &ApprovalActor,
         now: jiff::Timestamp,
     ) -> Result<ResolveOutcome, HostError>;
+
+    /// The caller has already checked transport, session, capability and
+    /// revocation. A legacy backend can resolve but cannot attest a job.
+    fn resolve_at_ingress(
+        &self, request: &ApprovalId, decision: ReviewDecision, reason: Option<String>,
+        identity: &crate::identity::ClientIdentity, tenant: Option<&harw_types::TenantId>,
+        now: jiff::Timestamp,
+    ) -> Result<ResolveOutcome, HostError> {
+        let _ = tenant;
+        self.resolve(request, decision, reason, &identity.actor, now)
+    }
 
     /// Record a timeout on the exact parked request. A true result means
     /// a host timeout was persisted. A user decision cannot be overwritten.

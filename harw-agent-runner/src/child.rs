@@ -4,7 +4,7 @@
 //! # Description
 //! [`run_child`] drives the named agent's own `harwness_sdk::Session`,
 //! translating its live events, approvals and result into
-//! `harwness.agent-child/v1` frames (`crate::child_protocol`) written to
+//! `harwness.agent-child/v2` frames (`crate::child_protocol`) written to
 //! stdout, and applying the parent's `Task`/`Message`/`Answer`/`Cancel`/
 //! `Budget`/`Mode`/`Rights` frames read from stdin. stderr carries logs only
 //! — never a protocol frame.
@@ -44,7 +44,6 @@
 //! exercised against a real (but offline) `harwness_sdk::Session` without a
 //! child process, a parent, or a bundle on disk — see the tests below.
 
-#[cfg(test)]
 use std::collections::BTreeSet;
 use std::future::{Future as _, poll_fn};
 use std::pin::pin;
@@ -80,7 +79,7 @@ type ModelReplies = Option<Arc<crate::worker_model::WorkerModelClient>>;
 type ModelReplies = ();
 
 /// Runs this process as the child named `agent_id` in `ctx`'s bundle,
-/// speaking `harwness.agent-child/v1` over stdio.
+/// speaking `harwness.agent-child/v2` over stdio.
 ///
 /// # Returns
 /// `ExitCode::SUCCESS` after a regular `Result` frame (whatever its
@@ -195,6 +194,21 @@ async fn run_child_async(
         return ExitCode::FAILURE;
     };
 
+    if let Err(error) = crate::require_standalone_role(&child_ir) {
+        eprintln!("harw-agent-runner: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    // A separately enrolled worker enters its own artifact only through
+    // its authenticated mount. Plain stdio must always select a child.
+    let mounted_root = mount_cancellation.is_some() && agent_id == ctx.agent.root_id();
+    if !wait_for_handoff && (agent_id == ctx.agent.root_id()
+        || crate::job_child_backend::requires_isolated_launch(&child_ir.requirements))
+    {
+        eprintln!("harw-agent-runner: invalid self assignment or missing isolation");
+        return ExitCode::FAILURE;
+    }
+    let mut assigned = None;
     let stdout = tokio::io::BufWriter::new(output);
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<ChildToParent>();
     let writer = tokio::spawn(run_writer(stdout, outbound_rx));
@@ -215,6 +229,7 @@ async fn run_child_async(
     let mut parent_rights: Option<ChildRights> = None;
     let mut budget: Option<Budget> = None;
     let mut mode = harwness_sdk::Mode::Plan;
+    let mut mode_received = false;
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     let mut model_replies: ModelReplies = None;
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
@@ -242,6 +257,35 @@ async fn run_child_async(
             }
         };
         match decode_line::<ParentToChild>(&line) {
+            Ok(ParentToChild::Assignment {
+                digest, path, onward_write, onward_edit, onward_process,
+            }) => {
+                if wait_for_handoff || assigned.is_some() || parent_rights.is_some()
+                    || digest != ctx.agent.digest().to_string()
+                {
+                    return fail_with(outbound_tx, writer, "invalid assignment frame".into()).await;
+                }
+                match ctx.agent.replay_assignment(&path, &agent_id) {
+                    Ok(agent) => {
+                        let mut grants = BTreeSet::new();
+                        for (name, enabled) in [
+                            ("fs.write", onward_write),
+                            ("fs.edit", onward_edit),
+                            ("shell.exec", onward_process),
+                        ] {
+                            if enabled {
+                                if !agent.may_pass_tool(name) {
+                                    return fail_with(outbound_tx, writer,
+                                        "assignment exceeds child relay ceiling".into()).await;
+                                }
+                                grants.insert(name.to_owned());
+                            }
+                        }
+                        assigned = Some((agent, grants));
+                    }
+                    Err(error) => return fail_with(outbound_tx, writer, error.to_string()).await,
+                }
+            }
             #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
             Ok(ParentToChild::ProjectSnapshot { offer }) => {
                 if mount_cancellation.is_none() || project_offered || model_replies.is_some() {
@@ -288,10 +332,10 @@ async fn run_child_async(
                     )
                     .await;
                 }
-                let agent = match ctx.agent.for_agent(&agent_id) {
-                    Ok(agent) => agent.with_rights(rights),
-                    Err(error) => return fail_with(outbound_tx, writer, error.to_string()).await,
-                };
+                if !mounted_root {
+                    return fail_with(outbound_tx, writer, "missing worker mount".into()).await;
+                }
+                let agent = ctx.agent.as_ref().clone().with_rights(rights);
                 return run_project_read(&agent, &path, attempt, &mut stdin, outbound_tx, writer)
                     .await;
             }
@@ -326,6 +370,9 @@ async fn run_child_async(
                     return fail_with(outbound_tx, writer, "Rights must precede Task".to_owned())
                         .await;
                 }
+                if !wait_for_handoff && !mode_received {
+                    return fail_with(outbound_tx, writer, "Mode must precede assigned Task".into()).await;
+                }
                 break (task, context, continue_from);
             }
             Ok(ParentToChild::Rights {
@@ -354,17 +401,17 @@ async fn run_child_async(
                 budget = Some(next);
             }
             Ok(ParentToChild::Mode { mode: next }) => {
+                if mode_received {
+                    return fail_with(outbound_tx, writer, "duplicate Mode".into()).await;
+                }
+                mode_received = true;
                 mode = match next {
                     crate::child_protocol::ChildMode::Plan => harwness_sdk::Mode::Plan,
                     crate::child_protocol::ChildMode::Live => harwness_sdk::Mode::Work,
                 };
             }
-            Ok(_) => {}
-            Err(error) => {
-                let _ = outbound_tx.send(ChildToParent::Error {
-                    message: error.to_string(),
-                });
-            }
+            Ok(_) => return fail_with(outbound_tx, writer, "unexpected frame before Task".into()).await,
+            Err(error) => return fail_with(outbound_tx, writer, error.to_string()).await,
         }
     };
     // `parent_rights` is always `Some` here: the loop refuses a `Task`
@@ -377,16 +424,29 @@ async fn run_child_async(
         &parent_rights,
         budget.as_ref(),
     );
-    let selected = match ctx.agent.for_agent(&agent_id) {
-        Ok(agent) => agent,
-        Err(error) => {
-            return fail_with(outbound_tx, writer, format!("cannot select child: {error}")).await;
+    let mut relay = BTreeSet::new();
+    let selected = if mounted_root {
+        ctx.agent.as_ref().clone()
+    } else if wait_for_handoff {
+        match ctx.agent.for_agent(&agent_id) {
+            Ok(agent) => agent,
+            Err(error) => return fail_with(outbound_tx, writer, error.to_string()).await,
         }
+    } else if let Some((agent, grants)) = assigned {
+        if !grants.is_empty() && !matches!(mode, harwness_sdk::Mode::Work) {
+            return fail_with(outbound_tx, writer, "relay requires live mode".into()).await;
+        }
+        relay = grants;
+        agent
+    } else {
+        return fail_with(outbound_tx, writer, "missing child assignment".into()).await;
     };
-    let auto_approve = rights.full_access;
-    // `with_rights` intersects with what `for_agent` already carries, so
-    // this can only narrow further.
-    ctx.agent = Arc::new(selected.with_rights(rights));
+    let mut selected = selected.with_assignment_tools(rights, &relay);
+    if !matches!(mode, harwness_sdk::Mode::Work) {
+        selected = selected.with_flags(&RightsFlags { read_only: true, ..RightsFlags::default() });
+    }
+    ctx.agent = Arc::new(selected);
+    let auto_approve = ctx.agent.rights().full_access;
     let approvals = Arc::new(RelayApprovals::new(outbound_tx.clone()));
     let (turn_done, done) = oneshot::channel();
     let (reader_started, started) = oneshot::channel();

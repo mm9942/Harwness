@@ -13,7 +13,7 @@
 //!    wartend; `/kanban approve` bzw. `reject` entscheidet.
 //! 3. **Mit Freigabe**: der Rollen-Agent läuft über den Plan-Knoten-Pfad des
 //!    Workers (`EntryKind::JobPlanNode`, `RuntimeNarrowing`): lesende Rollen
-//!    mit `ReadOnlyExplore` und `{Read}`, alle anderen mit `Full` und
+//!    mit ihrem gebundenen Profil, schreibende Rollen nur nach Prüfung mit
 //!    höchstens `{Read, Write}` — Prozess-, Netz- und Host-Rechte entstehen
 //!    auf diesem Einstieg nie. Lease-Verlängerung (Heartbeat) übernimmt der
 //!    `DurableJobRunner`; Token- und Wanduhr-Budget deckeln wie bei
@@ -90,7 +90,7 @@ pub(super) struct KanbanGate {
     /// Wissensspeicher mit der Karte.
     knowledge: Arc<KnowledgeStore>,
     /// Wer freigegeben hat; `None` = keine gültige Freigabe (anfragen).
-    approved_by: Option<String>,
+    approval: Option<harw_session_store::JobApproval>,
 }
 
 /// Prüft vor dem Claim, ob ein `kanban_card`-Job bearbeitet werden kann.
@@ -105,10 +105,11 @@ pub(super) fn gate(
     context: &JobWorkerContext,
 ) -> Option<KanbanGate> {
     let knowledge = Arc::clone(context.knowledge.as_ref()?);
-    let approved_by = match store.get_approval(&record.job.id) {
-        Ok(Some(approval)) if is_kanban_approval(&approval, record.revision) => {
-            Some(actor_label(&approval.approved_by))
-        }
+    let approval = match store.get_approval(&record.job.id) {
+        Ok(Some(approval)) if is_kanban_approval(&approval, record.revision)
+            && approval.work_id == record.job.id
+            && approval.unblocked_lease_epoch == Some(record.lease_epoch)
+            && &approval.approved_by == record.scope.submitter() => Some(approval),
         Ok(_) => None,
         Err(error) => {
             let error = withhold_part(store, error);
@@ -122,7 +123,7 @@ pub(super) fn gate(
     };
     Some(KanbanGate {
         knowledge,
-        approved_by,
+        approval,
     })
 }
 
@@ -204,6 +205,36 @@ fn annotate(
     }
 }
 
+// A risk classification is never itself a launch profile. Keep the exact
+// installed surface and refuse roles needing a different execution owner.
+fn card_worker(role: &str) -> Option<(JobEntry, RegistryProfile)> {
+    use harw_registry_defaults::profile::{is_orchestrator_role, profile_for_role};
+    if is_orchestrator_role(role) { return None; }
+    let profile = profile_for_role(role)?;
+    let (kind, may_write) = match (role_access(role), profile) {
+        (RoleAccess::ReadOnly, RegistryProfile::ReadOnlyExplore) => (PlanNodeKind::Explore, false),
+        (RoleAccess::Write, RegistryProfile::MemoryStewardship | RegistryProfile::WorkspaceEdit) =>
+            (PlanNodeKind::Coding, true),
+        _ => return None,
+    };
+    Some((JobEntry::PlanNode { kind, may_write }, profile))
+}
+
+fn approval_matches(
+    approval: &harw_session_store::JobApproval,
+    claim: &JobClaim, card: &BoundCard, notes: &CardNotes,
+) -> bool {
+    let Ok(expected) = harw_ops::kanban::approval_binding(
+        &card.board_id, &card.record, &card.role, notes,
+    ) else { return false };
+    approval.work_id == claim.token.work_id && claim.job.id == approval.work_id
+        && card.record.work_id.as_ref() == Some(&approval.work_id)
+        && approval.unblocked_lease_epoch.and_then(|n| n.checked_add(1)) == Some(claim.token.epoch)
+        && claim.scope.submitter() == &approval.approved_by
+        && approval.note.as_deref().and_then(|s| s.rsplit_once(": "))
+            .is_some_and(|(_, binding)| binding == expected)
+}
+
 /// Führt einen geclaimten `kanban_card`-Job aus (siehe Moduldoku).
 pub(super) async fn execute_kanban_claim(
     mut claim: JobClaim,
@@ -230,7 +261,15 @@ pub(super) async fn execute_kanban_claim(
     let access = role_access(&card.role);
     let risk = risk_label(access.risk());
 
-    let Some(approved_by) = gate.approved_by else {
+    let Some((entry, profile)) = card_worker(&card.role) else {
+        return blocked(BlockKind::Capability);
+    };
+    let Ok(card_notes) = notes::load_notes(store, &card.board_id, &card.record.id) else {
+        return blocked(BlockKind::NeedsInput);
+    };
+    let Some(approval) = gate.approval.filter(|approval| {
+        approval_matches(approval, &claim, &card, &card_notes)
+    }) else {
         annotate(
             store,
             &card,
@@ -274,22 +313,7 @@ pub(super) async fn execute_kanban_claim(
         return blocked(BlockKind::Capability);
     };
 
-    let (entry, profile) = match access {
-        RoleAccess::ReadOnly => (
-            JobEntry::PlanNode {
-                kind: PlanNodeKind::Explore,
-                may_write: false,
-            },
-            RegistryProfile::ReadOnlyExplore,
-        ),
-        RoleAccess::Write | RoleAccess::Host => (
-            JobEntry::PlanNode {
-                kind: PlanNodeKind::Coding,
-                may_write: true,
-            },
-            RegistryProfile::Full,
-        ),
-    };
+    let approved_by = actor_label(&approval.approved_by);
     let sandbox = match job_sandbox(entry, &runtime_root.cwd) {
         Ok(sandbox) => sandbox,
         Err(reason) => {
@@ -297,7 +321,6 @@ pub(super) async fn execute_kanban_claim(
             return finish_failed(store, &card, &work_id, super::sanitize_failure(&reason));
         }
     };
-    let card_notes = notes::load_notes(store, &card.board_id, &card.record.id).unwrap_or_default();
     let narrowing = RuntimeNarrowing {
         write_scope: sandbox.write_scope().clone(),
         registry_profile: profile,
@@ -365,6 +388,18 @@ pub(super) async fn execute_kanban_claim(
         Ok(assembled) => assembled,
         Err(reason) => return finish_failed(store, &card, &work_id, reason),
     };
+
+    // Re-read after assembly, before the first model call. Never replace
+    // the reviewed prompt with the newer data.
+    let current = bound_card(store, &work_id).ok().and_then(|live| {
+        let notes = notes::load_notes(store, &live.board_id, &live.record.id).ok()?;
+        Some(approval_matches(&approval, &claim, &live, &notes))
+    });
+    if current != Some(true)
+        || job_store.get_approval(&work_id).ok().flatten().as_ref() != Some(&approval)
+    {
+        return blocked(BlockKind::AwaitingApproval);
+    }
 
     annotate(
         store,
@@ -470,10 +505,14 @@ fn report(
                 .unwrap_or("")
                 .trim()
                 .to_owned();
-            let partial = result
-                .get("budget_exhausted")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
+            if summary.is_empty() || summary == NO_ASSISTANT_TEXT {
+                return blocked(BlockKind::NeedsInput);
+            }
+            let partial = match result.get("budget_exhausted") {
+                None => false,
+                Some(serde_json::Value::Bool(value)) => *value,
+                Some(_) => return blocked(BlockKind::NeedsInput),
+            };
             if partial {
                 annotate(
                     store,
@@ -498,7 +537,7 @@ fn report(
                 );
                 return blocked(BlockKind::NeedsInput);
             }
-            let review = card
+            let review = role_access(&card.role) != RoleAccess::ReadOnly || card
                 .record
                 .tags
                 .iter()
@@ -519,7 +558,7 @@ fn report(
                 ),
                 Some(CardResult::new(
                     now,
-                    ResultStatus::Succeeded,
+                    if review { ResultStatus::Partial } else { ResultStatus::Succeeded },
                     &summary,
                     role,
                     Some(work_id),
@@ -687,6 +726,33 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = KnowledgeStore::new(dir.path());
         Ok((dir, store))
+    }
+
+    #[test]
+    fn kanban_risk_and_a_stale_task_never_authorize_writes() -> TestResult {
+        assert!(matches!(card_worker("explorer"), Some((JobEntry::PlanNode {
+            may_write: false, .. }, RegistryProfile::ReadOnlyExplore))));
+        for role in ["executor", "unknown", " explorer ", "coding-orchestrator", "uia-worker"] {
+            assert!(card_worker(role).is_none(), "{role}");
+        }
+        let (_dir, store) = temporary_store()?;
+        let mut card = bound(&store, Vec::new())?;
+        let binding = |card: &BoundCard, notes: &CardNotes| harw_ops::kanban::approval_binding(
+            &card.board_id, &card.record, &card.role, notes,
+        ).map_err(|_| "unbound approval");
+        let mut notes = CardNotes::default();
+        let first = binding(&card, &notes)?;
+        notes.evidence.push("different".to_owned());
+        assert_ne!(binding(&card, &notes)?, first);
+        card.role = "memory-steward".to_owned();
+        assert_ne!(binding(&card, &CardNotes::default())?, first);
+        for value in [serde_json::json!({}), serde_json::json!({"assistant":"done"}),
+            serde_json::json!({"assistant":"done", "budget_exhausted":null})] {
+            let result = report(&store, &card, &WorkId::from_str("work-1"),
+                JobOutcome::Succeeded { result: value });
+            assert!(matches!(result, JobOutcome::Blocked { .. }));
+        }
+        Ok(())
     }
 
     #[test]

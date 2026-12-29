@@ -6,6 +6,39 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HarwOperationLifetimeTest {
+    @Test fun cancellationBetweenProbeAndCommitPreventsWrite() {
+        val lifetime = HarwOperationLifetime({}, {})
+        var writes = 0
+        lifetime.whileActive({ error("unexpected rejection") }) {
+            lifetime.cancel()
+            assertFalse(lifetime.commitIfActive { writes++; true })
+        }
+        assertEquals(0, writes)
+        lifetime.close()
+    }
+
+    @Test fun commitAndCancellationShareOneLinearizationPoint() {
+        val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val lifetime = HarwOperationLifetime({ events.add("cancel") }, {})
+        val started = java.util.concurrent.CountDownLatch(1)
+        val cancel = Thread {
+            started.countDown()
+            lifetime.cancel()
+        }
+        assertTrue(lifetime.commitIfActive {
+            assertTrue(Thread.holdsLock(lifetime))
+            cancel.start()
+            assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            events.add("applied")
+            true
+        })
+        cancel.join(5000)
+        assertFalse(cancel.isAlive)
+        assertEquals(listOf("applied", "cancel"), events)
+        assertFalse(lifetime.commitIfActive { error("replayed commit") })
+        lifetime.close()
+    }
+
     @Test fun closeDuringCallDefersDisposalAndRejectsFurtherWork() {
         val events = mutableListOf<String>()
         val lifetime = HarwOperationLifetime({ events.add("cancel") }, { events.add("dispose") })

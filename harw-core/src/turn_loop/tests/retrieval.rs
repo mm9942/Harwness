@@ -127,6 +127,47 @@ fn session_with_source(source: Arc<VersionedContext>, id: SessionId) -> TestResu
 #[derive(Default)]
 struct ContextWire(Mutex<Vec<Option<String>>>);
 
+#[tokio::test]
+async fn explorer_rechecks_the_model_context_after_an_approval_pause() -> TestResult {
+    let source = Arc::new(VersionedContext::default());
+    let template = session_with_source(source.clone(), SessionId::new())?;
+    let spawn = template.spawn_context().cloned().ok_or(TestError::Missing("fixture scope"))?;
+    let id = ToolCallId::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler = Arc::new(CountingApproval::new(vec![(
+        id.clone(), ApprovalDecision::AskUser(harw_types::ItemId::new()),
+    )]));
+    let registry = ExtensionRegistryBuilder::default()
+        .tool_provider(StubParallelProvider::instant(&["explore.projects"], calls.clone()))
+        .approval_handler(handler.clone())
+        .context_provider(source.clone()).map_err(ctx("versioned Explorer source"))?
+        .build();
+    let (events, _) = mpsc::unbounded_channel();
+    let mut session = AgentSession::new(AgentRole::Assistant, None, registry, events)
+        .with_spawn_context(spawn)
+        .with_tool_permission_check(|_, _| harw_tools::discovery::Gate::CheckAtDispatch)
+        .with_explorer_check(super::explorer::projects);
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = ScriptedModel::new(vec![
+        response_with(vec![ToolCall {
+            id: id.clone(), name: ToolName::new("explore.projects"), arguments: serde_json::json!({}),
+        }]),
+        crate::model::ModelResponse::text("done"),
+    ]);
+    let outcome = run_turn(&mut session, &model, &store, TurnInput::user("projects"))
+        .await.map_err(ctx("Explorer approval"))?;
+    assert!(matches!(outcome, TurnOutcome::AwaitingApproval { .. }));
+    source.generation.fetch_add(1, Ordering::SeqCst);
+    let actor = ApprovalActor::Operator { id: "test-operator".to_owned() };
+    resume_after_approval(&mut session, &model, &store, actor, ApprovalResolution::Approve)
+        .await.map_err(ctx("stale Explorer source"))?;
+    assert_eq!(handler.total_reviews(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(error_of(&error_results(&session), &id)
+        .is_some_and(|message| message.contains(explorer_preflight::REFUSAL)));
+    Ok(())
+}
+
 impl ModelProvider for ContextWire {
     fn respond<'a>(&'a self, request: ModelRequest) -> crate::model::ModelFuture<'a> {
         self.0

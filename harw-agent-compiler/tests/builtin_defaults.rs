@@ -161,8 +161,10 @@ impl RunnerProbe for FullRunner {
                 .iter()
                 .map(|feature| (*feature).to_owned())
                 .chain(Interface::ALL.iter().map(|i| i.as_str().to_owned()))
-                .collect(),
-            child_protocol: None,
+                .chain([harw_agent_dsl::ir_v2::BOUND_AGENT_IR_CAPABILITY.to_owned(),
+                        harw_agent_dsl::ir_v2::SELECTION_IR_CAPABILITY.to_owned()])
+                    .collect(),
+            child_protocol: Some("harwness.agent-child/v2".to_owned()),
             transport_manifest_versions: Vec::new(),
             transport_profiles: Vec::new(),
         })
@@ -210,6 +212,14 @@ fn test_auto_build_uia_builds_once_then_only_on_change() -> TestResult {
         return Err("a changed bundle rebuilds".into());
     };
     assert_ne!(digest, second);
-    assert_eq!(BinDir::new(env.bin_dir()).versions(&name)?.len(), 2);
+    let bin = BinDir::new(env.bin_dir());
+    assert_eq!(bin.versions(&name)?.len(), 2);
+    bin.use_version(&name, &digest)?;
+    assert!(matches!(
+        auto_build_uia(&env, &FullRunner),
+        AutoBuildOutcome::Built { digest, .. } if digest == second
+    ), "the successful marker belongs to a different installed binary");
+    assert_eq!(bin.versions(&name)?.len(), 2, "reuse the verified file");
+    assert_eq!(bin.current(&name).ok_or("restored UIA")?.record.artifact_digest, second);
     Ok(())
 }

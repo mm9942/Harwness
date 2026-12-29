@@ -24,9 +24,8 @@
 //!   (`SIGINT`) is wired to the same [`harwness_sdk::CancelHandle`] so it
 //!   *does* reach a turn that is actually running.
 //!
-//! Approval is the same [`super::approval::TerminalApproval`] `iface::cli`
-//! uses (shared, not reimplemented), remembering "immer" answers for the
-//! rest of the session across every turn, not just the current one.
+//! Like the CLI, this surface cannot use a terminal label or remembered
+//! answer to create an authenticated human actor for a compiled agent.
 //!
 //! Each turn's outcome is reported on stderr after it ends (dim, like tool
 //! calls); the REPL itself always exits `0` on a normal `/exit` or
@@ -44,7 +43,9 @@ use crate::context::RunnerContext;
 
 /// Entry point for `iface::Interface` (feature `repl`).
 pub fn run(ctx: RunnerContext) -> ExitCode {
-    let approvals = Arc::new(TerminalApproval::new(ctx.args.flags.full_access));
+    let approvals = Arc::new(TerminalApproval::new(
+        ctx.args.flags.full_access && ctx.agent.rights().full_access,
+    ));
     let harwness = match build_harwness(&ctx, approvals) {
         Ok(harwness) => harwness,
         Err(error) => {

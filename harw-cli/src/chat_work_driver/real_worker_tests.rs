@@ -384,7 +384,7 @@ fn admit_with_name(
                 max_parallel_workers: 1,
                 max_attempts_per_worker: 1,
                 stall_iterations: 6,
-                worker_role: "implementer".into(),
+                worker_role: "rust-implementer".into(),
                 judge_role: None,
                 verify: Vec::new(),
                 token_budget: None,

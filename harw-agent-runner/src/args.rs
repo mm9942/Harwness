@@ -189,12 +189,12 @@ mod tests {
     #[test]
     fn test_child_flags_require_each_other() {
         assert!(RunnerArgs::parse(args(&["--child", "explorer-1"])).is_err());
-        assert!(RunnerArgs::parse(args(&["--child-protocol", "harwness.agent-child/v1"])).is_err());
+        assert!(RunnerArgs::parse(args(&["--child-protocol", "harwness.agent-child/v2"])).is_err());
         let ok = RunnerArgs::parse(args(&[
             "--child",
             "explorer-1",
             "--child-protocol",
-            "harwness.agent-child/v1",
+            "harwness.agent-child/v2",
         ]));
         assert!(ok.is_ok());
     }

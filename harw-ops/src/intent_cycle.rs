@@ -160,10 +160,22 @@ pub struct CycleLimitArgs {
     pub max_stall_transitions: Option<u32>,
 }
 
+/// Explicitly reviewed lane. Missing keeps the existing adaptive contract.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionArg {
+    #[default]
+    Adaptive,
+    CompiledRead,
+    ScoredAdaptive,
+}
+
 /// Arguments of `intent_cycle.start`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntentCycleStartArgs {
+    #[serde(default)]
+    pub execution: ExecutionArg,
     #[serde(default)]
     pub objective: Option<String>,
     #[serde(default)]
@@ -172,9 +184,16 @@ pub struct IntentCycleStartArgs {
     pub acceptance: Vec<AcceptanceArg>,
     #[serde(default)]
     pub limits: Option<CycleLimitArgs>,
-    /// Optional token budget of the whole cycle.
-    #[serde(default)]
+    /// Omit for no model budget. Explicit null is invalid.
+    #[serde(default, deserialize_with = "present_budget")]
     pub token_budget: Option<u64>,
+    /// Required for scored acceptance only. Never count unrelated reads.
+    #[serde(default, deserialize_with = "present_budget")]
+    pub minimum_sources: Option<u64>,
+}
+
+fn present_budget<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(decoder).map(Some)
 }
 
 impl harw_operations::FromRawArgs for IntentCycleStartArgs {
@@ -231,8 +250,8 @@ impl harw_operations::OpArgsSchema for IntentCycleStartArgs {
             &[],
         );
         described_object_schema(
-            "Starts a durable, read-only intent cycle: the model explores the named files, \
-             a deterministic verifier checks each acceptance criterion. Returns the job id.",
+            "Start a durable read-only cycle with deterministic verification. \
+             Omitted execution retains the adaptive model route.",
             vec![
                 (
                     "objective",
@@ -241,7 +260,12 @@ impl harw_operations::OpArgsSchema for IntentCycleStartArgs {
                 ("read_targets", array_schema(target)),
                 ("acceptance", array_schema(criterion)),
                 ("limits", limits),
+                ("execution", harw_operations::op_schema::enum_string_schema(
+                    "compiled_read requires a check for each file and forbids model budget. scored_adaptive requires a positive token budget.",
+                    &["adaptive", "compiled_read", "scored_adaptive"],
+                )),
                 ("token_budget", integer_schema("Token budget of the cycle.")),
+                ("minimum_sources", integer_schema("Positive minimum distinct verified paths, required only for scored_adaptive.")),
             ],
             &["objective", "read_targets", "acceptance"],
         )
@@ -399,7 +423,18 @@ pub fn spec_from_args(
         }
     }
     let limits = narrow_limits(args.limits.as_ref().unwrap_or(&CycleLimitArgs::default()))?;
-    let spec = ReadOnlyCycleSpec::new(objective, read_targets, acceptance, Some(limits));
+    use harw_plan_bridge::cycle_spec::Execution;
+    let mut spec = ReadOnlyCycleSpec::new(objective, read_targets, acceptance, Some(limits));
+    spec.execution = match (args.execution, args.token_budget, args.minimum_sources) {
+        (ExecutionArg::Adaptive, _, None) => Execution::Adaptive,
+        (ExecutionArg::CompiledRead, None, None) => Execution::CompiledRead {
+            definition: spec.read_definition().map_err(|e| invalid(e.to_string()))?.digest(),
+        },
+        (ExecutionArg::ScoredAdaptive, Some(token_budget), Some(minimum_sources))
+            if token_budget > 0 && minimum_sources > 0 =>
+            Execution::ScoredAdaptive { token_budget, minimum_sources },
+        _ => return Err(invalid("execution policy and token budget do not match".to_owned())),
+    };
     spec.plan(intent_id)
         .map_err(|error| invalid(error.to_string()))?;
     Ok(spec)
@@ -512,6 +547,7 @@ async fn intent_cycle_start(
             "kind": INTENT_CYCLE_JOB_KIND,
             "intent_id": input.intent_id,
             "intent_digest": input.spec.digest().to_string(),
+            "execution": input.spec.execution,
         })),
     })
 }
@@ -1216,6 +1252,46 @@ mod tests {
         assert_eq!(input.spec.limits.max_transitions, 8);
         assert!(input.spec.plan(&input.intent_id).is_ok());
         assert_eq!(record.job.retry.max_attempts, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn execution_policy_requires_an_exact_budget_contract() -> TestResult {
+        use harw_plan_bridge::cycle_spec::Execution;
+        let mut args = start_args();
+        args["execution"] = serde_json::json!("compiled_read");
+        let parse = |value| serde_json::from_value::<IntentCycleStartArgs>(value);
+        let spec = spec_from_args(&parse(args.clone()).map_err(ctx("decode"))?, "intent-x")
+            .map_err(ctx("compiled"))?;
+        assert_eq!(spec.execution, Execution::CompiledRead {
+            definition: spec.read_definition().map_err(ctx("definition"))?.digest(),
+        });
+        let mut altered = spec;
+        altered.objective.push('!');
+        assert!(altered.plan("intent-x").is_err());
+        args["token_budget"] = serde_json::json!(10);
+        assert!(spec_from_args(&parse(args.clone()).map_err(ctx("decode"))?, "intent-x").is_err());
+        args["execution"] = serde_json::json!("scored_adaptive");
+        assert!(spec_from_args(&parse(args.clone()).map_err(ctx("decode"))?, "intent-x").is_err());
+        args["minimum_sources"] = serde_json::Value::Null;
+        assert!(parse(args.clone()).is_err());
+        args["minimum_sources"] = serde_json::json!(0);
+        assert!(spec_from_args(&parse(args.clone()).map_err(ctx("decode"))?, "intent-x").is_err());
+        args["minimum_sources"] = serde_json::json!(1);
+        let measured = spec_from_args(&parse(args.clone()).map_err(ctx("decode"))?, "intent-x")
+            .map_err(ctx("scored"))?;
+        assert_eq!(measured.execution, Execution::ScoredAdaptive { token_budget: 10, minimum_sources: 1 });
+        args["token_budget"] = serde_json::json!(0);
+        assert!(spec_from_args(&parse(args.clone()).map_err(ctx("decode"))?, "intent-x").is_err());
+        args["token_budget"] = serde_json::Value::Null;
+        assert!(parse(args.clone()).is_err());
+        args = start_args();
+        args["execution"] = serde_json::json!("scored_adaptive");
+        assert!(spec_from_args(&parse(args.clone()).map_err(ctx("decode"))?, "intent-x").is_err());
+        for bad in [serde_json::Value::Null, serde_json::json!("unknown")] {
+            args["execution"] = bad;
+            assert!(parse(args.clone()).is_err());
+        }
         Ok(())
     }
 

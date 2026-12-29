@@ -96,11 +96,18 @@ pub enum JobDelivery {
     Root,
 }
 
+// The root and its journal collection are one authority boundary. Two
+// independent OnceLocks permitted binding a different spawner after bind(None).
+#[derive(Debug)]
+struct JobRouterBinding {
+    root: SessionId,
+    comms: Option<Arc<ChildComms>>,
+}
+
 /// Zustellung von Job-Ereignissen (siehe Moduldoku).
 #[derive(Debug, Default)]
 pub struct JobEventRouter {
-    comms: OnceLock<Arc<ChildComms>>,
-    root: OnceLock<SessionId>,
+    binding: OnceLock<JobRouterBinding>,
     agent_events: OnceLock<AgentEventHub>,
     root_notes: Mutex<VecDeque<JobNotification>>,
     ui_events: Mutex<VecDeque<JobNotification>>,
@@ -123,10 +130,7 @@ impl JobEventRouter {
     /// keine Kinder) und die Wurzel-Sitzung nach. Ein zweiter Aufruf ändert
     /// nichts.
     pub fn bind(&self, comms: Option<Arc<ChildComms>>, root: SessionId) {
-        if let Some(comms) = comms {
-            let _ = self.comms.set(comms);
-        }
-        let _ = self.root.set(root);
+        let _ = self.binding.set(JobRouterBinding { root, comms });
     }
 
     /// Hängt den Agenten-Bus an (Invalidierungssignal für die Oberfläche).
@@ -137,45 +141,17 @@ impl JobEventRouter {
     /// Die Wurzel-Sitzung, sobald gebunden.
     #[must_use]
     pub fn root(&self) -> Option<&SessionId> {
-        self.root.get()
+        self.binding.get().map(|binding| &binding.root)
     }
 
-    /// Vorfahren von `session`: Elternteil, Großelternteil, …, Wurzel.
-    ///
-    /// # Beschreibung
-    /// Läuft die Journale des Spawners ([`ChildComms::parent_of`]) nach oben,
-    /// bis eine Sitzung ohne Journal (die Wurzel) erreicht ist. Ohne
-    /// gebundenen Spawner: nur die Wurzel (falls `session` nicht selbst die
-    /// Wurzel ist).
+    /// Only a complete chain of journal edges confers ancestor control over
+    /// a new job. Notification fallback to the UI never grants stop authority.
     #[must_use]
     pub fn ancestors(&self, session: &SessionId) -> Vec<String> {
-        let mut chain: Vec<String> = Vec::new();
-        let root = self.root.get();
-        if root == Some(session) {
-            return chain;
-        }
-        let mut cursor = session.clone();
-        if let Some(comms) = self.comms.get() {
-            while chain.len() < MAX_LINEAGE_HOPS {
-                let Some(parent) = comms.parent_of(&cursor) else {
-                    break;
-                };
-                if chain.iter().any(|seen| seen == parent.as_str()) {
-                    break;
-                }
-                chain.push(parent.as_str().to_owned());
-                if root == Some(&parent) {
-                    return chain;
-                }
-                cursor = parent;
-            }
-        }
-        if let Some(root) = root
-            && !chain.iter().any(|seen| seen == root.as_str())
-        {
-            chain.push(root.as_str().to_owned());
-        }
-        chain
+        let Some(JobRouterBinding { root, comms: Some(comms) }) = self.binding.get() else {
+            return Vec::new();
+        };
+        comms.verified_job_ancestors(session, root, MAX_LINEAGE_HOPS)
     }
 
     /// Die Elternkette als [`JobLineage`] für `job_tools`.
@@ -193,13 +169,13 @@ impl JobEventRouter {
     /// # Returns
     /// Den tatsächlichen Empfänger.
     pub fn route(&self, notification: JobNotification) -> JobDelivery {
-        let root = self.root.get();
+        let root = self.root();
         let mut delivery = JobDelivery::Root;
         for session in notification.owner.delivery_chain() {
             if root.is_some_and(|root| root.as_str() == session) {
                 break;
             }
-            let Some(comms) = self.comms.get() else {
+            let Some(comms) = self.binding.get().and_then(|binding| binding.comms.as_ref()) else {
                 continue;
             };
             let Ok(id) = SessionId::try_from_str(session) else {
@@ -620,6 +596,49 @@ mod tests {
             JobEvent::Progress { lines: 2, .. }
         ));
         Ok(())
+    }
+
+    #[test]
+    fn job_control_requires_an_unbroken_chain_to_the_bound_root() {
+        let root = SessionId::new();
+        let worker = SessionId::new();
+        let mid = SessionId::new();
+        let foreign = SessionId::new();
+        let comms = Arc::new(ChildComms::default());
+        let router = JobEventRouter::new();
+        let lineage = router.lineage();
+        let owner = || JobOwner::new(worker.as_str(), lineage.ancestors(&worker));
+        assert!(owner().ancestors.is_empty());
+        router.bind(Some(Arc::clone(&comms)), root.clone());
+        assert!(!owner().may_control(root.as_str()));
+        comms.open_journal(&worker, &mid, "worker", None);
+        assert!(!owner().may_control(mid.as_str()));
+        comms.open_journal(&mid, &worker, "loop", None);
+        assert!(owner().ancestors.is_empty());
+        comms.open_journal(&mid, &foreign, "detached", None);
+        assert!(owner().ancestors.is_empty());
+        comms.open_journal(&mid, &root, "assigned", None);
+        let assigned = owner();
+        assert!(assigned.may_control(worker.as_str()));
+        assert!(assigned.may_control(mid.as_str()));
+        assert!(assigned.may_control(root.as_str()));
+        assert!(!assigned.may_control(foreign.as_str()));
+        assert!(comms.verified_job_ancestors(&worker, &root, 1).is_empty());
+        comms.close_journal(&mid);
+        assert!(owner().ancestors.is_empty());
+    }
+
+    #[test]
+    fn late_spawner_cannot_supply_control_to_an_unrelated_root() {
+        let router = JobEventRouter::new();
+        let root = SessionId::new();
+        let worker = SessionId::new();
+        router.bind(None, root.clone());
+        let foreign = Arc::new(ChildComms::default());
+        foreign.open_journal(&worker, &root, "worker", None);
+        router.bind(Some(foreign), SessionId::new());
+        assert_eq!(router.root(), Some(&root));
+        assert!(router.ancestors(&worker).is_empty());
     }
 
     /// Ohne gebundenen Spawner endet die Kette bei der Wurzel.

@@ -448,7 +448,7 @@ mod tests {
         assert!(names("tools").contains(&"profile"));
         assert_eq!(names("matrix"), ["show", "list", "replay", "compare"]);
         assert_eq!(names("jobs"), ["list", "show", "stop", "logs"]);
-        assert_eq!(names("dream"), ["list", "show", "run", "status", "review"]);
+        assert_eq!(names("dream"), ["list", "show", "run", "status", "review", "learn"]);
         assert_eq!(
             names("palace"),
             [

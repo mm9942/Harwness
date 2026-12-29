@@ -1,4 +1,4 @@
-//! Proposed private harw-tool-frontend/src/lib.rs. No runner or authority.
+//! Frontend tools and host-bound projection consumer. No ambient authority.
 #![forbid(unsafe_code)]
 
 use harw_extension_api::contributors::ToolProvider;
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 mod admission;
+pub mod compiler_owner;
 pub mod evidence;
 pub mod handoff;
 pub use admission::{check_tree, FrontendOwner, Frozen, JobRequest, OwnerFuture, Resolved, Witness};

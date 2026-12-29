@@ -362,6 +362,24 @@ pub trait PlanStore: Send + Sync {
         })
     }
 
+    /// Compare active contents and approval metadata under the same writer
+    /// lock as the revision CAS. Neither check may re-enter a store. Empty
+    /// batches run both checks without publishing any mutation.
+    ///
+    /// # Errors
+    /// Unsupported stores must refuse. A failed check publishes no events.
+    fn apply_snapshot_checked(
+        &self,
+        _plan: &PlanId,
+        _actions: Vec<PlanAction>,
+        _actor: &str,
+        _expected_rev: RevisionId,
+        _check_target: &dyn Fn(&Plan, PlanMeta) -> PlanResult<()>,
+        _before_publish: &dyn Fn() -> PlanResult<()>,
+    ) -> PlanResult<PlanRevision> {
+        Err(PlanError::CatalogUnsupported { operation: "apply_snapshot_checked" })
+    }
+
     // ── Plan-Katalog (Runde 5, Teil P) ──────────────────────────────────────
     //
     // Die Standardimplementierungen beschreiben einen Store mit höchstens

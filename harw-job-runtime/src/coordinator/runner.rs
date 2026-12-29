@@ -77,6 +77,9 @@
 //! `now + remaining`) and a shifted persisted [`AttemptRecord`] deadline
 //! for recovery.
 
+pub mod python;
+use python::{Dispatch, ReviewedPythonSpec};
+
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -454,6 +457,9 @@ struct Inner<S, E> {
     outputs: Mutex<HashMap<String, OutputFiles>>,
     /// Stdio handoffs of jobs submitted with [`SubmitOptions::stdio_handoff`].
     handoffs: Mutex<HashMap<String, StdioHandoff>>,
+    /// Only the one-shot Python entry may set this. No process record
+    /// or restart can create a reviewed completion channel.
+    python: std::sync::OnceLock<(WorkId, ReviewedPythonSpec)>,
 }
 
 /// Coordinates a job store and an executor (Job-Runtime-Doc §14).
@@ -589,6 +595,35 @@ impl<I> AttemptRecord<I> {
         runner: &RunnerId,
         attempt: &AttemptId,
     ) -> bool {
+        if python::kind(&stored.job.kind) {
+            let Ok(spec) = ReviewedPythonSpec::from_record(stored) else { return false };
+            if self.python_commitment != Some(spec.commitment()) || self.epoch != 1
+                || self.recovered || self.identity.is_some() || self.pid.is_some()
+                || stored.cancellation.is_some() || stored.job.attempts != 0
+                || attempt_id_for(&stored.job.id, 1).ok().as_ref() != Some(attempt)
+            {
+                return false;
+            }
+            if self.state == LifecycleState::Succeeded {
+                let (Some(start), Some(deadline), Some(completed)) =
+                    (self.started_at, self.deadline, stored.completion.as_ref())
+                else { return false };
+                if self.exit != Some(ExitOutcome::Exited(0)) || self.cancellation.is_some()
+                    || self.reason.is_some() || start < stored.submitted_at
+                    || start > self.updated_at || self.updated_at > completed.completed_at
+                    || deadline.is_expired(completed.completed_at)
+                    || !self.sandbox.is_some_and(|s| s.satisfies(SandboxRequirement::Required))
+                    || !self.transitions.iter().map(|t| t.event()).eq([
+                        LifecycleEvent::Claim, LifecycleEvent::Start,
+                        LifecycleEvent::Spawned, LifecycleEvent::Succeed,
+                    ])
+                {
+                    return false;
+                }
+            }
+        } else if self.python_commitment.is_some() {
+            return false;
+        }
         stored.lease.is_none()
             && &stored.scope == scope
             && self.job_id == stored.job.id
@@ -627,6 +662,7 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
                 taps: Mutex::new(HashMap::new()),
                 outputs: Mutex::new(HashMap::new()),
                 handoffs: Mutex::new(HashMap::new()),
+                python: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -685,6 +721,13 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
             return Ok(None);
         };
         let record = AttemptRecord::<E::Identity>::from_bytes(attempt.as_str(), &bytes)?;
+        if let Some((bound, spec)) = self.inner.python.get() {
+            if bound != job || ReviewedPythonSpec::from_record(&stored).as_ref().ok() != Some(spec) {
+                return Ok(None);
+            }
+        } else if record.python_commitment.is_some() || python::kind(&stored.job.kind) {
+            return Ok(None);
+        }
         if !record.matches_completion(
             &stored,
             &self.inner.config.scope,
@@ -693,7 +736,12 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
         ) {
             return Ok(None);
         }
-        Ok(Some(result_of(&record, Output::default())))
+        let output = if record.python_commitment.is_some() {
+            Output::new(self.inner.config.output_capture)
+        } else {
+            Output::default()
+        };
+        Ok(Some(result_of(&record, output)))
     }
 
     /// Requests cancellation of an active job of this coordinator. Returns
@@ -826,21 +874,34 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
 
     // Both fresh submission and durable dispatch pass through the same atomic
     // claim, attempt identity allocation, registration and supervision path.
-    async fn start_record(
+    async fn start_record<D: Dispatch<E>>(
         &self,
         job_id: WorkId,
-        spec: JobSpec,
+        spec: D,
         options: SubmitOptions,
         expected: Option<(StoredJob, Option<ExistingJobReview>)>,
     ) -> Result<(JobHandle, Option<JobFrames>), RuntimeError> {
         let runner = self.inner.config.runner_id.clone();
         let terms_ttl = self.inner.lease_ttl;
         let claim_job = job_id.clone();
+        let python = self.inner.python.get();
+        if python.is_some() != spec.process().is_none() {
+            return Err(python::denied());
+        }
+        let reviewed = python.is_some();
         let claim = blocking(&self.inner.store, move |store| {
             let terms = ClaimTerms {
                 lease_ttl: terms_ttl,
                 now: Timestamp::now(),
             };
+            if reviewed {
+                let Some((record, Some(review))) = expected else {
+                    return Err(StoreError::Unsupported {
+                        operation: "reviewed Python claim", detail: "missing locked review".into(),
+                    });
+                };
+                return store.claim_python(python::DispatchKey(()), record, &runner, terms, review);
+            }
             match expected {
                 Some((record, Some(review))) => {
                     store.claim_reviewed_existing_job(record, &runner, terms, review)
@@ -850,6 +911,19 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
             }
         })
         .await?;
+        if let Some((bound, _)) = python {
+            if bound != &job_id || claim.job.id != job_id || !python::kind(&claim.job.kind)
+                || claim.scope != self.inner.config.scope || claim.lease.work_id != job_id
+                || claim.lease.holder != self.inner.config.runner_id.as_str()
+                || claim.lease.epoch != 1 || claim.lease.token() != claim.token
+                || claim.lease.nonce.trim().is_empty() || claim.job.attempts != 0
+                || claim.job.retry.max_attempts != 1 || claim.job.state != JobState::Running
+            {
+                return Err(python::denied());
+            }
+        } else if claim.job.kind != JobKind::Custom("process".into()) {
+            return Err(python::denied());
+        }
         let attempt_id = attempt_id_for(&job_id, claim.lease.epoch)?;
         if let Some(files) = options.output_files.clone() {
             self.inner
@@ -1067,6 +1141,11 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
         stored: StoredJob,
     ) -> Result<RecoveredJob, RuntimeError> {
         let inner = &self.inner;
+        if stored.job.kind != JobKind::Custom("process".into()) {
+            return Err(RuntimeError::InvalidConfig {
+                detail: "process recovery cannot recover a non-process record".into(),
+            });
+        }
         let job_id = stored.job.id.clone();
         let Some(lease) = stored.lease.clone() else {
             return Err(RuntimeError::InvalidConfig {
@@ -1483,6 +1562,9 @@ where
         Ok(()) => return Ok(()),
         Err(error) => error,
     };
+    if inner.python.get().is_some() {
+        return Err(refused);
+    }
     let Some(expired_at) = lapsed_at(&refused) else {
         return Err(refused);
     };
@@ -1500,6 +1582,15 @@ where
     E: Executor,
 {
     let claim = claim.clone();
+    if let Some((bound, spec)) = inner.python.get() {
+        if *bound != claim.job.id || !python::kind(&claim.job.kind) {
+            return Err(python::denied());
+        }
+        let spec = spec.clone();
+        return blocking(&inner.store, move |store| {
+            store.complete_python(python::DispatchKey(()), &claim, &spec, outcome)
+        }).await;
+    }
     blocking(&inner.store, move |store| {
         store.transition(
             &claim,
@@ -1824,11 +1915,11 @@ where
 }
 
 /// Runs a freshly claimed job: its first attempt and every retry.
-async fn run_job<S, E>(
+async fn run_job<S, E, D: Dispatch<E>>(
     inner: &Arc<Inner<S, E>>,
     claim: JobClaim,
     attempt_id: AttemptId,
-    spec: JobSpec,
+    spec: D,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<JobResult, RuntimeError>
 where
@@ -1844,7 +1935,7 @@ where
     )?;
     let ended = run_attempt(inner, &claim, record, &spec, cancel).await?;
     let usage = claim.job.usage.clone();
-    conclude(inner, &claim, Some(&spec), ended, 1, cancel, usage).await
+    conclude(inner, &claim, spec.process(), ended, 1, cancel, usage).await
 }
 
 /// Decides after attempt `attempt` ended: retry (as long as the policy
@@ -2121,6 +2212,9 @@ where
     })
     .await
     .map(|_| ());
+    if inner.python.get().is_some() {
+        return renewed;
+    }
     match renewed.as_ref().err().and_then(lapsed_at) {
         Some(expired_at) => renew_lapsed(inner, claim, expired_at).await,
         None => renewed,
@@ -2186,11 +2280,11 @@ where
 }
 
 /// Drives one claimed attempt (`record` is `Claimed`) to its end.
-async fn run_attempt<S, E>(
+async fn run_attempt<S, E, D: Dispatch<E>>(
     inner: &Arc<Inner<S, E>>,
     claim: &JobClaim,
     record: AttemptRecord<E::Identity>,
-    spec: &JobSpec,
+    spec: &D,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<AttemptEnd<E::Identity>, RuntimeError>
 where
@@ -2199,10 +2293,11 @@ where
 {
     let mut record = record;
     let ctx = attempt_context(inner, &claim.job.id, &record.attempt_id, claim.lease.epoch);
+    record.python_commitment = inner.python.get().map(|(_, p)| p.commitment());
     record.apply(LifecycleEvent::Start, Timestamp::now())?;
     persist(inner, &record).await?;
 
-    let preparation = if let Some(prepare) = inner.executor.prepare(spec, &ctx) {
+    let preparation = if let Some(prepare) = spec.process().and_then(|p| inner.executor.prepare(p, &ctx)) {
         let (result, lease_lost) = prepare_claimed_attempt(inner, claim, prepare).await;
         if let Some(detail) = lease_lost {
             record.cancellation = Some(CancellationCause::LeaseLost);
@@ -2220,8 +2315,10 @@ where
         Ok(())
     };
 
-    let deadline = match spec.resources.wall_timeout {
-        Some(timeout) => Some(Deadline::after(Timestamp::now(), timeout).map_err(|error| {
+    let requirement = spec.requirement();
+    let anchor = if inner.python.get().is_some() { claim.lease.acquired_at } else { Timestamp::now() };
+    let deadline = match spec.wall_timeout() {
+        Some(timeout) => Some(Deadline::after(anchor, timeout).map_err(|error| {
             RuntimeError::InvalidSpec(SpecError::InvalidResource {
                 resource: "wall_timeout",
                 constraint: if matches!(error, harw_job_core::DeadlineError::Overflow { .. }) {
@@ -2238,11 +2335,14 @@ where
     // stale ownership before invoking the executor and preserve the Starting
     // record for recovery; a stale runner must not finalize the job.
     let checked_claim = claim.clone();
+    let reviewed = inner.python.get().cloned();
     let lease = blocking(&inner.store, move |store| {
         let mut current = store.load_job(&checked_claim.job.id)?;
         if current.job.state != JobState::Running
             || current.scope != checked_claim.scope
             || current.job.kind != checked_claim.job.kind
+            || reviewed.as_ref().is_some_and(|(work, spec)|
+                &current.job.id != work || !spec.same_claim(&current, &checked_claim))
         {
             return Err(StoreError::StaleLease {
                 id: checked_claim.job.id.as_str().to_owned(),
@@ -2284,7 +2384,14 @@ where
         });
     }
 
-    let started = match preparation.and_then(|()| inner.executor.start(spec, &ctx)) {
+    if inner.python.get().is_some() && deadline.is_none_or(|d| d.instant() <= Timestamp::now()) {
+        record.cancellation = Some(CancellationCause::Deadline);
+        return Ok(AttemptEnd {
+            ctx, record, output: Output::default(), event: LifecycleEvent::Cancel,
+            reason: Some("reviewed launch deadline expired".into()), write_record: true,
+        });
+    }
+    let started = match preparation.and_then(|()| spec.launch(&inner.executor, &ctx)) {
         Ok(started) => started,
         Err(error) => {
             let reason = match &error {
@@ -2314,8 +2421,19 @@ where
 
     // Defense in depth: never count an attempt as Running whose known
     // enforcement contradicts a hard requirement.
+    if inner.python.get().is_some()
+        && (record.identity.is_some() || record.pid.is_some()
+            || !record.sandbox.is_some_and(|report| report.satisfies(SandboxRequirement::Required)))
+    {
+        run.cancel();
+        record.exit = Some(drain(&mut run).await);
+        return Ok(AttemptEnd {
+            ctx, record, output: Output::default(), event: LifecycleEvent::Fail,
+            reason: Some("policy: unverified reviewed launch".into()), write_record: true,
+        });
+    }
     if let Some(report) = record.sandbox
-        && !report.satisfies(spec.sandbox)
+        && !report.satisfies(requirement)
     {
         run.cancel();
         let exit = drain(&mut run).await;
@@ -2350,7 +2468,7 @@ where
             sandbox: record.sandbox,
         });
     }
-    Ok(supervise(inner, claim, ctx, record, run, spec.sandbox, cancel).await)
+    Ok(supervise(inner, claim, ctx, record, run, requirement, cancel).await)
 }
 
 /// Keeps the existing lease while staging and joins the blocking task even
@@ -2461,10 +2579,19 @@ where
         cause = Some(CancellationCause::User);
         run.cancel();
     }
+    let reviewed = inner.python.get().is_some();
+    let mut invalid_stream = false;
     let (exit, late_report) = loop {
         let armed = cause.is_none();
         tokio::select! {
             event = run.next_event() => match event {
+                Some(AttemptEvent::Stdout(_) | AttemptEvent::Stderr(_) | AttemptEvent::Error(_))
+                    if reviewed => {
+                    // A sealed worker has no diagnostic or output channel.
+                    // Never publish, log or persist unsolicited bytes.
+                    invalid_stream = true;
+                    run.cancel();
+                }
                 Some(AttemptEvent::Stdout(chunk)) => {
                     emit(&|| JobFrame::Stdout(Arc::from(chunk.as_slice())));
                     output.stdout(&chunk);
@@ -2495,7 +2622,7 @@ where
             _ = heartbeat.tick(), if lease_lost.is_none() => {
                 match renew(inner, claim).await {
                     Ok(()) => {}
-                    Err(error) if error.is_lease_lost() => {
+                    Err(error) if reviewed || error.is_lease_lost() => {
                         tracing::warn!(job = %ctx.job_id, %error, "lease lost; stopping attempt");
                         lease_lost = Some(error.to_string());
                         if cause.is_none() {
@@ -2522,6 +2649,20 @@ where
             }
         }
     };
+    if reviewed {
+        // A ready exit must not win a select race with a cancellation,
+        // deadline, contradictory sandbox report or lost claim.
+        if cause.is_none() && *cancel.borrow() {
+            cause = Some(CancellationCause::User);
+        }
+        if cause.is_none() && (record.deadline.is_none_or(|d| d.is_expired(Timestamp::now()))
+            || deadline_at.is_none_or(|deadline| Instant::now() >= deadline))
+        {
+            cause = Some(CancellationCause::Deadline);
+        }
+        invalid_stream |= late_report != record.sandbox
+            || !late_report.is_some_and(|s| s.satisfies(SandboxRequirement::Required));
+    }
     if late_report.is_some() {
         record.sandbox = late_report;
     }
@@ -2538,7 +2679,11 @@ where
         cause,
         lease_lost,
     };
-    let (event, reason) = decide(&ending, requirement, record.sandbox.as_ref());
+    let (event, reason) = if invalid_stream && ending.cause.is_none() && ending.lease_lost.is_none() {
+        (LifecycleEvent::Fail, Some("invalid reviewed worker terminal evidence".into()))
+    } else {
+        decide(&ending, requirement, record.sandbox.as_ref())
+    };
     let reason = if notes.is_empty() {
         reason
     } else {

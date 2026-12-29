@@ -948,7 +948,8 @@ mod tests {
         assert_eq!(wire["hints"][1]["kind"], "uncertain");
         assert!(!batch.input_json.contains("slot_id") && !batch.input_json.contains("tab-only"));
         document.accept_batch(sample().content.frame, 0, r#"{"values":["A","B","C"]}"#.into(), 10)?;
-        assert_eq!(document.finish_confirmed(sample().content.frame)?.len(), 3);
+        let generated = document.finish_confirmed(sample().content.frame)?;
+        assert_eq!(document.take_if_current(sample().content.frame, generated)?.len(), 3);
         let legacy = session.prepare_external_document(provider.clone(), account.clone(), model.clone(),
             "ja".into(), "de".into(), sample().content.frame)?;
         assert!(!legacy.take_confirmed_batch(sample().content.frame, 0)?.input_json.contains("hints"));

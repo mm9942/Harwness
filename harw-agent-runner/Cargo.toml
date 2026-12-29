@@ -21,9 +21,8 @@ name = "harw-agent-runner"
 path = "src/main.rs"
 
 [features]
-# Every built-in interface plus every provider feature is on by default: a
-# generic runner binary (the one `harw-agent-compiler` probes and ships
-# before a native build narrows it) must serve any compiled agent.
+# Built-in interfaces and established providers are on by default.
+# Python planning requires explicit linkage and a mounted owner.
 default = [
     "cli",
     "repl",
@@ -109,6 +108,7 @@ tool-lens = []
 tool-obsidian = []
 tool-plan = []
 tool-process = []
+tool-python-plan = ["harw-runtime/tool-python-plan", "harwness-sdk/tool-python-plan"]
 tool-shell = []
 tool-sudo = []
 tool-sys = []

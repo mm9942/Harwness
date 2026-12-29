@@ -52,6 +52,23 @@ pub const MAX_CYCLE_LIMITS: CycleLimits = CycleLimits {
     max_stall_transitions: 8,
 };
 
+/// Only legacy jobs omit the execution field. Explicit null and unknown
+/// policies fail decoding. An older worker rejects both new wire shapes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Execution {
+    #[default]
+    Adaptive,
+    CompiledRead { definition: ContentDigest },
+    /// Request a local coverage measurement once at proposed acceptance.
+    /// Multiple checks on one normalized source contribute only one sample.
+    ScoredAdaptive { token_budget: u64, minimum_sources: u64 },
+}
+
+impl Execution {
+    fn legacy(&self) -> bool { *self == Self::Adaptive }
+}
+
 /// The approved description of one read-only intent cycle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,12 +83,16 @@ pub struct ReadOnlyCycleSpec {
     pub acceptance: BTreeMap<String, ContentCheck>,
     /// Effective limits (already narrowed below [`MAX_CYCLE_LIMITS`]).
     pub limits: CycleLimits,
+    /// Included in the approved spec for new execution modes.
+    #[serde(default, skip_serializing_if = "Execution::legacy")]
+    pub execution: Execution,
 }
 
 /// Why a spec is not admissible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CycleSpecError {
     UnsupportedSchema,
+    InvalidExecution,
     BlankObjective,
     ObjectiveTooLong,
     NoReadTargets,
@@ -87,6 +108,7 @@ pub enum CycleSpecError {
 impl fmt::Display for CycleSpecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidExecution => f.write_str("invalid cycle execution policy or graph commitment"),
             Self::UnsupportedSchema => f.write_str("unsupported intent cycle spec schema"),
             Self::BlankObjective => f.write_str("objective is required"),
             Self::ObjectiveTooLong => {
@@ -136,12 +158,44 @@ impl ReadOnlyCycleSpec {
             read_targets,
             acceptance,
             limits: limits.unwrap_or(DEFAULT_CYCLE_LIMITS),
+            execution: Execution::Adaptive,
         }
+    }
+
+    /// Compile exactly one read and one verification per required target.
+    /// No extra declared path enters the schedule. The commitment is computed
+    /// over the descriptors and the base spec, excluding its own pin.
+    ///
+    /// # Errors
+    /// Refuses unbound targets and graphs exceeding the transition ceiling.
+    pub fn read_definition(&self) -> Result<crate::cycle_definition::CycleDefinition, CycleSpecError> {
+        use crate::cycle_definition::{Builder, Descriptor, Phase, PhaseId};
+        let mut base = self.clone();
+        base.execution = Execution::Adaptive;
+        let mut builder = Builder::new(&base);
+        let targets: BTreeSet<_> = base.acceptance.values().map(|check| &check.target).collect();
+        if targets.len() != base.read_targets.len() { return Err(CycleSpecError::InvalidExecution); }
+        for (index, target) in targets.into_iter().enumerate() {
+            if index >= 31 { return Err(CycleSpecError::InvalidExecution); }
+            let n = u16::try_from(index).map_err(|_| CycleSpecError::InvalidExecution)? * 2;
+            let read = PhaseId(n + 1);
+            builder = builder.phase(Phase {
+                id: read, after: Vec::new(), operation: Descriptor::Read { target: target.clone() },
+            }).and_then(|b| b.phase(Phase {
+                id: PhaseId(n + 2), after: vec![read], operation: Descriptor::Verify { read },
+            })).map_err(|_| CycleSpecError::InvalidExecution)?;
+        }
+        builder.build().map_err(|_| CycleSpecError::InvalidExecution)
     }
 
     /// Canonical digest of the approved intent payload.
     #[must_use]
     pub fn digest(&self) -> ContentDigest {
+        if let Execution::CompiledRead { definition } = self.execution
+            && self.read_definition().is_ok_and(|graph| graph.digest() == definition)
+        {
+            return definition;
+        }
         // `BTreeMap` keys serialize sorted; the struct field order is fixed.
         // Serializing plain strings, integers and maps cannot fail; should it
         // ever, the `Debug` rendering still covers every field, so distinct
@@ -201,6 +255,12 @@ impl ReadOnlyCycleSpec {
         .map_err(CycleSpecError::Targets)?;
         let checks = AcceptanceChecks::new(self.acceptance.clone(), &targets)
             .map_err(CycleSpecError::Checks)?;
+        match self.execution {
+            Execution::CompiledRead { definition } if self.read_definition()?.digest() != definition =>
+                return Err(CycleSpecError::InvalidExecution),
+            Execution::ScoredAdaptive { token_budget: 0, .. } | Execution::ScoredAdaptive { minimum_sources: 0, .. } => return Err(CycleSpecError::InvalidExecution),
+            _ => {}
+        }
         let intent = self.intent(intent_id);
         checks
             .ensure_covers(&intent.acceptance)

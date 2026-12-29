@@ -43,9 +43,13 @@ fn compile(source: &str, target: &str) -> TestResult<AgentIr> {
 }
 
 fn embedded_agent() -> TestResult<EmbeddedAgent> {
-    let ir = compile(ROOT_DEF, "acme.agent.sdk-embedded@1")?;
+    embedded_source(ROOT_DEF)
+}
+
+fn embedded_source(source: &str) -> TestResult<EmbeddedAgent> {
+    let ir = compile(source, "acme.agent.sdk-embedded@1")?;
     let root = AgentInput {
-        id: "root".to_owned(),
+        id: ir.id.to_string(),
         name: "root".to_owned(),
         ir: serde_json::to_value(&ir)?,
         files: Vec::new(),
@@ -117,5 +121,57 @@ fn embedded_needs_neither_an_active_uia_nor_a_default_provider() -> TestResult {
     // ignorierten) Root-Space — `.embedded(..)` allein muss genügen.
     let harwness = builder(&fixture, agent)?.build()?;
     let _session = harwness.session()?;
+    Ok(())
+}
+
+#[test]
+fn compiled_ingress_never_becomes_a_human_or_inherits_operator_permissions() -> TestResult {
+    use harw_types::{IngressSurface, PermissionTier, PrincipalKind};
+    use harwness_sdk::EmbeddedIngress;
+    let agent = embedded_agent()?;
+    for (ingress, surface) in [
+        (EmbeddedIngress::Cli, IngressSurface::Cli),
+        (EmbeddedIngress::Mcp, IngressSurface::Mcp),
+        (EmbeddedIngress::Http, IngressSurface::Web),
+        (EmbeddedIngress::Tui, IngressSurface::Tui),
+        (EmbeddedIngress::Child, IngressSurface::Child),
+    ] {
+        let principal = ingress.principal(&agent);
+        assert_eq!(principal.kind(), PrincipalKind::Model);
+        assert_eq!(principal.id(), agent.root_id());
+        assert_eq!(principal.surface(), surface);
+        assert_eq!(principal.tier(), PermissionTier::Observer);
+        assert!(principal.approval_actor().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn compiled_identity_and_narrowed_approval_policy_cannot_be_overridden() -> TestResult {
+    use harw_runtime::embedded::RightsFlags;
+    use harwness_sdk::{ApprovalPolicy, SdkError};
+    let f = fixture()?;
+    let agent = embedded_agent()?.with_flags(&RightsFlags::default());
+    for id in ["local-cli", "local-tui", "sdk:local", "acme.agent.other@1"] {
+        let result = builder(&f, agent.clone())?.principal_id(id).build();
+        assert!(matches!(result, Err(SdkError::InvalidInput { field: "principal_id", .. })));
+    }
+    let renamed = builder(&f, agent.clone())?.agent("other").build();
+    assert!(matches!(renamed, Err(SdkError::InvalidInput { field: "agent", .. })));
+    let automatic = builder(&f, agent.clone())?.approval_policy(ApprovalPolicy::FullAccess).build();
+    assert!(matches!(automatic, Err(SdkError::InvalidInput { field: "approval_policy", .. })));
+    let exact = builder(&f, agent.clone())?.principal_id(agent.root_id()).build()?;
+    let _session = exact.session()?;
+    Ok(())
+}
+
+#[test]
+fn required_plan_without_independent_host_owner_denies_sdk_session() -> TestResult {
+    let source = ROOT_DEF.replace("fs.read", "py3.plan")
+        + "\n[selection]\nrequires = [\"py3.plan\"]\n";
+    let f = fixture()?;
+    let sdk = builder(&f, embedded_source(&source)?)?.build()?;
+    assert!(matches!(sdk.session(), Err(harwness_sdk::SdkError::Setup { detail })
+        if detail.contains("py3.plan")));
     Ok(())
 }

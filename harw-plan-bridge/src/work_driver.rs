@@ -125,7 +125,9 @@ use time::{Duration, OffsetDateTime};
 /// Rolle, unter der ein delegierter Worker startet, wenn die Spec
 /// (`[work_driver] worker_role` der IR, [`WorkDriveInput::worker_role`])
 /// keine nennt.
-pub const DEFAULT_WORKER_ROLE: &str = "implementer";
+/// Nur eine Auswahl. Ohne registriertes Profil, Manifest und Auftrag
+/// erhält diese Rolle weder Schreibrecht noch eine Ersatzrolle.
+pub const DEFAULT_WORKER_ROLE: &str = "rust-implementer";
 
 /// Scope-ID des Workers, der Bewerter-Lücken ohne zuständigen Worker übernimmt.
 pub const JUDGE_FOLLOWUP_SCOPE: &str = "judge-followup";
@@ -753,6 +755,14 @@ pub struct WorkDrivePlan {
 pub struct WorkDriver;
 
 impl WorkDriver {
+    /// Eine optionale Empfehlung darf weder nach dem Ende des Laufbudgets
+    /// noch auf einem zeitlich unmöglichen Snapshot angefordert werden.
+    /// Dieselben harten Grenzen wie bei der deterministischen Entscheidung.
+    #[must_use]
+    pub fn has_review_budget(input: &WorkDriveInput<'_>) -> bool {
+        input.usage.started_at <= input.now && limit_hit(input).is_none()
+    }
+
     /// Leitet aus dem Snapshot die nächsten Schritte ab (rein, deterministisch).
     ///
     /// # Arguments
@@ -763,6 +773,117 @@ impl WorkDriver {
     /// ist oder nur auf laufende Worker gewartet wird.
     pub fn decide(input: &WorkDriveInput<'_>) -> WorkDrivePlan {
         Self::decide_inner(input, None)
+    }
+
+    /// Decide against one successful observation from the current attempt.
+    /// The caller must fence the job, lease, scope, goal revision and plan
+    /// before passing the receipts, and recheck them before any effect.
+    /// Historical or plan-node evidence cannot fill a gap in this observation.
+    ///
+    /// An independently verified finished wave may release its scheduling
+    /// slots for disjoint, ready successors. Keep all durable worker records
+    /// and never transfer a predecessor's assignment to its successor.
+    #[must_use]
+    pub fn decide_with_receipts(
+        input: &WorkDriveInput<'_>,
+        plan: Option<&Plan>,
+        receipts: &[harw_plan::EvidenceRef],
+    ) -> WorkDrivePlan {
+        if is_terminal(input.goal.status) {
+            return Self::decide(input);
+        }
+        if input.goal.status != GoalStatus::Active
+            || *input.verification != VerificationState::Passed
+            || input.workers.iter().any(|worker| !is_done(worker))
+            || input.usage.started_at > input.now
+            || !current_observations(receipts)
+            || !same_observation_tail(input.goal, receipts)
+            || !harw_plan::goal::coherent_command_expectations(
+                input.goal.acceptance_criteria.iter().flat_map(|item| &item.verification)
+                    .chain(input.goal.invariants.iter().flat_map(|item| &item.verification)),
+            )
+        {
+            return plan_reconciliation("Aktuelle abgeschlossene Verifikation fehlt.".into());
+        }
+
+        let mut observed = input.goal.clone();
+        observed.evidence = receipts.to_vec();
+        let report = harw_plan::goal::evaluate_goal_with_evidence(&observed, None);
+        if report.criteria_met != input.report.criteria_met
+            || report.criteria_open != input.report.criteria_open
+            || report.invariants_violated != input.report.invariants_violated
+            || report.coverage != input.report.coverage
+        {
+            return plan_reconciliation("Zielbericht und aktuelle Belege widersprechen sich.".into());
+        }
+        let current = WorkDriveInput { goal: &observed, report: &report, ..*input };
+        let Some(plan) = plan else {
+            if observed.plan_id.is_some() || observed.plan_revision.is_some() {
+                return plan_reconciliation("Gebundener Plan fehlt.".into());
+            }
+            let decision = Self::decide(&current);
+            if decision.steps.is_empty() && !report.criteria_open.is_empty() {
+                return plan_reconciliation("Offene Kriterien ohne freien, gebundenen Scope.".into());
+            }
+            return decision;
+        };
+        if report.criteria_open.is_empty() || input.workers.is_empty() {
+            return Self::decide_with_plan(&current, plan);
+        }
+        let met: BTreeSet<_> = report.criteria_met.iter().copied().collect();
+        let remaining: Vec<_> = input.workers.iter()
+            .filter(|worker| worker.scope.criteria.iter().any(|index| !met.contains(index)))
+            .cloned()
+            .collect();
+        if remaining.len() == input.workers.len() {
+            return Self::decide_with_plan(&current, plan);
+        }
+        let mut schedule = match PlanSchedule::new(&observed, plan) {
+            Ok(schedule) => schedule,
+            Err(reason) => return plan_reconciliation(reason),
+        };
+        // A description or verification match alone is a legacy scheduling
+        // hint. Never use it to release a slot or move to a successor.
+        let exact: BTreeSet<_> = observed.acceptance_criteria.iter().enumerate()
+            .filter_map(|(index, criterion)| {
+                let wire = serde_json::to_value(criterion).ok()?;
+                plan.nodes.iter().any(|node| {
+                    node.assignment.is_none()
+                        && node.forbidden_scope.is_empty()
+                        && node.write_scope.iter().all(|path| matches!(path, PathOrSymbol::Path(_)))
+                        && node.acceptance_criteria.iter()
+                            .any(|own| serde_json::to_value(own).is_ok_and(|value| value == wire))
+                }).then_some(index)
+            })
+            .collect();
+        schedule.history.retain(|index, _| exact.contains(index));
+        let mut verified = observed.clone();
+        verified.acceptance_criteria = report.criteria_met.iter()
+            .map(|&index| observed.acceptance_criteria[index].clone())
+            .collect();
+        if observed.plan_id.as_ref() != Some(&plan.id)
+            || observed.plan_revision != Some(plan.revision)
+            || (remaining.is_empty() && input.judge.is_some())
+            || !harw_plan::goal::completion_supported(&verified, receipts)
+            || !schedule.completed_wave(input.workers)
+        {
+            return plan_reconciliation("Vorgängerwelle oder Planbindung nicht belegt.".into());
+        }
+        // Exclude the historical paths *before* selecting candidates, so an
+        // overlap does not displace a later, independent ready node at cap 1.
+        schedule.dispatch.retain(|index, candidate| {
+            exact.contains(index) && exact_paths(candidate)
+                && input.workers.iter().all(|worker| !scopes_overlap(candidate, &worker.scope))
+        });
+        let hints: Vec<_> = schedule.dispatch.values().cloned().collect();
+        let successor = WorkDriveInput {
+            workers: &remaining,
+            scope_hints: &hints,
+            ..current
+        };
+        let mut result = Self::decide_inner(&successor, Some(&schedule));
+        schedule.guard_steps(&successor, &mut result);
+        result
     }
 
     /// Entscheidet mit einem gebundenen Plan-Snapshot statt unverbindlichen Hinweisen.
@@ -819,6 +940,15 @@ impl WorkDriver {
         let quiescent = workers.iter().all(|worker| is_settled(worker));
 
         if quiescent && view.ready_to_propose(input) {
+            // Coverage and judge output do not preserve command exits. Require
+            // the current goal's actual receipts even for the proposal.
+            if !harw_plan::goal::completion_supported(input.goal, &input.goal.evidence) {
+                out.steps.push(WorkDriveStep::Escalate {
+                    worker_id: None,
+                    question: "Die Verifikation belegt die aktuellen Zielkriterien nicht vollständig.".into(),
+                });
+                return out;
+            }
             out.steps.push(WorkDriveStep::ProposeAchieved {
                 evidence_summary: evidence_summary(input, &workers),
             });
@@ -851,10 +981,60 @@ impl WorkDriver {
     }
 }
 
+/// Never release scheduling slots on the strength of an earlier successful
+/// run with identical coverage. The owning runner also fences job and epoch.
+fn same_observation_tail(goal: &Goal, receipts: &[harw_plan::EvidenceRef]) -> bool {
+    let Ok(batch) = harw_plan::goal::verified_batch(goal) else { return false };
+    if batch.revision != goal.revision {
+        return false;
+    }
+    let tail = batch.items;
+    tail == receipts
+}
+
+/// The verifier runs each admitted command or artifact once. Two exits
+/// for the same command, even with separate digests, cannot both be current.
+fn current_observations(receipts: &[harw_plan::EvidenceRef]) -> bool {
+    use harw_plan::EvidenceKind;
+    let mut commands = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    !receipts.is_empty() && receipts.iter().all(|item| {
+        if item.actor != "runtime:work-driver"
+            || item.digest.is_none_or(|digest| digest.as_bytes() == &[0; 32])
+            || item.locator.trim().is_empty()
+        {
+            return false;
+        }
+        match item.kind {
+            EvidenceKind::CargoTest | EvidenceKind::Clippy | EvidenceKind::VerifiedCommand => {
+                let Some((exit, cmd)) = item.locator.strip_prefix("verified-command/v1/")
+                    .and_then(|value| value.split_once('/')) else { return false };
+                !cmd.trim().is_empty()
+                    && exit.parse::<i32>().is_ok_and(|code| {
+                        harw_plan::goal::command_receipt_locator(cmd, code) == item.locator
+                    })
+                    && commands.insert(cmd)
+            }
+            EvidenceKind::Diff => paths.insert(item.locator.as_str()),
+            _ => false,
+        }
+    })
+}
+
+/// A workspace marker or path alias cannot establish disjointness.
+fn exact_paths(scope: &WorkScope) -> bool {
+    !scope.owned_paths.is_empty() && scope.owned_paths.iter().all(|path| {
+        is_relative_path(path) && !path.contains(['*', '?', '[', '\\'])
+            && path.split('/').all(|segment| !matches!(segment, "" | ".") && segment == segment.trim())
+    })
+}
+
 /// Ausschließlich aus dem aktuellen Plan abgeleitete Scheduling-Sicht.
 struct PlanSchedule {
     dispatch: BTreeMap<usize, WorkScope>,
     continuation: BTreeMap<usize, WorkScope>,
+    // Completed nodes are retained for identity checks only, never dispatch.
+    history: BTreeMap<usize, WorkScope>,
     revision: harw_plan::RevisionId,
 }
 
@@ -879,6 +1059,7 @@ impl PlanSchedule {
         let mut schedule = Self {
             dispatch: BTreeMap::new(),
             continuation: BTreeMap::new(),
+            history: BTreeMap::new(),
             revision: plan.revision,
         };
         for (index, criterion) in goal.acceptance_criteria.iter().enumerate() {
@@ -897,7 +1078,7 @@ impl PlanSchedule {
                 )
                 || !matches!(
                     node.status,
-                    PlanNodeStatus::Ready | PlanNodeStatus::InProgress
+                    PlanNodeStatus::Ready | PlanNodeStatus::InProgress | PlanNodeStatus::Completed
                 )
                 || !harw_plan::graph::blocked_by(plan, &node.id).is_empty()
             {
@@ -932,12 +1113,30 @@ impl PlanSchedule {
                 owned_paths,
                 criteria: vec![index],
             };
+            schedule.history.insert(index, scope.clone());
+            if node.status == PlanNodeStatus::Completed {
+                continue;
+            }
             if node.status == PlanNodeStatus::Ready {
                 schedule.dispatch.insert(index, scope.clone());
             }
             schedule.continuation.insert(index, scope);
         }
         Ok(schedule)
+    }
+
+    fn completed_wave(&self, workers: &[WorkerState]) -> bool {
+        let mut ids = BTreeSet::new();
+        workers.iter().enumerate().all(|(index, worker)| {
+            let scope = &worker.scope;
+            !worker.worker_id.trim().is_empty()
+                && ids.insert(worker.worker_id.as_str())
+                && exact_paths(scope)
+                && Self::scope_matches(&self.history, scope)
+                && Self::scope_identity(&self.history, scope).as_deref() == Some(scope.id.as_str())
+                && claimed_criteria(worker).iter().all(|id| scope.criteria.contains(id))
+                && workers[..index].iter().all(|other| !scopes_overlap(scope, &other.scope))
+        })
     }
 
     fn scope_matches(scopes: &BTreeMap<usize, WorkScope>, scope: &WorkScope) -> bool {
@@ -996,6 +1195,20 @@ impl PlanSchedule {
                             .iter()
                             .all(|index| worker.scope.criteria.contains(index))
                 }),
+            _ => true,
+        });
+        // A later failure may address several historical workers. Count
+        // reactivation against the same live limit as new assignments.
+        let running = input.workers.iter().filter(|worker| worker.last_result.is_none()).count();
+        let mut slots = effective_cap(input).saturating_sub(running);
+        result.steps.retain(|step| match step {
+            WorkDriveStep::Delegate { .. }
+            | WorkDriveStep::Continue { .. }
+            | WorkDriveStep::Respawn { .. } => {
+                if slots == 0 { return false }
+                slots -= 1;
+                true
+            }
             _ => true,
         });
         let blocked = input
@@ -2620,6 +2833,14 @@ mod tests {
         fx.workers = vec![worker("w1", &[0, 1], &["src/a"], Some(WorkerOutcome::Done))];
         fx.verification = VerificationState::Passed;
 
+        for cmd in ["check k0", "check k1"] {
+            fx.goal.evidence.push(harw_plan::EvidenceRef {
+                kind: harw_plan::EvidenceKind::VerifiedCommand,
+                actor: "runtime:work-driver".into(), attached_at: now(),
+                locator: harw_plan::goal::command_receipt_locator(cmd, 0),
+                digest: Some(harw_types::ContentDigest::of(cmd.as_bytes())),
+            });
+        }
         let plan = fx.decide();
 
         match only_step(&plan)? {
@@ -2633,6 +2854,24 @@ mod tests {
             other => return Err(TestError::Unexpected(format!("{other:?}"))),
         }
         assert_eq!(fx.goal.status, GoalStatus::Active);
+        Ok(())
+    }
+
+    #[test]
+    fn a_green_projection_cannot_reuse_another_expected_exit() -> TestResult {
+        let mut fx = Fixture::new(goal_n(1), report(1, &[]));
+        fx.verification = VerificationState::Passed;
+        fx.goal.evidence.push(harw_plan::EvidenceRef {
+            kind: harw_plan::EvidenceKind::VerifiedCommand,
+            actor: "runtime:work-driver".into(), attached_at: now(),
+            locator: harw_plan::goal::command_receipt_locator("check k0", 3),
+            digest: Some(harw_types::ContentDigest::of(b"observed exit 3")),
+        });
+        assert!(matches!(only_step(&fx.decide())?, WorkDriveStep::Escalate { .. }));
+        fx.goal.acceptance_criteria[0].verification = vec![VerificationStep::Command {
+            cmd: "check k0".into(), expect_exit: 3,
+        }];
+        assert!(matches!(only_step(&fx.decide())?, WorkDriveStep::ProposeAchieved { .. }));
         Ok(())
     }
 
@@ -3290,6 +3529,147 @@ mod tests {
             only_step(&revised)?,
             WorkDriveStep::Escalate { .. }
         ));
+        Ok(())
+    }
+
+    fn verified_first_wave() -> TestResult<(Fixture, Plan, Vec<harw_plan::EvidenceRef>)> {
+        let mut fx = Fixture::new(
+            goal(vec![command_criterion("k0"), manual_criterion("review")]),
+            report(2, &[0, 1]),
+        );
+        fx.effective_parallel = Some(nonzero(1)?);
+        let plan = scheduling_plan(vec![
+            plan_node("first", vec![PathOrSymbol::new("src/a.rs")],
+                vec![fx.goal.acceptance_criteria[0].clone()]),
+            plan_node("second", vec![PathOrSymbol::new("docs/b.md")],
+                vec![fx.goal.acceptance_criteria[1].clone()]),
+        ])?;
+        fx.goal.plan_id = Some(plan.id.clone());
+        fx.goal.plan_revision = Some(plan.revision);
+        let initial = WorkDriver::decide_with_plan(&fx.input(), &plan);
+        let WorkDriveStep::Delegate { scope, .. } = only_step(&initial)? else {
+            return Err(TestError::Missing("first dispatch"));
+        };
+        assert_eq!(scope.criteria, vec![0]);
+        let mut first = worker("first-worker", &[0], &["src/a.rs"], Some(WorkerOutcome::Done));
+        first.scope = scope.clone();
+        fx.workers.push(first);
+        let receipts = vec![harw_plan::EvidenceRef {
+            kind: harw_plan::EvidenceKind::VerifiedCommand,
+            actor: "runtime:work-driver".into(),
+            attached_at: now(),
+            locator: harw_plan::goal::command_receipt_locator("check k0", 0),
+            digest: Some(harw_types::ContentDigest::of(b"checked first")),
+        }];
+        let marker = harw_plan::goal::verification_marker(
+            &fx.goal, "wd-1", 1, harw_types::ContentDigest::of(b"scope"), &receipts,
+        ).map_err(|error| TestError::Unexpected(error.to_string()))?;
+        fx.goal.evidence.extend(receipts.iter().cloned());
+        fx.goal.evidence.push(marker);
+        fx.goal.revision += 2;
+        fx.report = harw_plan::goal::evaluate_goal_with_evidence(&fx.goal, Some(&plan));
+        fx.verification = VerificationState::Passed;
+        Ok((fx, plan, receipts))
+    }
+
+    #[test]
+    fn current_wave_releases_only_a_disjoint_ready_slot_and_preserves_history() -> TestResult {
+        let (mut fx, plan, receipts) = verified_first_wave()?;
+        let original = fx.workers.clone();
+        let decision = WorkDriver::decide_with_receipts(&fx.input(), Some(&plan), &receipts);
+        let WorkDriveStep::Delegate { scope, task, .. } = only_step(&decision)? else {
+            return Err(TestError::Unexpected(format!("{decision:?}")));
+        };
+        assert_eq!(scope.criteria, vec![1]);
+        assert_eq!(scope.owned_paths, vec!["docs/b.md"]);
+        assert!(task.contains("review"));
+        assert_eq!(fx.workers, original);
+        assert_eq!(fx.goal.status, GoalStatus::Active);
+        assert_eq!(fx.report.criteria_open, vec![1]);
+
+        let mut second = worker("second-worker", &[1], &["docs/b.md"], Some(WorkerOutcome::Done));
+        second.scope = scope.clone();
+        fx.workers.push(second);
+        let judged = WorkDriver::decide_with_receipts(&fx.input(), Some(&plan), &receipts);
+        assert!(matches!(only_step(&judged)?, WorkDriveStep::Judge { criteria, .. }
+            if criteria.as_slice() == [1]));
+        fx.judge = Some(JudgeVerdict {
+            passed: false, comment: "missing".into(), missing: vec!["review".into()],
+        });
+        let follow = WorkDriver::decide_with_receipts(&fx.input(), Some(&plan), &receipts);
+        assert!(matches!(only_step(&follow)?, WorkDriveStep::Continue { worker_id, .. }
+            if worker_id == "second-worker"));
+        fx.judge = Some(JudgeVerdict { passed: true, comment: "ok".into(), missing: vec![] });
+        let no_receipt = WorkDriver::decide_with_receipts(&fx.input(), Some(&plan), &receipts);
+        assert!(matches!(only_step(&no_receipt)?, WorkDriveStep::Escalate { .. }));
+
+        // A failed later wave cannot reactivate all historical workers at once.
+        fx.judge = None;
+        fx.verification = VerificationState::Failed { failing: vec!["regression".into()] };
+        let reactivated = WorkDriver::decide_with_plan(&fx.input(), &plan);
+        assert!(matches!(only_step(&reactivated)?, WorkDriveStep::Continue { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_conflicting_or_unknown_receipts_cannot_release_a_slot() -> TestResult {
+        let (mut fx, plan, receipts) = verified_first_wave()?;
+        let mut stale = receipts[0].clone();
+        stale.digest = Some(harw_types::ContentDigest::of(b"previous run"));
+        let mut conflict = receipts[0].clone();
+        conflict.locator = harw_plan::goal::command_receipt_locator("check k0", 3);
+        let mut unknown = receipts[0].clone();
+        unknown.digest = None;
+        let mut wrong_actor = receipts[0].clone();
+        wrong_actor.actor = "model:judge".into();
+        for supplied in [
+            vec![], vec![stale], vec![conflict.clone()], vec![receipts[0].clone(), conflict],
+            vec![unknown], vec![wrong_actor],
+        ] {
+            let decision = WorkDriver::decide_with_receipts(&fx.input(), Some(&plan), &supplied);
+            assert!(matches!(only_step(&decision)?, WorkDriveStep::Escalate { .. }));
+        }
+        let mut bound_conflict = receipts.clone();
+        let mut wrong_exit = receipts[0].clone();
+        wrong_exit.locator = harw_plan::goal::command_receipt_locator("check k0", 3);
+        bound_conflict.push(wrong_exit);
+        assert!(!current_observations(&bound_conflict));
+        fx.goal.revision += 1;
+        let later = WorkDriver::decide_with_receipts(&fx.input(), Some(&plan), &receipts);
+        assert!(matches!(only_step(&later)?, WorkDriveStep::Escalate { .. }));
+        fx.goal.revision -= 1;
+        let marker = fx.goal.evidence.pop().ok_or(TestError::Missing("batch marker"))?;
+        let unsealed = WorkDriver::decide_with_receipts(&fx.input(), Some(&plan), &receipts);
+        assert!(matches!(only_step(&unsealed)?, WorkDriveStep::Escalate { .. }));
+        fx.goal.evidence.push(marker);
+        fx.report = report(2, &[]);
+        let false_green = WorkDriver::decide_with_receipts(&fx.input(), Some(&plan), &receipts);
+        assert!(matches!(only_step(&false_green)?, WorkDriveStep::Escalate { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn verified_wave_still_requires_exact_scopes_revision_and_budget() -> TestResult {
+        let (mut fx, plan, receipts) = verified_first_wave()?;
+        for change in 0..5 {
+            let mut changed = plan.clone();
+            match change {
+                0 => changed.nodes[1].write_scope = vec![PathOrSymbol::new("src")],
+                1 => changed.nodes[1].status = PlanNodeStatus::Blocked,
+                2 => changed.revision = harw_plan::RevisionId::new(2),
+                3 => changed.nodes[1].acceptance_criteria = vec![command_criterion("review")],
+                _ => changed.nodes[0].write_scope = vec![PathOrSymbol::new("src/other.rs")],
+            }
+            let decision = WorkDriver::decide_with_receipts(&fx.input(), Some(&changed), &receipts);
+            assert!(matches!(only_step(&decision)?, WorkDriveStep::Escalate { .. }));
+        }
+        fx.iteration = fx.limits.max_iterations;
+        let ended = WorkDriver::decide_with_receipts(&fx.input(), Some(&plan), &receipts);
+        assert!(matches!(only_step(&ended)?, WorkDriveStep::GiveUp { .. }));
+        fx.iteration = 0;
+        fx.workers[0].scope.id = "prior-assignment".into();
+        let changed = WorkDriver::decide_with_receipts(&fx.input(), Some(&plan), &receipts);
+        assert!(matches!(only_step(&changed)?, WorkDriveStep::Escalate { .. }));
         Ok(())
     }
 

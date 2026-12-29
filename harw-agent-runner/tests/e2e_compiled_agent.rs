@@ -667,7 +667,13 @@ fn requirements_rejects_the_same_inconsistent_artifacts_as_startup() -> TestResu
     let mut child: AgentIr = serde_json::from_value(child_bundle.header.ir)?;
     child.requirements.local_broker = true;
     let child_id = child.id.to_string();
-    let child_broker = BundleBuilder::new(input(root.ir.clone()))
+    let mut linked = input(root.ir.clone());
+    linked.children.push(harw_agent_artifact::ChildLink {
+        name: "child".to_owned(),
+        id: child_id.clone(),
+        via: "delegation".to_owned(),
+    });
+    let child_broker = BundleBuilder::new(linked)
         .add_agent(BundleAgent {
             id: child_id,
             name: "child".to_owned(),
@@ -1085,7 +1091,9 @@ async fn compiled_family_runs_two_workers_as_jobs() -> TestResult {
             home: home.path().to_path_buf(),
         },
         manager.clone(),
-    );
+    ).with_parent(Arc::new(harw_runtime::EmbeddedAgent::from_bundle(
+        harw_agent_artifact::Bundle::from_artifact(&compiled.artifact)?, &compiled.artifact,
+    )?));
     let parent = harw_types::SessionId::new();
     let spec = |name: &str| ChildRunSpec {
         child: harw_types::SessionId::new(),
@@ -1195,7 +1203,7 @@ fn mcp_http_initialize_and_run_offline() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
-// `--child <id> --child-protocol stdio` driven by hand (harwness.agent-child/v1)
+// `--child <id> --child-protocol stdio` driven by hand (harwness.agent-child/v2)
 // ---------------------------------------------------------------------------
 
 /// The protocol's per-frame limit (`child_protocol::MAX_FRAME_BYTES`, which
@@ -1304,7 +1312,12 @@ impl ChildProtocolClient {
 fn child_protocol_fixture(
     name: &str,
 ) -> Result<(PathBuf, String, Vec<tempfile::TempDir>), Box<dyn std::error::Error>> {
-    let (root, artifact) = compile_worker(name)?;
+    let lead = format!(
+        "schema = 'harwness.agent/v1'\nid = 'acme.agent.lead@1'\nversion = '1.0.0'\nextends = {{ id = 'harwness.agent.child-orchestrator-base@1' }}\nrole = 'child-orchestrator'\nspecialization = 'lead'\n[delegation]\ntargets = ['{name}']\n"
+    );
+    let worker = worker_definition(name);
+    let (root, env) = home_with(&[("lead", &lead), (name, &worker)])?;
+    let artifact = compile(&env, "lead")?.artifact;
     let out_dir = tempfile::tempdir()?;
     let exe = build_agent_binary(out_dir.path(), name, &artifact)?;
     Ok((exe, format!("acme.agent.{name}@1"), vec![root, out_dir]))
@@ -1317,13 +1330,15 @@ fn test_child_protocol_hello_rights_task_result() -> TestResult {
     let mut client = ChildProtocolClient::spawn(&exe, home.path(), &agent_id)?;
 
     let hello = client.recv_of(&["hello"])?;
-    assert_eq!(hello["protocol"], "harwness.agent-child/v1", "{hello}");
+    assert_eq!(hello["protocol"], "harwness.agent-child/v2", "{hello}");
     assert_eq!(
         hello["agent_id"].as_str(),
         Some(agent_id.as_str()),
         "{hello}"
     );
 
+    client.send(&json!({"type": "assignment", "onward_write": false, "digest": hello["digest"],
+        "path": ["acme.agent.lead@1", agent_id]}))?;
     client.send(&json!({"type": "rights", "rights": {"tools": ["fs.read"]}}))?;
     client.send(&json!({"type": "mode", "mode": "plan"}))?;
     client.send(&json!({"type": "task", "task": "say something"}))?;
@@ -1337,6 +1352,27 @@ fn test_child_protocol_hello_rights_task_result() -> TestResult {
         "a completed run carries no continuation: {result}"
     );
     assert_eq!(client.wait_exit()?, Some(0));
+    Ok(())
+}
+
+#[test]
+fn test_worker_refuses_each_forged_onward_grant_before_task() -> TestResult {
+    let (exe, agent_id, _dirs) = child_protocol_fixture("norelay")?;
+    for key in ["onward_write", "onward_edit", "onward_process"] {
+        let home = tempfile::tempdir()?;
+        let mut client = ChildProtocolClient::spawn(&exe, home.path(), &agent_id)?;
+        let hello = client.recv_of(&["hello"])?;
+        let mut message = json!({
+            "type": "assignment", "digest": hello["digest"],
+            "path": ["acme.agent.lead@1", agent_id], "onward_write": false
+        });
+        message[key] = json!(true);
+        client.send(&message)?;
+        let response = client.recv_of(&["error", "result"])?;
+        assert_eq!(response["type"], "error", "{key}: {response}");
+        assert!(response.to_string().contains("assignment exceeds child relay ceiling"));
+        assert_ne!(client.wait_exit()?, Some(0));
+    }
     Ok(())
 }
 
@@ -1385,13 +1421,39 @@ fn test_child_protocol_refuses_an_oversized_frame() -> TestResult {
 }
 
 #[test]
+fn assigned_child_requires_one_explicit_mode() -> TestResult {
+    for duplicate in [false, true] {
+        let (exe, agent_id, _dirs) = child_protocol_fixture("childmode")?;
+        let home = tempfile::tempdir()?;
+        let mut client = ChildProtocolClient::spawn(&exe, home.path(), &agent_id)?;
+        let hello = client.recv_of(&["hello"])?;
+        client.send(&json!({"type": "assignment", "onward_write": false, "digest": hello["digest"],
+            "path": ["acme.agent.lead@1", agent_id]}))?;
+        client.send(&json!({"type":"rights", "rights":{}}))?;
+        if duplicate {
+            client.send(&json!({"type":"mode", "mode":"plan"}))?;
+            client.send(&json!({"type":"mode", "mode":"live"}))?;
+        } else {
+            client.send(&json!({"type":"task", "task":"no mode"}))?;
+        }
+        let error = client.recv_of(&["result", "error"])?;
+        assert_eq!(error["type"], "error");
+        assert!(error["message"].as_str().is_some_and(|s| s.contains("Mode")));
+    }
+    Ok(())
+}
+
+#[test]
 fn test_child_protocol_unknown_continuation_is_a_clear_error() -> TestResult {
     let (exe, agent_id, _dirs) = child_protocol_fixture("childresume")?;
     let home = tempfile::tempdir()?;
     let mut client = ChildProtocolClient::spawn(&exe, home.path(), &agent_id)?;
 
-    client.recv_of(&["hello"])?;
+    let hello = client.recv_of(&["hello"])?;
+    client.send(&json!({"type": "assignment", "onward_write": false, "digest": hello["digest"],
+        "path": ["acme.agent.lead@1", agent_id]}))?;
     client.send(&json!({"type": "rights", "rights": {"tools": ["fs.read"]}}))?;
+    client.send(&json!({"type": "mode", "mode": "plan"}))?;
     client.send(&json!({
         "type": "task",
         "task": "go on",

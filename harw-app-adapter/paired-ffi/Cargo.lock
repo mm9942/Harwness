@@ -2818,6 +2818,7 @@ name = "harw-explorer"
 version = "0.11.0"
 dependencies = [
  "globset",
+ "harw-digest",
  "harw-fsutil",
  "ignore",
  "infer",

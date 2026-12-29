@@ -75,7 +75,6 @@ use std::sync::Arc;
 use harw_agent_artifact::{Artifact, Bundle};
 use harw_agent_dsl::ir_v2::{Binary, Interface};
 use harw_runtime::EmbeddedAgent;
-use harw_runtime::embedded::EffectiveRights;
 
 use args::RunnerArgs;
 use context::RunnerContext;
@@ -91,7 +90,7 @@ use error::RunnerError;
 /// bytes come from.
 #[must_use]
 pub fn run_embedded(artifact: &'static [u8]) -> ExitCode {
-    run(|| verify::load_from_bytes(artifact))
+    run(|| verify::load_from_bytes(artifact), Launch::Ordinary)
 }
 
 /// Runs against the artifact embedded (by [`harw_agent_artifact::embed`])
@@ -99,7 +98,37 @@ pub fn run_embedded(artifact: &'static [u8]) -> ExitCode {
 /// `harw-agent-runner`'s [`main`] calls.
 #[must_use]
 pub fn run_from_current_exe() -> ExitCode {
-    run(verify::load_from_current_exe)
+    run(verify::load_from_current_exe, Launch::Ordinary)
+}
+
+enum Launch {
+    Ordinary,
+    #[cfg(all(feature = "cli", feature = "tool-python-plan"))]
+    Plan {
+        session: harwness_sdk::SessionId,
+        attachment: harw_runtime::python_plan::PlanAttachment,
+    },
+}
+
+/// In-process entry for an authenticated host that owns a single local
+/// compiled CLI assignment. Retain the PlanOwner until this call returns.
+/// No argument, environment value or tool output can supply an attachment.
+/// The normal runner entry points never synthesize an owner.
+#[cfg(all(feature = "cli", feature = "tool-python-plan"))]
+#[must_use]
+pub fn run_embedded_with_plan(
+    artifact: &'static [u8],
+    session: harwness_sdk::SessionId,
+    attachment: harw_runtime::python_plan::PlanAttachment,
+) -> ExitCode {
+    run(|| verify::load_from_bytes(artifact), Launch::Plan { session, attachment })
+}
+
+fn local_plan_request(args: &RunnerArgs) -> bool {
+    !args.version && !args.capabilities && !args.manifest && !args.verify && !args.requirements
+        && args.child.is_none() && args.child_protocol.is_none() && args.listen.is_none()
+        && !args.flags.full_access
+        && args.interface.is_none_or(|i| i == Interface::Cli)
 }
 
 /// Reports an error on stderr and returns its mapped exit code.
@@ -259,15 +288,33 @@ fn dispatch(interface: Interface, ctx: RunnerContext) -> ExitCode {
     }
 }
 
+/// The standalone runner has no live local assignment owner. An embedded
+/// child link, a transport mount or a full-access flag cannot replace one.
+fn require_standalone_role(ir: &harw_agent_dsl::AgentIr) -> Result<(), RunnerError> {
+    use harw_registry_defaults::profile::role_names::assigned_ancestry;
+    if assigned_ancestry(&ir.id.name).is_some() || assigned_ancestry(&ir.specialization).is_some() {
+        return Err(RunnerError::Usage(
+            "assigned role requires the local session's live approval owner".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The shared body of [`run_embedded`] and [`run_from_current_exe`]: parse
 /// args, answer the no-session commands, then load, verify, narrow and
 /// dispatch.
-fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCode {
+fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>, launch: Launch) -> ExitCode {
     let args = match RunnerArgs::parse(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(error) => return report_error(&error),
     };
 
+    let planned = !matches!(&launch, Launch::Ordinary);
+    if planned && !local_plan_request(&args) {
+        return report_error(&RunnerError::Usage(
+            "a plan attachment requires one local CLI root without automatic approval".into(),
+        ));
+    }
     if args.version {
         return verify::run_version();
     }
@@ -304,9 +351,31 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
         Ok(agent) => agent,
         Err(error) => return report_error(&RunnerError::Runtime(error)),
     };
-    let rights =
-        EffectiveRights::from_manifest(&agent.root_ir().permissions).narrowed_by(&args.flags);
-    let agent = Arc::new(agent.with_rights(rights));
+    if let Err(error) = require_standalone_role(agent.root_ir()) {
+        return report_error(&error);
+    }
+    if let Some(selected) = args.child.as_deref().and_then(|id| agent.agent_ir(id))
+        && let Err(error) = require_standalone_role(selected)
+    {
+        return report_error(&error);
+    }
+    if let Err(error) = verify::check_linked_tools(&agent) {
+        return report_error(&error);
+    }
+    if agent.root_ir().launch_contract.is_some_and(|policy| policy.needs_enforced_launch()) {
+        return report_error(&RunnerError::Usage(
+            "mandatory launch isolation requires an attested process owner".into(),
+        ));
+    }
+    let agent = Arc::new(agent.with_flags(&args.flags));
+    if planned && (agent.transport().is_some_and(|t|
+        t.profile != harw_runtime::deployment::TransportProfile::Offline)
+        || !agent.rights().tools.contains("py3.plan"))
+    {
+        return report_error(&RunnerError::Usage(
+            "a plan attachment requires a local artifact with an active py3.plan grant".into(),
+        ));
+    }
 
     // Runtime admission (PL-90): one side-effect-free host probe, checked
     // against the root's requirements (which union every embedded child),
@@ -412,7 +481,18 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
         configured_transport,
         brokered_children,
     };
-    dispatch(interface, ctx)
+    match launch {
+        Launch::Ordinary => dispatch(interface, ctx),
+        #[cfg(all(feature = "cli", feature = "tool-python-plan"))]
+        Launch::Plan { session, attachment } => {
+            if interface != Interface::Cli
+                || !matches!(ctx.configured_transport, None | Some(harw_runtime::deployment::TransportProfile::Offline))
+            {
+                return report_error(&RunnerError::Usage("plan attachment requires a local CLI".into()));
+            }
+            iface::cli::run_with_session(ctx, move |host| host.session_with_plan(&session, attachment))
+        }
+    }
 }
 
 fn local_startup_transport(
@@ -443,6 +523,45 @@ mod tests {
             default_interface,
             child_execution: ChildExecution::Job,
         }
+    }
+
+    #[test]
+    fn assigned_roles_require_live_owner_even_after_relabeling() -> TestResult {
+        use harw_registry_defaults::profile::role_names::{
+            ASSIGNED_READ_SUPERVISOR, ASSIGNED_READER, ROOT_ORCHESTRATOR,
+        };
+        let now = harw_agent_compiler::CompilerOptions::default().now;
+        let roles = harw_registry_defaults::embedded_agents::builtin_agent_irs(now)?;
+        let root = roles.get(ROOT_ORCHESTRATOR).ok_or("root")?;
+        assert!(require_standalone_role(root).is_ok());
+        for name in [ASSIGNED_READER, ASSIGNED_READ_SUPERVISOR] {
+            let reserved = roles.get(name).ok_or("reserved role")?;
+            assert!(require_standalone_role(reserved).is_err());
+            let mut alias = reserved.clone();
+            alias.specialization.clone_from(&root.specialization);
+            assert!(require_standalone_role(&alias).is_err());
+            let mut spoof = root.clone();
+            spoof.specialization.clone_from(&reserved.specialization);
+            assert!(require_standalone_role(&spoof).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plan_launch_cannot_fall_back_to_inspection_child_or_unattended_approval() -> TestResult {
+        assert!(local_plan_request(&RunnerArgs::default()));
+        for args in [
+            vec!["--verify"], vec!["--version"], vec!["--manifest"],
+            vec!["--capabilities"], vec!["--requirements"], vec!["--full-access"],
+            vec!["--interface", "http"],
+            vec!["--interface", "tui"], vec!["--interface", "mcp"],
+            vec!["--interface", "repl"], vec!["--listen", "127.0.0.1:8000"],
+        ] {
+            assert!(!local_plan_request(&RunnerArgs::parse(args)?));
+        }
+        let child = RunnerArgs { child: Some("selected".into()), ..RunnerArgs::default() };
+        assert!(!local_plan_request(&child));
+        Ok(())
     }
 
     #[test]

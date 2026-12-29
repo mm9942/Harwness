@@ -41,7 +41,7 @@ pub enum Invalid {
 
 /// Sorted predecessors and stable topological order, independent of input order.
 /// This value is never deserialized. Recompile from the reviewed inputs.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CycleDefinition {
     digest: ContentDigest,
     spec: ReadOnlyCycleSpec,

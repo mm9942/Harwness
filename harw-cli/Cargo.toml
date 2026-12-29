@@ -27,7 +27,10 @@ onion-child-info-broker = ["onion-internal-probe", "harw-node-listener/onion-chi
 onion-internal-probe = ["onion", "harw-node-listener/onion-internal-probe", "harw-session-remote/endpoint-credentials"]
 uia-local-llama = ["onion", "dep:harw-llama", "harw-llama/engine"]
 default = []
-# Explicit compiler-linked diagnostic WorkDriver model; disabled by default.
+# Host-only typed consumers. Building either feature does not mount a host.
+reviewed-python-worker = ["dep:harw-tool-python", "harw-tool-python/supervised-worker"]
+frontend-projection-worker = ["dep:harw-tool-frontend"]
+# Explicit compiler-linked diagnostic WorkDriver model, disabled by default.
 native-work-advice = ["dep:harw-native-model", "dep:harw-native-model-bridge"]
 # Linux release/source-install profile. The listener and launcher policies
 # still require explicit provisioning. Other EOP roles are separate builds.
@@ -126,6 +129,8 @@ harw-lens = { path = "../harw-lens" }
 # -- sonst baute dieser Befehl einen Index, den `lens.ask` mangels
 # passendem Modell/passender Chunker-Fassung (K43) doch wieder ablehnt.
 harw-macros = { path = "../harw-macros" }
+harw-tool-python = { path = "../harw-tool-python", optional = true }
+harw-tool-frontend = { path = "../harw-tool-frontend", optional = true }
 harw-tool-lens = { path = "../harw-tool-lens" }
 # `doc.read_pdf` (Design docs/design/doc_read_pdf_design.md): `src/doc_ocr.rs`
 # installiert deren Mistral-OCR-Backend beim Boot eines Laufzeitpfads

@@ -18,6 +18,8 @@ use crate::activation::ToolExposure;
 use crate::{AgentSession, CoreResult};
 
 mod name_query;
+mod exploration;
+pub(crate) use exploration::{ExplorerPredecessor, explorer_predecessor, record_exploration, result_revision};
 
 const PAGE_SIZE: usize = 32;
 const MAX_QUERY_BYTES: usize = 128;
@@ -56,6 +58,32 @@ impl AdmittedTool {
         serde_json::to_vec(&self.full)
             .ok()
             .map(|bytes| ContentDigest::of(&bytes))
+    }
+
+    fn invocation(&self, session: &AgentSession) -> harw_tools::discovery::Gate {
+        let ToolSpec::Function(spec) = &self.full;
+        let canonical = self.source.activation_name(&spec.name).unwrap_or(self.full.name());
+        session.invocation_gate(canonical)
+    }
+
+    /// Only canonical, linked Explorer descriptors may enter a model offer.
+    /// Non-Explorer extension tools keep their own activation rules.
+    pub(super) fn explorer_visible(&self, session: &AgentSession) -> bool {
+        use harw_tools::discovery::{Binding, Gate, Requirement};
+        let ToolSpec::Function(function) = &self.full;
+        let name = self.full.name();
+        let alias = self.source.activation_name(&function.name);
+        if !name.starts_with("explore.") && !alias.is_some_and(|s| s.starts_with("explore.")) {
+            return true;
+        }
+        let Some(check) = session.explorer_check else { return false };
+        let Some(demand) = harw_tools::exploration::Demand::for_name(name) else { return false };
+        alias.is_none() && self.invocation(session) == Gate::CheckAtDispatch
+            && matches!(session.tool_requirement(name),
+                Requirement::Required | Requirement::Optional | Requirement::Unknown)
+            && crate::session::tool_binding(session.registry(), name) == Binding::Bound
+            && check(&self.full, None) == Some(demand)
+            && self.projected.as_ref().is_none_or(|spec| check(spec, None) == Some(demand))
     }
 
     fn name_digest(&self) -> ContentDigest {
@@ -226,7 +254,14 @@ fn collect_callable_tool_catalog(
     let mut catalog = collect_tool_catalog(session, authored_help)?;
     catalog.retain(|tool| {
         let ToolSpec::Function(function) = &tool.full;
-        tool.source.executor(&function.name).is_some() && tool.source.tool_source_is_current()
+        use harw_tools::discovery::{Gate, Requirement};
+        // An unknown extension can advertise its own schema. No such entry
+        // can satisfy a required permission contract or assert a grant.
+        session.tool_requirement(tool.full.name()) != Requirement::Forbidden
+            && matches!(tool.invocation(session), Gate::CheckAtDispatch | Gate::Unknown)
+            && tool.source.executor(&function.name).is_some()
+            && tool.source.tool_source_is_current()
+            && tool.explorer_visible(session)
     });
     Ok(catalog)
 }
@@ -236,13 +271,30 @@ fn collect_callable_tool_catalog(
 /// resident since they are composed after this registered catalog.
 pub(super) fn prepare_model_catalog(
     session: &AgentSession,
-) -> CoreResult<(Vec<ToolSpec>, Option<DiscoveryProjection>)> {
+) -> CoreResult<(Vec<ToolSpec>, Option<DiscoveryProjection>, ContentDigest)> {
     let catalog = collect_callable_tool_catalog(session, session.compact_tool_schemas())?;
+    for name in session.required_tools() {
+        let binding = crate::session::tool_binding(session.registry(), name);
+        if binding == harw_tools::discovery::Binding::GeneratedPending {
+            // Checked in assemble_round_request after the actual spawner projection.
+            continue;
+        }
+        if !catalog.iter().any(|tool| tool.full.name() == name
+            && tool.invocation(session) == harw_tools::discovery::Gate::CheckAtDispatch)
+            || binding != harw_tools::discovery::Binding::Bound
+        {
+            return Err(crate::CoreError::TurnRejected(format!(
+                "required tool {name} has no current callable binding"
+            )));
+        }
+    }
+    let revision = registered_revision(session, &catalog)
+        .ok_or_else(|| crate::CoreError::TurnRejected("stale registered tool surface".into()))?;
     let state = session.progressive_tools();
     if !state.can_project(&catalog) {
         return Ok((
             catalog.into_iter().map(AdmittedTool::model_spec).collect(),
-            None,
+            None, revision,
         ));
     }
 
@@ -279,7 +331,7 @@ pub(super) fn prepare_model_catalog(
             tool.model_spec()
         });
     }
-    Ok((tools, Some(projection)))
+    Ok((tools, Some(projection), revision))
 }
 
 /// The exact source/catalog consumed by a discovery operation.
@@ -358,17 +410,37 @@ pub(super) fn finish_tool_discovery(
 
 fn catalog_revision(session: &AgentSession, catalog: &[AdmittedTool]) -> Option<ContentDigest> {
     let mut revision = format!(
-        "harw.tool.discover.v1:{}:{}:{:?}:{}\n",
+        "harw.tool.discover.v2:{}:{}:{:?}:{}\n",
         session.progressive_tools().catalog_salt,
         session.id(),
         session.current_turn(),
         session.progressive_tools().epoch,
     )
     .into_bytes();
+    // Only the salted revision leaves this function. Do not copy workspace
+    // names, approval actors, command arguments or sandbox paths to discovery.
+    let scope = session.spawn_context().map(|spawn| (
+        spawn.organizational_role,
+        spawn.sandbox.permissions().iter().collect::<Vec<_>>(),
+    ));
+    let policy = serde_json::to_vec(&(
+        session.executable_snapshot_id().map(ToString::to_string),
+        session.mode(), scope, session.default_turn_limits().map(|l| l.max_tool_calls),
+    )).ok()?;
+    revision.extend_from_slice(ContentDigest::of(&policy).as_bytes());
+    let ceiling = session.delegable();
     for tool in catalog {
         if !tool.source.tool_source_is_current() {
             return None;
         }
+        let ToolSpec::Function(function) = &tool.full;
+        let alias = tool.source.activation_name(&function.name);
+        let gates = serde_json::to_vec(&(
+            alias, session.tool_requirement(tool.full.name()), tool.invocation(session),
+            session.pass_on_tools().contains(tool.full.name()),
+            session.delegation_gate(&function.name, alias.is_some(), &ceiling),
+        )).ok()?;
+        revision.extend_from_slice(ContentDigest::of(&gates).as_bytes());
         revision.extend_from_slice(tool.descriptor_digest()?.as_bytes());
         // The cursor is local to this session instance. A provider replacement
         // with otherwise identical tool help changes the current lease.
@@ -376,6 +448,77 @@ fn catalog_revision(session: &AgentSession, catalog: &[AdmittedTool]) -> Option<
         revision.extend_from_slice(&source_id.to_le_bytes());
     }
     Some(ContentDigest::of(&revision))
+}
+
+/// Bind the wire projection separately. A successful reveal may change the
+/// next request without invalidating the cursor of the current search.
+fn registered_revision(session: &AgentSession, catalog: &[AdmittedTool]) -> Option<ContentDigest> {
+    let base = catalog_revision(session, catalog)?;
+    let mut revision = base.as_bytes().to_vec();
+    let state = session.progressive_tools();
+    let progressive = state.can_project(catalog);
+    for tool in catalog {
+        let revealed = progressive && !tool.is_resident() && state.is_revealed(tool);
+        let visible = !progressive || tool.is_resident() || revealed;
+        revision.push(u8::from(visible));
+        if visible {
+            let wire = if revealed { &tool.full } else { tool.projected.as_ref().unwrap_or(&tool.full) };
+            revision.extend_from_slice(ContentDigest::of(&serde_json::to_vec(wire).ok()?).as_bytes());
+        }
+    }
+    Some(ContentDigest::of(&revision))
+}
+
+fn capability(
+    session: &AgentSession,
+    catalog: &[AdmittedTool],
+    revision: ContentDigest,
+    spec: &ToolSpec,
+) -> Option<harw_tools::discovery::Capability> {
+    use harw_tools::discovery::{Binding, Capability, Gate, Observation, Requirement, execution_owner_missing};
+    let name = spec.name();
+    let tool = catalog.iter().find(|tool| tool.full.name() == name)?;
+    let ToolSpec::Function(function) = &tool.full;
+    let requirement = session.tool_requirement(name);
+    if requirement == Requirement::Forbidden || !tool.source.tool_source_is_current()
+        || tool.source.executor(&function.name).is_none()
+    {
+        return None;
+    }
+    let binding = crate::session::tool_binding(session.registry(), name);
+    let missing = execution_owner_missing(name);
+    if missing || binding != Binding::Bound {
+        return None;
+    }
+    let alias = tool.source.activation_name(&function.name);
+    let delegate_execution = session.delegation_gate(&function.name, alias.is_some(), &session.delegable());
+    let invocation = tool.invocation(session);
+    if !matches!(invocation, Gate::CheckAtDispatch | Gate::Unknown) {
+        return None;
+    }
+    Some(Capability {
+        schema: "harw.agent.tool/v1",
+        name: name.to_owned(),
+        agent_snapshot: session.executable_snapshot_id().map(ToString::to_string),
+        catalog_revision: revision.to_string(),
+        descriptor_digest: tool.descriptor_digest()?.to_string(),
+        requirement,
+        binding,
+        invocation,
+        explicit_pass: session.pass_on_tools().contains(name),
+        delegate_execution,
+        appoint_supervisor: Gate::ExactAssignmentRequired,
+        issue_derived: Gate::MissingOwner,
+        distribute_derived: Gate::MissingOwner,
+        outcome: Observation::InventoryOnly,
+        exploration: if invocation == Gate::CheckAtDispatch && alias.is_none()
+            && requirement != Requirement::Undeclared
+        {
+            session.explorer_check.and_then(|check| check(&tool.full, None))
+        } else {
+            None
+        },
+    })
 }
 
 fn page(
@@ -430,6 +573,12 @@ fn page(
         (Vec::new(), Vec::new())
     };
 
+    let Some(capabilities) = described_tools.iter()
+        .map(|spec| capability(session, &catalog, revision, spec))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return (ToolDiscoveryResponse::Unavailable, None);
+    };
     let response = if batch {
         let results = queries
             .into_iter()
@@ -443,12 +592,14 @@ fn page(
         ToolDiscoveryResponse::Batch(ToolDiscoveryBatch {
             results,
             described_tools,
+            capabilities,
         })
     } else if let Some(page) = pages.pop() {
         ToolDiscoveryResponse::Page(ToolDiscoveryPage {
             tools: page.names(),
             next_cursor: page.next_cursor,
             described_tools,
+            capabilities,
         })
     } else {
         return (ToolDiscoveryResponse::Unavailable, None);
@@ -673,7 +824,7 @@ mod tests {
     }
 
     fn visible(session: &AgentSession) -> TestResult<Vec<ToolSpec>> {
-        let (tools, projection) = prepare_model_catalog(session)?;
+        let (tools, projection, _) = prepare_model_catalog(session)?;
         let projection = projection.ok_or(TestError::Missing("discovery projection"))?;
         Ok(tools
             .into_iter()
@@ -725,8 +876,13 @@ mod tests {
     fn reveal_changes_callability_without_rewriting_instruction_inputs() -> TestResult {
         let mut session = fixture_session();
         let before = visible(&session)?;
+        let (_, _, earlier) = prepare_model_catalog(&session)?;
+        let cursor = catalog_revision(&session, &collect_callable_tool_catalog(&session, false)?);
         discover(&mut session, serde_json::json!({"query": DEFERRED[0]}))?;
-        let (mut tools, view) = prepare_model_catalog(&session)?;
+        let (mut tools, view, current) = prepare_model_catalog(&session)?;
+        assert_ne!(earlier, current);
+        assert!(cursor.is_some());
+        assert_eq!(cursor, catalog_revision(&session, &collect_callable_tool_catalog(&session, false)?));
         let view = view.ok_or(TestError::Missing("discovery projection"))?;
         tools.push(full_spec("transfer_to_fixture"));
         tools.retain(|spec| view.allows_current(&session, spec));
@@ -770,7 +926,7 @@ mod tests {
     #[test]
     fn discovery_and_model_catalog_exclude_registered_tools_without_executor() -> TestResult {
         let mut session = fixture_session_with_unavailable(Some(DEFERRED[0]));
-        let (tools, _) = prepare_model_catalog(&session)?;
+        let (tools, _, _) = prepare_model_catalog(&session)?;
         assert!(!tools.iter().any(|spec| spec.name() == DEFERRED[0]));
         assert!(tools.iter().any(|spec| spec.name() == DEFERRED[1]));
         // A declared descriptor still belongs to the rights surface; only

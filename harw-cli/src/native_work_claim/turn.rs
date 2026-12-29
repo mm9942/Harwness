@@ -4,7 +4,7 @@
 //! a chat alias, a worker turn or the presence of the linked factory.
 
 use super::{
-    ClaimStatus, CompiledWorkFactory, Error, NativeWorkAdvice, NativeWorkClaim, WorkRefusal,
+    ClaimStatus, Error, LinkedWorkProduct, NativeWorkAdvice, NativeWorkClaim, WorkRefusal,
 };
 use harw_core::session::{AgentSession, TurnHandle};
 use harw_job_runtime::{JobKind, JobScope, LeaseToken, StoredJob};
@@ -12,6 +12,7 @@ use harw_native_model_bridge::session_context::{
     ContextAdmission,
     round::{RoundFence, WorkRound},
 };
+use harw_native_model_bridge::work_state::history_allows_advice;
 use harw_ops::work_driver::{
     AdmittedPlanBaseline, WORK_DRIVER_INPUT_SCHEMA_VERSION, WORK_DRIVER_JOB_KIND,
     WorkDriverJobInput,
@@ -21,17 +22,21 @@ use harw_plan::{
     goal::{Goal, GoalId, GoalStatus},
 };
 use harw_plan_bridge::{
-    native_work_state::read_claimed_work_fence,
+    native_work_state::{HistoricalCheck, read_claimed_work_fence},
     work_driver::{WorkDriveInput, WorkDrivePlan},
 };
 use harw_session_store::JobStore;
 use harw_types::{ApprovalActor, ContentDigest, WorkId};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 
 use std::num::{NonZeroU32, NonZeroU64};
 
+// Exact journal projection and commitment, never serialized or sent to the model.
+type ReviewHistory = (Vec<HistoricalCheck>, ContentDigest);
+
 mod hosted;
 pub use hosted::HostedTurnOwner;
+pub use hosted::relations;
 
 /// Non-wire correlation only. The lease field is the token's endpoint commitment.
 #[derive(Clone, PartialEq, Eq)]
@@ -61,6 +66,7 @@ impl TurnBinding {
         let now = Timestamp::now();
         (row.job.id == self.work_id
             && row.scope == self.scope
+            && row.submitted_at <= now
             && row.admits_endpoint_attempt(self.attempt.get(), token.epoch, self.lease, now)
             && row.lease.as_ref().is_some_and(|lease| {
                 lease.matches_token(token) && lease.acquired_at <= now && lease.heartbeat_at <= now
@@ -73,6 +79,67 @@ impl TurnBinding {
             && now < self.expires_at)
             .then_some(row)
     }
+}
+
+// Compare the advisory snapshot to the same ceilings as the live driver.
+// The durable row preserves omission. Only the worker's existing policy
+// resolves an omitted wall/token cap for the immutable planning input.
+fn review_resources_match(
+    row: &StoredJob, job: &WorkDriverJobInput, input: &WorkDriveInput<'_>,
+) -> bool {
+    use harw_agent_dsl::ir_v2::WorkDriverSpec;
+
+    let spec = &job.spec;
+    // The driver's compatibility conversion clamps old zero values. A
+    // reviewed job must already declare valid bounds before conversion.
+    if !(1..=WorkDriverSpec::MAX_ITERATIONS).contains(&spec.max_iterations)
+        || !(1..=WorkDriverSpec::MAX_ATTEMPTS_PER_WORKER).contains(&spec.max_attempts_per_worker)
+        || !(1..=WorkDriverSpec::MAX_PARALLEL_WORKERS).contains(&spec.max_parallel_workers)
+        || !(1..=spec.max_iterations).contains(&spec.stall_iterations)
+        || spec.worker_role.trim().is_empty()
+    {
+        return false;
+    }
+    let limits = crate::job_worker::limits_from_spec(spec);
+    let wall = match spec.wall_budget_secs {
+        Some(seconds) => {
+            let Ok(seconds) = i64::try_from(seconds) else { return false };
+            if seconds <= 0 || limits.wall_budget.whole_seconds() != seconds {
+                return false;
+            }
+            Some(SignedDuration::from_secs(seconds))
+        }
+        None => None,
+    };
+    // Both conversions preserve nanoseconds and reject negative usage.
+    // A subsecond debit cannot disappear by rounding to policy seconds.
+    let Ok(stored_wall) = std::time::Duration::try_from(row.job.usage.wall) else {
+        return false;
+    };
+    let Ok(elapsed) = std::time::Duration::try_from(input.now - input.usage.started_at) else {
+        return false;
+    };
+    // RunMemory starts at the durable submission, including any queue
+    // time and earlier attempts. A later claim cannot reset that clock.
+    // In-flight charges can legitimately exceed the last durable debit.
+    let Some(lease) = row.lease.as_ref() else { return false };
+    if input.usage.started_at.unix_timestamp_nanos() != row.submitted_at.as_nanosecond()
+        || input.now.unix_timestamp_nanos() < lease.acquired_at.as_nanosecond()
+        || input.now.unix_timestamp_nanos() > Timestamp::now().as_nanosecond()
+        || !harw_plan_bridge::work_driver::WorkDriver::has_review_budget(input)
+    {
+        return false;
+    }
+    input.limits == limits
+        && row.job.budget.max_tokens == spec.token_budget
+        && row.job.budget.max_wall == wall
+        && elapsed >= stored_wall
+        && input.usage.tokens_used >= row.job.usage.tokens
+        && input.usage.tokens_used < limits.token_budget
+        && input.now - input.usage.started_at < limits.wall_budget
+        && input.iteration < limits.max_iterations
+        && input.worker_role.unwrap_or(harw_plan_bridge::DEFAULT_WORKER_ROLE)
+            == spec.worker_role.trim()
 }
 
 /// Trusted, claim-specific session host. Never implement this with cached
@@ -89,13 +156,15 @@ impl TurnBinding {
 /// No detached worker implements this interface.
 pub trait TurnOwner: Sync {
     /// A hosted owner pins its exact in-process references as well as IDs.
-    fn take_advice(&self, _jobs: &JobStore) -> bool {
-        true
-    }
-    fn admits_session(&self, _session: &AgentSession) -> bool {
-        true
-    }
+    fn take_advice(&self, jobs: &JobStore) -> bool;
+    fn admits_session(&self, session: &AgentSession) -> bool;
+    /// Read the authenticated consumer artifact independently of the pack.
+    fn artifact(&self) -> Option<harw_agent_artifact::ArtifactDigest>;
 
+    /// Legacy hosts cannot approve subsequent journal revisions.
+    fn admits_product(&self, _product: &LinkedWorkProduct, bound: &TurnBinding) -> bool {
+        bound.job_revision.get() == 1
+    }
     fn current(&self) -> Option<TurnBinding>;
     /// Fresh, scoped store read under the same owner admission.
     fn latest(&self) -> Option<(Goal, Plan)>;
@@ -120,11 +189,17 @@ impl<'a> NativeTurnClaim<'a> {
         owner: &'a dyn TurnOwner,
         jobs: &'a JobStore,
         token: &'a LeaseToken,
-        factory: Option<CompiledWorkFactory>,
+        product: Option<LinkedWorkProduct>,
     ) -> Result<Self, WorkRefusal> {
-        let factory = factory.ok_or(WorkRefusal::Denied)?;
+        let product = product.ok_or(WorkRefusal::Denied)?;
+        if product.guard != harw_agent_compiler::model_pack::WorkGuard::HostedTurnV1 {
+            return Err(WorkRefusal::Denied);
+        }
+        product.check_live().map_err(WorkRefusal::Model)?;
         let bound = owner.current().ok_or(WorkRefusal::Denied)?;
-        if bound.work_id != token.work_id
+        if !owner.admits_product(&product, &bound)
+            || owner.artifact() != Some(product.owner)
+            || bound.work_id != token.work_id
             || token.nonce.trim().is_empty()
             || bound.lease != token.endpoint_commitment()
             || bound.admission.scope().as_bytes() == &[0; 32]
@@ -143,7 +218,7 @@ impl<'a> NativeTurnClaim<'a> {
             owner,
             jobs,
             token,
-            claim: NativeWorkClaim::new(factory),
+            claim: NativeWorkClaim::new(product),
         })
     }
 
@@ -193,26 +268,38 @@ impl<'a> NativeTurnClaim<'a> {
         plan: &Plan,
     ) -> Result<PendingTurnReview<'_, 'a>, WorkRefusal> {
         self.claim.exclusive(|| {
-            let read = || self.read(session, handle, input, plan);
-            let expected = read()?;
-            let model = self.claim.model_for(input, plan, || {
-                let live = read()?;
-                if live != expected {
+            let (expected, history) = self.read(session, handle, input, plan)?;
+            // The same four labels could result from a different sequence
+            // of runs. Fence the exact journal as well as its projection.
+            let read = || {
+                let (live, observed) = self.read(session, handle, input, plan)?;
+                if live != expected || observed != history {
                     return Err(WorkRefusal::Stale);
                 }
-                Ok(live.claim)
-            })?;
+                Ok(live)
+            };
+            // Skip a deterministically inadmissible hint before activation.
+            // There is no unassisted retry after a load or inference refusal.
+            let model = if history_allows_advice(input, plan, &history.0)? {
+                Some(self.claim.model_for(input, plan, || Ok(read()?.claim))?)
+            } else {
+                None
+            };
             let round = WorkRound {
                 admission: &self.bound.admission,
                 session,
                 handle,
                 expected,
             };
-            let output = round.step(Some(model), input, plan, |_| read())?;
+            let (decision, hint) = round.step_with_history(
+                model, input, plan, &history.0, |_| read(),
+            )?;
+            read()?;
             Ok(PendingTurnReview {
                 turn: self,
                 expected,
-                output,
+                history,
+                output: (decision, hint),
             })
         })
     }
@@ -223,16 +310,19 @@ impl<'a> NativeTurnClaim<'a> {
         handle: &TurnHandle,
         input: &WorkDriveInput<'_>,
         plan: &Plan,
-    ) -> Result<RoundFence, WorkRefusal> {
+    ) -> Result<(RoundFence, ReviewHistory), WorkRefusal> {
         self.claim.check_open()?;
         let b = &self.bound;
         let session_scope = b.admission.scope();
-        if !self.owner.admits_session(session)
+        if self.owner.artifact() != Some(self.claim.product.owner)
+            || !self.owner.admits_session(session)
             || self.owner.current().as_ref() != Some(b)
             || ContextAdmission::new(session_scope, session, handle).as_ref() != Some(&b.admission)
         {
             return Err(WorkRefusal::Stale);
         }
+        let registered_tools = harw_core::turn_loop::capabilities::registered_tool_revision(session)
+            .map_err(|_| WorkRefusal::Denied)?;
         let activity = session
             .native_context_activity(handle)
             .ok_or(WorkRefusal::Denied)?;
@@ -246,21 +336,28 @@ impl<'a> NativeTurnClaim<'a> {
             || self.owner.latest(),
         )
         .map_err(WorkRefusal::Projection)?;
-        if claim.lease != b.lease
+        let row = b.live_job(self.jobs, self.token).ok_or(WorkRefusal::Stale)?;
+        let history = harw_ops::work_driver::observations::claimed_history(
+            self.jobs, &row, self.token, input.goal, plan,
+        ).ok_or(WorkRefusal::Denied)?;
+        if !self.owner.admits_product(&self.claim.product, b)
+            || history.1.as_bytes() == &[0; 32] || self.owner.artifact() != Some(self.claim.product.owner)
+            || claim.lease != b.lease
             || session.native_context_activity(handle) != Some(activity)
             || self.owner.current().as_ref() != Some(b)
-            || b.live_job(self.jobs, self.token).is_none()
+            || b.live_job(self.jobs, self.token).as_ref() != Some(&row)
         {
             return Err(WorkRefusal::Stale);
         }
         self.claim.check_open()?;
-        Ok(RoundFence {
+        Ok((RoundFence {
             session_scope,
             owner_generation: b.owner_generation,
             turn_revision: b.turn_revision,
+            registered_tools,
             activity,
             claim,
-        })
+        }, history))
     }
 
     // Only direct, tenant-bound, goal-based WorkDriver admissions are supported.
@@ -275,8 +372,12 @@ impl<'a> NativeTurnClaim<'a> {
         let Ok(baseline) = AdmittedPlanBaseline::capture(plan) else {
             return false;
         };
-        job.schema_version == WORK_DRIVER_INPUT_SCHEMA_VERSION
+        // A live endpoint must also fall within the job's retry policy.
+        // Its attempt counter is distinct from a delegated worker's chain.
+        self.bound.attempt.get() <= row.job.retry.max_attempts
+            && job.schema_version == WORK_DRIVER_INPUT_SCHEMA_VERSION
             && job.prerequisites.is_none()
+            && review_resources_match(&row, &job, input)
             && job.tenant.as_ref() == Some(row.scope.tenant())
             && job.tenant == input.goal.tenant
             && input.goal.status == GoalStatus::Active
@@ -302,6 +403,7 @@ impl<'a> NativeTurnClaim<'a> {
 pub struct PendingTurnReview<'claim, 'host> {
     turn: &'claim NativeTurnClaim<'host>,
     expected: RoundFence,
+    history: ReviewHistory,
     output: (WorkDrivePlan, Option<NativeWorkAdvice>),
 }
 
@@ -319,7 +421,8 @@ impl PendingTurnReview<'_, '_> {
         plan: &Plan,
     ) -> Result<(WorkDrivePlan, Option<NativeWorkAdvice>), WorkRefusal> {
         self.turn.claim.exclusive(|| {
-            if self.turn.read(session, handle, input, plan)? != self.expected {
+            let (current, history) = self.turn.read(session, handle, input, plan)?;
+            if current != self.expected || history != self.history {
                 return Err(WorkRefusal::Stale);
             }
             Ok(self.output)

@@ -18,6 +18,8 @@ description = "Stabile, dokumentierte Einbettungs-API für Harwness"
 default = ["browser"]
 # Browser-Werkzeuge der Wurzelsitzung (reicht an `harw-runtime/browser` durch).
 browser = ["harw-runtime/browser"]
+# Session-bound attachment supplied only by the approved local host.
+tool-python-plan = ["harw-runtime/tool-python-plan"]
 # Entfernte Sitzungen über die Session-Control-Plane (`harw.session.v1`):
 # `RemoteHarwness`, `RemoteSession`. Aus, damit eingebettete Hosts ohne
 # Transport keinen Client mitziehen.

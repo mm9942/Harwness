@@ -8,7 +8,7 @@
 //! A compiled parent (built by `harw-agent-compiler`) instead wires an
 //! `Arc<dyn ChildBackend>` — in practice `harw-agent-runner`'s
 //! `JobChildBackend`, which starts the child as a job via
-//! `harw_tool_job::JobManager` and speaks the `harwness.agent-child/v1`
+//! `harw_tool_job::JobManager` and speaks the `harwness.agent-child/v2`
 //! protocol over its stdio — through
 //! [`crate::child_controller::ManagedAgentSpawner::with_child_backend`].
 //!
@@ -25,6 +25,8 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
+pub mod discovery;
+
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -111,6 +113,15 @@ impl ChildProjectGrant {
 pub struct ChildBackendRights {
     /// Exact tool names the child may call.
     pub tools: BTreeSet<String>,
+    /// Separate, explicit pass-through for an assigned child orchestrator.
+    /// This is never an execution right and cannot derive from a worker grant.
+    pub onward_write: bool,
+    /// Exact fs.edit relay. A grant for fs.write cannot supply this bit.
+    pub onward_edit: bool,
+    /// Exact shell.exec relay. Never inferred from a workspace write.
+    pub onward_process: bool,
+    /// Local-only binding. Never serialized into the child protocol.
+    pub write_workspace: Option<std::path::PathBuf>,
     /// Hosts the child may reach over the network (only meaningful with
     /// `network_open`).
     pub network_hosts: BTreeSet<String>,
@@ -164,7 +175,7 @@ pub struct ChildRunSpec {
 /// Sink/source a [`ChildBackend`] uses to relay a running child's activity
 /// to the parent and take the parent's replies, independent of any wire
 /// format (a job-backed backend translates these to/from
-/// `harwness.agent-child/v1` frames; an in-process one could call the
+/// `harwness.agent-child/v2` frames; an in-process one could call the
 /// existing progress/approval channels directly).
 ///
 /// # Concurrency
@@ -204,6 +215,8 @@ pub trait ChildIo: Send + Sync {
 /// How a child's run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildRunStatus {
+    /// A concrete refusal before a process was admitted.
+    NotStarted(discovery::Block),
     /// Regular completion.
     Completed,
     /// The run's token/tool/wall-time budget ended it; `text` on the
@@ -244,6 +257,9 @@ impl ChildRunStatus {
     #[must_use]
     pub fn to_child_end_cause(&self) -> Option<ChildEndCause> {
         match self {
+            Self::NotStarted(block) => Some(ChildEndCause::TurnError(format!(
+                "child job not started ({block:?}, recovery {:?})", block.recovery()
+            ))),
             Self::Completed => None,
             Self::BudgetExhausted => Some(ChildEndCause::Outcome(
                 "budget exhausted (job-backed child)".to_owned(),
@@ -291,6 +307,15 @@ pub struct ChildRunOutcome {
 /// a successfully-returned [`ChildRunOutcome`], so the caller always gets a
 /// journal-mappable end cause instead of an opaque error.
 pub trait ChildBackend: Send + Sync {
+    /// Probe a managed child provider without starting anything. Registration
+    /// of a generic backend alone proves no binding to a compiled image.
+    ///
+    /// # Errors
+    /// A backend with no such discovery interface reports unknown.
+    fn discover_job(&self, _parent: discovery::Parent<'_>) -> Result<(), discovery::Block> {
+        Err(discovery::Block::Unknown)
+    }
+
     /// Whether trusted deployment asks this runtime to pin its project root.
     fn wants_project_export(&self) -> bool {
         false

@@ -884,6 +884,11 @@ pub struct ReleasedSourceWork {
     pub reader: ProjectId,
     /// Die gelesenen Quellen, jede einmal.
     pub sources: Vec<ReleasedSourceRef>,
+    /// Optional host stamp for same-session WorkDriver history. Neither a
+    /// release nor permission to consolidate this job into model memory.
+    #[serde(default, skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::work_driver::observations::decode_origin")]
+    pub(crate) driver_origin: Option<crate::work_driver::observations::ReaderOrigin>,
     /// Payload der enthaltenen Arbeit.
     pub input: serde_json::Value,
 }
@@ -911,6 +916,7 @@ impl ReleasedSourceWork {
             .is_some_and(|input| input.contains_key("personal_execution"));
         let valid = self.schema_version == RELEASED_SOURCE_SCHEMA_VERSION
             && WRAPPED_JOB_KINDS.contains(&self.work_kind.as_str())
+            && (self.driver_origin.is_none() || self.work_kind == crate::work_driver::WORK_DRIVER_JOB_KIND)
             && !self.sources.is_empty()
             && !repeated
             && !self
@@ -989,6 +995,7 @@ pub fn wrap_released_source(
         work_kind,
         reader,
         sources,
+        driver_origin: None,
         input: record.input,
     };
     work.validate()?;

@@ -18,6 +18,7 @@ pub mod training;
 pub mod walk;
 
 mod scan;
+pub use scan::{LineSpan, ReadPin, RelationOrigin, Sources};
 
 use std::fmt;
 use std::path::PathBuf;

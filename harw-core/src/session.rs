@@ -163,7 +163,28 @@ impl std::fmt::Display for SessionState {
     }
 }
 
+/// Optional host callback for one named serial tool, after policy admission.
+/// Retain the returned scope only while this particular invocation is live.
+/// This hook cannot admit an otherwise denied tool or alter its arguments.
+pub type LocalDispatchScope = std::sync::Arc<dyn Fn(
+    &AgentSession, &harw_tools::ToolExecutionContext, &harw_tools::ToolCall,
+) -> CoreResult<harw_tools::ToolLifetimeGuard> + Send + Sync>;
+
+/// Trusted registry classification of necessary rights on a live sandbox.
+/// This function cannot issue an approval, execute a tool or widen a grant.
+pub type ToolPermissionCheck =
+    fn(&str, &harw_authority::SandboxSpec) -> harw_tools::discovery::Gate;
+
+/// Pure typed validation from the linked Explorer implementation.
+pub type ExplorerCheck = fn(
+    &harw_tools::ToolSpec, Option<&harw_tools::ToolCall>,
+) -> Option<harw_tools::exploration::Demand>;
+
 pub struct AgentSession {
+    tool_permission_check: Option<ToolPermissionCheck>,
+    pub(crate) explorer_check: Option<ExplorerCheck>,
+    pub(crate) explorer_result: Option<crate::turn_loop::discovery::ExplorerPredecessor>,
+    pub(crate) pending_explorer_offer: Option<crate::turn_loop::explorer_preflight::Offer>,
     id: SessionId,
     role: AgentRole,
     parent_session_id: Option<SessionId>,
@@ -173,6 +194,7 @@ pub struct AgentSession {
     /// Der aktuell laufende / pausierte Turn (gesetzt ab `try_start_turn`,
     /// erhalten über einen Handoff hinweg, gelöscht bei `complete_turn`).
     current_turn: Option<TurnId>,
+    local_dispatch_scope: Option<LocalDispatchScope>,
     /// Der [`TurnControl`]-Steuerblock des aktuell laufenden/pausierten Turns.
     ///
     /// Analog zu [`Self::current_turn`], gleiche Lebensdauer: gesetzt sobald
@@ -247,6 +269,9 @@ pub struct AgentSession {
     /// ([`Self::delegable`]). Nicht persistiert: nach einem Neustart entsteht
     /// der Wert aus der bestätigten Definition und der aktuellen Wurzel neu.
     pass_on_tools: BTreeSet<String>,
+    // Declaration provenance only. Activation and the live guards own authority.
+    tool_requirements: std::collections::BTreeMap<String, harw_tools::discovery::Requirement>,
+    python_plan_owner: Option<std::sync::Arc<dyn harw_extension_api::ToolProvider>>,
     /// Basis-Sandbox: die Autorität, mit der der Spawn-Kontext angehängt
     /// wurde, vor jedem Modus-Schnitt. Dieselbe Rolle wie `base_activation`,
     /// eine Achse tiefer.
@@ -298,6 +323,8 @@ pub struct AgentSession {
     /// dieser Session benachrichtigt wird (Projektgedächtnis-Erfassung,
     /// siehe [`crate::capture::ToolOutcomeObserver`]). `None`: kein
     /// Beobachter registriert.
+    pub(crate) assigned_read: Option<(harw_tools::executor::AssignedRead,
+        std::sync::Arc<dyn harw_tools::executor::ToolExecutor>)>,
     tool_outcome_observer: Option<std::sync::Arc<dyn crate::capture::ToolOutcomeObserver>>,
     /// Kontext-Ledger dieser Session: pro Turn je Fragment angeboten oder
     /// ausgelassen (nur Labels und Größen, nie Inhalt). `None`: kein Ledger.
@@ -607,6 +634,43 @@ pub(crate) fn with_pass_on_tools<'a>(
     delegable
 }
 
+/// A host-side registry probe. A provider must own both sides of exactly
+/// one current binding. Never infer installation from a missing name.
+#[must_use]
+pub fn tool_binding(registry: &ExtensionRegistry, tool: &str) -> harw_tools::discovery::Binding {
+    use harw_tools::discovery::{Binding, execution_owner_missing};
+    if execution_owner_missing(tool) {
+        return Binding::Unavailable;
+    }
+    let name = ToolName::new(tool);
+    let mut owners = 0;
+    for provider in registry.tool_providers() {
+        let advertised = provider.tools().iter().filter(|spec| spec.name() == tool).count();
+        let executable = provider.executor(&name).is_some();
+        if advertised == 0 && !executable {
+            continue;
+        }
+        if !provider.tool_source_is_current() {
+            return Binding::Stale;
+        }
+        if advertised == 0 {
+            return Binding::MissingDescriptor;
+        }
+        if advertised != 1 || owners != 0 {
+            return Binding::Ambiguous;
+        }
+        if !executable {
+            return Binding::MissingExecutor;
+        }
+        owners += 1;
+    }
+    if crate::child_approval::is_generated_delegation_tool(&name) {
+        if owners != 0 { return Binding::Ambiguous; }
+        if registry.spawner().is_some() { return Binding::GeneratedPending; }
+    }
+    if owners == 1 { Binding::Bound } else { Binding::NotRegistered }
+}
+
 impl AgentSession {
     pub fn new(
         role: AgentRole,
@@ -639,6 +703,7 @@ impl AgentSession {
             registry,
             history: ConversationHistory::new(),
             current_turn: None,
+            local_dispatch_scope: None,
             active_turn_control: None,
             pending_approval: None,
             pending_handoff: None,
@@ -655,6 +720,12 @@ impl AgentSession {
             activation: SessionActivation::default(),
             base_activation: SessionActivation::default(),
             pass_on_tools: BTreeSet::new(),
+            tool_requirements: Default::default(),
+            tool_permission_check: None,
+            explorer_check: None,
+            explorer_result: None,
+            pending_explorer_offer: None,
+            python_plan_owner: None,
             base_sandbox: None,
             total_usage: TokenUsage::default(),
             mode: InteractionMode::default(),
@@ -668,6 +739,7 @@ impl AgentSession {
             context_window_resolver: None,
             output_reserve_resolver: None,
             compaction_observer: None,
+            assigned_read: None,
             tool_outcome_observer: None,
             context_ledger: None,
             skill_injector: None,
@@ -734,6 +806,19 @@ impl AgentSession {
                 .cloned()
                 .collect()
         };
+        use harw_tools::discovery::Requirement;
+        self.python_plan_owner = None;
+        self.local_dispatch_scope = None;
+        self.tool_requirements.clear();
+        for name in executable.tool_surface().admitted() {
+            self.tool_requirements.insert(name.clone(), Requirement::Optional);
+        }
+        for name in executable.selection().into_iter().flat_map(|s| &s.requires) {
+            self.tool_requirements.insert(name.clone(), Requirement::Required);
+        }
+        for name in executable.tool_surface().forbidden() {
+            self.tool_requirements.insert(name.clone(), Requirement::Forbidden);
+        }
         self.executable_snapshot_id = Some(executable.snapshot_id());
         self.apply_mode();
         self
@@ -1234,6 +1319,24 @@ impl AgentSession {
     #[must_use]
     pub fn context_ledger(&self) -> Option<&std::sync::Arc<dyn harw_context_ledger::LedgerSink>> {
         self.context_ledger.as_ref()
+    }
+
+    /// Counts and sequence from a single live ledger row. The sequence
+    /// stays at the host and is comparable only within this sink's lifetime.
+    /// Session admission and current purpose remain separate obligations.
+    #[must_use]
+    pub fn native_context_snapshot(
+        &self,
+        handle: &TurnHandle,
+    ) -> Option<(harw_context_ledger::TurnActivity, std::num::NonZeroU64)> {
+        if self.state != SessionState::Running
+            || self.id != handle.session_id
+            || self.current_turn.as_ref() != Some(&handle.turn_id)
+        {
+            return None;
+        }
+        self.context_ledger.as_ref()?
+            .observed_turn_snapshot(self.id.as_str(), handle.turn_id.as_str())
     }
 
     /// Current-process context activity for this exact running turn, for a
@@ -1831,6 +1934,158 @@ impl AgentSession {
         &self.pass_on_tools
     }
 
+    /// The trusted composition root supplies the exact mounted provider
+    /// after restriction and uniqueness checks. This never widens activation.
+    /// Replacing the IR drops the binding. A new session must bind anew.
+    #[must_use]
+    pub fn with_python_plan_owner(
+        mut self, owner: std::sync::Arc<dyn harw_extension_api::ToolProvider>,
+        open: LocalDispatchScope,
+    ) -> Self {
+        use harw_tools::discovery::{Binding, Requirement};
+        let name = ToolName::new("py3.plan");
+        let valid = self.parent_session_id().is_none()
+            && matches!(self.tool_requirement(name.as_str()), Requirement::Required | Requirement::Optional)
+            && self.registry().tool_providers().iter().any(|p| std::sync::Arc::ptr_eq(p, &owner))
+            && owner.activation_name(&name).is_none()
+            && owner.tool_source_is_current()
+            && tool_binding(self.registry(), name.as_str()) == Binding::Bound
+            && owner.executor(&name).is_some();
+        self.python_plan_owner = valid.then_some(owner);
+        self.local_dispatch_scope = valid.then_some(open);
+        self
+    }
+
+    pub(crate) fn current_plan_owner(&self, provider: &dyn harw_extension_api::ToolProvider) -> bool {
+        self.python_plan_owner.as_ref().is_some_and(|owner|
+            std::ptr::addr_eq(owner.as_ref(), provider) && owner.tool_source_is_current())
+    }
+
+    /// Mount the runtime's classifier. Use the actual sandbox at each read,
+    /// including after a mode change. No grant crosses the parent boundary.
+    #[must_use]
+    pub fn with_tool_permission_check(mut self, check: ToolPermissionCheck) -> Self {
+        self.install_tool_permission_check(check);
+        self
+    }
+
+    pub(crate) fn install_tool_permission_check(&mut self, check: ToolPermissionCheck) {
+        self.tool_permission_check = Some(check);
+        self.progressive_tools_mut().clear();
+    }
+
+    /// Replacing the validator invalidates all prior offers. The validator
+    /// does not grant tool activation, sandbox permissions or a read budget.
+    #[must_use]
+    pub fn with_explorer_check(mut self, check: ExplorerCheck) -> Self {
+        self.install_explorer_check(check);
+        self
+    }
+
+    pub(crate) fn install_explorer_check(&mut self, check: ExplorerCheck) {
+        self.explorer_check = Some(check);
+        self.progressive_tools_mut().clear();
+    }
+
+    pub(crate) fn invocation_gate(&self, canonical: &str) -> harw_tools::discovery::Gate {
+        use harw_tools::discovery::{Gate, Requirement};
+        if self.tool_requirement(canonical) == Requirement::Forbidden
+            || self.default_turn_limits().is_some_and(|limits| limits.max_tool_calls == 0)
+        {
+            return Gate::Excluded;
+        }
+        let (Some(check), Some(scope)) = (self.tool_permission_check, self.spawn_context()) else {
+            return Gate::Unknown;
+        };
+        check(canonical, &scope.sandbox)
+    }
+
+    /// The child's assignment and effective sandbox are validated separately.
+    /// A source-scoped alias never grants a right on another session's mount.
+    pub(crate) fn delegation_gate(
+        &self, name: &ToolName, alias: bool, ceiling: &SessionActivation,
+    ) -> harw_tools::discovery::Gate {
+        use harw_tools::discovery::Gate;
+        if alias || name.as_str() == "py3.plan" || !ceiling.is_tool_enabled(name)
+            || !harw_agent_dsl::ir_v2::GrantDistribution::transferable(name.as_str())
+        {
+            Gate::Excluded
+        } else if harw_tools::discovery::execution_owner_missing(name.as_str()) {
+            Gate::MissingOwner
+        } else if self.executable_snapshot_id().is_none() {
+            Gate::Unknown
+        } else {
+            Gate::CheckAtDispatch
+        }
+    }
+
+    /// Local host-only view. Retain unbound, pass-only and forbidden names
+    /// for diagnosis without advertising them as callable to a model.
+    #[must_use]
+    pub fn capability_inventory(&self) -> Vec<harw_tools::discovery::InventoryEntry> {
+        use harw_tools::discovery::{InventoryEntry, Gate, Requirement};
+        let mut names: BTreeSet<String> = self.tool_requirements.keys().cloned().collect();
+        names.extend(self.pass_on_tools.iter().cloned());
+        for provider in self.registry().tool_providers() {
+            names.extend(provider.tools().iter().map(|spec| spec.name().to_owned()));
+        }
+        let ceiling = self.delegable();
+        names.into_iter().map(|name| {
+            let tool = ToolName::new(name.as_str());
+            let requirement = self.tool_requirement(&name);
+            let binding = if name == "py3.plan" && !self.python_plan_owner.as_ref()
+                .is_some_and(|owner| owner.tool_source_is_current())
+            {
+                harw_tools::discovery::Binding::Unavailable
+            } else {
+                tool_binding(self.registry(), &name)
+            };
+            let alias = self.registry().tool_providers().iter()
+                .find_map(|provider| provider.activation_name(&tool));
+            let active = alias.map_or_else(
+                || self.activation().is_tool_enabled(&tool),
+                |original| self.scoped_tool_model_current()
+                    && self.activation().is_tool_enabled_as(&tool, original),
+            );
+            let invocation = if requirement == Requirement::Forbidden || !active
+                || (self.assigned_read.is_some() && name != "fs.read")
+            {
+                Gate::Excluded
+            } else if binding == harw_tools::discovery::Binding::GeneratedPending {
+                Gate::ExactAssignmentRequired
+            } else if binding != harw_tools::discovery::Binding::Bound
+                || alias.is_some_and(|original| original == "py3.plan"
+                    || harw_tools::discovery::execution_owner_missing(original))
+            {
+                Gate::MissingOwner
+            } else {
+                self.invocation_gate(alias.unwrap_or(&name))
+            };
+            let delegate_execution = self.delegation_gate(&tool, alias.is_some(), &ceiling);
+            InventoryEntry {
+                explicit_pass: self.pass_on_tools.contains(&name),
+                name, requirement, binding, invocation, delegate_execution,
+                agent_snapshot: self.executable_snapshot_id().map(ToString::to_string),
+                appoint_supervisor: Gate::ExactAssignmentRequired,
+                issue_derived: Gate::MissingOwner,
+                distribute_derived: Gate::MissingOwner,
+            }
+        }).collect()
+    }
+
+    pub(crate) fn required_tools(&self) -> impl Iterator<Item = &str> {
+        self.tool_requirements.iter().filter_map(|(name, requirement)|
+            (*requirement == harw_tools::discovery::Requirement::Required).then_some(name.as_str()))
+    }
+
+    pub(crate) fn tool_requirement(&self, name: &str) -> harw_tools::discovery::Requirement {
+        use harw_tools::discovery::Requirement;
+        match self.executable_snapshot_id() {
+            None => Requirement::Unknown,
+            Some(_) => self.tool_requirements.get(name).copied().unwrap_or(Requirement::Undeclared),
+        }
+    }
+
     /// Die weitergebbare Menge ohne Modus-Schnitt: [`Self::base_activation`]
     /// samt [`Self::pass_on_tools`].
     pub(crate) fn delegable_base(&self) -> SessionActivation {
@@ -1964,6 +2219,19 @@ impl AgentSession {
     pub fn registry(&self) -> &ExtensionRegistry {
         &self.registry
     }
+
+    pub(crate) fn open_local_dispatch_scope(
+        &self, ctx: &harw_tools::ToolExecutionContext, call: &harw_tools::ToolCall,
+    ) -> CoreResult<Option<harw_tools::ToolLifetimeGuard>> {
+        if call.name.as_str() != "py3.plan" {
+            return Ok(None);
+        }
+        let open = self.local_dispatch_scope.as_ref().ok_or_else(|| {
+            CoreError::MissingToolExecutionContext { session_id: self.id().to_string() }
+        })?;
+        open(self, ctx, call).map(Some)
+    }
+
     /// Die ID des aktuell laufenden bzw. pausierten Turns.
     #[must_use]
     pub fn current_turn(&self) -> Option<&TurnId> {
@@ -2013,6 +2281,7 @@ impl AgentSession {
                 self.progressive_tools.clear();
                 let turn_id = TurnId::new();
                 self.state = SessionState::Running;
+                self.explorer_result = None;
                 self.current_turn = Some(turn_id.clone());
                 if let Some(tap) = &self.training_event_tap { tap.record_start(&turn_id); }
                 let _ = self.event_tx.send(SessionEvent::TurnStarted {
@@ -2096,8 +2365,10 @@ impl AgentSession {
         self.total_usage.add(&usage);
         self.state = SessionState::Idle;
         self.current_turn = None;
+        self.explorer_result = None;
         self.active_turn_control = None;
         self.pending_approval = None;
+        self.pending_explorer_offer = None;
         self.pending_handoff = None;
         let _ = self.event_tx.send(SessionEvent::TurnCompleted {
             session_id: handle.session_id,
@@ -2163,13 +2434,18 @@ impl AgentSession {
     /// [`crate::turn_loop::TurnLimits`] bekommt.
     #[must_use]
     pub fn with_default_turn_limits(mut self, limits: crate::turn_loop::TurnLimits) -> Self {
-        self.default_turn_limits = Some(limits);
+        self.set_default_turn_limits(Some(limits));
         self
     }
 
     /// Nicht-konsumierende Variante von [`Self::with_default_turn_limits`].
     /// `None` entfernt die Vorgabe; ein laufender Turn behält seine Grenzen.
     pub fn set_default_turn_limits(&mut self, limits: Option<crate::turn_loop::TurnLimits>) {
+        if self.default_turn_limits.map(|current| current.max_tool_calls)
+            != limits.map(|next| next.max_tool_calls)
+        {
+            self.progressive_tools.clear();
+        }
         self.default_turn_limits = limits;
     }
 
@@ -2248,6 +2524,7 @@ impl AgentSession {
             });
         }
         let timeout_at = now.checked_add(DEFAULT_APPROVAL_TIMEOUT).unwrap_or(now);
+        self.pending_explorer_offer = None;
         self.pending_approval = Some(PendingApproval {
             call,
             request,
@@ -2348,7 +2625,9 @@ impl AgentSession {
         }
         self.state = SessionState::Idle;
         self.current_turn = None;
+        self.explorer_result = None;
         self.pending_approval = None;
+        self.pending_explorer_offer = None;
         self.pending_handoff = None;
         let repaired = repair_open_tool_calls(&mut self.history);
         tracing::info!(
@@ -2583,7 +2862,9 @@ impl AgentSession {
     /// Terminaler Fehler.
     pub fn fail(&mut self, reason: String) {
         self.state = SessionState::Failed(reason.clone());
+        self.explorer_result = None;
         self.pending_approval = None;
+        self.pending_explorer_offer = None;
         self.pending_handoff = None;
         let _ = self.event_tx.send(SessionEvent::SessionFailed {
             session_id: self.id.clone(),
@@ -2593,7 +2874,7 @@ impl AgentSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_agent_dsl::authority::AuthorityCeiling;
@@ -2788,7 +3069,7 @@ mod tests {
     }
 
     /// Lowert eine Test-Agent-IR der Organisationsrolle `role`.
-    fn agent_ir(role: &str, sections: &str) -> TestResult<ExecutableAgentIr> {
+    pub(crate) fn agent_ir(role: &str, sections: &str) -> TestResult<ExecutableAgentIr> {
         let raw = parse_toml(&format!(
             r#"
 schema = "harwness.agent/v1"
@@ -2918,6 +3199,35 @@ pass_on_tools = ["fs.write", "shell.exec"]
             session.activation_mut().disable_tool(tool.clone());
             assert!(!session.delegable().is_tool_enabled(&tool), "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_preserves_missing_required_optional_and_pass_only_edges() -> TestResult {
+        use harw_tools::discovery::{Binding, Gate, Requirement};
+        let ir = agent_ir("root-orchestrator", r#"
+[tools]
+admitted = ["fs.read", "fs.list"]
+forbidden = ["fs.write"]
+[selection]
+requires = ["fs.read"]
+[delegation]
+pass_on_tools = ["fs.write"]
+"#)?;
+        let session = test_session().with_executable_agent_ir(&ir);
+        let rows = session.capability_inventory();
+        let find = |name: &str| rows.iter().find(|row| row.name == name).ok_or(TestError::Missing("missing inventory"));
+        let read = find("fs.read")?;
+        assert_eq!(read.requirement, Requirement::Required);
+        assert_eq!(read.binding, Binding::NotRegistered);
+        assert_eq!(read.invocation, Gate::MissingOwner);
+        assert_eq!(find("fs.list")?.requirement, Requirement::Optional);
+        let write = find("fs.write")?;
+        assert_eq!(write.requirement, Requirement::Forbidden);
+        assert_eq!(write.invocation, Gate::Excluded);
+        assert!(write.explicit_pass);
+        assert_eq!(write.issue_derived, Gate::MissingOwner);
+        assert_eq!(tool_binding(session.registry(), "py3.exec"), Binding::Unavailable);
         Ok(())
     }
 
@@ -3891,6 +4201,8 @@ pass_on_tools = ["fs.write"]
         ledger.record(&[own, stray]);
         let expected = TurnActivity { offered_records: 1, omitted_records: 0, used_records: 0 };
         assert_eq!(session.native_context_activity(&handle), Some(expected));
+        assert_eq!(session.native_context_snapshot(&handle).map(|row| row.0), Some(expected));
+        assert_eq!(session.native_context_snapshot(&other), None);
         assert_eq!(session.native_context_activity(&other), None);
         let wrong_session = TurnHandle { session_id: foreign.id().clone(), turn_id: handle.turn_id.clone() };
         assert_eq!(session.native_context_activity(&wrong_session), None);
@@ -3907,6 +4219,59 @@ pass_on_tools = ["fs.write"]
         assert_eq!(session.native_context_activity(&handle), None);
         assert_eq!(session.native_context_activity(&next), None);
         Ok(())
+    }
+
+    #[test]
+    fn local_dispatch_scope_ends_on_drop_and_is_bound_to_one_active_turn() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use harw_tools::{ToolCall, ToolExecutionContext, ToolLifetimeGuard, ToolName};
+
+        struct Mark(Arc<AtomicBool>);
+        impl Drop for Mark {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+
+        let ended = Arc::new(AtomicBool::new(false));
+        let mark = ended.clone();
+        let mut session = test_session();
+        let open: LocalDispatchScope = Arc::new(move |session, context, _| {
+            if session.current_turn() != Some(context.turn_id()) {
+                return Err(CoreError::MissingToolExecutionContext {
+                    session_id: session.id().to_string(),
+                });
+            }
+            Ok(ToolLifetimeGuard::new(Box::new(Mark(mark.clone()))))
+        });
+        let handle = session.try_start_turn().unwrap();
+        let tenant = TenantId::from_str("synthetic");
+        let workspace = WorkspaceId::from_str("synthetic");
+        let bindings = WorkspaceRegistry::build(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            [WorkspaceRegistration {
+                tenant: tenant.clone(), workspace: workspace.clone(), root: "src".into(),
+            }],
+        ).unwrap();
+        let sandbox = harw_authority::SandboxSpec::from_resolved(
+            bindings.resolve(&tenant, &workspace).unwrap(),
+            PermissionSet::from_policy([Permission::ReadWorkspace]),
+        );
+        let context = ToolExecutionContext::new(
+            session.id().clone(), handle.turn_id.clone(), sandbox,
+        );
+        let mut call = ToolCall {
+            name: ToolName::new("other"), id: ToolCallId::from_str("synthetic"),
+            arguments: serde_json::json!({}),
+        };
+        assert!(session.open_local_dispatch_scope(&context, &call).unwrap().is_none());
+        call.name = ToolName::new("py3.plan");
+        assert!(session.open_local_dispatch_scope(&context, &call).is_err());
+        session.local_dispatch_scope = Some(open);
+        let scope = session.open_local_dispatch_scope(&context, &call).unwrap().unwrap();
+        assert!(!ended.load(Ordering::Acquire));
+        drop(scope);
+        assert!(ended.load(Ordering::Acquire));
+        session.complete_turn(handle, TokenUsage::default()).unwrap();
+        assert!(session.open_local_dispatch_scope(&context, &call).is_err());
     }
 
     #[test]

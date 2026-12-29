@@ -369,6 +369,8 @@ struct SlotState {
     parked: bool,
     /// The exact request emitted by the current driver leg.
     driver_approval: Option<ApprovalRequest>,
+    /// Separate checkout decision. It never parks or resumes a model turn.
+    patch_review: Option<patch_issuer::Waiting>,
     /// Dropped when the exact request resolves or the slot closes.
     approval_deadline: Option<oneshot::Sender<()>>,
     /// Profile session read without a hosted record: `record` is a
@@ -425,6 +427,7 @@ impl SlotState {
             pending_settings: Vec::new(),
             parked: false,
             driver_approval: None,
+            patch_review: None,
             approval_deadline: None,
             ephemeral,
             lease: None,
@@ -984,6 +987,10 @@ impl SessionHost {
         identity: ClientIdentity,
         ordinary_presence: bool,
     ) -> Result<HostConnection, HostError> {
+        // Both workspace-tool listeners enter here. Do not retain an
+        // operator label supplied by an agent mapper, even transiently in
+        // the connection registry, approval routing or application audit.
+        let identity = identity.bind_remote_tool_peer()?;
         identity.validate()?;
         let audit = (identity.device.is_some()
             && identity.authenticated_node.is_some()
@@ -2746,6 +2753,7 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
             }
             state.parked = false;
             state.driver_approval = None;
+            state.patch_review = None;
             state.background_base = None;
             state.arbiter.finish();
             state.ring.end_turn();
@@ -4886,6 +4894,9 @@ impl HostConnection {
                 !entry.queue.is_closed()
             }
         });
+        if state.patch_review.as_ref().is_some_and(patch_issuer::Waiting::ended) {
+            state.patch_review = None;
+        }
         if let Some(ready) = presence_frame {
             for entry in &state.attachments {
                 entry.queue.push(ready.clone());
@@ -4936,6 +4947,9 @@ impl HostConnection {
                 true
             }
         });
+        if state.patch_review.as_ref().is_some_and(patch_issuer::Waiting::ended) {
+            state.patch_review = None;
+        }
         state.broadcast_presence(&slot.id);
         Ok(())
     }
@@ -5416,7 +5430,7 @@ impl HostConnection {
         // R18: approvals ask a human. An agent principal never resolves
         // one, not even with the `approve` cap (it could approve its own
         // gateway tool call).
-        if self.identity.agent.is_some() {
+        if self.identity.agent.is_some() || self.identity.principal.kind() == harw_types::PrincipalKind::Model {
             return Err(HostError::Denied(
                 "agent principals cannot resolve approvals".into(),
             ));
@@ -5433,6 +5447,10 @@ impl HostConnection {
             state.record.tenant.as_ref(),
             Need::Approve,
         )?;
+        if state.patch_review.as_ref().is_some_and(|p| p.id() == &params.request_id) {
+            let result = patch_issuer::respond(self, &mut state, params)?;
+            return Ok((result, None));
+        }
         let driver_request = state
             .driver_approval
             .as_ref()
@@ -5478,11 +5496,12 @@ impl HostConnection {
         }
         self.require_transport_admission()?;
         let outcome = self.host.with_approval_epoch(|| {
-            self.host.approvals.resolve(
+            self.host.approvals.resolve_at_ingress(
                 &params.request_id,
                 params.decision,
                 params.reason.clone(),
-                &self.identity.actor,
+                &self.identity,
+                state.record.tenant.as_ref(),
                 jiff::Timestamp::now(),
             )
         })?;
@@ -8825,6 +8844,8 @@ mod limits;
 mod manual_cloud_work;
 mod media_preview;
 mod owner_relay;
+mod patch_issuer;
+pub use patch_issuer::PatchIssuer;
 mod persistent_uia;
 pub mod plan_status;
 mod profile_journals;

@@ -498,6 +498,7 @@ pub struct RuntimeServices {
     knowledge: Option<Arc<KnowledgeStore>>,
     agent_events: Option<Arc<AgentEventHub>>,
     dream_launcher: Option<Arc<dyn harw_ops::dream_run::DreamLauncher>>,
+    project_review_host: Option<Arc<harw_ops::dream::ProjectReviewHost>>,
     /// Vor der ersten Ausgabe eines freigegebenen Projektteils durch
     /// `/memory recall`. Ohne ihn bleiben diese Teile dort ungelesen.
     released_delivery: Option<Arc<dyn harw_registry_defaults::memory_tools::ReleasedDelivery>>,
@@ -569,6 +570,7 @@ impl RuntimeServices {
             knowledge: None,
             agent_events: None,
             dream_launcher: None,
+            project_review_host: None,
             released_delivery: None,
             auto_decision_log: None,
             plan_confirm: None,
@@ -734,6 +736,16 @@ impl RuntimeServices {
         launcher: Arc<dyn harw_ops::dream_run::DreamLauncher>,
     ) -> Self {
         self.dream_launcher = Some(launcher);
+        self
+    }
+
+    /// One host per local isolated TUI assembly. No global holder.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn with_project_review_host(
+        mut self, host: Arc<harw_ops::dream::ProjectReviewHost>,
+    ) -> Self {
+        self.project_review_host = Some(host);
         self
     }
 
@@ -979,6 +991,7 @@ impl RuntimeServices {
     /// | `Arc<dyn JobTransitions>` (Speicher + `JobStore` + Freigabe-Akteur) | ✓ | ✓ | — | — |
     /// | `Arc<AgentEventHub>` (falls gebunden, `/matrix`) | ✓ | ✓ | — | — |
     /// | `Arc<dyn DreamLauncher>` (falls gebunden, `/dream run`, Plan D5) | ✓ | — | — | — |
+    /// | `Arc<ProjectReviewHost>` (isolated local TUI only) | ✓ | — | — | — |
     /// | `Arc<dyn FollowUpSink>` (falls gebunden, `/dream review`, nie im isolierten Projekt) | ✓ | — | — | — |
     /// | `Arc<dyn LiveModelControl>` (falls gebunden, Live-Modellwechsel) | ✓ | — | — | — |
     /// | `Arc<LiveConfig>` (falls gebunden; `Arc<ResolvedConfig>` ist dann überall der Live-Stand) | ✓ | — | — | — |
@@ -1185,6 +1198,13 @@ impl RuntimeServices {
         {
             insert_service(&mut map, &mut names, Arc::clone(scope));
         }
+        if surface == ServiceSurface::Slash && self.project_review_host.is_some()
+            && let Some(Some(scope)) = self.work_driver_launch_scope.get()
+        {
+            // Opaque inspection only. Do not mount the ModelTool launch service.
+            insert_service(&mut map, &mut names,
+                harw_ops::work_driver::observations::LocalReviewScope::new(Arc::clone(scope)));
+        }
         // Die vier deklarierten Differenzen — und nur sie.
         if let Some(spawner) = self
             .parts
@@ -1218,6 +1238,15 @@ impl RuntimeServices {
             .filter(|_| surface == ServiceSurface::Slash)
         {
             insert_service(&mut map, &mut names, Arc::clone(launcher));
+        }
+        if surface == ServiceSurface::Slash
+            && let Some(host) = &self.project_review_host
+            && self.home_context.as_ref().is_some_and(|context|
+                context.memory.state() == harw_home::ProjectMemoryState::Isolated)
+            && self.job_store_for_context().is_some()
+            && self.parts.plan.is_some()
+        {
+            insert_service(&mut map, &mut names, Arc::clone(host));
         }
         if let Some(delivery) = self
             .released_delivery

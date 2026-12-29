@@ -67,7 +67,7 @@ def metadata(root):
         raise ValueError("JNA input digest mismatch")
     record = {
         "schemaVersion": 1,
-        "contractVersion": 1,
+        "contractVersion": 2,
         "sourceRevision": revision[:-1].decode("ascii"),
         "target": "arm64-v8a",
         "namespace": "harw_mobile_ffi",

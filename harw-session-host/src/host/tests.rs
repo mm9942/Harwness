@@ -7341,3 +7341,96 @@ async fn app_job_visit_is_bound_to_the_exact_live_owner_transport() -> TestResul
     assert!(!revoked.current());
     Ok(())
 }
+
+#[tokio::test]
+async fn only_the_original_attached_turn_can_approve_the_exact_patch_once() -> TestResult {
+    use harw_session_store::approval::HostedJobReview;
+    use harw_types::{ContentDigest, IngressSurface, Principal, PrincipalKind, SystemClock,
+        ToolCallId, WorkspaceId};
+    let root = tempfile::tempdir()?;
+    let tenant = TenantId::from_str("project");
+    let transcripts = Arc::new(MemoryTranscripts::new());
+    let backend = Arc::new(crate::DurableApprovals::open(root.path())?);
+    let mut driver = FakeDriver::new(Arc::clone(&transcripts), Arc::new(MemoryApprovals::new()));
+    let gate = Arc::new(Notify::new());
+    driver.gate = Some(Arc::clone(&gate));
+    let host = SessionHost::open(HostConfig::new(root.path().to_path_buf()),
+        Arc::new(driver), transcripts, backend.clone())?;
+    let caller = connect(&host, scoped(7, PermissionTier::Operator, &tenant)).await?;
+    let other = connect(&host, scoped(7, PermissionTier::Operator, &tenant)).await?;
+    let session = caller.create(CreateParams::default()).await?.session_id;
+    assert!(caller.patch_issuer(&session).is_err());
+    let (_, mut frames) = caller.attach(attach(&session, None)).await?;
+    caller.submit(submit(&session, "review", "review-patch", Cursor::default())).await?;
+    wait_for(&mut frames, |f| matches!(f, SessionFrame::Turn(TurnEvent::AssistantDelta { .. }))).await?;
+    let issuer = caller.patch_issuer(&session)?;
+    let call = ToolCallId::new();
+    let request = ItemId::new();
+    let work = WorkId::new();
+    let scope = harw_job_core::JobScope::new(tenant, WorkspaceId::from_str("workspace"),
+        issuer.actor().clone());
+    let model = Principal::trusted_ingress(PrincipalKind::Model, "writer",
+        IngressSurface::Child, PermissionTier::Observer);
+    let before = ContentDigest::of(b"before");
+    let after = ContentDigest::of(b"after");
+    let receipt = ContentDigest::of(b"receipt");
+    let now = jiff::Timestamp::now();
+    let wire = ApprovalRequest {
+        id: ApprovalId::try_from_str(request.as_str())?, work_id: work.clone(),
+        kind: ApprovalKind::DynamicTool {
+            turn_id: issuer.turn().clone(), tool_name: "coding.publish-reviewed.v1".into(),
+            arguments: serde_json::json!({
+                "scope": scope, "session": session, "call": call, "actor": model,
+                "reviewer": issuer.reviewer(), "actor_role":"review_requester",
+                "invocation_role":"staging_worker", "job":work, "publication_epoch":3,
+                "receipt":receipt, "effect":after, "worker":before, "worker_id":"worker-1",
+                "role":"rust-implementer", "invocation":"session-2", "source_epoch":1,
+                "source_task":before, "source_launch":after, "scope_digest":receipt,
+                "grant_revision":1, "policy":receipt,
+                "staging":"temporary sibling, preserve attributes, replace once",
+                "path":"src/lib.rs", "before":before, "after":after, "replacement":"after",
+            }),
+        },
+        requested_at: now, timeout_at: ApprovalRequest::default_timeout_at(now),
+        summary: format!("Replace src/lib.rs once for {}. Before {before}. After {after}. Review {receipt}.", work.as_str()),
+        risk: RiskLevel::High, decisions: vec![ReviewDecision::ApprovedOnce, ReviewDecision::Rejected],
+    };
+    let payload = serde_json::to_value(&wire)?;
+    let review = HostedJobReview { session: &session, call: &call, request: &request, scope: &scope,
+        actor: &model, reviewer: issuer.actor(), reviewer_principal: issuer.reviewer(), payload: &payload };
+    for key in ["source_task", "source_launch", "grant_revision", "worker_id", "invocation",
+        "publication_epoch", "scope_digest", "replacement", "actor_role", "policy"] {
+        let mut changed = wire.clone();
+        let ApprovalKind::DynamicTool { arguments, .. } = &mut changed.kind else {
+            return Err("wrong wire".into())
+        };
+        arguments[key] = serde_json::Value::Null;
+        let altered = serde_json::to_value(&changed)?;
+        assert!(issuer.issue_patch(&changed, &HostedJobReview { payload: &altered, ..review }).is_err());
+    }
+    issuer.issue_patch(&wire, &review)?;
+    assert!(!issuer.approved_patch(&review));
+    assert!(issuer.clone().issue_patch(&wire, &review).is_err());
+    let shown = wait_for(&mut frames, |f| matches!(f, SessionFrame::ApprovalRequested(_))).await?;
+    let SessionFrame::ApprovalRequested(displayed) = shown.frame else { return Err("no patch".into()) };
+    assert_eq!(serde_json::to_value(displayed)?, payload);
+    assert!(crate::approvals::ApprovalBackend::pending(backend.as_ref(), &session)?.is_empty());
+    let (_, _other_frames) = other.attach(attach(&session, None)).await?;
+    let answer = ApprovalRespondParams { request_id: wire.id.clone(),
+        decision: ReviewDecision::ApprovedOnce, reason: None };
+    assert!(other.respond(answer.clone()).await.is_err());
+    assert!(caller.respond(ApprovalRespondParams { decision: ReviewDecision::Approved,
+        ..answer.clone() }).await.is_err());
+    assert_eq!(caller.respond(answer.clone()).await?, RespondResult::Resolved);
+    assert!(issuer.approved_patch(&review));
+    assert!(matches!(caller.respond(answer).await?, RespondResult::AlreadyResolved { .. }));
+    let store = harw_session_store::ApprovalStore::new(root.path());
+    let digest = store.verify_hosted_job(&review, &SystemClock)?;
+    store.spend_hosted_patch(&review, digest, &SystemClock)?;
+    assert!(store.spend_hosted_patch(&review, digest, &SystemClock).is_err());
+    let (_, _replacement) = caller.attach(attach(&session, None)).await?;
+    assert!(!issuer.approved_patch(&review));
+    gate.notify_one();
+    wait_idle(&caller, &session).await?;
+    Ok(())
+}

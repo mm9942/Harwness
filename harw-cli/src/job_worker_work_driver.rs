@@ -69,7 +69,7 @@
 //!   Workspace-`deps.*`), lesende mit `ReadOnlyExplore`; die Sandbox trägt
 //!   nie `ExecuteProcess` oder `NetworkAccess`.
 //! - Die Rolle (`spec.worker_role`) bestimmt mit: eine lesende Rolle
-//!   (`harw_ops::kanban::role_access`) schreibt nie; die Anweisungen ihrer
+//!   aus dem geklemmten Roster schreibt nie. Die Anweisungen ihrer
 //!   Definition (`AgentRoster::instructions`) stehen im stabilen Präfix des
 //!   Workers.
 //! - `owned_paths` leer → nur lesen (`{ReadWorkspace}`).
@@ -90,8 +90,8 @@
 //! `decide` und steht nach jeder Runde in `WorkDriverState::effective_parallel`
 //! (`None`, solange sie nicht unter `spec.max_parallel_workers` liegt),
 //! die Zahl der 429-Ereignisse (kumulativ) in `WorkDriverState::rate_limited`. Ein 429 ist kein Worker-Fehlschlag: Backoff (Retry-After,
-//! exponentiell, gedeckelt), dann Fortsetzung derselben Session ohne
-//! Versuchsverbrauch.
+//! mit gedeckeltem lokalem Anteil), dann Fortsetzung innerhalb derselben
+//! Welle ohne Versuchsverbrauch. Nach ausgeschöpften Retries pausiert der Job.
 //!
 //! # Modellunabhängig
 //! Fortschritt misst der Treiber nur an generischen Artefakten: dem
@@ -110,6 +110,8 @@ mod collection;
 
 #[path = "job_worker_work_driver_writer.rs"]
 mod writer;
+#[cfg(target_os = "linux")]
+pub(crate) use writer::checkout;
 
 #[path = "job_worker_work_driver_effects.rs"]
 mod effects;
@@ -133,7 +135,6 @@ use harw_agent_dsl::ir_v2::WorkDriverSpec;
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_core::{ModelProvider, StateStore, TurnInput, TurnOutcome, run_turn};
 use harw_job_runtime::{JobClaim, JobKind, JobOutcome, LeaseToken, WorkId};
-use harw_ops::kanban::{RoleAccess, role_access};
 use harw_ops::memory_job::{JobMemory, effective_job, is_released_source_kind};
 use harw_ops::work_driver::{
     DEFAULT_WORK_DRIVER_WALL as DEFAULT_RUN_WALL, WORK_DRIVER_INPUT_SCHEMA_VERSION,
@@ -151,8 +152,9 @@ use harw_plan::{
     PlanNodeStatus, RevisionId, TaskId, VerificationStep,
 };
 use harw_plan_bridge::source_collection::SourceCollectionContract;
+use harw_plan_bridge::native_work_state::{HistoricalCheck, command_history_check};
 use harw_plan_bridge::verify_exec::{
-    NoSandboxRunner, RunVerdict, VerificationExecutor, VerifyConfig, VerifyOutcome, VerifyRun,
+    CommandObserver, NoSandboxRunner, RunVerdict, VerificationExecutor, VerifyConfig, VerifyOutcome, VerifyRun,
     VerifyRunOutcome, VerifyRunner, steps_from_commands,
 };
 use harw_plan_bridge::work_driver::JUDGE_INSTRUCTION;
@@ -206,6 +208,8 @@ const RESERVED_PROVIDER_SLOTS: usize = 1;
 
 /// Erneute Versuche einer Welle nach HTTP 429 innerhalb einer Runde.
 const MAX_RATE_LIMIT_RETRIES: u32 = 4;
+/// Busy polls do not consume an iteration. Bound them independently per claim.
+const MAX_BUSY_POLLS: u32 = 4;
 
 /// Höchstzahl erneuter Abfragen von [`ProviderPacing::pacing_wait`] vor
 /// einem Block. Der Lauf wartet höchstens bis zur Jobfrist. Bricht
@@ -220,7 +224,7 @@ const MAX_PACING_POLLS: u32 = 1_000;
 /// Basis des exponentiellen Backoffs nach HTTP 429.
 const RATE_LIMIT_BASE_BACKOFF_SECS: u64 = 5;
 
-/// Obergrenze eines einzelnen Backoffs nach HTTP 429 (`rate_limit_backoff`).
+/// Obergrenze nur für den lokalen Anteil des Backoffs, nie für Retry-After.
 /// Gilt **nicht** für die proaktive Provider-Taktung ([`ProviderPacing`]):
 /// deren Wartezeit gilt in `execute_wave` bis zur Jobfrist.
 const RATE_LIMIT_MAX_BACKOFF_SECS: u64 = 300;
@@ -287,6 +291,11 @@ pub(super) fn validate_input(input: &WorkDriverJobInput) -> Result<(), String> {
     if input.goal_id.trim().is_empty() || input.goal_id.trim() != input.goal_id {
         return Err("work-driver input names no valid goal".to_owned());
     }
+    for value in [&input.spec.worker_role, &input.orchestrator_role, &input.requested_by] {
+        if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+            return Err("work-driver needs canonical worker, orchestrator and principal identities".into());
+        }
+    }
     input.validate_prerequisites_binding()
 }
 
@@ -318,6 +327,9 @@ fn check_admitted_plan_revision(
         return Err("work-driver: conflicting admitted plan revision pins; stop and re-enqueue after scope approval".to_owned());
     }
     let Some(expected) = input.plan_revision.or(frozen) else {
+        if input.plan_id.is_some() || plan.is_some() {
+            return Err("work-driver: plan-bound work needs an admitted revision".into());
+        }
         return Ok(());
     };
     let Some(plan) = plan else {
@@ -455,7 +467,7 @@ fn collection_progress_request(
 /// Nicht gesetzte Budgets (`token_budget`, `wall_budget_secs`) fallen auf die
 /// Sicherheits-Vorgaben von [`WorkDriveLimits::default`] zurück; der
 /// Kontext-Schwellwert für Neustarts kommt immer von dort.
-fn limits_from_spec(spec: &WorkDriverSpec) -> WorkDriveLimits {
+pub(crate) fn limits_from_spec(spec: &WorkDriverSpec) -> WorkDriveLimits {
     let defaults = WorkDriveLimits::default();
     let wall_end = spec
         .wall_budget_secs
@@ -496,6 +508,8 @@ fn spec_parallel(spec: &WorkDriverSpec) -> usize {
 /// zählt nicht als Runde ohne Fortschritt).
 #[derive(Debug, Clone)]
 pub(super) struct RunMemory {
+    // Never serialized. A checkpoint is a resumption hint, not proof.
+    observed: Option<(String, WorkDriverJobInput, u64, Vec<EvidenceRef>)>,
     /// The detached personal route requires evidence of the exact parked claim.
     personal: bool,
     /// Start des Laufs (Einreichung des Jobs; Bezug des Wandzeit-Budgets).
@@ -520,8 +534,8 @@ pub(super) struct RunMemory {
     operator_notes: BTreeMap<String, String>,
     /// Anweisungen des Eigentümers aus dem Gespräch, für die nächste Welle.
     owner_instructions: Vec<String>,
-    /// Worker, deren letzter Turn am Rate-Limit endete (kein Versuchsverbrauch).
-    rate_limit_pending: BTreeSet<String>,
+    /// Only consecutive failed Judge calls, never a worker attempt.
+    judge_limits: u32,
     /// Prompt-/Cache-Tokens je Worker seit Claim-Beginn.
     worker_tokens: BTreeMap<String, (u64, u64)>,
     /// Nächste Worker-Nummer (`None`: aus dem Zustand ableiten).
@@ -543,6 +557,7 @@ impl RunMemory {
     ) -> Self {
         let ceiling = parallel_ceiling(spec_parallel(spec), provider_cap);
         Self {
+            observed: None,
             personal: false,
             started_at,
             ceiling,
@@ -554,7 +569,7 @@ impl RunMemory {
             unparsable_verdicts: 0,
             operator_notes: BTreeMap::new(),
             owner_instructions: Vec::new(),
-            rate_limit_pending: BTreeSet::new(),
+            judge_limits: 0,
             worker_tokens: BTreeMap::new(),
             next_worker: None,
         }
@@ -636,15 +651,11 @@ fn parallel_ceiling(spec: usize, provider_cap: Option<usize>) -> usize {
     }
 }
 
-/// Backoff nach HTTP 429: `max(Retry-After, Basis · 2^(n−1))`, gedeckelt.
+/// Die Jobfrist beendet das Warten, berechtigt aber nicht zum Frühstart.
 fn rate_limit_backoff(retry_after_secs: u64, attempt: u32) -> Duration {
     let exponent = attempt.saturating_sub(1).min(16);
     let exponential = RATE_LIMIT_BASE_BACKOFF_SECS.saturating_mul(1_u64 << exponent);
-    Duration::from_secs(
-        retry_after_secs
-            .max(exponential)
-            .min(RATE_LIMIT_MAX_BACKOFF_SECS),
-    )
+    Duration::from_secs(retry_after_secs.max(exponential.min(RATE_LIMIT_MAX_BACKOFF_SECS)))
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -685,6 +696,11 @@ pub(super) trait GoalAccess: Send + Sync {
         _parent: &WorkId,
     ) -> Result<String, String> {
         Err("parent collection artifacts are unavailable".to_owned())
+    }
+    /// Only the live JobStore owner can retire a predecessor wave.
+    fn sealed_wave(&self, _input: &WorkDriverJobInput, _goal: &Goal,
+        _work: &WorkId, _receipts: &[EvidenceRef]) -> bool {
+        false
     }
     /// Hängt Nachweise an das Goal (`GoalAction::AttachEvidence`).
     fn attach_evidence(&self, goal_id: &str, evidence: &[EvidenceRef]) -> Result<(), String>;
@@ -763,6 +779,17 @@ pub(super) struct CollectionRun {
 
 /// Startet oder setzt Worker fort.
 pub(super) trait WorkerSpawner: Send + Sync {
+    /// A candidate writer must be explicitly bound by this spawner.
+    fn admits_candidate_writer(&self, _role: &str) -> bool {
+        false
+    }
+
+    fn recover_reviews<'a>(
+        &'a self, _state: &'a WorkDriverState,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async { Err("review owner unavailable".into()) })
+    }
+
     fn collect<'a>(
         &'a self,
         _contract: SourceCollectionContract,
@@ -814,6 +841,31 @@ pub(super) struct VerificationReport {
 pub(super) trait VerificationRunner: Send + Sync {
     /// Genau ein Lauf über `steps`.
     fn verify<'a>(&'a self, steps: &'a [VerificationStep]) -> BoxFuture<'a, VerificationReport>;
+
+    // A runner that cannot fence individual observations is not an
+    // implementation of the live job route.
+    fn verify_observed<'a>(&'a self, _steps: &'a [VerificationStep],
+        _observer: Option<&'a CommandObserver>) -> BoxFuture<'a, VerificationReport>
+    {
+        Box::pin(async { VerificationReport {
+            verdict: VerifyVerdict::Unverifiable, failing: vec![], evidence: vec![],
+            failed_steps: 0, unverifiable: vec!["Missing job verifier".into()],
+        } })
+    }
+
+    // Only the live gate can supply a historical view. Test verifiers
+    // and unmounted runners cannot manufacture a completion recommendation.
+    fn current_checks<'a>(&'a self, _goal: &Goal, _plan: &Plan)
+        -> BoxFuture<'a, Result<Option<Vec<HistoricalCheck>>, String>>
+    {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn verify_obligations<'a>(&'a self, steps: &'a [VerificationStep],
+        _task: Option<&'a TaskId>, _round: u32) -> BoxFuture<'a, VerificationReport>
+    {
+        self.verify(steps)
+    }
 }
 
 /// Eine Bewerterfrage, in stabilen Präfix und variablen Teil getrennt.
@@ -1063,15 +1115,14 @@ async fn owner_pause(
     });
     let store = Arc::clone(job_store);
     let at = token.clone();
-    let point = tokio::task::spawn_blocking(move || {
+    let Ok(point) = tokio::task::spawn_blocking(move || {
         crate::personal_uia_capabilities::activity::control::safe_point(
             &store,
             &at,
             question_pending,
         )
     })
-    .await
-    .unwrap_or_default();
+    .await else { return true };
     if !point.pause {
         memory.owner_instructions.extend(point.instructions);
     }
@@ -1152,13 +1203,31 @@ async fn run_target_rounds(
             reason: "work-driver state belongs to another target kind".into(),
         });
     }
+    // A reply to a pause approves neither a patch nor a new editor turn.
+    // Reconcile before any checkpoint mutation, answer, model or verifier.
+    let mut review_pause = if resumed && writer::pending(&state) {
+        Some(ports.workers.recover_reviews(&state).await.unwrap_or_else(|_| {
+            "Private review or checkout outcome unverified. Publication blocked pending reconciliation. Check the original job before starting new work.".into()
+        }))
+    } else {
+        None
+    };
     if resumed {
         memory.restore_parallel(&state);
+        state.verification = VerificationState::NotRun;
+        state.last_judge = None;
+        memory.observed = None;
+        if let Some(progress) = state.plan_progress.as_mut() {
+            progress.verified_nodes.clear();
+        }
     }
     if plan_only {
         state.plan_progress.get_or_insert_with(Default::default);
     }
-    if let Some(release) = personal_release {
+    if review_pause.is_some() {
+        // Keep the worker's original blocked receipt, including its scope.
+        memory.observed = None;
+    } else if let Some(release) = personal_release {
         if !plan_only {
             apply_operator_answer(&mut state, memory, release.note);
         }
@@ -1176,6 +1245,7 @@ async fn run_target_rounds(
     }
 
     let mut rounds = 0_u32;
+    let mut busy = 0_u32;
     loop {
         if cancelled() {
             return RoundsEnd::Finished(JobOutcome::Cancelled {
@@ -1185,7 +1255,11 @@ async fn run_target_rounds(
         if max_rounds.is_some_and(|limit| rounds >= limit) {
             return RoundsEnd::Yielded;
         }
-        let mut end = if owner_pause(job_store, token, &state, memory).await {
+        let mut end = if let Some(outcome) = ports.pacer.interrupted() {
+            RoundEnd::Finish(outcome)
+        } else if let Some(reason) = review_pause.take() {
+            RoundEnd::Finish(needs_input(&reason))
+        } else if owner_pause(job_store, token, &state, memory).await {
             RoundEnd::Finish(JobOutcome::Blocked {
                 reason: harw_ops::work_driver::personal::OWNER_PAUSE.to_owned(),
             })
@@ -1199,6 +1273,18 @@ async fn run_target_rounds(
                 }
             }
         };
+        if end == RoundEnd::Repeat {
+            busy = busy.saturating_add(1);
+            if let Some(outcome) = ports.pacer.interrupted() {
+                end = RoundEnd::Finish(outcome);
+            } else if busy >= MAX_BUSY_POLLS {
+                end = RoundEnd::Finish(needs_input(
+                    "Verification is still busy. Resume after the verifier is available.",
+                ));
+            }
+        } else {
+            busy = 0;
+        }
         state.effective_parallel = memory.published_parallel(spec_parallel(target.spec()));
         state.updated_at = Timestamp::now();
         // Preserve the exact request before the public completion is clipped.
@@ -1286,17 +1372,20 @@ pub(super) async fn drive_round(
         Ok(goal) => goal,
         Err(reason) => return RoundEnd::Finish(JobOutcome::Failed { reason }),
     };
+    if input.plan_id.is_none() && goal.acceptance_criteria.is_empty() {
+        return RoundEnd::Finish(needs_input(
+            "Missing plan and Goal criteria. Request planning and review a new admission.",
+        ));
+    }
     // Ein planlos aufgenommener Job darf keinen späteren, ambienten Plan
     // erben. Auch Goal-Evidenz und Scopes stammen nur aus der Job-Bindung.
     let mut plan = match input.plan_id.as_deref() {
         Some(id) => match ports.goals.plan(Some(id)) {
             Ok(Some(plan)) => Some(plan),
             Ok(None) => {
-                return RoundEnd::Finish(JobOutcome::Failed {
-                    reason: format!("work-driver: bound plan '{id}' unavailable"),
-                });
+                return RoundEnd::Finish(needs_input("Bound plan unavailable. Review the current binding."));
             }
-            Err(reason) => return RoundEnd::Finish(JobOutcome::Failed { reason }),
+            Err(reason) => return RoundEnd::Finish(needs_input(&reason)),
         },
         None => None,
     };
@@ -1349,10 +1438,65 @@ pub(super) async fn drive_round(
         effective_parallel: memory.effective_parallel(),
         now: offset_from_timestamp(now),
     };
-    let mut decided = match plan.as_ref() {
-        Some(plan) => WorkDriver::decide_with_plan(&decision_input, plan),
-        None => WorkDriver::decide(&decision_input),
+    // A verified, finished wave can free parallel capacity only inside
+    // this live attempt. Never restore that permission from a checkpoint.
+    let finished_wave = progress.is_none() && plan.is_some()
+        && state.verification == VerificationState::Passed
+        && !report.criteria_open.is_empty() && !state.workers.is_empty()
+        && state.workers.iter().all(|worker| worker.last_result.as_ref()
+            .is_some_and(|result| result.outcome == WorkerOutcome::Done));
+    let mut decided = if finished_wave {
+        let Some((work, admitted, revision, receipts)) = memory.observed.as_ref() else {
+            return RoundEnd::Finish(needs_input("Missing current wave observations."));
+        };
+        if work != state.work_id.as_str() || admitted != input || *revision != goal.revision
+            || input.goal_id != goal.id.as_str() || input.tenant != goal.tenant
+            || !ports.goals.sealed_wave(input, &goal, &state.work_id, receipts)
+        {
+            return RoundEnd::Finish(needs_input("Review the current wave and its verification lease."));
+        }
+        WorkDriver::decide_with_receipts(&decision_input, plan.as_ref(), receipts)
+    } else {
+        match plan.as_ref() {
+            Some(plan) => WorkDriver::decide_with_plan(&decision_input, plan),
+            None => WorkDriver::decide(&decision_input),
+        }
     };
+    let successor = finished_wave && decided.steps.iter()
+        .any(|step| matches!(step, WorkDriveStep::Delegate { .. }));
+    if successor && (goal.tenant.is_none() || plan.as_ref().is_none_or(|bound|
+        goal.plan_id.as_ref() != Some(&bound.id)
+            || bound.goal_id.as_deref() != Some(goal.id.as_str())))
+    {
+        return RoundEnd::Finish(needs_input("Missing scoped wave history."));
+    }
+    // Consult the current attempt only at a material judgment boundary.
+    // The historical view may veto an inconsistent proposal. It can never
+    // set Passed or authorize a worker, and no model is started here.
+    if progress.is_none() && goal.tenant.is_some()
+        && goal.status == harw_plan::GoalStatus::Active
+        && let Some(bound) = plan.as_ref()
+        && goal.plan_id.as_ref() == Some(&bound.id)
+        && bound.goal_id.as_deref() == Some(goal.id.as_str())
+        && (successor || decided.steps.iter().any(|step| matches!(step,
+            WorkDriveStep::Judge { .. } | WorkDriveStep::ProposeAchieved { .. })))
+    {
+        let inconsistent = match ports.verifier.current_checks(&goal, bound).await {
+            Err(_) => true,
+            Ok(None) => successor,
+            Ok(Some(checks)) => match command_history_check(&decision_input, bound, &checks) {
+                Err(_) | Ok(Some(HistoricalCheck::Conflicting)) => true,
+                Ok(Some(HistoricalCheck::Unknown | HistoricalCheck::Violated)) =>
+                    state.verification == VerificationState::Passed,
+                Ok(Some(HistoricalCheck::Met)) | Ok(None) => false,
+            },
+        };
+        if inconsistent {
+            return RoundEnd::Finish(needs_input(
+                "Review the current attempt. Command evidence is missing, stale or conflicting.",
+            ));
+        }
+    }
     if let Some(view) = progress.as_ref() {
         let terminal = matches!(
             goal.status,
@@ -1473,6 +1617,19 @@ async fn execute_steps(
     for step in steps {
         match step {
             WorkDriveStep::ProposeAchieved { evidence_summary } => {
+                let Some((work, admitted, revision, receipts)) = memory.observed.as_ref() else {
+                    return RoundEnd::Finish(needs_input("Missing live verification receipts."));
+                };
+                if work != state.work_id.as_str() || admitted != input
+                    || *revision != goal.revision || input.goal_id != goal.id.as_str()
+                    || input.tenant != goal.tenant
+                    || state.verification != VerificationState::Passed
+                    || !harw_plan::goal::completion_supported(goal, receipts)
+                {
+                    return RoundEnd::Finish(needs_input(
+                        "Review required. The current verification does not prove every obligation.",
+                    ));
+                }
                 state
                     .last_rationale
                     .push(format!("Vorschlag: Ziel erreicht — {evidence_summary}"));
@@ -1482,6 +1639,7 @@ async fn execute_steps(
                         "job_id": state.work_id.as_str(),
                         "goal_id": input.goal_id,
                         "goal_revision": goal.revision,
+                        "receipts": receipts,
                         "iteration": state.iteration,
                         "proposal": {
                             "status": "achieved",
@@ -1494,6 +1652,11 @@ async fn execute_steps(
                         ),
                     }),
                 });
+            }
+            WorkDriveStep::GiveUp { reason: reason @ (GiveUpReason::TokenBudget | GiveUpReason::WallBudget), .. } => {
+                return RoundEnd::Finish(needs_input(&format!(
+                    "Approved {} exhausted. A new admission is required.", give_up_label(reason)
+                )));
             }
             WorkDriveStep::GiveUp { reason, detail } => {
                 return RoundEnd::Finish(JobOutcome::Failed {
@@ -1529,7 +1692,6 @@ async fn execute_steps(
                 feedback,
             } => {
                 let note = memory.operator_notes.remove(&worker_id);
-                let after_rate_limit = memory.rate_limit_pending.remove(&worker_id);
                 let Some(worker) = state
                     .workers
                     .iter_mut()
@@ -1538,13 +1700,8 @@ async fn execute_steps(
                     tracing::warn!(worker = %worker_id, "work-driver: continue for an unknown worker");
                     continue;
                 };
-                if !after_rate_limit {
-                    worker.attempts = worker.attempts.saturating_add(1);
-                }
-                let mut text = continue_text(&feedback, note.as_deref());
-                if after_rate_limit {
-                    text = format!("{RESUME_AFTER_RATE_LIMIT}\n{text}");
-                }
+                worker.attempts = worker.attempts.saturating_add(1);
+                let text = continue_text(&feedback, note.as_deref());
                 wave.push(WorkerRequest {
                     worker_id,
                     role: worker_role_of(&input.spec),
@@ -1560,7 +1717,6 @@ async fn execute_steps(
                 handoff,
             } => {
                 let note = memory.operator_notes.remove(&worker_id);
-                memory.rate_limit_pending.remove(&worker_id);
                 let new_id = allocate_worker_id(state, memory);
                 let verification = worker_verification_text(&state.verification);
                 let Some(worker) = state
@@ -1603,6 +1759,9 @@ async fn execute_steps(
         }
     }
 
+    if wave.is_empty() && after_wave.is_empty() {
+        return RoundEnd::Finish(needs_input("No admitted next step. Review open obligations."));
+    }
     if !wave.is_empty() && !memory.owner_instructions.is_empty() {
         let joined = std::mem::take(&mut memory.owner_instructions).join("\n\n");
         for request in &mut wave {
@@ -1658,12 +1817,7 @@ fn allocate_worker_id(state: &WorkDriverState, memory: &mut RunMemory) -> String
 }
 
 fn worker_role_of(spec: &WorkDriverSpec) -> String {
-    let configured = spec.worker_role.trim();
-    if configured.is_empty() {
-        harw_plan_bridge::DEFAULT_WORKER_ROLE.to_owned()
-    } else {
-        configured.to_owned()
-    }
+    spec.worker_role.clone()
 }
 
 /// Ende des nächsten gleichzeitig laufenden Blocks ab `start`: höchstens
@@ -1699,6 +1853,25 @@ fn foreign_paths(state: &WorkDriverState, owners: &[(String, Vec<String>)]) -> V
     foreign
 }
 
+/// The judge and workers share one admitted provider. Never turn a poll
+/// cap into permission to dispatch. The pacer owns cancellation and deadline.
+async fn wait_for_capacity(ports: &DrivePorts<'_>) -> Option<JobOutcome> {
+    let mut polls = 0;
+    loop {
+        if let Some(outcome) = ports.pacer.interrupted() {
+            return Some(outcome);
+        }
+        let wait = ports.pacing.pacing_wait().filter(|wait| !wait.is_zero())?;
+        if polls >= MAX_PACING_POLLS {
+            return Some(needs_input(
+                "Provider capacity still unavailable. Resume only after capacity returns.",
+            ));
+        }
+        ports.pacer.pause(wait).await;
+        polls += 1;
+    }
+}
+
 /// Führt die Worker-Turns einer Welle aus: gleichzeitig in Blöcken der
 /// aktuellen Wellenbreite (höchstens ein Workspace-Worker je Block), 429 mit
 /// Backoff und Fortsetzung, danach die Schreibbereichsprüfung je Block.
@@ -1730,32 +1903,20 @@ async fn execute_wave(
     let mut pending = requests;
     let mut retries = 0_u32;
     let mut wave_rate_limited = false;
-    loop {
+    let mut stopped = None;
+    // Invalidate prior success before the first possible dispatch or pause.
+    memory.observed = None;
+    state.verification = VerificationState::NotRun;
+    state.last_judge = None;
+    'wave: loop {
         let width = memory.parallel_now();
         let mut limited: Vec<WorkerRequest> = Vec::new();
         let mut retry_after = 0_u64;
         let mut index = 0;
         while index < pending.len() {
-            // Erst starten, wenn der Provider wieder Kapazität meldet; nach
-            // jeder Wartezeit erneut abfragen (das Kontingent füllt sich mit
-            // der Zeit weiter), statt die Wartezeit auf den Deckel des
-            // reaktiven 429-Backoffs zu kappen — TPM-/RPM-Kontingente sind
-            // vertraglich vereinbarte Grenzen (DEC-003), keine Näherung. Der
-            // Iterationsdeckel greift nur, wenn `pause` durch einen Abbruch
-            // ohne echten Zeitablauf immer wieder vorzeitig endet.
-            let mut pacing_polls = 0_u32;
-            while let Some(wait) = ports.pacing.pacing_wait().filter(|wait| !wait.is_zero()) {
-                ports.pacer.pause(wait).await;
-                if let Some(outcome) = ports.pacer.interrupted() {
-                    return Some(RoundEnd::Finish(outcome));
-                }
-                pacing_polls = pacing_polls.saturating_add(1);
-                if pacing_polls >= MAX_PACING_POLLS {
-                    break;
-                }
-            }
-            if let Some(outcome) = ports.pacer.interrupted() {
-                return Some(RoundEnd::Finish(outcome));
+            if let Some(outcome) = wait_for_capacity(ports).await {
+                stopped = Some(outcome);
+                break 'wave;
             }
             let end = chunk_end(&pending, index, width);
             let chunk = &pending[index..end];
@@ -1775,9 +1936,10 @@ async fn execute_wave(
                 account_usage(state, memory, &request.worker_id, run.usage);
                 match run.reply {
                     WorkerReply::Cancelled => {
-                        return Some(RoundEnd::Finish(JobOutcome::Cancelled {
+                        // Drain all joined replies and close the scope check first.
+                        stopped = Some(JobOutcome::Cancelled {
                             reason: "cancelled by trusted supervisor".to_owned(),
-                        }));
+                        });
                     }
                     WorkerReply::RateLimited { retry_after_secs } => {
                         state.rate_limited = state.rate_limited.saturating_add(1);
@@ -1825,6 +1987,9 @@ async fn execute_wave(
                 changed.entry(worker_id).or_default().extend(paths);
             }
             violations.extend(chunk_changes.violations);
+            if stopped.is_some() || !violations.is_empty() {
+                break 'wave;
+            }
             index = end;
             if chunk_limited && index < pending.len() {
                 // Nicht in dasselbe Limit hineinstarten.
@@ -1840,28 +2005,21 @@ async fn execute_wave(
         wave_rate_limited = true;
         memory.on_rate_limited();
         retries = retries.saturating_add(1);
-        if retries > MAX_RATE_LIMIT_RETRIES {
-            for request in &limited {
-                memory.rate_limit_pending.insert(request.worker_id.clone());
-                set_result(
-                    state,
-                    &request.worker_id,
-                    WorkerResultSummary {
-                        outcome: WorkerOutcome::Partial,
-                        summary: "Provider-Rate-Limit; wird in der nächsten Runde fortgesetzt."
-                            .to_owned(),
-                        artifacts: Vec::new(),
-                        suggested_next: None,
-                        criteria_addressed: Vec::new(),
-                    },
-                );
-            }
+        ports.pacer.pause(rate_limit_backoff(retry_after, retries)).await;
+        if let Some(outcome) = ports.pacer.interrupted() {
+            stopped = Some(outcome);
             break;
         }
-        ports
-            .pacer
-            .pause(rate_limit_backoff(retry_after, retries))
-            .await;
+        if retries > MAX_RATE_LIMIT_RETRIES {
+            let reason = "Provider rate limit persists. Review capacity before releasing this job.";
+            for request in &limited {
+                set_result(state, &request.worker_id, reason_summary(
+                    WorkerOutcome::Blocked { reason: reason.to_owned() }, reason,
+                ));
+            }
+            stopped = Some(needs_input(reason));
+            break;
+        }
         pending = limited
             .into_iter()
             .map(|request| {
@@ -1879,10 +2037,6 @@ async fn execute_wave(
             })
             .collect();
     }
-
-    // Neue Worker-Arbeit macht Verifikation und Urteil der Welle ungültig.
-    state.verification = VerificationState::NotRun;
-    state.last_judge = None;
 
     for (worker_id, paths) in changed {
         if let Some(result) = state
@@ -1928,6 +2082,10 @@ async fn execute_wave(
                 });
             }
         }
+        stopped.get_or_insert_with(|| needs_input(&reason));
+    }
+    if let Some(outcome) = ports.pacer.interrupted().or(stopped) {
+        return Some(RoundEnd::Finish(outcome));
     }
     if !wave_rate_limited {
         memory.on_clean_wave();
@@ -2010,13 +2168,16 @@ async fn run_verification(
     memory: &mut RunMemory,
     ports: &DrivePorts<'_>,
 ) -> Option<RoundEnd> {
+    memory.observed = None;
     let steps = verification_steps(&input.spec, goal);
     memory.progress_pending = true;
-    if steps.is_empty() {
-        state.verification = VerificationState::Passed;
-        return None;
+    if steps.is_empty() || !harw_plan::goal::coherent_command_expectations(&steps) {
+        state.verification = VerificationState::NotRun;
+        return Some(RoundEnd::Finish(needs_input(
+            "No coherent executable verification was admitted. An advisory verdict cannot replace evidence.",
+        )));
     }
-    let report = ports.verifier.verify(&steps).await;
+    let report = ports.verifier.verify_obligations(&steps, None, state.iteration).await;
     if report.verdict == VerifyVerdict::Busy {
         // Kein Fehlschlag, kein Stillstand: Stand bleibt `NotRun`, dieselbe
         // Runde läuft nach einer Pause erneut.
@@ -2029,16 +2190,13 @@ async fn run_verification(
         ports.pacer.pause(VERIFY_BUSY_RETRY).await;
         return Some(RoundEnd::Repeat);
     }
+    // A previous semantic revision can have identical file bytes. Re-attach
+    // this observation so the locked event suffix proves the current run.
+    // Never combine successes from partially failed or skipped runs.
     let fresh: Vec<EvidenceRef> = report
         .evidence
         .iter()
-        .filter(|candidate| {
-            !goal.evidence.iter().any(|known| {
-                known.kind == candidate.kind
-                    && known.locator == candidate.locator
-                    && known.digest == candidate.digest
-            })
-        })
+        .filter(|_| report.verdict == VerifyVerdict::Passed)
         .cloned()
         .collect();
     if !fresh.is_empty()
@@ -2057,6 +2215,15 @@ async fn run_verification(
             "Die zentrale Verifikation ist bestanden, aber die Nachweise ließen sich nicht am \
                  Goal hinterlegen: {reason}. Nach Abhilfe freigeben, dann wird erneut verifiziert."
         ))));
+    }
+    if report.verdict == VerifyVerdict::Passed {
+        let current = match ports.goals.goal(&input.goal_id) {
+            Ok(current) if current.id == goal.id && current.tenant == goal.tenant => current,
+            _ => return Some(RoundEnd::Finish(needs_input("Verification owner changed."))),
+        };
+        memory.observed = Some((
+            state.work_id.as_str().to_owned(), input.clone(), current.revision, fresh,
+        ));
     }
     if matches!(
         report.verdict,
@@ -2101,8 +2268,12 @@ async fn run_judge(
     if memory.unparsable_verdicts > 0 {
         request.variable = format!("{JUDGE_FORMAT_REMINDER}\n{}", request.variable);
     }
+    if let Some(outcome) = wait_for_capacity(ports).await {
+        return Some(RoundEnd::Finish(outcome));
+    }
     match ports.judge.judge(&request).await {
         Ok(reply) => {
+            memory.judge_limits = 0;
             state.usage.tokens_used = state.usage.tokens_used.saturating_add(reply.tokens);
             match parse_verdict(&reply.text) {
                 Some(verdict) => {
@@ -2133,11 +2304,14 @@ async fn run_judge(
             state.rate_limited = state.rate_limited.saturating_add(1);
             memory.on_rate_limited();
             state.last_judge = None;
-            ports
-                .pacer
-                .pause(rate_limit_backoff(retry_after_secs, 1))
-                .await;
-            None
+            memory.judge_limits = memory.judge_limits.saturating_add(1);
+            ports.pacer.pause(rate_limit_backoff(retry_after_secs, memory.judge_limits)).await;
+            if let Some(outcome) = ports.pacer.interrupted() {
+                return Some(RoundEnd::Finish(outcome));
+            }
+            (memory.judge_limits > MAX_RATE_LIMIT_RETRIES).then(|| RoundEnd::Finish(needs_input(
+                "Judge rate limit persists. No verdict. Review capacity before resuming.",
+            )))
         }
         Err(JudgeError::Failed(reason)) => Some(RoundEnd::Finish(needs_input(&format!(
             "Der Bewerter ist nicht verfügbar: {reason}"
@@ -2168,8 +2342,8 @@ pub(super) fn verification_steps(spec: &WorkDriverSpec, goal: &Goal) -> Vec<Veri
         .chain(from_goal)
     {
         let known = match &step {
-            VerificationStep::Command { cmd, .. } => steps.iter().any(|existing| {
-                matches!(existing, VerificationStep::Command { cmd: other, .. } if other == cmd)
+            VerificationStep::Command { cmd, expect_exit } => steps.iter().any(|existing| {
+                matches!(existing, VerificationStep::Command { cmd: other, expect_exit: exit } if other == cmd && exit == expect_exit)
             }),
             VerificationStep::Artifact { path } => steps.iter().any(|existing| {
                 matches!(existing, VerificationStep::Artifact { path: other } if other == path)
@@ -2372,46 +2546,85 @@ fn json_objects(text: &str) -> Vec<&str> {
     objects
 }
 
-/// Deutet ein JSON-Objekt als Urteil: `passed`, `met` oder `verified`
-/// (bool), dazu `comment`/`rationale` und optional `missing`.
-fn verdict_from_object(object: &str) -> Option<JudgeVerdict> {
-    let value: serde_json::Value = serde_json::from_str(object).ok()?;
-    let map = value.as_object()?;
-    let passed = ["passed", "met", "verified"]
-        .iter()
-        .find_map(|key| map.get(*key).and_then(serde_json::Value::as_bool))?;
-    let comment = ["comment", "rationale", "reason"]
-        .iter()
-        .find_map(|key| map.get(*key).and_then(serde_json::Value::as_str))
-        .unwrap_or_default();
-    let missing = map
-        .get("missing")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+/// Deserialize into a struct so duplicate keys (including aliases), nulls,
+/// unknown fields and malformed list members are rejected, never filtered.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Advice {
+    #[serde(alias = "met", alias = "verified")]
+    passed: bool,
+    #[serde(default, alias = "rationale", alias = "reason")]
+    comment: String,
+    #[serde(default)]
+    missing: Vec<String>,
+}
+
+pub(super) fn parse_verdict(text: &str) -> Option<JudgeVerdict> {
+    let objects = json_objects(text);
+    let [object] = objects.as_slice() else { return None };
+    let advice: Advice = serde_json::from_str(object).ok()?;
+    if (advice.passed && !advice.missing.is_empty())
+        || advice.missing.iter().any(|entry| entry.trim().is_empty())
+    {
+        return None;
+    }
     Some(JudgeVerdict {
-        passed,
-        comment: clip(comment.trim(), MAX_OUTCOME_REASON_CHARS),
-        missing,
+        passed: advice.passed,
+        comment: clip(advice.comment.trim(), MAX_OUTCOME_REASON_CHARS),
+        missing: advice.missing,
     })
 }
 
-/// Parst das Urteil tolerant und modellunabhängig, fail closed.
-///
-/// # Description
-/// Das erste JSON-Objekt mit `passed`/`met`/`verified` (bool) gewinnt. Ohne
-/// ein solches Objekt `None`: kein Urteil — weder „bestanden" noch still
-/// „nicht bestanden" ([`run_judge`] fragt begrenzt erneut, dann Eskalation).
-/// Ein Klartext-Marker-Scan auf bloße Wörter wie „PASSED"/„FAILED" träfe
-/// auch verneinte Formulierungen (z. B. „hat … noch nicht PASSED") und wird
-/// deshalb nicht versucht.
-pub(super) fn parse_verdict(text: &str) -> Option<JudgeVerdict> {
-    json_objects(text).into_iter().find_map(verdict_from_object)
+/// Restore the exact admission before mapping a trace to a display locator.
+/// The display form alone loses the expected exit code and step identity.
+fn checked_run(steps: &[VerificationStep], run: &VerifyRun) -> VerificationReport {
+    let mut report = report_from_run(run);
+    let bound = !steps.is_empty()
+        && harw_plan::goal::coherent_command_expectations(steps)
+        && run.skipped == 0
+        && steps.len() == run.steps.len()
+        && steps.iter().zip(&run.steps).enumerate().all(|(index, (step, found))| {
+            if found.index != index {
+                return false;
+            }
+            let VerifyOutcome::Passed { evidence } = &found.outcome else { return false };
+            if evidence.actor != DRIVER_ACTOR || evidence.digest.is_none() {
+                return false;
+            }
+            match (step, &found.step) {
+                (VerificationStep::Command { cmd, expect_exit },
+                 VerificationStep::Command { cmd: actual, expect_exit: exit }) => {
+                    cmd == actual && expect_exit == exit && found.native_command_observation().is_some()
+                }
+                (VerificationStep::Artifact { path }, VerificationStep::Artifact { path: actual }) => {
+                    path == actual && !path.trim().is_empty()
+                        && evidence.kind == harw_plan::EvidenceKind::Other
+                        && evidence.locator == format!("workspace:{path}")
+                }
+                _ => false,
+            }
+        });
+    if bound {
+        // Only a complete trace verified above can promote a generic command.
+        // Never treat unknown evidence from a snapshot as a command receipt.
+        for (step, item) in steps.iter().zip(&mut report.evidence) {
+            if let VerificationStep::Command { cmd, expect_exit } = step {
+                item.locator = harw_plan::goal::command_receipt_locator(cmd, *expect_exit);
+            }
+            if matches!(step, VerificationStep::Command { .. })
+                && item.kind == harw_plan::EvidenceKind::Other
+            {
+                item.kind = harw_plan::EvidenceKind::VerifiedCommand;
+            }
+        }
+    } else {
+        report.evidence.clear();
+        if report.verdict == VerifyVerdict::Passed {
+            report.verdict = VerifyVerdict::Unverifiable;
+            report.unverifiable.push("Unbound or incomplete verification trace".into());
+        }
+    }
+    report
 }
 
 /// Übersetzt einen Verifikationslauf in einen [`VerificationReport`].
@@ -2651,6 +2864,8 @@ pub(super) async fn execute_work_driver_claim(
     control: Arc<WorkerExecutionControl>,
     context: &JobWorkerContext,
     driver_model_route: WorkDriverModelRoute,
+    #[cfg(target_os = "linux")] checkout: Option<checkout::Mount>,
+    #[cfg(target_os = "linux")] checkout_review: Option<Arc<super::checkout_owner::Review>>,
 ) -> JobOutcome {
     let work_id = claim.job.id.clone();
     if let Err(reason) =
@@ -2747,6 +2962,13 @@ pub(super) async fn execute_work_driver_claim(
     // Budgets: Token-Ledger des Jobs (von `work_driver.enqueue` aus der Spec
     // gespiegelt) für alle Modellrunden des Laufs; die Wandzeit bindet jeden
     // Worker-Turn an das Laufende.
+    {
+        let mut settled = record.clone();
+        settled.job.usage = claim.job.usage.clone();
+        if let Err(reason) = crate::chat_work_driver::require_start_budget(&settled) {
+            return blocked_before_round(&reason);
+        }
+    }
     let ledger = PromptTokenLedger::persisted(
         claim.job.budget.clone(),
         claim.job.usage.clone(),
@@ -2777,6 +2999,11 @@ pub(super) async fn execute_work_driver_claim(
         })
         .unwrap_or(started);
 
+    if target.spec().worker_role.trim().is_empty()
+        || target.spec().worker_role.trim() != target.spec().worker_role
+    {
+        return blocked_before_round("WorkDriver requires an explicit canonical worker role.");
+    }
     let config = match load_run_config(
         context,
         runtime_root,
@@ -2860,6 +3087,20 @@ pub(super) async fn execute_work_driver_claim(
         None => (budgeted, tool_meter),
     };
     let spawner = JobTurnSpawner {
+        #[cfg(target_os = "linux")]
+        checkout,
+        #[cfg(target_os = "linux")]
+        checkout_review,
+        review_current: {
+            let gate = Arc::clone(&gate);
+            let project = project_guard.clone();
+            Arc::new(move || {
+                if let Some(project) = &project {
+                    project.check()?;
+                }
+                gate.review_current()
+            })
+        },
         context,
         runtime_root,
         job_store: Arc::clone(&job_store),
@@ -2973,6 +3214,30 @@ pub(super) async fn execute_work_driver_claim(
     } else {
         outcome
     };
+    // A proposal is not a completion. Publish the exact durable batch on
+    // the fenced job so the human transition can reject failed or lost claims.
+    let outcome = match (target, outcome) {
+        (ClaimTarget::Goal(input), JobOutcome::Succeeded { mut result }) => {
+            let bound = goal_access.goal(&input.goal_id).is_ok_and(|goal| {
+                let Ok(batch) = harw_plan::goal::verified_batch(&goal) else { return false };
+                let Ok(material) = serde_json::to_vec(&(
+                    job_store.root(), &record.job.id, record.submitted_at, &record.scope, &record.input,
+                )) else { return false };
+                let Ok(marker) = serde_json::to_value(batch.marker) else { return false };
+                if !result.is_object() {
+                    return false;
+                }
+                result["verification"] = marker;
+                batch.work == work_id.as_str() && batch.epoch == claim.token.epoch
+                    && batch.scope == harw_types::ContentDigest::of(&material)
+                    && batch.revision == goal.revision
+                    && batch.matches_result(&goal, &result)
+            });
+            if bound { JobOutcome::Succeeded { result } }
+            else { needs_input("The stored verification no longer matches this attempt.") }
+        }
+        (_, outcome) => outcome,
+    };
     ledger.finish(outcome).await
 }
 
@@ -2987,10 +3252,11 @@ struct RunConfig {
     /// Anweisungen der Worker-Rolle aus ihrer Definition; `None` ohne
     /// Definition bzw. ohne Anweisungen.
     worker_instructions: Option<String>,
-    personal_worker: Option<PersonalWorkerRole>,
+    personal_worker: PersonalWorkerRole,
 }
 
 struct PersonalWorkerRole {
+    definition: harw_types::ContentDigest,
     name: String,
     may_write: bool,
 }
@@ -3000,41 +3266,60 @@ impl PersonalWorkerRole {
         roster: &harw_registry_defaults::AgentRoster,
         name: &str,
     ) -> Result<Self, &'static str> {
-        // The default is the WorkDriver's own bounded worker, without a
-        // separately registered definition.
-        if name == harw_plan_bridge::DEFAULT_WORKER_ROLE {
-            return Ok(Self {
-                name: name.to_owned(),
-                may_write: true,
-            });
+        use harw_agent_dsl::ir_v2::NetworkMode;
+        use harw_authority::Permission::{ReadWorkspace, WriteWorkspace};
+        use harw_registry_defaults::authority::{capability_permission, granted_for_capabilities};
+
+        let missing = "WorkDriver requires the exact registered workspace worker.";
+        let entry = roster.entry(name).filter(|entry| {
+            entry.name == name && entry.role == AgentRoleId::Worker
+        }).ok_or(missing)?;
+        // For a custom worker the base selects the reducer, not its effective
+        // registry. A shipped writer and a reader may both extend analyst.
+        let manifest = &entry.ir.permissions;
+        let capabilities = &entry.ir.authority.capabilities;
+        if !matches!(entry.profile, RegistryProfile::WorkspaceEdit | RegistryProfile::ReadOnlyExplore)
+            || manifest.host || manifest.shell || manifest.network.mode != NetworkMode::Off
+            || capabilities.iter().any(|label| {
+                !matches!(capability_permission(label), Some(ReadWorkspace | WriteWorkspace))
+            })
+        {
+            return Err("WorkDriver cannot use host, network or unclassified authority.");
         }
-        let missing =
-            "Personal UIA WorkDriver requires its configured worker role to be available.";
-        let definition = roster
-            .definitions()
-            .get(name)
-            .filter(|definition| definition.role() == AgentRoleId::Worker)
-            .ok_or(missing)?;
-        let base = roster.base_role(name).ok_or(missing)?;
-        let profile = harw_registry_defaults::profile::profile_for_role(base).ok_or(missing)?;
-        let manifest = if base == name {
-            None
-        } else {
-            Some(roster.ir(name).ok_or(missing)?.permissions.tools.as_slice())
-        };
-        let rights = harw_registry_defaults::authority::granted_for_capabilities(
-            &profile.required_permissions(),
-            &definition.authority().capabilities,
-            manifest,
+        let rights = granted_for_capabilities(
+            &entry.profile.required_permissions(), capabilities, Some(&manifest.tools),
         );
-        if !rights.contains(harw_authority::Permission::ReadWorkspace) {
-            return Err(
-                "The configured Personal UIA WorkDriver role does not allow workspace reads.",
-            );
+        let admits = |tool: &str| {
+            entry.tools.iter().any(|t| t == tool)
+                && manifest.tools.iter().any(|t| t == tool)
+                && !manifest.forbidden_tools.iter().any(|t| t == tool)
+        };
+        if !manifest.filesystem.read || !admits("fs.read") || !rights.contains(ReadWorkspace)
+            || rights.iter().any(|p| !matches!(p, ReadWorkspace | WriteWorkspace))
+            || entry.required_tools.iter().any(|tool| !admits(tool))
+            || entry.required_permissions.iter().any(|p| !rights.contains(p))
+        {
+            return Err("WorkDriver cannot satisfy the admitted worker manifest.");
         }
+        let may_write = entry.profile == RegistryProfile::WorkspaceEdit
+            && !entry.read_only && manifest.filesystem.write
+            && entry.ir.work.as_ref().is_some_and(|work| work.may_write_code == Some(true))
+            && manifest.filesystem.write_paths.as_slice() == [harw_agent_dsl::ir_v2::WORKSPACE_WRITE_PATH]
+            && admits("fs.write") && admits("fs.edit") && rights.contains(WriteWorkspace);
+        if !may_write && entry.required_permissions.contains(WriteWorkspace) {
+            return Err("The admitted writer lacks its required workspace authority.");
+        }
+        // The name alone survives edits to the effective IR or a change of
+        // origin. Bind the definition selected by this launch, after clamping.
+        let bytes = serde_json::to_vec(&(
+            "harw.review.worker/v1", &entry.name, &entry.base_role, entry.origin.as_str(),
+            entry.ir.as_ref(), &entry.tools, &entry.required_tools, roster.instructions(name),
+            entry.profile == RegistryProfile::WorkspaceEdit, entry.read_only, may_write,
+        )).map_err(|_| missing)?;
         Ok(Self {
-            name: name.to_owned(),
-            may_write: rights.contains(harw_authority::Permission::WriteWorkspace),
+            definition: harw_types::ContentDigest::of(&bytes),
+            name: entry.name.clone(),
+            may_write,
         })
     }
 
@@ -3079,25 +3364,13 @@ fn load_run_config(
         Ok(assembly) => assembly,
         Err(error) => {
             tracing::warn!(error = %error, "work-driver could not read the configuration");
-            if driver_model_route == WorkDriverModelRoute::PersonalCatalog {
-                return Err(
-                    "Personal UIA WorkDriver could not verify its current model and worker configuration.",
-                );
-            }
-            return Ok(RunConfig {
-                judge: None,
-                provider_cap: None,
-                worker_instructions: None,
-                personal_worker: None,
-            });
+            return Err("WorkDriver could not verify the current worker configuration.");
         }
     };
     let roster = assembly.agent_roster();
-    let personal_worker = if driver_model_route == WorkDriverModelRoute::PersonalCatalog {
-        Some(PersonalWorkerRole::resolve(roster, worker_role)?)
-    } else {
-        None
-    };
+    // Every route needs a registered worker and its actual write ceiling.
+    // The pinned model route selects a provider, never a permission policy.
+    let personal_worker = PersonalWorkerRole::resolve(roster, worker_role)?;
     let worker_instructions = roster.instructions(worker_role).map(str::to_owned);
     let config = assembly.config();
     let provider_id = provider
@@ -3493,6 +3766,8 @@ impl GoalAccess for StoreGoalAccess {
                 "work-driver: the plan store holds plan '{}', not '{id}'",
                 plan.id.as_str()
             )),
+            (Ok(plan), Some(_)) if !harw_ops::work_driver::confirmed_work_plan(&scoped, &plan) =>
+                Err("work-driver: plan confirmation missing or stale".into()),
             (Ok(plan), _) => Ok(Some(plan)),
             (Err(_), None) => Ok(None),
             (Err(error), Some(id)) => Err(format!("work-driver: plan '{id}' unavailable: {error}")),
@@ -3623,10 +3898,45 @@ impl GoalAccess for StoreGoalAccess {
         Ok(context)
     }
 
+    fn sealed_wave(&self, input: &WorkDriverJobInput, goal: &Goal,
+        work: &WorkId, receipts: &[EvidenceRef]) -> bool {
+        let Ok(parent) = self.checked_parent(input) else { return false };
+        let Ok(row) = parent.jobs.get(work) else { return false };
+        let Ok(batch) = harw_plan::goal::verified_batch(goal) else { return false };
+        let Ok(material) = serde_json::to_vec(&(
+            parent.jobs.root(), &row.job.id, row.submitted_at, &row.scope, &row.input,
+        )) else { return false };
+        work == &parent.token.work_id && batch.work == work.as_str()
+            && row.scope == parent.scope && row.lease_epoch == parent.token.epoch
+            && batch.epoch == parent.token.epoch && batch.revision == goal.revision
+            && batch.scope == harw_types::ContentDigest::of(&material)
+            && batch.items == receipts
+            && parent.jobs.hold_live_lease(&parent.token).is_ok_and(|lease| {
+                !*parent.control.cancellation().borrow() && lease.still_live().is_ok()
+            })
+    }
+
     fn attach_evidence(&self, goal_id: &str, evidence: &[EvidenceRef]) -> Result<(), String> {
         let goals = self.bound_goals()?;
         let scoped = ScopedGoalStore::new(goals, self.tenant.clone());
-        for item in evidence {
+        let marker = if let Some(parent) = self.parent.as_ref() {
+            let current = self.goal(goal_id)?;
+            let row = parent.jobs.get(&parent.token.work_id).map_err(|_| "missing verification owner")?;
+            if row.scope != parent.scope || row.lease_epoch != parent.token.epoch {
+                return Err("WorkDriver verification claim changed".into());
+            }
+            let material = serde_json::to_vec(&(
+                parent.jobs.root(), &row.job.id, row.submitted_at, &row.scope, &row.input,
+            ))
+                .map_err(|_| "invalid verification scope")?;
+            Some(harw_plan::goal::verification_marker(
+                &current, parent.token.work_id.as_str(), parent.token.epoch,
+                harw_types::ContentDigest::of(&material), evidence,
+            ).map_err(|_| "cannot bind WorkDriver observations")?)
+        } else {
+            None
+        };
+        for item in evidence.iter().chain(marker.iter()) {
             let current = self
                 .goal(goal_id)
                 .map_err(|error| self.without_part(error))?;
@@ -3799,6 +4109,11 @@ impl Drop for AbortOnDrop {
 /// [`WorkerSpawner`] über durable Job-Sessions im Prozess (gemeinsamer
 /// Provider und damit gemeinsamer Rate-Limiter).
 struct JobTurnSpawner<'a> {
+    #[cfg(target_os = "linux")]
+    checkout: Option<checkout::Mount>,
+    #[cfg(target_os = "linux")]
+    checkout_review: Option<Arc<super::checkout_owner::Review>>,
+    review_current: Arc<dyn Fn() -> Result<harw_types::ContentDigest, String> + Send + Sync>,
     context: &'a JobWorkerContext,
     runtime_root: &'a JobRuntimeRoot,
     job_store: Arc<JobStore>,
@@ -3809,7 +4124,7 @@ struct JobTurnSpawner<'a> {
     /// Anweisungen der Worker-Rolle aus ihrer Definition
     /// (`AgentRoster::instructions`), falls vorhanden.
     role_instructions: Option<String>,
-    personal_worker: Option<PersonalWorkerRole>,
+    personal_worker: PersonalWorkerRole,
     /// Bucht jeden Werkzeugaufruf im Ledger des Laufs, bevor er läuft.
     tool_meter: Arc<dyn harw_core::ToolCallMeter>,
     ledger: Arc<PromptTokenLedger>,
@@ -3819,6 +4134,17 @@ struct JobTurnSpawner<'a> {
 }
 
 impl WorkerSpawner for JobTurnSpawner<'_> {
+    fn admits_candidate_writer(&self, role: &str) -> bool {
+        self.collection_ceiling.is_some()
+            && self.personal_worker.name == role && self.personal_worker.may_write
+    }
+
+    fn recover_reviews<'a>(
+        &'a self, state: &'a WorkDriverState,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(writer::recover(self, state))
+    }
+
     fn collect<'a>(
         &'a self,
         contract: SourceCollectionContract,
@@ -3918,22 +4244,16 @@ impl JobTurnSpawner<'_> {
         tracing::debug!(
             worker = %request.worker_id,
             continuation = request.continuation,
-            writes = !request.owned_paths.is_empty(),
+            has_owned_paths = !request.owned_paths.is_empty(),
             "work-driver worker turn"
         );
-        let writes = match self.personal_worker.as_ref() {
-            Some(role) => match role.writes(&request) {
-                Ok(writes) => writes,
-                Err(reason) => {
-                    return WorkerRun {
-                        reply: WorkerReply::Failed(reason.into()),
-                        usage: WorkerUsage::default(),
-                    };
-                }
-            },
-            None => {
-                !request.owned_paths.is_empty()
-                    && !matches!(role_access(&request.role), RoleAccess::ReadOnly)
+        let writes = match self.personal_worker.writes(&request) {
+            Ok(writes) => writes,
+            Err(reason) => {
+                return WorkerRun {
+                    reply: WorkerReply::Failed(reason.into()),
+                    usage: WorkerUsage::default(),
+                };
             }
         };
         let (metered, meter) = MeteredModelProvider::new(Arc::clone(&self.provider));
@@ -4086,16 +4406,13 @@ fn restrict_collection_worker_paths(
     ))
 }
 
-// Preserve legacy workspace authority; narrow only an explicitly scoped
-// caller. The scoped writer pilot remains fail-closed until isolation exists.
+// A worker can retain the complete workspace only for the explicit
+// workspace marker. An exact assignment can never widen to the workspace.
 fn restrict_worker_write_paths(
     sandbox: &harw_authority::SandboxSpec,
     paths: &[String],
 ) -> Result<harw_authority::SandboxSpec, String> {
-    // Existing WorkDriver contracts (including the workspace marker) retain
-    // their historical behavior. Only trusted pre-scoped authority opts in;
-    // the exact writer backend remains unavailable and fails closed.
-    if sandbox.write_scope().is_workspace() {
+    if sandbox.write_scope().is_workspace() && matches!(paths, [path] if path == ".") {
         return Ok(sandbox.clone());
     }
     let scope = harw_authority::FileWriteScope::exact_files(paths.iter().cloned())
@@ -4322,13 +4639,38 @@ struct ExecutorVerifier<R> {
 
 impl<R: VerifyRunner + Send + Sync> VerificationRunner for ExecutorVerifier<R> {
     fn verify<'a>(&'a self, steps: &'a [VerificationStep]) -> BoxFuture<'a, VerificationReport> {
+        self.verify_observed(steps, None)
+    }
+
+    fn verify_observed<'a>(&'a self, steps: &'a [VerificationStep],
+        observer: Option<&'a CommandObserver>) -> BoxFuture<'a, VerificationReport>
+    {
         Box::pin(async move {
+            if !harw_plan::goal::coherent_command_expectations(steps) {
+                return VerificationReport {
+                    verdict: VerifyVerdict::Unverifiable,
+                    failing: Vec::new(), evidence: Vec::new(), failed_steps: 0,
+                    unverifiable: vec!["Conflicting command exit expectations.".into()],
+                };
+            }
             match self
                 .executor
-                .run(steps, offset_from_timestamp(Timestamp::now()))
+                .run_observed(steps, offset_from_timestamp(Timestamp::now()), observer)
                 .await
             {
-                VerifyRunOutcome::Completed(run) => report_from_run(&run),
+                VerifyRunOutcome::Completed(run) => {
+                    let mut report = checked_run(steps, &run);
+                    if observer.is_some() && run.steps.iter().any(|r|
+                        matches!(&r.step, VerificationStep::Command { .. })
+                            && matches!(&r.outcome, VerifyOutcome::Passed { .. })
+                            && r.verified_command_terminal().is_none())
+                    {
+                        report.verdict = VerifyVerdict::Unverifiable;
+                        report.unverifiable.push("Unbound verifier command".into());
+                        report.evidence.clear();
+                    }
+                    report
+                }
                 VerifyRunOutcome::Busy { lock_path, waited } => VerificationReport {
                     verdict: VerifyVerdict::Busy,
                     failing: Vec::new(),
@@ -4468,9 +4810,9 @@ impl Pacer for CancellablePacer {
                 reason: "cancelled by trusted supervisor".to_owned(),
             });
         }
-        (tokio::time::Instant::now() >= self.deadline).then(|| JobOutcome::Failed {
-            reason: "approved WorkDriver wall budget elapsed while awaiting capacity".into(),
-        })
+        (tokio::time::Instant::now() >= self.deadline).then(||
+            needs_input("Approved WorkDriver wall budget elapsed. A new admission is required.")
+        )
     }
 }
 
@@ -4940,9 +5282,49 @@ mod tests {
         );
     }
 
+    pub(super) fn shipped_worker_roster() -> TestResult<harw_registry_defaults::AgentRoster> {
+        let home = tempfile::tempdir().map_err(ctx("shipped workers"))?;
+        let report = harw_home::ensure_home(home.path()).map_err(ctx("scaffold"))?;
+        let config = harw_config::discover_config(&[home.path().to_path_buf(), report.profile_dir])
+            .map_err(ctx("discover workers"))?;
+        let agents = harw_registry_defaults::ConfigAgents::from_config(&config)
+            .map_err(ctx("lower workers"))?;
+        let builtin = harw_registry_defaults::embedded_agents::builtin_agent_irs(
+            time::OffsetDateTime::UNIX_EPOCH,
+        ).map_err(ctx("builtin workers"))?;
+        harw_registry_defaults::AgentRoster::from_irs(&builtin, &agents).map_err(ctx("roster"))
+    }
+
+    #[test]
+    fn shipped_worker_profile_is_bound_to_the_exact_approved_role() -> TestResult {
+        let roster = shipped_worker_roster()?;
+        let writer = PersonalWorkerRole::resolve(&roster, "rust-implementer").map_err(ctx("writer"))?;
+        let reader = PersonalWorkerRole::resolve(&roster, "debugger").map_err(ctx("reader"))?;
+        assert_eq!(roster.base_role(&writer.name), roster.base_role(&reader.name));
+        assert_ne!(writer.definition, reader.definition);
+        let mut request = WorkerRequest {
+            worker_id: "worker-1".into(), role: writer.name.clone(),
+            owned_paths: vec!["src/lib.rs".into()], text: "Approved change".into(),
+            continuation: false, criteria_total: 1,
+        };
+        assert_eq!(writer.writes(&request), Ok(true));
+        assert!(reader.writes(&request).is_err());
+        request.owned_paths.clear();
+        assert_eq!(writer.writes(&request), Ok(false));
+        request.owned_paths.push("src/lib.rs".into());
+        request.role.clone_from(&reader.name);
+        assert_eq!(reader.writes(&request), Ok(false));
+        assert!(writer.writes(&request).is_err());
+        for role in ["unknown-worker", "rust-implementer ", "test-engineer", "latex-writer"] {
+            assert!(PersonalWorkerRole::resolve(&roster, role).is_err(), "{role}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn named_worker_keeps_its_admitted_role_and_write_ceiling() {
         let role = PersonalWorkerRole {
+            definition: harw_types::ContentDigest::of(b"test researcher"),
             name: "researcher".into(),
             may_write: false,
         };
@@ -5050,6 +5432,10 @@ mod tests {
     }
 
     impl WorkerSpawner for FakeSpawner {
+        fn admits_candidate_writer(&self, role: &str) -> bool {
+            role == "rust-implementer"
+        }
+
         fn run<'a>(&'a self, request: WorkerRequest) -> BoxFuture<'a, WorkerRun> {
             Box::pin(async move {
                 if let Ok(mut calls) = self.calls.lock() {
@@ -5337,6 +5723,7 @@ mod tests {
                 })?
                 .push(request.raw.clone());
             Ok(CommandRun {
+                terminal: None,
                 exit: CommandExit::Exited(0),
                 stdout: Vec::new(),
                 stderr: Vec::new(),
@@ -5371,6 +5758,7 @@ mod tests {
                 reason: format!("fake tampering: {error}"),
             })?;
             Ok(CommandRun {
+                terminal: None,
                 exit: CommandExit::Exited(0),
                 stdout: Vec::new(),
                 stderr: Vec::new(),
@@ -5419,7 +5807,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_scope_is_opt_in_and_legacy_workspace_marker_still_works() -> TestResult {
+    fn exact_assignments_never_inherit_ambient_workspace_writes() -> TestResult {
         let temp = tempfile::tempdir().map_err(ctx("worker scope tempdir"))?;
         let sandbox = job_sandbox(
             JobEntry::PlanNode {
@@ -5432,6 +5820,11 @@ mod tests {
         let legacy = restrict_worker_write_paths(&sandbox, &[".".to_owned()])
             .map_err(ctx("legacy workspace marker"))?;
         assert!(legacy.write_scope().is_workspace());
+        assert!(restrict_worker_write_paths(&sandbox, &[".".into(), "src/lib.rs".into()]).is_err());
+        let exact = restrict_worker_write_paths(&sandbox, &["src/lib.rs".to_owned()])
+            .map_err(ctx("narrow ambient authority"))?;
+        assert!(!exact.write_scope().is_workspace());
+        assert!(!exact.write_scope().allows_path(Path::new("other")));
         let sandbox = sandbox.restrict(
             &harw_authority::PermissionRequest::from_permissions(sandbox.permissions().iter())
                 .with_write_scope(
@@ -5507,10 +5900,10 @@ mod tests {
     fn evidence(cmd: &str) -> EvidenceRef {
         EvidenceRef {
             kind: EvidenceKind::CargoTest,
-            locator: cmd.to_owned(),
+            locator: harw_plan::goal::command_receipt_locator(cmd, 0),
             attached_at: offset_from_timestamp(Timestamp::UNIX_EPOCH),
             actor: DRIVER_ACTOR.to_owned(),
-            digest: None,
+            digest: Some(harw_types::ContentDigest::of(cmd.as_bytes())),
         }
     }
 
@@ -5568,7 +5961,7 @@ mod tests {
             max_parallel_workers: 4,
             max_attempts_per_worker: 4,
             stall_iterations: 3,
-            worker_role: "implementer".to_owned(),
+            worker_role: "rust-implementer".to_owned(),
             judge_role: Some("reviewer".to_owned()),
             verify: vec!["cargo clippy --workspace".to_owned()],
             token_budget: None,
@@ -5597,7 +5990,7 @@ mod tests {
     }
 
     /// Minimaler Worker-Zustand mit `owned_paths` (sonst leer/frisch).
-    fn worker_state(worker_id: &str, owned_paths: Vec<String>) -> WorkerState {
+    pub(super) fn worker_state(worker_id: &str, owned_paths: Vec<String>) -> WorkerState {
         WorkerState {
             worker_id: worker_id.to_owned(),
             scope: WorkScope {
@@ -5617,7 +6010,7 @@ mod tests {
     fn worker_request(worker_id: &str, owned_paths: Vec<String>) -> WorkerRequest {
         WorkerRequest {
             worker_id: worker_id.to_owned(),
-            role: "implementer".to_owned(),
+            role: "rust-implementer".to_owned(),
             owned_paths,
             text: "tu was".to_owned(),
             continuation: false,
@@ -6275,6 +6668,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_progress_is_not_an_acceptance_receipt() -> TestResult {
+        let now = Timestamp::now();
+        let (input, mut fakes) = plan_candidate_fixture(now, 2)?;
+        fakes.verifier = FakeVerifier::with_reports(vec![passed_report()]);
+        let mut state = new_state(&work_id(), now);
+        state.plan_progress.get_or_insert_with(Default::default)
+            .verified_nodes.insert(TaskId::new("approved-file"));
+        let mut memory = RunMemory::new(&input.spec, None, now);
+        let end = plan_only::drive_round(&input, &mut state, &mut memory, &fakes.ports(), now).await;
+        assert!(matches!(end, RoundEnd::Finish(JobOutcome::Blocked { .. })));
+        assert_eq!(fakes.verifier.calls(), 1);
+        assert!(fakes.spawner.calls()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_only_refuses_a_substituted_writer_before_dispatch() -> TestResult {
+        for role in ["debugger", "unknown-worker", "test-engineer"] {
+            let now = Timestamp::now();
+            let (mut input, fakes) = plan_candidate_fixture(now, 1)?;
+            input.spec.worker_role = role.into();
+            let mut state = new_state(&work_id(), now);
+            state.plan_progress = Some(Default::default());
+            let mut memory = RunMemory::new(&input.spec, None, now);
+            let end = plan_only::drive_round(&input, &mut state, &mut memory, &fakes.ports(), now).await;
+            assert!(matches!(end, RoundEnd::Finish(JobOutcome::Blocked { .. })));
+            assert!(fakes.spawner.calls()?.is_empty());
+            assert!(state.workers.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn plan_only_worker_stages_exact_scope_and_waits_for_review() -> TestResult {
         let now = Timestamp::now();
         let (input, mut fakes) = plan_candidate_fixture(now, 1)?;
@@ -6311,73 +6737,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_only_rate_limits_preserve_attempts_but_still_count_stalled_rounds() -> TestResult
-    {
+    async fn plan_only_rate_limit_blocks_without_resetting_the_retry_window() -> TestResult {
         let now = Timestamp::now();
-        for limited_rounds in [2, 3] {
-            let (mut input, mut fakes) = plan_candidate_fixture(now, 4)?;
-            input.spec.max_attempts_per_worker = 1;
-            input.spec.stall_iterations = 3;
-            let limited = limited_rounds * (MAX_RATE_LIMIT_RETRIES + 1);
-            let mut replies: Vec<_> = (0..limited)
-                .map(|_| WorkerReply::RateLimited {
-                    retry_after_secs: 1,
-                })
-                .collect();
-            replies.push(WorkerReply::Paused("Candidate staged for review".into()));
-            fakes.spawner = FakeSpawner::with_replies(replies);
-            let mut state = new_state(&work_id(), now);
-            state.plan_progress = Some(Default::default());
-            let mut memory = RunMemory::new(&input.spec, None, now);
-            let ports = fakes.ports();
-            for round in 1..=limited_rounds {
-                let end =
-                    plan_only::drive_round(&input, &mut state, &mut memory, &ports, now).await;
-                assert_eq!(end, RoundEnd::Next);
-                assert_eq!(state.iteration, round);
-                assert_eq!(state.usage.iterations_without_progress, round);
-                let [worker] = state.workers.as_slice() else {
-                    return Err(TestError::Missing("one admitted plan worker"));
-                };
-                assert_eq!(worker.attempts, 0);
-            }
-            assert_eq!(state.rate_limited, limited);
-            assert_eq!(state.usage.tokens_used, u64::from(limited) * 100);
-            assert_eq!(state.effective_parallel, Some(1));
-
-            if limited_rounds == 2 {
-                // A checkpoint alone cannot authorize a fresh claim to retry.
-                let mut reopened = state.clone();
-                let mut fresh = RunMemory::new(&input.spec, None, now);
-                let end =
-                    plan_only::drive_round(&input, &mut reopened, &mut fresh, &ports, now).await;
-                assert!(matches!(end, RoundEnd::Finish(JobOutcome::Blocked { .. })));
-            }
-            let end = plan_only::drive_round(&input, &mut state, &mut memory, &ports, now).await;
-            let calls = fakes.spawner.calls()?;
-            let first = calls.first().ok_or(TestError::Missing("plan worker"))?;
-            assert!(calls.iter().all(|call| {
-                !call.continuation
-                    && call.worker_id == first.worker_id
-                    && call.text == first.text
-                    && call.owned_paths == first.owned_paths
-            }));
-            let count = u32::try_from(calls.len()).map_err(ctx("plan calls"))?;
-            if limited_rounds == 2 {
-                assert_eq!(count, limited + 1);
-                assert!(
-                    matches!(end, RoundEnd::Finish(JobOutcome::Blocked { reason })
-                    if reason.contains("Candidate staged"))
-                );
-            } else {
-                assert_eq!(count, limited);
-                assert!(
-                    matches!(end, RoundEnd::Finish(JobOutcome::Failed { reason })
-                    if reason.contains("stalled"))
-                );
-            }
-            assert_eq!(fakes.verifier.calls(), 0);
+        let (mut input, mut fakes) = plan_candidate_fixture(now, 4)?;
+        input.spec.max_attempts_per_worker = 1;
+        let limited = MAX_RATE_LIMIT_RETRIES + 1;
+        fakes.spawner = FakeSpawner::with_replies((0..limited)
+            .map(|_| WorkerReply::RateLimited { retry_after_secs: 1 }).collect());
+        let mut state = new_state(&work_id(), now);
+        state.plan_progress = Some(Default::default());
+        let mut memory = RunMemory::new(&input.spec, None, now);
+        let ports = fakes.ports();
+        let end = plan_only::drive_round(&input, &mut state, &mut memory, &ports, now).await;
+        assert!(matches!(end, RoundEnd::Finish(JobOutcome::Blocked { reason })
+            if reason.contains("rate limit")));
+        assert_eq!(state.iteration, 0);
+        assert_eq!(state.workers[0].attempts, 0);
+        assert_eq!(state.rate_limited, limited);
+        assert_eq!(state.usage.tokens_used, u64::from(limited) * 100);
+        assert_eq!(state.effective_parallel, Some(1));
+        let mut fresh = RunMemory::new(&input.spec, None, now);
+        for pending in [&mut memory, &mut fresh] {
+            let end = plan_only::drive_round(&input, &mut state, pending, &ports, now).await;
+            assert!(matches!(end, RoundEnd::Finish(JobOutcome::Blocked { .. })));
         }
+        let calls = fakes.spawner.calls()?;
+        assert_eq!(calls.len(), limited as usize);
+        let first = calls.first().ok_or(TestError::Missing("plan worker"))?;
+        assert!(calls.iter().all(|call| !call.continuation
+            && call.worker_id == first.worker_id && call.text == first.text
+            && call.owned_paths == first.owned_paths));
+        assert_eq!(fakes.verifier.calls(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn busy_verifier_parks_the_claim_with_no_new_wave_or_proposal() -> TestResult {
+        let harness = harness()?;
+        let mut fakes = Fakes::new(goal(vec![command_criterion("a", "cargo test a")]));
+        fakes.verifier = FakeVerifier::with_reports((0..MAX_BUSY_POLLS).map(|_| {
+            VerificationReport { verdict: VerifyVerdict::Busy, ..passed_report() }
+        }).collect());
+        let input = input(10);
+        let mut memory = memory_for(&input, None);
+        let end = step(&harness, &input, &fakes.ports(), &mut memory, MAX_BUSY_POLLS + 2).await;
+        assert!(matches!(end, RoundsEnd::Finished(JobOutcome::Blocked { reason })
+            if reason.contains("still busy")));
+        let state = state_of(&harness)?;
+        assert_eq!(state.iteration, 1);
+        assert_eq!(state.verification, VerificationState::NotRun);
+        assert!(memory.observed.is_none());
+        assert_eq!(fakes.spawner.calls()?.len(), 1);
         Ok(())
     }
 
@@ -6515,6 +6925,16 @@ mod tests {
             .map_err(ctx("live claim"))?;
         assert!(row.lease.is_some_and(|lease| lease.matches_token(&token)));
         assert!(row.completion.is_none());
+        // A Done summary, plausible scope and Passed checkpoint cannot
+        // supply the live sealed batch. No new wave may reuse these slots.
+        let mut claimed = state_of(&positive_harness)?;
+        claimed.verification = VerificationState::Passed;
+        let mut proof = memory_for(&input, None);
+        let end = drive_round(&input, &mut claimed, &mut proof, &positive_fakes.ports(),
+            Timestamp::now()).await;
+        assert!(matches!(end, RoundEnd::Finish(JobOutcome::Blocked { reason })
+            if reason.contains("Missing current wave observations")));
+        assert_eq!(positive_fakes.spawner.calls()?.len(), 1);
         input.admitted_plan = None;
         input.frozen_scope = None;
         assert!(check_admitted_plan_revision(&input, Some(&plan)).is_ok());
@@ -6548,7 +6968,7 @@ mod tests {
         let calls = fakes.spawner.calls()?;
         assert_eq!(calls.len(), 2);
         assert!(calls.iter().all(|call| !call.continuation));
-        assert!(calls.iter().all(|call| call.role == "implementer"));
+        assert!(calls.iter().all(|call| call.role == "rust-implementer"));
         assert!(
             calls
                 .iter()
@@ -6658,6 +7078,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generic_command_needs_a_verified_trace_and_expected_exit() -> TestResult {
+        let workspace = tempfile::tempdir().map_err(ctx("workspace dir"))?;
+        let verifier = ExecutorVerifier {
+            executor: VerificationExecutor::new(
+                PassingRunner::default(), VerifyConfig::new(workspace.path(), DRIVER_ACTOR),
+            ),
+        };
+        let step = |expect_exit| VerificationStep::Command { cmd: "check-input".into(), expect_exit };
+        let report = verifier.verify(&[step(0)]).await;
+        assert_eq!(report.verdict, VerifyVerdict::Passed);
+        assert_eq!(report.evidence[0].kind, EvidenceKind::VerifiedCommand);
+        assert_eq!(report.evidence[0].locator, harw_plan::goal::command_receipt_locator("check-input", 0));
+        let conflicting = verifier.verify(&[step(0), step(1)]).await;
+        assert_eq!(conflicting.verdict, VerifyVerdict::Unverifiable);
+        assert!(conflicting.evidence.is_empty());
+        assert_eq!(verifier.executor.runner().seen()?.len(), 1);
+        let rejected = verifier.verify(&[step(1)]).await;
+        assert_ne!(rejected.verdict, VerifyVerdict::Passed);
+        assert!(rejected.evidence.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_sandboxed_executor_verifier_passes_commands_with_evidence() -> TestResult {
         let harness = harness()?;
         let workspace = tempfile::tempdir().map_err(ctx("workspace dir"))?;
@@ -6702,7 +7145,7 @@ mod tests {
         assert!(
             goal.evidence
                 .iter()
-                .any(|found| found.locator == cmd && found.actor == DRIVER_ACTOR),
+                .any(|found| found.locator == harw_plan::goal::command_receipt_locator(cmd, 0) && found.actor == DRIVER_ACTOR),
             "evidence: {:?}",
             goal.evidence
         );
@@ -6850,7 +7293,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pacing_poll_cap_stops_a_spin_and_dispatches_anyway() -> TestResult {
+    async fn judge_throttle_stops_without_a_verdict_or_a_success_claim() -> TestResult {
+        struct Throttled;
+        impl Judge for Throttled {
+            fn judge<'a>(&'a self, _: &'a JudgeRequest)
+                -> BoxFuture<'a, Result<JudgeReply, JudgeError>>
+            {
+                Box::pin(async { Err(JudgeError::RateLimited { retry_after_secs: 900 }) })
+            }
+        }
+        let target = goal(vec![manual_criterion("review")]);
+        let fakes = Fakes::new(target.clone());
+        let ports = DrivePorts { judge: &Throttled, ..fakes.ports() };
+        let mut state = new_state(&work_id(), Timestamp::now());
+        let input = input(10);
+        let mut memory = memory_for(&input, None);
+        for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
+            let end = run_judge(&input, &target, &[0], "review", &mut state, &mut memory, &ports).await;
+            if attempt < MAX_RATE_LIMIT_RETRIES {
+                assert!(end.is_none());
+            } else {
+                assert!(matches!(end, Some(RoundEnd::Finish(JobOutcome::Blocked { .. }))));
+            }
+            assert!(state.last_judge.is_none());
+        }
+        assert_eq!(state.rate_limited, MAX_RATE_LIMIT_RETRIES + 1);
+        assert!(fakes.pacer.pauses().iter().all(|wait| wait.as_secs() == 900));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pacing_poll_cap_blocks_without_dispatch() -> TestResult {
         // Ohne echten Zeitablauf (Fake-Pacer wartet nicht) meldet
         // `AlwaysWaitingPacing` endlos eine Wartezeit — ohne Deckel würde die
         // Welle hier für immer spinnen, statt einen Abbruch beim
@@ -6878,9 +7351,9 @@ mod tests {
             pacing: &pacing,
         };
         let end = execute_wave(&mut state, &mut memory, &ports, requests).await;
-        assert_eq!(end, None);
+        assert!(matches!(end, Some(RoundEnd::Finish(JobOutcome::Blocked { .. }))));
         assert_eq!(pacer.pauses().len(), MAX_PACING_POLLS as usize);
-        assert_eq!(spawner.calls()?.len(), 1, "dispatches despite the cap");
+        assert!(spawner.calls()?.is_empty());
         Ok(())
     }
 
@@ -7120,6 +7593,34 @@ mod tests {
                 },
             )
             .map_err(ctx("complete"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pause_answer_cannot_reclassify_an_unverified_review_as_partial() -> TestResult {
+        let harness = harness()?;
+        let input = input(10);
+        let fakes = Fakes::new(goal(vec![command_criterion("review", "fixture")]));
+        let mut checkpoint = new_state(&work_id(), Timestamp::now());
+        let mut worker = worker_state("writer", vec!["file.rs".into()]);
+        let reason = "Candidate staged: coding-candidates/invalid.json.";
+        worker.last_result = Some(reason_summary(
+            WorkerOutcome::Blocked { reason: reason.into() }, reason,
+        ));
+        checkpoint.workers.push(worker);
+        let token = test_claim(&harness.store)?;
+        write_state_sidecar(&harness.store, &token, &checkpoint).map_err(ctx("checkpoint"))?;
+        park_job(&harness, needs_input(reason))?;
+        harness.store.unblock(&work_id(), Timestamp::now(),
+            ApprovalActor::Operator { id: "operator".into() }, Some("apply it".into()),
+        ).map_err(ctx("answer"))?;
+        let mut memory = memory_for(&input, None);
+        let end = step(&harness, &input, &fakes.ports(), &mut memory, 1).await;
+        assert!(matches!(end, RoundsEnd::Finished(JobOutcome::Blocked { reason })
+            if reason.contains("Publication blocked")));
+        assert!(fakes.spawner.calls()?.is_empty());
+        assert_eq!(fakes.verifier.calls(), 0);
+        assert!(memory.operator_notes.is_empty());
         Ok(())
     }
 
@@ -7504,7 +8005,7 @@ mod tests {
             .map_err(ctx("job deadline"))?;
         assert!(matches!(
             pacer.interrupted(),
-            Some(JobOutcome::Failed { .. })
+            Some(JobOutcome::Blocked { .. })
         ));
         pacer.deadline = tokio::time::Instant::now() + long;
         assert!(pacer.interrupted().is_none());
@@ -7537,7 +8038,7 @@ mod tests {
         assert_eq!(memory_for(&input, Some(1)).parallel_now(), 1);
         assert_eq!(rate_limit_backoff(0, 1), Duration::from_secs(5));
         assert_eq!(rate_limit_backoff(0, 3), Duration::from_secs(20));
-        assert_eq!(rate_limit_backoff(900, 1), Duration::from_secs(300));
+        assert_eq!(rate_limit_backoff(900, 1), Duration::from_secs(900));
     }
 
     #[tokio::test]
@@ -7657,10 +8158,10 @@ mod tests {
             pacer: &pacer,
             pacing: &pacing,
         };
-        let requests_len = requests.len();
         let end = execute_wave(&mut state, &mut memory, &ports, requests).await;
-        assert_eq!(end, None);
-        assert_eq!(spawner.calls()?.len(), requests_len);
+        assert!(matches!(end, Some(RoundEnd::Finish(JobOutcome::Blocked { .. }))));
+        // The breach in block one must prevent even the start of block two.
+        assert_eq!(spawner.calls()?.len(), 1);
         for worker_id in ["w0", "w1"] {
             let outcome = state
                 .workers
@@ -8075,11 +8576,17 @@ mod tests {
         )?;
         assert!(prose.passed);
         assert_eq!(prose.comment, "ok {x}");
-        let first_bool_wins = some_or(
-            parse_verdict(r#"{"note": "x"} und dann {"passed": false, "comment": "c"}"#),
-            "first object with a bool",
-        )?;
-        assert!(!first_bool_wins.passed);
+        for invalid in [
+            r#"{"note":"x"} {"passed":true}"#,
+            r#"{"passed":true,"met":false}"#,
+            r#"{"passed":true,"passed":false}"#,
+            r#"{"passed":true,"missing":["not done"]}"#,
+            r#"{"passed":true,"missing":[null]}"#,
+            r#"{"passed":true,"comment":null}"#,
+            r#"{"passed":true,"authority":"owner"}"#,
+        ] {
+            assert!(parse_verdict(invalid).is_none());
+        }
         // Kein JSON-Urteil: kein Urteil — weder bestanden noch still „nicht
         // bestanden", auch wenn das bloße Wort "PASSED" vorkommt (kein
         // Klartext-Marker-Scan).
@@ -8167,6 +8674,9 @@ mod tests {
             }],
             skipped: 0,
         };
+        let admitted = [run.steps[0].step.clone()];
+        assert_eq!(checked_run(&admitted, &run).verdict, VerifyVerdict::Unverifiable);
+        assert!(checked_run(&[], &run).evidence.is_empty());
         let report = report_from_run(&run);
         assert_eq!(report.verdict, VerifyVerdict::Passed);
         assert_eq!(report.evidence.len(), 1);
@@ -8192,6 +8702,7 @@ mod tests {
                     evidence: None,
                 },
                 trace: Some(CommandTrace {
+                    terminal: None,
                     exit: CommandExit::Exited(101),
                     stdout_tail: stdout.as_bytes().to_vec(),
                     stderr_tail: stderr.as_bytes().to_vec(),

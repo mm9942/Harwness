@@ -12,6 +12,7 @@ use crate::intent_cycle::{
     EvidenceSourceKind, EvidenceTrust, Segment,
 };
 
+#[derive(Clone)]
 pub struct CompiledRead {
     definition: CycleDefinition,
     work: WorkId,
@@ -44,6 +45,28 @@ impl CompiledRead {
             .map_err(|_| StepFailure::new("invalid definition policy"))?
             .with_objective(&spec.objective);
         Ok((Self { definition, work }, plan))
+    }
+
+    /// Revalidate the entire lineage on terminal replay, where the driver
+    /// does not ask a proposer for another transition.
+    #[must_use]
+    pub fn completed(&self, policy: &CycleAdmission, state: &CycleCheckpoint) -> bool {
+        let n = self.definition.phases().len();
+        let spec = self.definition.spec();
+        if state.terminal != Some(crate::CycleTerminal::CompletionProposed)
+            || !matches!(state.last_decision.as_ref(), Some(CycleProposal::Complete {}))
+            || usize::try_from(state.transitions_used).ok() != n.checked_add(1)
+            || state.fence.sequence != u64::from(state.transitions_used)
+            || state.evidence.len() != spec.read_targets.len() + spec.acceptance.len()
+            || !state.claims.is_empty()
+        {
+            return false;
+        }
+        let mut previous = state.clone();
+        previous.terminal = None;
+        previous.transitions_used -= 1;
+        previous.fence.sequence -= 1;
+        matches!(self.next(policy, &previous), Some(CycleProposal::Complete {}))
     }
 
     fn input(&self, id: PhaseId) -> Option<(usize, &str)> {
@@ -89,7 +112,7 @@ impl CompiledRead {
                     let (slot, target) = self.input(*read)?;
                     let key = format!("{}-{slot}:{target}", self.work.as_str());
                     let observed = state.evidence.get(&key)?.digest;
-                    for (criterion, check) in &spec.acceptance {
+                    for (check_index, (criterion, check)) in spec.acceptance.iter().enumerate() {
                         if check.target != target {
                             continue;
                         }
@@ -98,7 +121,10 @@ impl CompiledRead {
                         let digest = ContentDigest::of(
                             format!("harw-cycle-check\0{criterion}\0{observed}").as_bytes(),
                         );
-                        if proof.id != *id || proof.source != EvidenceSourceKind::Verification
+                        let locator = normalized(spec.read_targets.get(target)?);
+                        if proof.id != *id || proof.id != format!("check:{check_index}:{observed}")
+                            || proof.locator != format!("check:{check_index}@{locator}")
+                            || proof.source != EvidenceSourceKind::Verification
                             || proof.trust != EvidenceTrust::Verified || proof.digest != digest
                         {
                             return None;

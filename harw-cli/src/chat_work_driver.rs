@@ -13,7 +13,7 @@ use harw_job_runtime::{JobState, StoredJob};
 use harw_job_store::{RecordLock, RecordStore, StoreError};
 use harw_ops::memory_job::effective_job;
 use harw_ops::work_driver::{
-    DEFAULT_WORK_DRIVER_WALL, WORK_DRIVER_STATE_SCHEMA_VERSION, WorkDriverState,
+    remaining_wall_at, WORK_DRIVER_STATE_SCHEMA_VERSION, WorkDriverState,
     admitted_launch_matches, has_admitted_launch, read_state_sidecar,
 };
 use harw_runtime::EntryKind;
@@ -287,7 +287,8 @@ fn recover_ready_matching(
             }
             continue;
         }
-        if (route.is_none() || personal_ready(jobs, &record))
+        if require_start_budget(&record).is_ok()
+            && (route.is_none() || personal_ready(jobs, &record))
             && let Err(error) = start(id)
         {
             let error = withhold_part(jobs, error);
@@ -322,7 +323,7 @@ fn recover_ready_matching(
         if recovered.job.state == JobState::Ready
             && route.is_none()
             && check_local_record(&recovered, cwd, None).is_ok()
-            && !remaining_wall(&recovered).is_zero()
+            && require_start_budget(&recovered).is_ok()
             && let Err(error) = start(id)
         {
             let error = withhold_part(jobs, error);
@@ -382,8 +383,12 @@ fn launch(
     }
     let record = jobs.get(work_id).map_err(|error| error.to_string())?;
     check_local_record(&record, cwd, route.as_deref())?;
-    if record.job.state != JobState::Ready || (personal && !personal_ready(jobs, &record)) {
+    if record.job.state != JobState::Ready {
         return Ok(());
+    }
+    require_start_budget(&record)?;
+    if personal && !personal_ready(jobs, &record) {
+        return Err("Personal WorkDriver launch is no longer ready.".into());
     }
     // The child acquires the same lock for its lifetime. Skip an existing
     // worker on TUI reopen, even while it waits on profile lane ownership.
@@ -480,13 +485,11 @@ fn run_detached_in(
 }
 
 pub(crate) fn remaining_wall(record: &StoredJob) -> Duration {
-    let wall = record
-        .job
-        .budget
-        .max_wall
-        .unwrap_or(DEFAULT_WORK_DRIVER_WALL);
-    let elapsed = jiff::Timestamp::now().duration_since(record.submitted_at);
-    Duration::try_from(wall.saturating_sub(elapsed.max(record.job.usage.wall))).unwrap_or_default()
+    remaining_wall_at(record, jiff::Timestamp::now())
+}
+
+pub(crate) fn require_start_budget(record: &StoredJob) -> Result<(), String> {
+    harw_ops::work_driver::start_budget_at(record, jiff::Timestamp::now()).map_err(str::to_owned)
 }
 
 /// The private child keeps only its per-job launch lock while paused. The
@@ -502,8 +505,25 @@ fn drive_detached(
 ) -> Result<(), String> {
     let mut parked = None;
     let mut deadline = None;
+    let mut waiting: Option<StoredJob> = None;
     loop {
         let record = jobs.get(work_id).map_err(|error| error.to_string())?;
+        // A stop or another worker winning the claim ends this local wait.
+        // A stop followed immediately by /retry must not silently replace
+        // this process's admission with the next Ready generation.
+        if record.job.state != JobState::Ready
+            && !(route.is_some() && parked.is_some() && record.job.state == JobState::Blocked)
+        {
+            return Ok(());
+        }
+        if waiting.take().is_some_and(|prior| prior != record) {
+            return Err("WorkDriver Ready record changed during backoff.".into());
+        }
+        if require_launch_binding(&launch_store(jobs)?, cwd, work_id)?.as_deref() != route {
+            return Err("WorkDriver launch changed during backoff.".into());
+        }
+        check_local_record(&record, cwd, route)?;
+        require_start_budget(&record)?;
         // Waiting for an older profile owner or a future not_before is
         // part of the original wall budget, including every continuation.
         let now = Instant::now();
@@ -511,7 +531,7 @@ fn drive_detached(
         let until = deadline.get_or_insert_with(|| now.checked_add(wall).unwrap_or(now));
         let left = until.saturating_duration_since(now).min(wall);
         if left.is_zero() {
-            return Ok(());
+            return Err("WorkDriver wait exceeded the original wall budget.".into());
         }
         let delay = OWNER_CHECK.min(left);
         if route.is_some() {
@@ -526,16 +546,20 @@ fn drive_detached(
                         .get_approval(work_id)
                         .map_err(|error| error.to_string())?
                         .is_none_or(|approval| approval.revision < record.revision);
-                if record.job.state == JobState::Blocked || publishing {
+                if record.job.state == JobState::Blocked {
+                    jobs.work_driver_pause(&record)
+                        .map_err(|error| error.to_string())?
+                        .ok_or("WorkDriver has no current pause checkpoint.")?;
+                    wait(left.min(Duration::from_secs(1)));
+                    continue;
+                }
+                if publishing {
+                    waiting = Some(record);
                     wait(left.min(Duration::from_secs(1)));
                     continue;
                 }
             }
         }
-        if record.job.state != JobState::Ready {
-            return Ok(());
-        }
-        check_local_record(&record, cwd, route)?;
         if record.not_before <= jiff::Timestamp::now()
             && let Some(owner) = try_worker_share(jobs)?
         {
@@ -553,6 +577,7 @@ fn drive_detached(
                 return Ok(());
             }
         } else {
+            waiting = Some(record);
             wait(delay);
         }
     }
@@ -586,17 +611,7 @@ fn run_detached_claim(
 ) -> Result<(), String> {
     #[cfg(all(target_os = "linux", feature = "onion"))]
     if let Some(owner) = budget_owner(&jobs, personal_route)? {
-        let current = || -> Result<(), String> {
-            launch.check(&jobs, &cwd, &record)?;
-            if jobs
-                .get(&record.job.id)
-                .map_err(|error| error.to_string())?
-                != record
-            {
-                return Err("WorkDriver job changed while awaiting the owner budget.".to_owned());
-            }
-            Ok(())
-        };
+        let current = || launch.check(&jobs, &cwd, &record);
         let budget = match owner.admit(&jobs, &record, current) {
             Ok(budget) => budget,
             // The exact job was cancelled or claimed in the meantime.
@@ -678,6 +693,9 @@ fn run_admitted_claim(
         }
         None => crate::build_plan_worker_services(&plan_config, &project, &cwd)?,
     };
+    // Owner admission and configuration can outlive a stop or a remaining
+    // budget. Check again before opening either credential/provider route.
+    launch.check(&jobs, &cwd, &record)?;
     let provider: Arc<dyn ModelProvider> = match personal_route {
         None => {
             let resolver = crate::runtime_entry::configured_secret_resolver(&home, &config)?;
@@ -938,6 +956,16 @@ impl DetachedLaunch {
             return Err("WorkDriver launch changed while waiting".into());
         }
         check_local_record(expected, cwd, route.as_deref())?;
+        if expected.job.state != JobState::Ready
+            || expected.lease.is_some()
+            || expected.cancellation.is_some()
+            || expected.completion.is_some()
+            || expected.not_before > jiff::Timestamp::now()
+            || jobs.get(&self.work).map_err(|error| error.to_string())? != *expected
+        {
+            return Err("WorkDriver claim no longer matches the admitted Ready record.".into());
+        }
+        require_start_budget(expected)?;
         if route.is_some() && !personal_ready(jobs, expected) {
             return Err("Personal WorkDriver launch is no longer ready.".into());
         }
@@ -1079,6 +1107,9 @@ fn open_worker_log(path: &Path) -> Result<std::fs::File, String> {
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod real_worker_tests;
+
+#[cfg(test)]
+mod wait_tests;
 
 #[cfg(test)]
 mod tests {

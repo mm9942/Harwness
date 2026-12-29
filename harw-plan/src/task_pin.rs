@@ -45,6 +45,39 @@ impl TaskPin {
         }))
     }
 
+    /// Non-authorizing commitment to a pin captured by the source owner.
+    /// A later reader must independently establish the original scope and
+    /// compare the pin against the exact admitted snapshot.
+    #[must_use]
+    pub fn commitment(&self) -> Option<ContentDigest> {
+        let bytes = serde_json::to_vec(&("harw.task-pin/v1", self.binding, &self.plan,
+            self.revision, self.digest, self.meta, &self.task)).ok()?;
+        Some(ContentDigest::of(&bytes))
+    }
+
+    /// Local TUI plans have an explicitly absent plan tenant. Bind an
+    /// isolated projection to the positive job tenant and project-session
+    /// commitment without assigning that tenant to the plan. No transferable
+    /// pin is returned. The regular tenant resolver is unchanged.
+    ///
+    /// # Errors
+    /// Propagates failure to digest the typed snapshot.
+    pub fn isolated_local_commitment(
+        binding: ContentDigest, job_tenant: &TenantId, plan: &Plan, meta: PlanMeta, task: &TaskId,
+    ) -> PlanResult<Option<ContentDigest>> {
+        if plan.tenant.is_some() || job_tenant.as_str() != "tui" || binding.as_bytes() == &[0; 32]
+            || meta.archived || meta.approval != crate::PlanApproval::Confirmed
+            || !plan.id.is_valid() || task.as_str().trim().is_empty()
+            || task.as_str().chars().any(char::is_control)
+            || plan.nodes.iter().filter(|n| &n.id == task).count() != 1
+        { return Ok(None); }
+        let Some(bytes) = serde_json::to_vec(&("harw.task-pin/isolated-tui/v1", job_tenant, binding)).ok()
+            else { return Ok(None) };
+        let pin = Self { binding: ContentDigest::of(&bytes), plan: plan.id.clone(),
+            revision: plan.revision, digest: snapshot_digest(plan)?, meta, task: task.clone() };
+        Ok(pin.commitment())
+    }
+
     /// Resolve against freshly authorized inputs. Never follow a newer tip.
     /// The returned node stays inside the host, pending field-level release.
     ///
@@ -106,11 +139,32 @@ mod tests {
     }
 
     #[test]
+    fn local_task_does_not_convert_a_tenant_or_a_legacy_pin() -> PlanResult<()> {
+        let (mut plan, other, view) = fixture();
+        let tenant = TenantId::from_str("tui");
+        let key = TaskId::new("child");
+        let bind = |p: &Plan, t: &TenantId, v| TaskPin::isolated_local_commitment(
+            v, t, p, PlanMeta::default(), &key);
+        assert!(bind(&plan, &tenant, view)?.is_none());
+        plan.tenant = None;
+        let local = bind(&plan, &tenant, view)?;
+        assert!(local.is_some());
+        assert!(bind(&plan, &other, view)?.is_none());
+        assert_ne!(bind(&plan, &tenant, ContentDigest::of(b"other session"))?, local);
+        assert!(TaskPin::capture(view, &tenant, &plan, PlanMeta::default(), &key)?.is_none());
+        plan.nodes.push(base_node("child"));
+        assert!(bind(&plan, &tenant, view)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn exact_view_only() -> PlanResult<()> {
         let (p, t, v) = fixture();
         let key = pin(&p, &t, v.clone())?;
         let meta = PlanMeta::default();
         assert_eq!(key.resolve(&v, &t, &p, meta)?.map(|n| n.id.as_str()), Some("child"));
+        let foreign = pin(&p, &t, ContentDigest::of(b"view-b"))?;
+        assert_ne!(key.commitment(), foreign.commitment());
         assert!(key.resolve(&ContentDigest::of(b"view-b"), &t, &p, meta)?.is_none());
         assert!(key.resolve(&v, &TenantId::from_str("tenant-b"), &p, meta)?.is_none());
         Ok(())

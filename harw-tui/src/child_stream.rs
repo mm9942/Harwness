@@ -92,7 +92,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use harw_agent_dsl::ExecutableAgentIr;
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_extension_api::{ToolCall, ToolName};
 use harw_protocol::events::TurnEvent;
@@ -281,14 +280,16 @@ impl SharedMode {
 /// Orchestrator, wenn seine Definition die Organisationsrolle
 /// [`AgentRoleId::RootOrchestrator`] oder [`AgentRoleId::ChildOrchestrator`]
 /// trägt. Künftige Sub-Orchestratoren werden so ohne Namensliste erkannt.
-/// Nur ein Name, zu dem es **keine** Definition gibt, fällt auf die
-/// Konvention `*-orchestrator` zurück.
+/// Nur ohne Laufzeit-Roster gilt für unbekannte Namen die alte
+/// Konvention `*-orchestrator`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OrchestratorRoles {
     /// Namen mit Orchestrator-Definition.
     orchestrators: HashSet<String>,
     /// Alle Namen mit irgendeiner Definition.
     known: HashSet<String>,
+    /// Dieser Lauf kennt die tatsächlich registrierten Spawn-Namen.
+    roster_bound: bool,
 }
 
 /// Einmal geparste eingebaute Definitionen.
@@ -319,18 +320,15 @@ impl OrchestratorRoles {
             .clone()
     }
 
-    /// Eingebaute plus lokal gesenkte Definitionen (`.harw/agents`); lokale
-    /// Definitionen überschreiben gleichnamige eingebaute.
-    ///
-    /// # Argumente
-    /// - `definitions`: z. B. `ConfigAgents::executable_agents`.
-    pub(crate) fn from_definitions<'a, I>(definitions: I) -> Self
-    where
-        I: IntoIterator<Item = &'a ExecutableAgentIr>,
-    {
-        let mut roles = Self::builtin();
-        for ir in definitions {
-            roles.insert(ir.specialization(), ir.role());
+    /// Dieselben Namen und IR-Rollen wie die Laufzeit. Übersprungene
+    /// Definitionen dürfen die Anzeige eines registrierten Namens nie ändern.
+    pub(crate) fn from_roster(roster: &harw_registry_defaults::AgentRoster) -> Self {
+        let mut roles = Self {
+            roster_bound: true,
+            ..Self::default()
+        };
+        for entry in roster.entries() {
+            roles.insert(&entry.name, entry.role);
         }
         roles
     }
@@ -362,7 +360,7 @@ impl OrchestratorRoles {
         if self.orchestrators.contains(role) {
             return true;
         }
-        if self.known.contains(role) {
+        if self.roster_bound || self.known.contains(role) {
             return false;
         }
         // Notbehelf nur für Rollen ohne jede Definition.
@@ -1636,6 +1634,32 @@ mod tests {
         assert!(!custom.is_orchestrator("fake-orchestrator"));
         // Nur ohne jede Definition greift der Notbehelf.
         assert!(custom.is_orchestrator("unknown-orchestrator"));
+    }
+
+    #[test]
+    fn stream_roles_use_only_registered_roster_entries() -> TestResult {
+        let builtin = harw_registry_defaults::embedded_agents::builtin_agent_irs(
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .map_err(|error| TestError::Unexpected(error.to_string()))?;
+        let mut shadow = builtin
+            .get(role_names::EXECUTOR)
+            .ok_or(TestError::Missing("executor"))?
+            .clone();
+        shadow.specialization = role_names::CODING_ORCHESTRATOR.to_owned();
+        let local = HashMap::from([("shadow".to_owned(), shadow)]);
+        let roster = harw_registry_defaults::AgentRoster::build(
+            &builtin,
+            &local,
+            &HashMap::new(),
+        )
+        .map_err(|error| TestError::Unexpected(error.to_string()))?;
+        assert!(!roster.warnings().is_empty());
+        let roles = OrchestratorRoles::from_roster(&roster);
+        assert!(roles.is_orchestrator(role_names::CODING_ORCHESTRATOR));
+        assert!(!roles.is_orchestrator(role_names::EXECUTOR));
+        assert!(!roles.is_orchestrator("unregistered-orchestrator"));
+        Ok(())
     }
 
     #[test]

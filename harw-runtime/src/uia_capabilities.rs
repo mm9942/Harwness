@@ -191,6 +191,33 @@ fn wire_roles(tool: &ToolCapability) -> Vec<String> {
         .collect()
 }
 
+/// Necessary conditions only, evaluated on the current session's sandbox.
+/// The caller resolves source-scoped aliases before invoking this check.
+/// A custom provider may own a guard outside the built-in catalog. Keep
+/// that state unknown without granting or revoking the provider's rights.
+pub(crate) fn tool_permission_gate(
+    canonical: &str,
+    sandbox: &harw_authority::SandboxSpec,
+) -> harw_tools::discovery::Gate {
+    use harw_registry_defaults::authority::{ToolNeeds, tool_needs};
+    use harw_tools::discovery::Gate;
+
+    let needs = tool_needs(canonical);
+    match needs {
+        ToolNeeds::Unknown => Gate::Unknown,
+        ToolNeeds::Unavailable { .. } => Gate::MissingOwner,
+        ToolNeeds::OperationGuard => Gate::CheckAtDispatch,
+        ToolNeeds::Sandbox { .. } if !needs.covered_by(sandbox.permissions()) => Gate::Excluded,
+        ToolNeeds::Sandbox { .. } if needs.necessary().contains(&harw_authority::Permission::ReadWorkspace)
+            && harw_tools::sandbox_guard::exact_view_excludes_read(sandbox, canonical) => Gate::Excluded,
+        // check_file_publication rejects even an in-scope destination
+        // until these two local tools have an isolated publication owner.
+        ToolNeeds::Sandbox { .. } if matches!(canonical, "fs.write" | "fs.edit")
+            && !sandbox.write_scope().is_workspace() => Gate::MissingOwner,
+        ToolNeeds::Sandbox { .. } => Gate::CheckAtDispatch,
+    }
+}
+
 /// Inventory of the tools available under the work session's mounted registry
 /// and effective role and mode. Never use a different session as a substitute.
 /// # Errors
@@ -199,11 +226,26 @@ pub fn tool_inventory(session: &AgentSession) -> CoreResult<Vec<Capability>> {
     let Some(scope) = session.spawn_context() else {
         return Ok(Vec::new());
     };
+    // The local audit includes forbidden and absent declarations. Only join
+    // it to names already visible through the actual turn projection.
+    let local: BTreeMap<_, _> = session.capability_inventory().into_iter()
+        .map(|entry| (entry.name.clone(), entry)).collect();
     Ok(tool_capabilities(session)?
         .into_iter()
         .filter(|tool| {
-            harw_registry_defaults::authority::tool_permission(&tool.canonical_name)
-                .is_none_or(|permission| scope.sandbox.permissions().contains(permission))
+            use harw_tools::discovery::{Binding, Gate};
+            if harw_core::child_approval::is_generated_delegation_tool(&tool.name) {
+                return !tool.delegation_targets.is_empty()
+                    && harw_core::session::tool_binding(session.registry(), tool.name.as_str())
+                        == Binding::GeneratedPending;
+            }
+            local.get(tool.name.as_str()).is_some_and(|entry| {
+                entry.binding == Binding::Bound && entry.invocation == Gate::CheckAtDispatch
+            })
+        })
+        .filter(|tool| {
+            tool_permission_gate(&tool.canonical_name, &scope.sandbox)
+                == harw_tools::discovery::Gate::CheckAtDispatch
         })
         .map(|tool| {
             if tool.delegation_targets.is_empty() {

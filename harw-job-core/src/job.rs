@@ -25,6 +25,40 @@ pub enum JobKind {
     Custom(String),
 }
 
+/// Disjoint store ownership. A route is never an executable capability.
+/// Unknown versions of a reserved namespace have no ordinary worker fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewRoute {
+    Ordinary,
+    FrontendProjection,
+    PythonReviewed,
+    AssignedRead,
+    MissingOwner,
+}
+
+impl JobKind {
+    pub const ASSIGNED_READ: &'static str = "assigned-read.v1";
+    pub const PYTHON_REVIEWED: &'static str = "py3.reviewed.v1";
+    pub const FRONTEND_PROJECTION: &'static str = "frontend.projection.v1";
+
+    #[must_use]
+    pub fn review_route(&self) -> ReviewRoute {
+        let Self::Custom(name) = self else { return ReviewRoute::Ordinary };
+        if name == Self::FRONTEND_PROJECTION {
+            return ReviewRoute::FrontendProjection;
+        }
+        if name == Self::PYTHON_REVIEWED {
+            return ReviewRoute::PythonReviewed;
+        }
+        if name == Self::ASSIGNED_READ { return ReviewRoute::AssignedRead; }
+        let family = name.split('.').next().unwrap_or_default();
+        if matches!(family, "assigned-read" | "frontend" | "py3" | "python" | "node" | "nodejs") {
+            return ReviewRoute::MissingOwner;
+        }
+        ReviewRoute::Ordinary
+    }
+}
+
 /// Governance lifecycle state of a [`Job`], mirrored by kanban card states (§6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

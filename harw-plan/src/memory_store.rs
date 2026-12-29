@@ -359,6 +359,20 @@ impl PlanStore for InMemoryPlanStore {
         expected_rev: RevisionId,
         before_publish: &dyn Fn() -> PlanResult<()>,
     ) -> PlanResult<PlanRevision> {
+        self.apply_snapshot_checked(
+            plan, actions, actor, expected_rev, &|_, _| Ok(()), before_publish,
+        )
+    }
+
+    fn apply_snapshot_checked(
+        &self,
+        plan: &PlanId,
+        actions: Vec<PlanAction>,
+        actor: &str,
+        expected_rev: RevisionId,
+        check_target: &dyn Fn(&Plan, PlanMeta) -> PlanResult<()>,
+        before_publish: &dyn Fn() -> PlanResult<()>,
+    ) -> PlanResult<PlanRevision> {
         let mut inner = self.write()?;
         self.config.require_enabled().map_err(PlanError::Config)?;
 
@@ -367,6 +381,7 @@ impl PlanStore for InMemoryPlanStore {
             return Err(PlanError::PlanNotFound);
         };
         let current = check_batch_target(Some(&slot.plan), plan, expected_rev)?;
+        check_target(current, slot.meta)?;
         if actions.is_empty() {
             before_publish()?;
             return Ok(PlanRevision {

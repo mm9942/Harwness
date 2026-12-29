@@ -548,6 +548,18 @@ pub fn resolve_organization(
     layers: &[(DefinitionLayer, RawOrganizationDefinition)],
     now: OffsetDateTime,
 ) -> DslResult<ResolvedOrganization> {
+    resolve_organization_path(target_id, layers, now, &mut std::collections::HashSet::new())
+}
+
+fn resolve_organization_path(
+    target_id: &DefinitionId,
+    layers: &[(DefinitionLayer, RawOrganizationDefinition)],
+    now: OffsetDateTime,
+    path: &mut std::collections::HashSet<DefinitionId>,
+) -> DslResult<ResolvedOrganization> {
+    if !path.insert(target_id.clone()) || target_id.kind != "organization" {
+        return Err(DslError::Parse("invalid or cyclic organization inheritance".into()));
+    }
     // Finde die Definition der Ziel-ID
     let target_def = layers
         .iter()
@@ -562,6 +574,13 @@ pub fn resolve_organization(
             location: crate::error::DiagLocation::none(),
         })?;
 
+    if target_def.schema != "harwness.organization/v1"
+        || target_def.version.0.major != u64::from(target_id.major)
+        || target_def.root.agent.id.kind != "agent"
+        || target_def.root.family.id.kind != "family"
+    {
+        return Err(DslError::Parse("invalid organization identity or root".into()));
+    }
     let mut trace_steps: Vec<ResolutionStep> = Vec::new();
 
     // Bestimme Ausgangszustand: Basis-Def oder target_def selbst
@@ -572,22 +591,14 @@ pub fn resolve_organization(
         resolved_root,
         resolved_version,
     ) = if let Some(base_ref) = &target_def.extends {
-        // Basis-Definition in den Layers suchen
-        let base_def = layers
-            .iter()
-            .find(|(_, def)| def.id == base_ref.id)
-            .map(|(_, def)| def)
-            .ok_or_else(|| DslError::MissingBase {
-                of: Box::new(target_id.clone()),
-                referenced: Box::new(base_ref.clone()),
-                location: crate::error::DiagLocation::field("extends"),
-            })?;
-
-        trace_steps.push(ResolutionStep {
-            source: base_def.id.to_string(),
-            kind: "base".to_owned(),
-            applied_at: now,
-        });
+        let base_def = resolve_organization_path(&base_ref.id, layers, now, path)?;
+        if base_ref.version.as_ref().is_some_and(|v| v != &base_def.version)
+            || target_def.root.agent != base_def.root.agent
+            || target_def.root.family != base_def.root.family
+        {
+            return Err(DslError::Parse("organization parent revision or root mismatch".into()));
+        }
+        trace_steps.extend(base_def.trace.steps);
 
         (
             base_def.name.clone(),
@@ -664,6 +675,12 @@ pub fn resolve_organization(
     // Validierung: doppelte clan.id → DslError::Parse
     let mut seen_clan_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for clan in &resolved_clans {
+        if clan.id.trim().is_empty() || clan.id.trim() != clan.id
+            || clan.plan_scope.trim().is_empty()
+            || clan.leader.id.kind != "agent" || clan.family.id.kind != "family"
+        {
+            return Err(DslError::Parse("invalid clan assignment or empty scope".into()));
+        }
         if !seen_clan_ids.insert(clan.id.as_str()) {
             return Err(DslError::Parse(format!(
                 "Doppelte clan.id '{}' in Organisation '{}'",
@@ -686,7 +703,13 @@ pub fn resolve_organization(
     }
 
     // Validierung: cell.clan muss auf existierende clan.id verweisen → DslError::MissingBase
+    let mut seen_cell_ids = std::collections::HashSet::new();
     for cell in &resolved_cells {
+        if cell.id.trim().is_empty() || cell.id.trim() != cell.id
+            || cell.members_from_plan.trim().is_empty() || !seen_cell_ids.insert(cell.id.as_str())
+        {
+            return Err(DslError::Parse("invalid or duplicate cell assignment".into()));
+        }
         if !seen_clan_ids.contains(cell.clan.as_str()) {
             // Baue eine synthetische DefinitionId für den Fehler
             let clan_pseudo_id = DefinitionId {
@@ -1254,6 +1277,29 @@ family = { id = "harwness.family.focused-coding@1" }
         );
         assert_eq!(resolved.trace.steps[0].kind, "base");
         assert_eq!(resolved.trace.steps[1].kind, "overlay");
+        Ok(())
+    }
+
+    #[test]
+    fn organization_rejects_cycles_empty_scopes_and_duplicate_cells() -> TestResult {
+        let mut raw = parse_org(&minimal_org_toml("example.organization.org@1", "fixture"))?;
+        let id = raw.id.clone();
+        let rejects = |def| resolve_organization(&id, &[(DefinitionLayer::BuiltIn, def)], now()).is_err();
+        raw.extends = Some(DefinitionRef { id: id.clone(), version: None });
+        assert!(rejects(raw.clone()));
+        raw.extends = None;
+        let mut clan = clan_with_cost(1)?;
+        clan.plan_scope = "   ".into();
+        raw.clans.push(clan);
+        assert!(rejects(raw.clone()));
+        raw.clans[0].plan_scope = "work-*".into();
+        let cell = RawCellSpec {
+            id: "one".into(), clan: raw.clans[0].id.clone(), kind: CellKind::Fanout,
+            barrier: CellBarrier::AllTerminal, write_partition: CellWritePartition::Required,
+            members_from_plan: "work-*".into(),
+        };
+        raw.cells = vec![cell.clone(), cell];
+        assert!(rejects(raw));
         Ok(())
     }
 }

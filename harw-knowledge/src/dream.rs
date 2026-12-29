@@ -71,7 +71,10 @@ pub enum DreamSuggestionStatus {
     /// Noch nicht entschieden.
     #[default]
     Pending,
-    /// Angenommen (der Schreibpfad läuft außerhalb dieser Crate).
+    /// Der Effekt wurde reserviert. Nach einem Abbruch ist der Ausgang
+    /// ungewiss und muss manuell geprüft werden. Keine automatische Wiederholung.
+    Applying,
+    /// Angenommen, der Schreibpfad hat den Abschluss bestätigt.
     Accepted,
     /// Abgelehnt.
     Rejected,
@@ -83,6 +86,7 @@ impl DreamSuggestionStatus {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::Applying => "applying",
             Self::Accepted => "accepted",
             Self::Rejected => "rejected",
         }
@@ -91,18 +95,18 @@ impl DreamSuggestionStatus {
 
 /// Ein einzelner, review-pflichtiger Vorschlag eines Traumlaufs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DreamSuggestion {
     /// Im Bericht eindeutige Id (`p1`, `p2`, …).
     pub id: String,
     /// Art des Vorschlags.
     pub kind: DreamSuggestionKind,
     /// Optionales Ziel (z. B. `topic/runtime`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_target", skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// Vorschlagstext.
     pub text: String,
     /// Review-Status.
-    #[serde(default)]
     pub status: DreamSuggestionStatus,
     /// Begründung bzw. Ergebnis der Review-Entscheidung (etwa der
     /// Ablehnungsgrund oder der geschriebene Pfad einer Annahme).
@@ -110,11 +114,19 @@ pub struct DreamSuggestion {
     pub decision_note: Option<String>,
 }
 
+fn present_target<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(d)?;
+    if value.trim().is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+        return Err(serde::de::Error::custom("invalid explicit dream target"));
+    }
+    Ok(Some(value))
+}
+
 /// Strukturierte Seitendatei eines Traumberichts (`<work-id>.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DreamReportData {
     /// [`DREAM_DATA_SCHEMA_VERSION`] beim Schreiben.
-    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     /// Job-Id (Dateiname).
     pub work_id: String,
@@ -123,15 +135,42 @@ pub struct DreamReportData {
     /// Zusammenfassung (wie im Markdown).
     pub summary: String,
     /// Alle Vorschläge in Berichtsreihenfolge.
-    #[serde(default)]
     pub suggestions: Vec<DreamSuggestion>,
 }
 
-fn default_schema_version() -> u32 {
-    DREAM_DATA_SCHEMA_VERSION
+// The filename belongs to the store. A payload cannot redirect a review to
+// another run or shadow a suggestion by duplicating its identifier.
+pub(crate) fn validate_report_binding(data: &DreamReportData, date: &str, work_id: &str) -> KnowledgeResult<()> {
+    let mut ids = std::collections::BTreeSet::new();
+    if data.schema_version != DREAM_DATA_SCHEMA_VERSION
+        || data.work_id != work_id
+        || data.report_date() != date
+        || data.summary.trim().is_empty()
+        || data.suggestions.iter().any(|item| {
+            item.id.trim().is_empty() || item.text.trim().is_empty() || !ids.insert(&item.id)
+        })
+    {
+        return Err(KnowledgeError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "dream identity, schema or suggestion mismatch",
+        )));
+    }
+    Ok(())
 }
 
 impl DreamReportData {
+    /// Immutable producer payload. Review decisions are independent operator
+    /// events and never change the proposal covered by the completion digest.
+    #[must_use]
+    pub fn original(&self) -> Self {
+        let mut data = self.clone();
+        for item in &mut data.suggestions {
+            item.status = DreamSuggestionStatus::Pending;
+            item.decision_note = None;
+        }
+        data
+    }
+
     /// Datumsverzeichnis (`YYYY-MM-DD`, UTC aus `created_at`).
     #[must_use]
     pub fn report_date(&self) -> String {
@@ -370,6 +409,15 @@ pub fn write_report_data(
     ensure_path_component(date)?;
     ensure_path_component(work_id)?;
     let path = store.dream_data_path(date, work_id);
+    validate_report_binding(data, date, work_id)?;
+    // Callers may already hold the sidecar lock. This creation lock never
+    // nests a sidecar lock. Existing review state is owned by review transitions.
+    let _create = KnowledgeLock::for_target(&path.with_extension("creation"))?;
+    if path.try_exists()? || data.original() != *data {
+        return Err(KnowledgeError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists, "dream report is not a fresh publication",
+        )));
+    }
     let rendered = serde_json::to_string_pretty(data)?;
     write_atomic(&path, &rendered)?;
     Ok(path)
@@ -392,28 +440,185 @@ pub fn read_report_data(
     ensure_path_component(date)?;
     ensure_path_component(work_id)?;
     let path = store.dream_data_path(date, work_id);
-    if !path.is_file() {
-        return Ok(None);
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let data: DreamReportData = serde_json::from_str(&content)?;
+    validate_report_binding(&data, date, work_id)?;
+    // A missing confirmation, interrupted replacement or rollback of just
+    // the public sidecar must never be displayed as a completed decision.
+    for item in &data.suggestions {
+        let barrier = review_barrier(store, &data, &item.id);
+        let valid = if item.status == DreamSuggestionStatus::Pending {
+            !barrier.try_exists()? && item.decision_note.is_none()
+        } else {
+            serde_json::from_slice::<DreamSuggestion>(&std::fs::read(barrier)?)? == *item
+        };
+        if !valid {
+            return Err(KnowledgeError::Io(std::io::Error::other("dream decision record mismatch")));
+        }
     }
-    let content = std::fs::read_to_string(&path)?;
-    Ok(Some(serde_json::from_str(&content)?))
+    Ok(Some(data))
 }
 
-/// Entscheidet einen offenen Vorschlag (`pending -> accepted|rejected`).
+/// A single attempt at an externally visible effect. Dropping this handle
+/// intentionally leaves the reservation durable, even on an ambiguous error.
+pub struct DreamReviewClaim<'a> {
+    store: &'a KnowledgeStore,
+    snapshot: DreamReportData,
+    index: usize,
+    source: String,
+    diary_started: std::cell::Cell<bool>,
+    diary_confirmed: std::cell::Cell<bool>,
+}
+
+fn review_barrier(
+    store: &KnowledgeStore, data: &DreamReportData, id: &str,
+) -> std::path::PathBuf {
+    let key = harw_types::ContentDigest::of(id.as_bytes());
+    store.dream_data_path(&data.report_date(), &data.work_id)
+        .with_extension(format!("review-{key}"))
+}
+
+fn transition_error(from: &str, to: DreamSuggestionStatus) -> KnowledgeError {
+    KnowledgeError::IllegalTransition { from: from.to_owned(), to: to.label().to_owned() }
+}
+
+fn persist_review(store: &KnowledgeStore, data: &DreamReportData) -> KnowledgeResult<()> {
+    let path = store.dream_data_path(&data.report_date(), &data.work_id);
+    write_atomic(&path, &serde_json::to_string_pretty(data)?)?;
+    if read_report_data(store, &data.report_date(), &data.work_id)?.as_ref() != Some(data) {
+        return Err(KnowledgeError::Io(std::io::Error::other("dream decision not confirmed")));
+    }
+    Ok(())
+}
+
+fn transition(
+    store: &KnowledgeStore,
+    expected: &DreamReportData,
+    id: &str,
+    status: DreamSuggestionStatus,
+    note: &str,
+) -> KnowledgeResult<(DreamReportData, usize)> {
+    let date = expected.report_date();
+    let work = &expected.work_id;
+    ensure_path_component(work)?;
+    ensure_path_component(id)?;
+    let path = store.dream_data_path(&date, work);
+    let _lock = KnowledgeLock::for_target(&path)?;
+    let mut data = read_report_data(store, &date, work)?
+        .ok_or_else(|| KnowledgeError::ArtifactNotFound(format!("dream/{date}/{work}")))?;
+    let index = data.suggestions.iter().position(|item| item.id == id)
+        .ok_or_else(|| KnowledgeError::ArtifactNotFound(format!("dream/{date}/{work}#{id}")))?;
+    let barrier = review_barrier(store, &data, id);
+    if &data != expected || data.suggestions[index].status != DreamSuggestionStatus::Pending
+        || !matches!(status, DreamSuggestionStatus::Applying | DreamSuggestionStatus::Rejected)
+        || barrier.try_exists()?
+    {
+        return Err(transition_error(data.suggestions[index].status.label(), status));
+    }
+    let item = &mut data.suggestions[index];
+    item.status = status;
+    item.decision_note = (!note.trim().is_empty()).then(|| clamp_chars(note.trim(), MAX_DECISION_NOTE_CHARS));
+    // A stale copy of the original sidecar cannot authorize a second effect.
+    // Persist the single-use barrier first under the same lock as rejection.
+    write_atomic(&barrier, &serde_json::to_string(item)?)?;
+    persist_review(store, &data)?;
+    Ok((data, index))
+}
+
+/// Reserve exactly the report verified by the caller, before any effect.
 ///
-/// # Beschreibung
-/// Read-Modify-Write der Seitendatei unter [`KnowledgeLock`]. Führt keinen
-/// Schreibpfad des Vorschlags aus — das ist Sache des Aufrufers (Review-Op).
+/// # Errors
+/// Rejects a changed report, prior decision, replay or uncertain persistence.
+pub fn begin_review<'a>(
+    store: &'a KnowledgeStore,
+    expected: &DreamReportData,
+    id: &str,
+) -> KnowledgeResult<DreamReviewClaim<'a>> {
+    let digest = harw_types::ContentDigest::of_domain_stream("harw.dream.report.v1", |writer| {
+        serde_json::to_writer(writer, &expected.original())
+    })?;
+    let source = format!("dream/{}/{}#{id}@{digest}", expected.report_date(), expected.work_id);
+    let (snapshot, index) = transition(store, expected, id, DreamSuggestionStatus::Applying, &source)?;
+    Ok(DreamReviewClaim {
+        store, snapshot, index, source, diary_started: std::cell::Cell::new(false),
+        diary_confirmed: std::cell::Cell::new(false),
+    })
+}
+
+impl DreamReviewClaim<'_> {
+    pub(crate) fn take_diary_attempt(&self) -> KnowledgeResult<()> {
+        if self.diary_started.replace(true) {
+            return Err(transition_error("applying", DreamSuggestionStatus::Applying));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn confirm_diary(&self) {
+        self.diary_confirmed.set(true);
+    }
+
+    /// Store bound by the reservation, never chosen by a proposal.
+    #[must_use]
+    pub fn store(&self) -> &KnowledgeStore { self.store }
+
+    /// Exact proposal and immutable producer digest for destination provenance.
+    #[must_use]
+    pub fn source(&self) -> &str { &self.source }
+
+    /// The proposal covered by this reservation.
+    #[must_use]
+    pub fn suggestion(&self) -> &DreamSuggestion { &self.snapshot.suggestions[self.index] }
+
+    /// Publish the observed positive result. No public path can revert an
+    /// uncertain effect or turn it into a rejection.
+    ///
+    /// # Errors
+    /// Refuses changed payloads, missing reservations or failed persistence.
+    pub fn finish(self, note: &str) -> KnowledgeResult<DreamSuggestion> {
+        let work = &self.snapshot.work_id;
+        let date = self.snapshot.report_date();
+        let _lock = KnowledgeLock::for_target(&self.store.dream_data_path(&date, work))?;
+        let mut data = read_report_data(self.store, &date, work)?
+            .ok_or_else(|| KnowledgeError::ArtifactNotFound(self.source.clone()))?;
+        let claimed = self.suggestion();
+        let barrier = review_barrier(self.store, &self.snapshot, &claimed.id);
+        if (claimed.kind == DreamSuggestionKind::DiaryReflection && !self.diary_confirmed.get())
+            || data.original() != self.snapshot.original()
+            || data.suggestions.get(self.index) != Some(claimed)
+            || serde_json::from_slice::<DreamSuggestion>(&std::fs::read(&barrier)?)? != *claimed
+        {
+            return Err(transition_error("changed reservation", DreamSuggestionStatus::Accepted));
+        }
+        let item = &mut data.suggestions[self.index];
+        item.status = DreamSuggestionStatus::Accepted;
+        item.decision_note = (!note.trim().is_empty()).then(|| clamp_chars(note.trim(), MAX_DECISION_NOTE_CHARS));
+        let decided = item.clone();
+        write_atomic(&barrier, &serde_json::to_string(&decided)?)?;
+        persist_review(self.store, &data)?;
+        Ok(decided)
+    }
+}
+
+/// Reject the exact report verified by the reviewer.
 ///
-/// # Rückgabe
-/// Den entschiedenen Vorschlag.
+/// # Errors
+/// Fails on a concurrent change, a reserved effect or a storage error.
+pub fn reject_review(
+    store: &KnowledgeStore, expected: &DreamReportData, id: &str, note: &str,
+) -> KnowledgeResult<DreamSuggestion> {
+    let (data, index) = transition(store, expected, id, DreamSuggestionStatus::Rejected, note)?;
+    Ok(data.suggestions[index].clone())
+}
+
+/// Direct status writes may only reject an open proposal. Acceptance requires
+/// [`begin_review`] and [`DreamReviewClaim::finish`].
 ///
-/// # Fehler
-/// - [`KnowledgeError::ArtifactNotFound`]: keine Seitendatei oder keine
-///   Vorschlags-Id `suggestion_id`.
-/// - [`KnowledgeError::IllegalTransition`]: Vorschlag ist bereits
-///   entschieden oder `status` ist `pending`.
-/// - Lese-/Schreib-/JSON-Fehler.
+/// # Errors
+/// See [`decide_suggestion`].
 pub fn set_suggestion_status(
     store: &KnowledgeStore,
     date: &str,
@@ -424,12 +629,10 @@ pub fn set_suggestion_status(
     decide_suggestion(store, date, work_id, suggestion_id, status, None)
 }
 
-/// Wie [`set_suggestion_status`], hält zusätzlich eine Entscheidungsnotiz
-/// fest ([`DreamSuggestion::decision_note`], etwa den Ablehnungsgrund oder
-/// das Ergebnis des Schreibpfads). Leere Notizen werden verworfen.
+/// Reject an unclaimed suggestion with an optional note.
 ///
-/// # Fehler
-/// Wie [`set_suggestion_status`].
+/// # Errors
+/// Refuses direct acceptance, an unknown proposal or conflicting decision.
 pub fn decide_suggestion(
     store: &KnowledgeStore,
     date: &str,
@@ -438,35 +641,12 @@ pub fn decide_suggestion(
     status: DreamSuggestionStatus,
     note: Option<&str>,
 ) -> KnowledgeResult<DreamSuggestion> {
-    ensure_path_component(date)?;
-    ensure_path_component(work_id)?;
-    let path = store.dream_data_path(date, work_id);
-    let _lock = KnowledgeLock::for_target(&path)?;
-    let mut data = read_report_data(store, date, work_id)?
-        .ok_or_else(|| KnowledgeError::ArtifactNotFound(format!("dream/{date}/{work_id}")))?;
-    let suggestion = data
-        .suggestions
-        .iter_mut()
-        .find(|suggestion| suggestion.id == suggestion_id)
-        .ok_or_else(|| {
-            KnowledgeError::ArtifactNotFound(format!("dream/{date}/{work_id}#{suggestion_id}"))
-        })?;
-    if suggestion.status != DreamSuggestionStatus::Pending
-        || status == DreamSuggestionStatus::Pending
-    {
-        return Err(KnowledgeError::IllegalTransition {
-            from: suggestion.status.label().to_owned(),
-            to: status.label().to_owned(),
-        });
+    if status != DreamSuggestionStatus::Rejected {
+        return Err(transition_error("unreserved", status));
     }
-    suggestion.status = status;
-    suggestion.decision_note = note
-        .map(str::trim)
-        .filter(|note| !note.is_empty())
-        .map(|note| clamp_chars(note, MAX_DECISION_NOTE_CHARS));
-    let decided = suggestion.clone();
-    write_report_data(store, date, work_id, &data)?;
-    Ok(decided)
+    let data = read_report_data(store, date, work_id)?
+        .ok_or_else(|| KnowledgeError::ArtifactNotFound(format!("dream/{date}/{work_id}")))?;
+    reject_review(store, &data, suggestion_id, note.unwrap_or_default())
 }
 
 /// Höchstlänge einer Entscheidungsnotiz (Zeichen).
@@ -740,6 +920,22 @@ mod tests {
     }
 
     #[test]
+    fn report_rejects_replay_schema_and_duplicate_suggestions() {
+        let mut source = report();
+        source.follow_ups.push("review".to_owned());
+        let mut data = source.to_data();
+        let date = data.report_date();
+        assert!(validate_report_binding(&data, &date, "work-1").is_ok());
+        assert!(validate_report_binding(&data, &date, "work-2").is_err());
+        assert!(validate_report_binding(&data, "1999-01-01", "work-1").is_err());
+        data.schema_version += 1;
+        assert!(validate_report_binding(&data, &date, "work-1").is_err());
+        data.schema_version = DREAM_DATA_SCHEMA_VERSION;
+        data.suggestions.extend(data.suggestions.clone());
+        assert!(validate_report_binding(&data, &date, "work-1").is_err());
+    }
+
+    #[test]
     fn written_report_carries_a_structured_sidecar_with_reviewable_suggestions() -> TestResult {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -771,13 +967,12 @@ mod tests {
         assert_eq!(json["suggestions"][1]["kind"], "follow_up");
         assert_eq!(json["suggestions"][1]["status"], "pending");
 
-        let decided = set_suggestion_status(
-            &store,
-            &date,
-            &work_id,
-            "p1",
-            DreamSuggestionStatus::Accepted,
-        )?;
+        assert!(set_suggestion_status(
+            &store, &date, &work_id, "p1", DreamSuggestionStatus::Accepted,
+        ).is_err());
+        let claim = begin_review(&store, &data, "p1")?;
+        assert!(reject_review(&store, &data, "p1", "too late").is_err());
+        let decided = claim.finish("confirmed")?;
         assert_eq!(decided.status, DreamSuggestionStatus::Accepted);
         assert!(matches!(
             set_suggestion_status(
@@ -825,6 +1020,27 @@ mod tests {
     }
 
     #[test]
+    fn reservation_refuses_concurrent_rejection_and_rolled_back_sidecar() -> TestResult {
+        let store = temporary_store("reserved")?;
+        let mut report = report();
+        report.follow_ups.push("one effect".into());
+        store.write_dream_report(&report)?;
+        let data = report.to_data();
+        let date = data.report_date();
+        let id = &data.work_id;
+        let claim = begin_review(&store, &data, "p1")?;
+        assert!(decide_suggestion(&store, &date, id, "p1", DreamSuggestionStatus::Rejected, None).is_err());
+        assert!(begin_review(&store, &data, "p1").is_err());
+        drop(claim);
+        std::fs::write(store.dream_data_path(&date, id), serde_json::to_vec(&data)?)?;
+        assert!(read_report_data(&store, &date, id).is_err());
+        assert!(begin_review(&store, &data, "p1").is_err());
+        assert!(reject_review(&store, &data, "p1", "late rejection").is_err());
+        std::fs::remove_dir_all(store.root())?;
+        Ok(())
+    }
+
+    #[test]
     fn decide_suggestion_keeps_a_trimmed_note_and_drops_empty_ones() -> TestResult {
         let store = temporary_store("note")?;
         let mut report = report();
@@ -840,14 +1056,9 @@ mod tests {
             Some("  nicht relevant  "),
         )?;
         assert_eq!(decided.decision_note.as_deref(), Some("nicht relevant"));
-        let decided = decide_suggestion(
-            &store,
-            "1970-01-01",
-            "work-1",
-            "p2",
-            DreamSuggestionStatus::Accepted,
-            Some("   "),
-        )?;
+        let report = read_report_data(&store, "1970-01-01", "work-1")?
+            .ok_or(crate::test_support::TestError::Missing("report"))?;
+        let decided = begin_review(&store, &report, "p2")?.finish("   ")?;
         assert_eq!(decided.decision_note, None);
         let data = read_report_data(&store, "1970-01-01", "work-1")?
             .ok_or(crate::test_support::TestError::Missing("sidecar"))?;

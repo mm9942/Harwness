@@ -139,6 +139,101 @@ fn model(calls: Arc<AtomicUsize>) -> NativeModel<FixtureEngine> {
     m
 }
 
+fn command_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    let criterion = Criterion {
+        description: "Synthetic command".into(),
+        verification: vec![VerificationStep::Command { cmd: "fixture".into(), expect_exit: 7 }],
+    };
+    f.goal.acceptance_criteria = vec![criterion.clone()];
+    f.plan.nodes[0].acceptance_criteria = vec![criterion];
+    f.report = evaluate_goal_with_evidence(&f.goal, Some(&f.plan));
+    f
+}
+
+#[test]
+fn history_vetoes_completion_but_never_fills_current_verification_slots() {
+    use HistoricalCheck::{Conflicting, Met, Unknown, Violated};
+    use NativeWorkAdvice::{Abstain, ReviewCompletion, ReviewVerification};
+    let mut f = command_fixture();
+    let initial = f.admitted().observe(&f.input(), &f.plan, stamp()).unwrap();
+    assert_eq!(initial.state.global[9..12], [1., 0., 0.]);
+    for check in [Unknown, Violated, Met, Conflicting] {
+        assert_eq!(reconcile_history(&f.input(), &f.plan, &[check], ReviewCompletion), Ok(Abstain));
+        assert_eq!(reconcile_history(&f.input(), &f.plan, &[check], Abstain), Ok(Abstain));
+        assert_eq!(history_allows_advice(&f.input(), &f.plan, &[check]), Ok(check != Conflicting));
+        assert_eq!(initial.state, f.admitted().observe(&f.input(), &f.plan, stamp()).unwrap().state);
+    }
+    assert_eq!(reconcile_history(&f.input(), &f.plan, &[Unknown], ReviewVerification), Ok(ReviewVerification));
+    f.verification = VerificationState::Passed;
+    for check in [Unknown, Violated, Conflicting] {
+        assert_eq!(history_allows_advice(&f.input(), &f.plan, &[check]), Ok(false));
+        assert_eq!(reconcile_history(&f.input(), &f.plan, &[check], ReviewVerification), Ok(Abstain));
+    }
+    // A matching historical exit and aggregate are still no current receipt.
+    assert_eq!(reconcile_history(&f.input(), &f.plan, &[Met], ReviewCompletion), Ok(Abstain));
+    f.goal.evidence.push(harw_plan::EvidenceRef {
+        kind: harw_plan::EvidenceKind::VerifiedCommand,
+        locator: harw_plan::goal::command_receipt_locator("fixture", 7),
+        attached_at: OffsetDateTime::UNIX_EPOCH,
+        actor: "runtime:work-driver".into(), digest: Some(ContentDigest::of(b"synthetic")),
+    });
+    assert!(reconcile_history(&f.input(), &f.plan, &[Met], ReviewCompletion).is_err());
+    f.report = evaluate_goal_with_evidence(&f.goal, Some(&f.plan));
+    assert_eq!(reconcile_history(&f.input(), &f.plan, &[Met], ReviewCompletion), Ok(ReviewCompletion));
+    assert_eq!(reconcile_history(&f.input(), &f.plan, &[Met], Abstain), Ok(Abstain));
+    assert_eq!(f.goal.status, GoalStatus::Active);
+    f.verification = VerificationState::Failed { failing: vec!["other".into()] };
+    assert_eq!(reconcile_history(&f.input(), &f.plan, &[Met], ReviewCompletion), Ok(Abstain));
+}
+
+#[test]
+fn history_checks_only_pinned_goal_command_and_invariant_positions() {
+    use HistoricalCheck::{Conflicting, Met, Unknown, Violated};
+    let mut f = command_fixture();
+    assert!(command_history_check(&f.input(), &f.plan, &[]).is_err());
+    assert!(command_history_check(&f.input(), &f.plan, &[Met, Met]).is_err());
+    f.goal.invariants.push(harw_plan::goal::Invariant {
+        id: "invariant".into(), statement: "synthetic".into(),
+        verification: vec![
+            VerificationStep::Artifact { path: "ignored".into() },
+            VerificationStep::Command { cmd: "second".into(), expect_exit: 0 },
+        ],
+    });
+    f.report = evaluate_goal_with_evidence(&f.goal, Some(&f.plan));
+    for (checks, expected) in [
+        ([Met, Met], Met), ([Met, Unknown], Unknown), ([Violated, Unknown], Violated),
+        ([Met, Violated], Violated), ([Conflicting, Violated], Conflicting),
+    ] {
+        assert_eq!(command_history_check(&f.input(), &f.plan, &checks), Ok(Some(expected)));
+    }
+    let previous = f.plan.revision;
+    f.plan.revision = RevisionId::new(previous.value() + 1);
+    assert_eq!(command_history_check(&f.input(), &f.plan, &[Met, Met]),
+        Err(NativeWorkProjectionError::Denied));
+    f.plan.revision = previous;
+    f.goal.invariants[0].verification = f.goal.acceptance_criteria[0].verification.clone();
+    f.report = evaluate_goal_with_evidence(&f.goal, Some(&f.plan));
+    assert_eq!(command_history_check(&f.input(), &f.plan, &[Unknown, Unknown]), Ok(Some(Unknown)));
+    for checks in [[Met, Unknown], [Unknown, Met], [Violated, Violated]] {
+        assert_eq!(command_history_check(&f.input(), &f.plan, &checks),
+            Err(NativeWorkProjectionError::Inconsistent));
+    }
+    f.goal.invariants[0].verification = vec![VerificationStep::Command {
+        cmd: "fixture".into(), expect_exit: 0,
+    }];
+    assert!(command_history_check(&f.input(), &f.plan, &[Unknown, Unknown]).is_err());
+}
+
+#[test]
+fn non_command_round_keeps_existing_review_and_rejects_stray_history() {
+    let f = Fixture::new();
+    assert_eq!(command_history_check(&f.input(), &f.plan, &[]), Ok(None));
+    assert_eq!(reconcile_history(&f.input(), &f.plan, &[], NativeWorkAdvice::ReviewDelegate),
+        Ok(NativeWorkAdvice::ReviewDelegate));
+    assert!(reconcile_history(&f.input(), &f.plan, &[HistoricalCheck::Met], NativeWorkAdvice::ReviewCompletion).is_err());
+}
+
 #[test]
 fn exact_live_snapshot_only_yields_typed_advice() {
     let f = Fixture::new();

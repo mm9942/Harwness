@@ -1937,6 +1937,22 @@ impl PlanStore for FilePlanStore {
         )
     }
 
+    fn apply_snapshot_checked(
+        &self,
+        plan: &PlanId,
+        actions: Vec<PlanAction>,
+        actor: &str,
+        expected_rev: RevisionId,
+        check_target: &dyn Fn(&Plan, PlanMeta) -> PlanResult<()>,
+        before_publish: &dyn Fn() -> PlanResult<()>,
+    ) -> PlanResult<PlanRevision> {
+        self.apply_current_checked(
+            plan, actions, actor, expected_rev,
+            &|snapshot, meta, _| check_target(snapshot, meta),
+            before_publish,
+        )
+    }
+
     fn history(&self, since: Option<RevisionId>) -> PlanResult<Vec<PlanEvent>> {
         let inner = self.read_inner()?;
 

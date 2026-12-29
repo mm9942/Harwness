@@ -176,13 +176,14 @@ impl ContextCache {
     }
 }
 
+#[derive(Clone)]
 struct RevisionWitness {
     source: Weak<dyn ContextProvider>,
     revision: ContentDigest,
     outputs: Vec<ContextOutput>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ContextRevisions(Vec<RevisionWitness>);
 
 impl ContextRevisions {
@@ -212,18 +213,21 @@ impl ContextRevisions {
             input: input.clone(),
             user_query: session.history().last_user_text().map(str::to_owned),
             cache: Arc::downgrade(&session.context_cache),
-            stale: AtomicBool::new(false),
+            stale: Arc::new(AtomicBool::new(false)),
         })
     }
 }
 
 /// A request-scoped live read fence. It owns neither a source nor its cache.
+// A tool proposal retains the revision witnesses across approval, but
+// never a strong reference to the model transport's dispatch capability.
+#[derive(Clone)]
 pub(crate) struct ContextAttempt {
     revisions: ContextRevisions,
     input: TurnInputContext,
     user_query: Option<String>,
     cache: Weak<ContextCache>,
-    stale: AtomicBool,
+    stale: Arc<AtomicBool>,
 }
 
 pub(crate) const STALE_CONTEXT: &str =

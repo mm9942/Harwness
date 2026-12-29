@@ -1,5 +1,5 @@
 //! `JobChildBackend`: [`harw_core::child_backend::ChildBackend`] over a real
-//! OS process speaking `harwness.agent-child/v1` on its stdio (see
+//! OS process speaking `harwness.agent-child/v2` on its stdio (see
 //! `docs/adr/0001-agent-compiler.md`).
 //!
 //! # Two ways to run the child process
@@ -167,10 +167,11 @@ pub(crate) fn prepare_brokered_worker(
 }
 
 /// [`ChildBackend`] that runs each child as a separate OS process speaking
-/// `harwness.agent-child/v1` — as a real job through `harw_tool_job::JobManager`
+/// `harwness.agent-child/v2` — as a real job through `harw_tool_job::JobManager`
 /// in production, or spawned directly in tests (see module docs).
 pub struct JobChildBackend<S: ChildProcessSpawner = CurrentExeSpawner> {
     spawner: S,
+    parent: Option<Arc<harw_runtime::EmbeddedAgent>>,
     /// `Some`: run through `JobManager::start_piped` (production — every
     /// child is a job, visible in `job.status`/`job.logs`, `job.stop` kills
     /// its whole process group). `None`: spawn `spawner`'s command directly
@@ -196,6 +197,7 @@ impl JobChildBackend<CurrentExeSpawner> {
         Self {
             spawner: CurrentExeSpawner { offline_echo },
             job_manager: Some(job_manager),
+            parent: None,
             execution: SandboxExecution::default(),
             workspace_root: None,
             fallback_logged: AtomicBool::new(false),
@@ -214,6 +216,7 @@ impl<S: ChildProcessSpawner> JobChildBackend<S> {
         Self {
             spawner,
             job_manager: None,
+            parent: None,
             execution: SandboxExecution::default(),
             workspace_root: None,
             fallback_logged: AtomicBool::new(false),
@@ -230,6 +233,7 @@ impl<S: ChildProcessSpawner> JobChildBackend<S> {
         Self {
             spawner,
             job_manager: Some(job_manager),
+            parent: None,
             execution: SandboxExecution::default(),
             workspace_root: None,
             fallback_logged: AtomicBool::new(false),
@@ -245,6 +249,13 @@ impl<S: ChildProcessSpawner> JobChildBackend<S> {
         worker: crate::brokered_child::BrokeredWorker,
     ) -> Self {
         self.brokered_worker = Some(worker);
+        self
+    }
+
+    /// Bind the currently selected parent, including its inherited ceiling.
+    #[must_use]
+    pub fn with_parent(mut self, parent: Arc<harw_runtime::EmbeddedAgent>) -> Self {
+        self.parent = Some(parent);
         self
     }
 
@@ -320,7 +331,31 @@ impl<S: ChildProcessSpawner> JobChildBackend<S> {
     }
 }
 
+use harw_core::child_backend::discovery::{Block as JobBlock, Parent as JobParent};
+
+fn not_started(block: JobBlock) -> ChildRunOutcome {
+    ChildRunOutcome {
+        status: ChildRunStatus::NotStarted(block),
+        text: None,
+        usage: ChildUsage::default(),
+        continuation: None,
+    }
+}
+
 impl<S: ChildProcessSpawner> ChildBackend for JobChildBackend<S> {
+    fn discover_job(&self, expected: JobParent<'_>) -> Result<(), JobBlock> {
+        let parent = self.parent.as_ref().ok_or(JobBlock::Unknown)?;
+        if expected.image != parent.digest().to_string() || expected.assignment != parent.assignment() {
+            return Err(JobBlock::Denied);
+        }
+        let manager = self.job_manager.as_ref().ok_or(JobBlock::Unavailable)?;
+        match manager.check_capacity() {
+            Ok(()) => Ok(()),
+            Err(harw_tool_job::JobError::Capacity { max }) => Err(JobBlock::Limit { max }),
+            Err(_) => Err(JobBlock::Unavailable),
+        }
+    }
+
     fn wants_project_export(&self) -> bool {
         #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
         return self
@@ -338,15 +373,7 @@ impl<S: ChildProcessSpawner> ChildBackend for JobChildBackend<S> {
                 #[cfg(test)]
                 None => run_direct(&self.spawner, spec, io).await,
                 #[cfg(not(test))]
-                None => ChildRunOutcome {
-                    status: ChildRunStatus::Crashed {
-                        exit_code: None,
-                        stderr_tail: "no job manager: child agents run only as jobs".to_owned(),
-                    },
-                    text: None,
-                    usage: ChildUsage::default(),
-                    continuation: None,
-                },
+                None => not_started(JobBlock::Unavailable),
             }
         })
     }
@@ -394,7 +421,7 @@ enum StdoutSource {
     /// [`MAX_FRAME_BYTES`] there (`start_piped_with_line_limit`): an
     /// oversized or non-UTF-8 line arrives as one [`PipedLineError`] instead
     /// of being buffered. The length is checked again here as a guard.
-    JobManaged(mpsc::UnboundedReceiver<Result<String, PipedLineError>>),
+    JobManaged(mpsc::UnboundedReceiver<Result<String, PipedLineError>>, Option<Assignment>),
 }
 
 impl StdoutSource {
@@ -405,7 +432,7 @@ impl StdoutSource {
                 Err(FrameReadError::Io(_)) => Ok(None),
                 other => other,
             },
-            Self::JobManaged(receiver) => match receiver.recv().await {
+            Self::JobManaged(receiver, _) => match receiver.recv().await {
                 Some(Ok(line)) if line.len() > MAX_FRAME_BYTES => Err(FrameReadError::TooLarge {
                     limit: MAX_FRAME_BYTES,
                 }),
@@ -420,6 +447,69 @@ impl StdoutSource {
     }
 }
 
+pub(crate) struct Assignment {
+    digest: String,
+    path: Vec<String>,
+    onward_write: bool,
+    onward_edit: bool,
+    onward_process: bool,
+}
+
+/// The ordinary workspace launch uses SandboxRequirement::None with default
+/// resources, even in chain mode. Neither it nor its host fallback can attest
+/// mandatory child isolation. A separately admitted broker has its own owner.
+pub(crate) fn requires_isolated_launch(req: &harw_agent_dsl::ir_v2::ExecutionRequirements) -> bool {
+    use harw_agent_dsl::ir_v2::RequirementLevel;
+    let sandbox = req.sandbox;
+    [sandbox.filesystem, sandbox.network, sandbox.no_new_privs, sandbox.capabilities,
+        sandbox.resource_limits].contains(&RequirementLevel::Required)
+        || req.kernel.landlock || req.kernel.user_namespaces || req.kernel.cgroup_v2
+        || req.resources.needs_cgroup() || req.dod_ebpf || req.local_broker
+}
+
+fn bind_assignment(
+    parent: &harw_runtime::EmbeddedAgent,
+    spec: &mut ChildRunSpec,
+) -> Result<Assignment, String> {
+    let entry = parent.bundle().root().ok_or("no active parent")?;
+    let mut matches = entry.children.iter().filter(|link| {
+        link.id == spec.agent_id || link.name == spec.agent_id
+    });
+    let link = matches.next().ok_or("no matching direct assignment")?;
+    if matches.next().is_some() {
+        return Err("ambiguous child assignment".into());
+    }
+    let selected = parent.for_agent(&link.id).map_err(|error| error.to_string())?;
+    crate::require_standalone_role(selected.root_ir()).map_err(|error| error.to_string())?;
+    if requires_isolated_launch(&selected.root_ir().requirements) {
+        return Err("child requires verified isolation unavailable on ordinary job route".into());
+    }
+    // Intersect the controller's live grant with this exact parent path.
+    // A freshly started executable cannot infer operator denials from its IR.
+    let limit = selected.rights();
+    let live = &mut spec.rights;
+    live.tools.retain(|tool| limit.tools.contains(tool));
+    live.network_hosts.retain(|host| limit.network_hosts.contains(host));
+    live.network_open &= limit.network_open;
+    live.write &= limit.write && spec.live_mode
+        && (live.tools.contains("fs.write") || live.tools.contains("fs.edit"));
+    live.shell &= limit.shell && spec.live_mode;
+    live.host &= limit.host && spec.live_mode;
+    live.full_access &= limit.full_access && spec.live_mode;
+    // Keep stricter inherited budgets, including the parent's CLI token cap.
+    let mut requested = limit.clone();
+    requested.budget = spec.budget.take();
+    spec.budget = requested.intersect(limit).budget;
+    spec.agent_id.clone_from(&link.id);
+    Ok(Assignment {
+        digest: selected.digest().to_string(),
+        path: selected.assignment().to_vec(),
+        onward_write: spec.live_mode && live.onward_write && selected.may_pass_tool("fs.write"),
+        onward_edit: spec.live_mode && live.onward_edit && selected.may_pass_tool("fs.edit"),
+        onward_process: spec.live_mode && live.onward_process && selected.may_pass_tool("shell.exec"),
+    })
+}
+
 /// Runs `spec` as a job through `job_manager` (production path): the child
 /// is `backend`'s spawner command, started with `JobManager::start_piped` so it gets
 /// the same process-group/log/monitor machinery as any other job. The job is
@@ -429,7 +519,7 @@ impl StdoutSource {
 async fn run_job_managed<S: ChildProcessSpawner>(
     backend: &JobChildBackend<S>,
     job_manager: &Arc<JobManager>,
-    spec: ChildRunSpec,
+    mut spec: ChildRunSpec,
     io: &dyn ChildIo,
 ) -> ChildRunOutcome {
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
@@ -442,6 +532,24 @@ async fn run_job_managed<S: ChildProcessSpawner>(
             io,
         )
         .await;
+    }
+    let assignment = match &backend.parent {
+        Some(parent) => match bind_assignment(parent, &mut spec) {
+            Ok(assignment) => Some(assignment),
+            Err(reason) => return failed_outcome(reason),
+        },
+        #[cfg(test)]
+        None => None,
+        #[cfg(not(test))]
+        None => return not_started(JobBlock::Unknown),
+    };
+    if assignment.is_some() && (spec.rights.write || spec.rights.shell || spec.rights.host
+        || assignment.as_ref().is_some_and(|edge| {
+            edge.onward_write || edge.onward_edit || edge.onward_process
+        }))
+        && (backend.workspace_root.is_none() || spec.rights.write_workspace != backend.workspace_root)
+    {
+        return failed_outcome("child write scope cannot be carried to this workspace".into());
     }
     let command = backend.spawner.command_for(&spec.agent_id);
     let command_text = describe_command(&command);
@@ -466,6 +574,9 @@ async fn run_job_managed<S: ChildProcessSpawner>(
         .await
     {
         Ok(piped) => piped,
+        Err(harw_tool_job::JobError::Capacity { max }) => {
+            return not_started(JobBlock::Limit { max });
+        }
         Err(err) => {
             return ChildRunOutcome {
                 status: ChildRunStatus::Crashed {
@@ -485,7 +596,7 @@ async fn run_job_managed<S: ChildProcessSpawner>(
         ..
     } = piped;
     let caller_session = spec.parent.as_str().to_owned();
-    let mut source = StdoutSource::JobManaged(stdout_lines);
+    let mut source = StdoutSource::JobManaged(stdout_lines, assignment);
 
     let outcome = tokio::select! {
         biased;
@@ -709,6 +820,10 @@ fn fill_stderr_tail(
 /// sends `Result`, the process exits without one (a crash), or a protocol
 /// violation makes the stream unusable.
 pub(crate) trait ProtocolLines {
+    fn assignment(&self) -> Option<&Assignment> {
+        None
+    }
+
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     fn take_model_export(&mut self) -> Option<crate::worker_model::WorkerModelBroker> {
         None
@@ -740,6 +855,14 @@ pub(crate) trait ProtocolLines {
 }
 
 impl ProtocolLines for StdoutSource {
+    fn assignment(&self) -> Option<&Assignment> {
+        match self {
+            Self::JobManaged(_, assignment) => assignment.as_ref(),
+            #[cfg(test)]
+            Self::Direct(_) => None,
+        }
+    }
+
     async fn next_line(&mut self) -> Result<Option<String>, FrameReadError> {
         StdoutSource::next_line(self).await
     }
@@ -799,6 +922,21 @@ pub(crate) async fn drive_protocol(
                     usage: ChildUsage::default(),
                     continuation: None,
                 };
+            }
+            if let Some(expected) = stdout_lines.assignment() {
+                if expected.digest != digest || agent_id != spec.agent_id {
+                    return failed_outcome("child identity or artifact mismatch".into());
+                }
+                let assignment = ParentToChild::Assignment {
+                    digest: digest.clone(),
+                    path: expected.path.clone(),
+                    onward_write: expected.onward_write,
+                    onward_edit: expected.onward_edit,
+                    onward_process: expected.onward_process,
+                };
+                if write_frame(stdin, &assignment).await.is_err() {
+                    crash_if_stream_ended!();
+                }
             }
             if let Err(error) = stdout_lines.on_hello(&agent_id, &digest) {
                 return failed_outcome(error.to_string());
@@ -1135,7 +1273,7 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     /// Spawns `/bin/sh -c <script>` — a stand-in child that speaks
-    /// `harwness.agent-child/v1` by hand, exercising the real stdio pipes,
+    /// `harwness.agent-child/v2` by hand, exercising the real stdio pipes,
     /// process group and (in the crash test) a real non-zero exit.
     struct ShellSpawner {
         script: String,
@@ -1169,6 +1307,32 @@ mod tests {
             budget: None,
             live_mode: true,
             cancel,
+        }
+    }
+
+    #[test]
+    fn ordinary_launch_refuses_each_mandatory_dimension() {
+        use harw_agent_dsl::ir_v2::{ExecutionRequirements, RequirementLevel};
+        let required = RequirementLevel::Required;
+        let mut req = ExecutionRequirements::default();
+        assert!(!requires_isolated_launch(&req));
+        req.sandbox.filesystem = RequirementLevel::BestEffort;
+        assert!(!requires_isolated_launch(&req));
+        for index in 0..10 {
+            let mut req = ExecutionRequirements::default();
+            match index {
+                0 => req.sandbox.filesystem = required,
+                1 => req.sandbox.network = required,
+                2 => req.sandbox.capabilities = required,
+                3 => req.sandbox.no_new_privs = required,
+                4 => req.sandbox.resource_limits = required,
+                5 => req.kernel.cgroup_v2 = true,
+                6 => req.kernel.landlock = true,
+                7 => req.kernel.user_namespaces = true,
+                8 => req.local_broker = true,
+                _ => req.dod_ebpf = true,
+            }
+            assert!(requires_isolated_launch(&req), "{index}");
         }
     }
 
@@ -1799,6 +1963,14 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn capacity_is_a_typed_non_result() {
+        let blocked = not_started(JobBlock::Limit { max: 3 });
+        assert!(!blocked.status.is_success());
+        assert_eq!(blocked.status, ChildRunStatus::NotStarted(JobBlock::Limit { max: 3 }));
+        assert!(blocked.text.is_none() && blocked.continuation.is_none());
     }
 
     #[test]

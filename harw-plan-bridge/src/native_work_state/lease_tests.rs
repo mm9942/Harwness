@@ -176,4 +176,34 @@ fn exact_native_fence_requires_real_live_job_lease_and_fresh_store_receipt() {
         )
         .is_err()
     );
+
+    // A real renewal changes no submitted data and keeps the same token.
+    // It must still invalidate the interrupted read and rotate owner scope.
+    let renewed = read_claimed_work_fence(
+        &store, &claim.token, &scope, &input, &plan,
+        || true,
+        || {
+            store.renew(&harw_session_store::job_store::RenewalRequest {
+                token: claim.token.clone(), now: Timestamp::now(),
+            }).unwrap();
+            Some((goal.clone(), plan.clone()))
+        },
+    );
+    assert_eq!(renewed, Err(NativeWorkProjectionError::Denied));
+    let current = || read_claimed_work_fence(
+        &store, &claim.token, &scope, &input, &plan,
+        || true, || Some((goal.clone(), plan.clone())),
+    ).unwrap();
+    let next = current();
+    assert_eq!(next.lease, fence.lease);
+    assert_eq!(next.source, fence.source);
+    assert_ne!(next.scope, fence.scope);
+    let mut usage = store.get(&id).unwrap().job.usage;
+    usage.tool_calls = 1;
+    store.record_usage(&id, &claim.token, &usage).unwrap();
+    let charged = current();
+    assert_eq!(charged.lease, next.lease);
+    assert_eq!(charged.source, next.source);
+    assert_ne!(charged.scope, next.scope);
+    assert_eq!(charged, current());
 }

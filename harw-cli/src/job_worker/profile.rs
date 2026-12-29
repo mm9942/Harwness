@@ -192,7 +192,8 @@ pub(super) fn may_serve(
     if !work_driver_job::is_work_driver_kind(&row.job.kind) {
         return true;
     }
-    if !crate::chat_work_driver::serve_can_claim(jobs, cwd, &row.job.id)
+    if crate::chat_work_driver::require_start_budget(row).is_err()
+        || !crate::chat_work_driver::serve_can_claim(jobs, cwd, &row.job.id)
         || (released.is_some() && !job_finds_its_part(jobs, root, stored))
     {
         return false;

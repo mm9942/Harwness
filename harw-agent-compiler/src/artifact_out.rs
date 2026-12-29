@@ -52,6 +52,11 @@ pub fn header_value(ir: &AgentIr) -> Result<serde_json::Value, CompileError> {
 /// # Errors
 /// As [`header_value`].
 pub fn agent_input(unit: &CompileUnit) -> Result<AgentInput, CompileError> {
+    if !unit.ir.has_valid_binding(&unit.ir.id.to_string()) || !unit.ir.verify_snapshot() {
+        return Err(CompileError::Other(format!(
+            "agent {} has an invalid identity, required tool or snapshot", unit.ir.id
+        )));
+    }
     let mut files: Vec<(String, String, Vec<u8>)> = Vec::new();
     if !unit.ir.instructions.text.is_empty() {
         files.push((
@@ -97,7 +102,9 @@ pub fn build_artifact(unit: &CompileUnit) -> Result<Artifact, CompileError> {
     for agent in &unit.agents {
         builder = builder.add_agent(agent.clone());
     }
-    Ok(builder.build()?)
+    let artifact = builder.build()?;
+    bundle_of(&artifact)?;
+    Ok(artifact)
 }
 
 /// Verifies the bundle layout of an artifact.
@@ -106,6 +113,16 @@ pub fn build_artifact(unit: &CompileUnit) -> Result<Artifact, CompileError> {
 /// [`CompileError::Bundle`] for the first layout violation.
 pub fn bundle_of(artifact: &Artifact) -> Result<Bundle, CompileError> {
     Bundle::from_artifact(artifact).map_err(CompileError::Bundle)
+}
+
+/// Any one consumer in the closure can require the new enforcement owner.
+pub(crate) fn requires_bound_runner(bundle: &Bundle) -> bool {
+    bundle.agents.values().any(|entry| {
+        !entry.children.is_empty() || entry.ir.get("launch_contract").is_some()
+            || entry.ir.pointer("/selection/requires").is_some_and(|tools| {
+                !tools.as_array().is_some_and(Vec::is_empty)
+            })
+    })
 }
 
 /// A runner must understand Persona on every bundled entry, including ones
@@ -155,7 +172,7 @@ pub(crate) fn requires_selection_ir(bundle: &Bundle) -> bool {
 /// no `AgentIr` v2.
 pub fn ir_from_artifact(artifact: &Artifact) -> Result<AgentIr, CompileError> {
     let bundle = bundle_of(artifact)?;
-    decode_ir(bundle.header.ir, "artifact header")
+    decode_ir(bundle.header.ir, &bundle.header.root, "artifact header")
 }
 
 /// The IR of one agent entry of a bundle.
@@ -167,23 +184,12 @@ pub fn entry_ir(bundle: &Bundle, id: &str) -> Result<AgentIr, CompileError> {
         .agents
         .get(id)
         .ok_or_else(|| CompileError::Other(format!("no agent entry {id}")))?;
-    decode_ir(entry.ir.clone(), &format!("agent entry {id}"))
+    decode_ir(entry.ir.clone(), id, &format!("agent entry {id}"))
 }
 
-fn decode_ir(value: serde_json::Value, context: &str) -> Result<AgentIr, CompileError> {
-    let ir: AgentIr = serde_json::from_value(value)
-        .map_err(|error| CompileError::Other(format!("{context} holds no AgentIr v2: {error}")))?;
-    if ir.schema != AGENT_IR_SCHEMA {
-        return Err(CompileError::Other(format!(
-            "{context} uses an unsupported agent IR schema"
-        )));
-    }
-    if !ir.has_valid_persona_role() {
-        return Err(CompileError::Other(format!(
-            "{context} contains persona metadata on a non-UIA role"
-        )));
-    }
-    Ok(ir)
+fn decode_ir(value: serde_json::Value, id: &str, context: &str) -> Result<AgentIr, CompileError> {
+    AgentIr::decode_artifact(&value, id)
+        .map_err(|error| CompileError::Other(format!("{context} holds no valid AgentIr v2: {error}")))
 }
 
 #[cfg(test)]
@@ -204,7 +210,15 @@ mod tests {
             name: name.to_owned(),
             ir,
             files: Vec::new(),
-            children: Vec::new(),
+            children: if name == "root" {
+                vec![ChildLink {
+                    name: "child".to_owned(),
+                    id: "test.agent.child@1".to_owned(),
+                    via: "delegation".to_owned(),
+                }]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -283,6 +297,21 @@ mod tests {
         .map_err(|diagnostics| diagnostics.to_string())?;
         let header = header_value(&ir)?;
         assert!(header.get("selection").is_none(), "{header}");
+        let id = ir.id.to_string();
+        assert!(decode_ir(header.clone(), &id, "fixture").is_ok());
+        assert!(decode_ir(header.clone(), "other.agent.t@1", "fixture").is_err());
+        for omitted in ["selection", "launch_contract", "work_driver", "persona"] {
+            let mut changed = header.clone();
+            changed[omitted] = Value::Null;
+            assert!(decode_ir(changed, &id, "fixture").is_err(), "{omitted}");
+        }
+        // A nullable field is still mandatory on the emitted wire.
+        assert_eq!(header.get("models"), Some(&Value::Null));
+        for mandatory in ["models", "requirements", "permissions", "snapshot", "role"] {
+            let mut changed = header.clone();
+            changed.as_object_mut().ok_or("IR")?.remove(mandatory);
+            assert!(decode_ir(changed, &id, "fixture").is_err(), "{mandatory}");
+        }
         let spawn = header.get("spawn").ok_or("spawn")?;
         assert!(spawn.get("pass_on_tools").is_none(), "{spawn}");
         assert!(spawn.get("child_orchestrators_stated").is_none(), "{spawn}");

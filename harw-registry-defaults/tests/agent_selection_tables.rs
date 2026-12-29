@@ -238,13 +238,15 @@ fn execution_is_passed_on_where_a_worker_needs_it_and_never_held() -> TestResult
 #[test]
 fn builtin_orchestrators_name_exactly_their_workers() -> TestResult {
     let roster = roster()?;
-    let table: [(&str, &[&str]); 5] = [
+    let table: [(&str, &[&str]); 6] = [
+        (role_names::ASSIGNED_READ_SUPERVISOR, &[role_names::ASSIGNED_READER]),
         (
             role_names::ROOT_ORCHESTRATOR,
             &[
                 "coding-orchestrator",
                 "research-orchestrator",
                 "analysis-orchestrator",
+                "assigned-read-supervisor",
                 "explorer",
                 "researcher",
                 "researcher-deps",
@@ -428,11 +430,52 @@ fn selection_data_identifies_every_orchestrator() -> TestResult {
     Ok(())
 }
 
+/// A declared edge is evidence about the definitions only. Live target
+/// visibility (including custom workers), grants and registry checks belong
+/// to the controller. This fixture gives no participant a new capability.
+#[test]
+fn compiled_coding_and_implementation_routes_have_distinct_write_evidence() -> TestResult {
+    use harw_authority::Permission;
+    let roster = roster()?;
+    let coding = entry(&roster, role_names::CODING_ORCHESTRATOR)?;
+    let implementation = entry(&roster, "implementation-orchestrator")?;
+    let writer = entry(&roster, "rust-implementer")?;
+    let executor = entry(&roster, role_names::EXECUTOR)?;
+    let declared = |parent: &RosterEntry, worker: &RosterEntry| {
+        parent.ir.spawn.delegation_targets.as_ref()
+            .is_some_and(|names| names.contains(&worker.name))
+    };
+    let admits = |target: &RosterEntry, tool: &str| {
+        target.tools.iter().any(|name| name == tool)
+    };
+
+    assert!(coding.task_kinds.iter().any(|kind| kind == "coding"));
+    assert!(implementation.task_kinds.iter().any(|kind| kind == "implementation"));
+    for leader in [coding, implementation] {
+        assert_eq!(leader.role, AgentRoleId::ChildOrchestrator);
+        assert!(passes_on(leader, "fs.write"));
+        assert!(!admits(leader, "fs.write"));
+        assert!(declared(leader, executor));
+    }
+    assert!(declared(implementation, writer));
+    assert!(!declared(coding, writer));
+    assert_eq!(writer.role, AgentRoleId::Worker);
+    assert!(admits(writer, "fs.write"));
+    assert!(writer.required_tools.iter().any(|name| name == "fs.write"));
+    assert!(writer.required_permissions.contains(Permission::WriteWorkspace));
+    assert!(!admits(writer, "shell.exec"));
+    assert!(admits(executor, "shell.exec"));
+    assert!(!admits(executor, "fs.write"));
+    assert!(!admits(executor, "fs.edit"));
+    Ok(())
+}
+
 #[test]
 fn workers_name_the_tools_they_cannot_work_without() -> TestResult {
     let roster = roster()?;
     for (name, tool) in [
         (role_names::EXECUTOR, "shell.exec"),
+        (role_names::ASSIGNED_READER, "fs.read"),
         (role_names::MEMORY_STEWARD, "fs.write"),
         (role_names::UIA_WRITER, "fs.write"),
         (role_names::UIA_LATEX_WRITER, "fs.write"),

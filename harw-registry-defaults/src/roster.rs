@@ -342,6 +342,8 @@ pub enum RosterSkipReason {
     NoMatchingBaseRole,
     /// Die Basisrolle hat kein Registry-Profil.
     BaseRoleWithoutProfile,
+    /// This in-process roster cannot provide launch-time isolation.
+    LaunchContractUnavailable,
 }
 
 /// Was der Roster an eigenen Definitionen übersprungen, weggeklemmt oder
@@ -518,6 +520,14 @@ impl AgentRoster {
     ) -> Result<Self, RegistryDefaultsError> {
         let mut roster = Self::default();
         for (name, ir) in builtin {
+            if ir.launch_contract.is_some_and(|contract| contract.needs_enforced_launch()) {
+                return Err(RegistryDefaultsError::AgentDefinition {
+                    name: name.clone(),
+                    source: Box::new(harw_agent_dsl::error::DslError::Parse(
+                        "in-process roster cannot enforce launch confinement".into(),
+                    )),
+                });
+            }
             let Some(profile) = profile_for_role(name) else {
                 tracing::warn!(role = %name, "registry.roster.builtin_role_without_profile");
                 continue;
@@ -573,6 +583,10 @@ impl AgentRoster {
                     | AgentRoleId::RootOrchestrator
             ) {
                 warnings.push(skipped(RosterSkipReason::RoleNotStartable(ir.role)));
+                continue;
+            }
+            if ir.launch_contract.is_some_and(|contract| contract.needs_enforced_launch()) {
+                warnings.push(skipped(RosterSkipReason::LaunchContractUnavailable));
                 continue;
             }
             if builtin_by_id.contains_key(id) || base_by_id.contains_key(id) {
@@ -1346,6 +1360,21 @@ max_tokens = 999999
     }
 
     #[test]
+    fn mandatory_launch_does_not_fall_back_to_an_in_process_worker() -> TestResult {
+        let builtin = builtin()?;
+        let mut source = worker("user.agent.isolated@1", "isolated",
+            "harwness.agent.worker-base@1", r#""fs.read""#);
+        source.push_str("\n[requires]\nmemory_max_bytes = 8192\n");
+        let (_home, config) = discover(&[("isolated", &source)])?;
+        let roster = AgentRoster::from_irs(&builtin, &config).map_err(ctx("roster"))?;
+        assert!(roster.entry("isolated").is_none());
+        assert!(roster.warnings().iter().any(|warning| matches!(
+            warning, RosterWarning::Skipped { reason: RosterSkipReason::LaunchContractUnavailable, .. }
+        )));
+        Ok(())
+    }
+
+    #[test]
     fn profile_worker_extending_worker_base_is_spawnable_with_a_narrowed_profile() -> TestResult {
         let builtin = builtin()?;
         let (_home, config) = discover(&[(
@@ -1838,10 +1867,7 @@ specialization = "fake-lead"
             assert!(ceiling.tools.admitted.contains(tool), "{tool}");
         }
         assert_eq!(entry.ir.spawn.pass_on_tools, ["fs.write"]);
-        assert_eq!(
-            entry.ir.spawn.child_orchestrators,
-            [harw_agent_dsl::ir_v2::ANY_CHILD_ORCHESTRATOR]
-        );
+        assert!(entry.ir.spawn.child_orchestrators.is_empty());
         assert_eq!(entry.max_depth, ceiling.spawn.max_depth);
         assert_eq!(
             entry.budget_tokens,
@@ -1883,6 +1909,10 @@ specialization = "fake-lead"
                 RosterWarning::PassOnToolsRemoved {
                     agent: "own-root".to_owned(),
                     tools: vec!["agents.commit_proposal".to_owned()],
+                },
+                RosterWarning::ChildOrchestratorsRemoved {
+                    agent: "own-root".to_owned(),
+                    names: vec!["*".to_owned()],
                 },
                 RosterWarning::TargetToolsMissing {
                     agent: "own-root".to_owned(),

@@ -33,8 +33,9 @@ use std::time::{Duration, Instant};
 use harw_explorer::projects::ProjectScan;
 use harw_explorer::{
     ExplorerError, ExplorerIndex, ExplorerOptions, ExplorerResult, Node, Project, Relation,
-    RelationKind,
+    RelationKind, RelationOrigin, Sources,
 };
+use harw_tools::exploration::{Source, path_pin, seal};
 use harw_tools::{ToolOutput, ToolsError, executor::ToolExecutionContext};
 use harw_types::cancel::{CancelReason, CancelToken};
 use serde::Deserialize;
@@ -73,6 +74,7 @@ pub const MAX_FIND_LIMIT: usize = 500;
 
 /// Argumente für `explore.tree`.
 #[derive(Debug, Deserialize, harw_macros::Tool)]
+#[serde(deny_unknown_fields)]
 pub struct ExploreTreeArgs {
     /// Directory relative to the workspace root. Default: the workspace root.
     pub path: Option<String>,
@@ -84,10 +86,12 @@ pub struct ExploreTreeArgs {
 
 /// Argumente für `explore.projects` (keine).
 #[derive(Debug, Deserialize, harw_macros::Tool)]
+#[serde(deny_unknown_fields)]
 pub struct ExploreProjectsArgs {}
 
 /// Argumente für `explore.relations`.
 #[derive(Debug, Deserialize, harw_macros::Tool)]
+#[serde(deny_unknown_fields)]
 pub struct ExploreRelationsArgs {
     /// Only relations whose source or target lies at or below this path (relative to the workspace root).
     pub project: Option<String>,
@@ -97,11 +101,67 @@ pub struct ExploreRelationsArgs {
 
 /// Argumente für `explore.find`.
 #[derive(Debug, Deserialize, harw_macros::Tool)]
+#[serde(deny_unknown_fields)]
 pub struct ExploreFindArgs {
     /// Case-insensitive substring or glob pattern matched against relative paths.
     pub query: String,
     /// Maximum number of matches (default 50, max 500).
     pub limit: Option<usize>,
+}
+
+/// Discovery checks the exact descriptor. At dispatch also require a
+/// proposal matching the very same interface and parser.
+#[must_use]
+pub fn explorer_demand(
+    spec: &harw_tools::ToolSpec, proposal: Option<&harw_tools::ToolCall>,
+) -> Option<harw_tools::exploration::Demand> {
+    let demand = harw_tools::exploration::Demand::for_name(spec.name())?;
+    if let Some(call) = proposal {
+        validate_explorer_call(spec, call).then_some(demand)
+    } else {
+        matches_spec(spec).then_some(demand)
+    }
+}
+
+fn matches_spec(spec: &harw_tools::ToolSpec) -> bool {
+    ExplorerToolProvider::tool_specs().contains(spec)
+        || ExplorerToolProvider::tool_model_spec(spec.name()).as_ref() == Some(spec)
+}
+
+/// Strict preflight against this provider's full or compact declaration.
+/// The caller still owns current inventory, sandbox and grant checks.
+#[must_use]
+pub fn validate_explorer_call(spec: &harw_tools::ToolSpec, call: &harw_tools::ToolCall) -> bool {
+    let name = call.name.as_str();
+    let Some(fields) = call.arguments.as_object() else { return false };
+    if spec.name() != name || !EXPLORER_TOOL_NAMES.contains(&name)
+        || fields.values().any(Value::is_null)
+        || !matches_spec(spec)
+    {
+        return false;
+    }
+    let path_ok = |path: &str| {
+        !path.contains(['\\', '\0']) && path.as_bytes().get(1) != Some(&b':')
+            && validate_relative(path).is_ok()
+    };
+    let args = call.arguments.clone();
+    match name {
+        "explore.tree" => serde_json::from_value::<ExploreTreeArgs>(args).is_ok_and(|tree| {
+            tree.path.as_deref().is_none_or(path_ok)
+                && tree.depth.is_none_or(|n| (1..=MAX_TREE_DEPTH).contains(&n))
+        }),
+        "explore.projects" => serde_json::from_value::<ExploreProjectsArgs>(args).is_ok(),
+        "explore.relations" => serde_json::from_value::<ExploreRelationsArgs>(args)
+            .is_ok_and(|relations| {
+                relations.project.as_deref().is_none_or(path_ok)
+                    && relations.kind.as_deref().is_none_or(|k| parse_relation_kind(k).is_some())
+            }),
+        "explore.find" => serde_json::from_value::<ExploreFindArgs>(args).is_ok_and(|find| {
+            !find.query.trim().is_empty() && !find.query.contains('\0')
+                && find.limit.is_none_or(|n| (1..=MAX_FIND_LIMIT).contains(&n))
+        }),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -289,27 +349,54 @@ fn error_output(tool: &str, message: &str) -> ToolOutput {
     ToolOutput::error(format!("{tool}: {message}"))
 }
 
+fn observation_output(tool: &str, value: Value) -> ToolOutput {
+    match seal(tool, value) {
+        Some(visible) => ToolOutput::json(visible),
+        None => error_output(tool, "cannot represent this observation without loss"),
+    }
+}
+
+fn file_source(sources: &Sources, path: &Path) -> Source {
+    match (sources.file(path), path_pin(&rel_display(path))) {
+        (Some(pin), Some(path)) => Source::File { path, digest: pin.digest, bytes: pin.bytes },
+        _ => Source::Unavailable,
+    }
+}
+
 /// Budget für Listenelemente: Gesamtbudget abzüglich Reserve für Kopfdaten.
 const ITEM_BUDGET: usize = MAX_OUTPUT_BYTES - 4 * 1024;
 
 /// JSON-Form eines Projekts.
-fn project_json(project: &Project) -> Value {
+fn project_json(project: &Project, sources: &Sources) -> Value {
     json!({
         "root": rel_display(&project.root),
         "kind": project.kind.label(),
         "name": project.name,
         "manifest": project.manifest.as_deref().map(rel_display),
+        "source": project.manifest.as_deref().map_or(Source::MetadataOnly, |path| file_source(sources, path)),
         "members": project.members.iter().map(|m| rel_display(m)).collect::<Vec<_>>(),
     })
 }
 
 /// JSON-Form einer Relation.
-fn relation_json(relation: &Relation) -> Value {
+fn relation_json(relation: &Relation, ordinal: usize, sources: &Sources) -> Value {
+    let source = match sources.relation(ordinal) {
+        Some(RelationOrigin::Manifest(path)) => file_source(sources, path),
+        Some(RelationOrigin::Line(span)) => match file_source(sources, &relation.from) {
+            Source::File { path, digest, bytes } => Source::Line {
+                path, digest, bytes, line: span.line, start: span.start, end: span.end,
+            },
+            _ => Source::Unavailable,
+        },
+        None if relation.kind == RelationKind::NestedProject => Source::MetadataOnly,
+        None => Source::Unavailable,
+    };
     json!({
         "from": rel_display(&relation.from),
         "to": rel_display(&relation.to),
         "kind": relation.kind.label(),
         "label": relation.label,
+        "source": source,
     })
 }
 
@@ -333,14 +420,16 @@ fn parse_relation_kind(raw: &str) -> Option<RelationKind> {
 }
 
 /// JSON-Form eines Suchtreffers.
-fn find_match_json(index: &ExplorerIndex, node: &Node) -> Value {
+fn find_match_json(index: &ExplorerIndex, node: &Node, sources: &Sources) -> Value {
     let project = index.project_at(&node.path);
+    let known = !sources.unavailable(&node.path);
     json!({
         "path": rel_display(&node.path),
-        "kind": node.kind.label(),
-        "size": node.size,
+        "kind": known.then(|| node.kind.label()),
+        "size": known.then_some(node.size),
         "project": project.map(|p| rel_display(&p.root)),
         "project_name": project.map(|p| p.name.clone()),
+        "source": if known { Source::MetadataOnly } else { Source::Unavailable },
     })
 }
 
@@ -424,7 +513,7 @@ async fn explore_tree(
     description = "Lists all projects detected anywhere in the workspace tree (Cargo \
                    workspaces/crates, npm/pnpm, Python, Go, Git repositories, document \
                    collections), including nested ones. Returns JSON {projects:[{root, kind, \
-                   name, manifest, members}], summary, truncated}. Paths are relative to the \
+                   name, manifest, members, source}], summary, total, truncated, schema, revision}. Paths are relative to the \
                    workspace root ('.' = root). Output is capped at ~64 KiB. Read-only.",
     model_description = "Lists projects detected anywhere in the workspace, including nested ones, with kind, manifest and members. Capped at ~64 KiB. Read-only.",
     permission = "read_workspace",
@@ -436,8 +525,8 @@ async fn explore_projects(
 ) -> Result<ToolOutput, ToolsError> {
     const TOOL: &str = "explore.projects";
 
-    let index = match run_scan(context, |root, should_stop| {
-        ProjectScan::build(root, &ExplorerOptions::default(), should_stop)
+    let (index, sources) = match run_scan(context, |root, should_stop| {
+        ProjectScan::build_with_sources(root, &ExplorerOptions::default(), should_stop)
     })
     .await
     {
@@ -447,7 +536,9 @@ async fn explore_projects(
     tracing::info!(projects = index.projects.len(), "explore.projects");
 
     let total = index.projects.len();
-    let (projects, omitted) = bounded_items(index.projects.iter().map(project_json), ITEM_BUDGET);
+    let (projects, omitted) = bounded_items(
+        index.projects.iter().map(|p| project_json(p, &sources)), ITEM_BUDGET,
+    );
     let mut value = json!({
         "projects": projects,
         "total": total,
@@ -457,7 +548,7 @@ async fn explore_projects(
     if omitted > 0 {
         value["note"] = json!(format!("{omitted} projects omitted (output limit ~64 KiB)"));
     }
-    Ok(ToolOutput::json(value))
+    Ok(observation_output(TOOL, value))
 }
 
 /// Listet die Beziehungen zwischen Projekten und Dokumenten.
@@ -469,7 +560,7 @@ async fn explore_projects(
                    Markdown links ('link'). Optional 'project' (path relative to the workspace \
                    root) keeps only relations whose source or target lies at or below it; \
                    optional 'kind' filters by relation kind. Returns JSON {relations:[{from, \
-                   to, kind, label}], total, truncated}. Output is capped at ~64 KiB. Read-only.",
+                   to, kind, label, source}], total, truncated, schema, revision}. Output is capped at ~64 KiB. Read-only.",
     model_description = "Lists workspace project relations (member, path-dep, dep, nested, link), optionally filtered by workspace-relative project or kind. Capped at ~64 KiB. Read-only.",
     permission = "read_workspace",
     parallel_safe
@@ -499,16 +590,20 @@ async fn explore_relations(
         },
     };
 
-    let index = match build_index(context, false).await {
+    let (index, sources) = match run_scan(context, |root, should_stop| {
+        ExplorerIndex::build_with_sources(root, &ExplorerOptions::default(), should_stop)
+    }).await {
         Ok(index) => index,
         Err(failure) => return failure.output(TOOL),
     };
 
-    let matching: Vec<&Relation> = index
+    // Keep ordinals from the original scan, even under a kind or root filter.
+    let matching: Vec<_> = index
         .relations
         .iter()
-        .filter(|relation| filter_kind.is_none_or(|kind| relation.kind == kind))
-        .filter(|relation| {
+        .enumerate()
+        .filter(|(_, relation)| filter_kind.is_none_or(|kind| relation.kind == kind))
+        .filter(|(_, relation)| {
             filter_path
                 .as_deref()
                 .is_none_or(|p| relation.from.starts_with(p) || relation.to.starts_with(p))
@@ -521,7 +616,10 @@ async fn explore_relations(
     );
 
     let total = matching.len();
-    let (relations, omitted) = bounded_items(matching.into_iter().map(relation_json), ITEM_BUDGET);
+    let (relations, omitted) = bounded_items(
+        matching.into_iter().map(|(i, relation)| relation_json(relation, i, &sources)),
+        ITEM_BUDGET,
+    );
     let mut value = json!({
         "relations": relations,
         "total": total,
@@ -532,7 +630,7 @@ async fn explore_relations(
             "{omitted} relations omitted (output limit ~64 KiB)"
         ));
     }
-    Ok(ToolOutput::json(value))
+    Ok(observation_output(TOOL, value))
 }
 
 /// Sucht Einträge nach Pfad.
@@ -541,7 +639,7 @@ async fn explore_relations(
     description = "Finds files and directories in the workspace whose relative path matches \
                    'query' (case-insensitive substring, or a glob such as '*.pdf' or \
                    'src/**/*.rs'). Returns JSON {matches:[{path, kind, size, project, \
-                   project_name}], count, truncated}; 'project' is the innermost project \
+                   project_name, source}], count, truncated, schema, revision}; 'project' is the innermost project \
                    containing the match. 'limit' defaults to 50 (max 500). Output is capped \
                    at ~64 KiB. Read-only.",
     model_description = "Finds workspace files/directories by case-insensitive path substring or glob, with kind, size and containing project. Default 50, max 500 matches. Capped at ~64 KiB. Read-only.",
@@ -563,7 +661,9 @@ async fn explore_find(
         .unwrap_or(DEFAULT_FIND_LIMIT)
         .clamp(1, MAX_FIND_LIMIT);
 
-    let index = match build_index(context, false).await {
+    let (index, sources) = match run_scan(context, |root, should_stop| {
+        ExplorerIndex::build_with_sources(root, &ExplorerOptions::default(), should_stop)
+    }).await {
         Ok(index) => index,
         Err(failure) => return failure.output(TOOL),
     };
@@ -571,13 +671,13 @@ async fn explore_find(
     // Einen Treffer mehr anfordern, um ein erreichtes Limit zu erkennen.
     let found = index.find(query, limit + 1);
     let hit_limit = found.len() > limit;
-    tracing::info!(query, matches = found.len().min(limit), "explore.find");
+    tracing::info!(matches = found.len().min(limit), "explore.find");
 
     let (matches, omitted) = bounded_items(
         found
             .into_iter()
             .take(limit)
-            .map(|node| find_match_json(&index, node)),
+            .map(|node| find_match_json(&index, node, &sources)),
         ITEM_BUDGET,
     );
     let mut value = json!({
@@ -592,7 +692,7 @@ async fn explore_find(
     } else if omitted > 0 {
         value["note"] = json!(format!("{omitted} matches omitted (output limit ~64 KiB)"));
     }
-    Ok(ToolOutput::json(value))
+    Ok(observation_output(TOOL, value))
 }
 
 harw_tools::tool_provider! {
@@ -928,6 +1028,130 @@ mod tests {
     }
 
     #[test]
+    fn strict_preflight_matches_both_specs_and_rejects_bad_arguments() -> TestResult {
+        let valid = [
+            ("explore.tree", json!({"path":"docs", "depth":12, "include_ignored":false})),
+            ("explore.projects", json!({})),
+            ("explore.relations", json!({"project":".", "kind":"path_dependency"})),
+            ("explore.find", json!({"query":"src/*.rs", "limit":500})),
+        ];
+        let specs = ExplorerToolProvider::tool_specs();
+        for (name, arguments) in valid {
+            let full = specs.iter().find(|s| s.name() == name).ok_or(TestError::Missing("full"))?;
+            let short = ExplorerToolProvider::tool_model_spec(name).ok_or(TestError::Missing("short"))?;
+            let mut call = ToolCall { id: ToolCallId::new(), name: ToolName::new(name), arguments };
+            assert!(explorer_demand(full, None).is_some());
+            assert_eq!(explorer_demand(full, None), explorer_demand(&short, Some(&call)));
+            assert!(validate_explorer_call(full, &call));
+            assert!(validate_explorer_call(&short, &call));
+            let mut changed = short.clone();
+            let harw_tools::ToolSpec::Function(f) = &mut changed;
+            f.strict = !f.strict;
+            assert!(explorer_demand(&changed, None).is_none());
+            assert!(!validate_explorer_call(&changed, &call));
+            call.arguments["extra"] = json!(false);
+            assert!(!validate_explorer_call(full, &call));
+            call.arguments = json!([]);
+            assert!(!validate_explorer_call(full, &call));
+        }
+        for (name, arguments) in [
+            ("explore.tree", json!({"path":"../outside"})),
+            ("explore.tree", json!({"path":"C:\\outside"})),
+            ("explore.tree", json!({"depth":13})),
+            ("explore.tree", json!({"depth":0})),
+            ("explore.tree", json!({"include_ignored":null})),
+            ("explore.relations", json!({"kind":"wrong"})),
+            ("explore.relations", json!({"project":"/root"})),
+            ("explore.relations", json!({"project":null})),
+            ("explore.find", json!({"query":"   "})),
+            ("explore.find", json!({"query":"x", "limit":501})),
+            ("explore.find", json!({"query":"x", "limit":null})),
+            ("explore.find", json!({"limit":1})),
+        ] {
+            let full = specs.iter().find(|s| s.name() == name).ok_or(TestError::Missing("full"))?;
+            let call = ToolCall { id: ToolCallId::new(), name: ToolName::new(name), arguments };
+            assert!(!validate_explorer_call(full, &call), "{call:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn link_origin_uses_exact_read_and_filtered_ordinal_without_text() -> TestResult {
+        use harw_tools::exploration::export;
+        use harw_types::ContentDigest;
+        let (harness, context) = fixture()?;
+        let path = harness.path().join("ws/README.md");
+        let text = "# Ä\r\n\r\nSee [private-label](docs/guide.md).\r\n";
+        fs::write(&path, text).map_err(ctx("source"))?;
+        let tool = "explore.relations";
+        let mut result = expect_json(run(&context, tool, json!({"kind":"link"}))?)?;
+        let first = export(tool, &result).ok_or(TestError::Missing("observation"))?;
+        let [item] = first.items.as_slice() else { return Err(TestError::Missing("one link")); };
+        assert_eq!(item.target, path_pin("docs/guide.md"));
+        let Source::Line { path: origin, digest, bytes, line, start, end } = item.source
+            else { return Err(TestError::Missing("line")); };
+        assert_eq!(Some(origin), path_pin("README.md"));
+        assert_eq!(digest, ContentDigest::of(text.as_bytes()));
+        assert_eq!(bytes, text.len() as u64);
+        assert_eq!(line, 3);
+        assert_eq!(text.get(start as usize..end as usize), Some("See [private-label](docs/guide.md)."));
+        let opaque = serde_json::to_string(&first).map_err(ctx("opaque"))?;
+        assert!(!opaque.contains("private-label") && !opaque.contains("README.md"));
+        assert!(export("explore.find", &result).is_none());
+        fs::write(&path, text.replace('Ä', "Ö")).map_err(ctx("changed"))?;
+        let next = expect_json(run(&context, tool, json!({"kind":"link"}))?)?;
+        let second = export(tool, &next).ok_or(TestError::Missing("new observation"))?;
+        assert_ne!(first.revision, second.revision);
+        result["relations"][0]["source"]["end"] = json!(bytes + 1);
+        assert!(export(tool, &result).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_targets_must_exist_in_the_visible_scan() -> TestResult {
+        let (harness, context) = fixture()?;
+        let root = harness.path().join("ws");
+        fs::create_dir(root.join(".private")).map_err(ctx("hidden directory"))?;
+        fs::write(root.join("Cargo.toml"),
+            "[workspace]\nmembers=['a']\n[workspace.dependencies]\nsecret={path='.private'}\nvisible={path='a'}\n"
+        ).map_err(ctx("workspace"))?;
+        let tool = "explore.relations";
+        let value = expect_json(run(&context, tool, json!({"kind":"path-dep"}))?)?;
+        assert!(!value.to_string().contains(".private"));
+        assert!(!value.to_string().contains("secret"));
+        let snapshot = harw_tools::exploration::export(tool, &value)
+            .ok_or(TestError::Missing("relations"))?;
+        let [item] = snapshot.items.as_slice() else {
+            return Err(TestError::Missing("one visible dependency"));
+        };
+        assert_eq!(item.target, path_pin("a"));
+        assert!(matches!(item.source, Source::File { path, .. }
+            if Some(path) == path_pin("Cargo.toml")));
+        Ok(())
+    }
+
+    #[test]
+    fn projects_and_matches_distinguish_manifest_metadata_and_unavailable() -> TestResult {
+        use harw_tools::exploration::export;
+        let (harness, context) = fixture()?;
+        fs::write(harness.path().join("ws/setup.py"), "never evaluated").map_err(ctx("setup"))?;
+        let tool = "explore.projects";
+        let value = expect_json(run(&context, tool, json!({}))?)?;
+        let view = export(tool, &value).ok_or(TestError::Missing("projects"))?;
+        assert!(view.items.iter().any(|i| matches!(i.source, Source::File { path, .. }
+            if Some(path) == path_pin("Cargo.toml"))));
+        assert!(view.items.iter().any(|i| i.source == Source::Unavailable));
+        let tool = "explore.find";
+        let mut matches = expect_json(run(&context, tool, json!({"query":"lib.rs"}))?)?;
+        let view = export(tool, &matches).ok_or(TestError::Missing("matches"))?;
+        assert_eq!(view.items.first().map(|i| i.source), Some(Source::MetadataOnly));
+        assert_eq!(view.items.first().and_then(|i| i.project), path_pin("a"));
+        matches["matches"][0]["path"] = json!("a/src/other.rs");
+        assert!(export(tool, &matches).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn test_projects_lists_cargo_workspace_and_member() -> TestResult {
         let (_harness, context) = fixture()?;
         let value = expect_json(run(&context, "explore.projects", json!({}))?)?;
@@ -1016,6 +1240,8 @@ mod tests {
         )?)?;
         assert_eq!(value["count"], 2);
         assert_eq!(value["truncated"], true);
+        assert!(harw_tools::exploration::export("explore.find", &value)
+            .is_some_and(|snapshot| snapshot.truncated && snapshot.items.len() == 2));
         Ok(())
     }
 

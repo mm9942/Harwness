@@ -24,11 +24,11 @@
 # ── Referenzierte Agenten ────────────────────────────────────────────────────
 # `root.agent` und jede `clan.leader`-Referenz zeigt auf eine Rolle, die als
 # eingebettete Agentendefinition existiert und in `role_names::ALL` steht:
-#   * `root-orchestrator` — die eingebaute Root-Rolle; er darf die drei
+#   * `root-orchestrator` — die eingebaute Root-Rolle; er darf die vier
 #     Child-Orchestratoren unten über seine exakte Freigabeliste
 #     (`[spawn].child_orchestrators`) starten.
 #   * `research-orchestrator`, `coding-orchestrator`, `analysis-orchestrator`
-#     — die eingebauten Child-Orchestratoren (`role = "child-orchestrator"`,
+#     und `assigned-read-supervisor` sind die eingebauten Child-Orchestratoren (`role = "child-orchestrator"`,
 #     §15: „a clan leader must be a ChildOrchestrator“). Jeder führt die Welle
 #     seines Clans über `delegate_wave` aus und startet darunter
 #     ausschließlich Worker (`max_depth = 1`).
@@ -53,6 +53,13 @@ family = { id = "harwness.family.research@1" }
 
 # Recherche und Analyse. `plan_scope` deckt die Knoten ab, die `/analyze` je
 # Crate anlegt (`research-<crate>`).
+[[clans]]
+id = "assigned-read"
+name = "Assigned Read Clan"
+leader = { id = "harwness.agent.assigned-read-supervisor@1" }
+family = { id = "harwness.family.assigned-read@1" }
+plan_scope = "assigned-read-*"
+
 [[clans]]
 id = "research"
 name = "Research Clan"
@@ -168,3 +175,11 @@ kind = "fanout"
 barrier = "all-terminal"
 write_partition = "none"
 members_from_plan = "security-*"
+
+[[cells]]
+id = "assigned-read-wave"
+clan = "assigned-read"
+kind = "sequential"
+barrier = "all-terminal"
+write_partition = "none"
+members_from_plan = "assigned-read-*"

@@ -1,11 +1,16 @@
 package dev.harw.mobile
 
 import android.content.Context
+import android.os.Looper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicReference
 import uniffi.harw_mobile_ffi.AppFunction
 import uniffi.harw_mobile_ffi.AppModelChoice
+import uniffi.harw_mobile_ffi.LocalPageFrame
+import uniffi.harw_mobile_ffi.ContentSource
+import uniffi.harw_mobile_ffi.RendererProjection
 import uniffi.harw_mobile_ffi.LocalTranslationCandidate
 import uniffi.harw_mobile_ffi.LocalTranslationPermit
 import uniffi.harw_mobile_ffi.LocalTranslationReview
@@ -48,6 +53,14 @@ internal class HarwOperationLifetime(
         } finally {
             release()
         }
+    }
+
+    /** Only for a synchronous, non-suspending renderer transaction. Never
+     * perform a native call or wait on another thread inside this section.
+     * Cancel and close use the same monitor, so a cancellation that wins
+     * the race against commit prevents any subsequent write. */
+    fun commitIfActive(commit: () -> Boolean): Boolean = synchronized(this) {
+        !cancelled && !closed && commit()
     }
 
     suspend fun <T> onIo(block: () -> T): T = withContext(Dispatchers.IO) {
@@ -153,18 +166,99 @@ class HarwLocalTranslation private constructor(
     }
 }
 
-/** Live renderer projection consumer: Harwness owns the typed IR compiler.
- * The owning WebView adapter checks the exact document before send and apply. */
+/**
+ * One owner instance per renderer lifetime, pinned at preparation. A stale
+ * owner must return null even when another tab shows identical text. Both
+ * probes run on main. The app owns consent, route/account and lifecycle.
+ */
+interface HarwRendererOwner {
+    fun captureForReview(): LocalPageFrame?
+    fun captureApproved(): LocalPageFrame?
+    /** Synchronously recheck approval, owner generation, document, ordered
+     * slots and all original digests in the renderer's atomic write. Reject
+     * the entire projection if atomic comparison is unavailable. */
+    fun compareAndCommitIfApproved(
+        expected: LocalPageFrame, generatedRevision: ULong, projection: RendererProjection,
+    ): Boolean
+}
+
+private fun rendererThread() {
+    check(Looper.myLooper() === Looper.getMainLooper()) { "Renderer requires the main thread" }
+}
+
+typealias HarwPageRenderer = HarwRendererOwner
+
+data class HarwRenderReceipt(val generatedRevision: ULong, val usage: HarwRenderUsage?)
+data class HarwRenderUsage(val inputTokens: ULong, val outputTokens: ULong)
+
+private fun LocalPageFrame.frozen(): LocalPageFrame = copy(literals = literals.map { it.copy() })
+
+private suspend fun HarwRendererOwner.reviewFrame(): LocalPageFrame? =
+    withContext(Dispatchers.Main.immediate) {
+        rendererThread()
+        captureForReview()?.frozen()
+    }
+
+private fun HarwRendererOwner.probe(): LocalPageFrame {
+    rendererThread()
+    return checkNotNull(captureApproved()) { "Renderer unavailable" }.frozen()
+}
+
+private suspend fun HarwOperationLifetime.renderConfirmed(
+    renderer: HarwPageRenderer,
+    compile: (LocalPageFrame) -> ULong,
+    release: (LocalPageFrame, ULong) -> RendererProjection,
+): HarwRenderReceipt = withContext(Dispatchers.Main.immediate) {
+    try {
+        val reviewed = renderer.probe()
+        val revision = onIo { compile(reviewed) }
+        val fresh = renderer.probe()
+        check(revision != 0uL && fresh == reviewed)
+        val projection = onIo { release(fresh, revision) }
+        check(projection.source == ContentSource.PAGE &&
+            projection.surface == fresh.surface && projection.navigation == fresh.navigation &&
+            projection.epoch == fresh.epoch && projection.revision == fresh.revision)
+        val patches = projection.literals
+        check(patches.size == fresh.literals.size && patches.indices.all { i ->
+            val literal = fresh.literals[i]
+            val patch = patches[i]
+            patch.id == literal.id && patch.group == literal.group && patch.role == literal.role &&
+                patch.sourceDigest.size == 32
+        })
+        val usage = projection.usage?.let { HarwRenderUsage(it.inputTokens, it.outputTokens) }
+        // A probe may itself revoke the operation. Consult lifetime state
+        // after the probe, serialized with cancellation through the commit.
+        check(renderer.probe() == fresh)
+        check(commitIfActive {
+            coroutineContext.ensureActive()
+            renderer.compareAndCommitIfApproved(fresh, revision, projection)
+        }) { "Renderer rejected the candidate" }
+        HarwRenderReceipt(revision, usage)
+    } catch (failure: Throwable) {
+        this@renderConfirmed.cancel()
+        throw failure
+    }
+}
+
 class HarwLocalPageTranslation private constructor(
+    private val renderer: HarwRendererOwner,
     private val permit: uniffi.harw_mobile_ffi.LocalPagePermit,
     private val lifetime: HarwOperationLifetime = HarwOperationLifetime({ permit.cancel() }, { permit.close() }),
 ) : HarwOperation by lifetime {
     val review: LocalTranslationReview = permit.review()
-    suspend fun executeConfirmed(fresh:uniffi.harw_mobile_ffi.LocalPageFrame):uniffi.harw_mobile_ffi.LocalPageCandidate =
-        lifetime.onIo { permit.executeConfirmed(fresh) }
+    suspend fun executeAndCommit(): HarwRenderReceipt =
+        lifetime.renderConfirmed(renderer, { permit.executeBound(it) }) { fresh, revision ->
+            permit.takeBoundIfCurrent(fresh, revision).also { check(it.usage != null) }
+        }
     companion object {
-        suspend fun prepare(context:Context,source:String,target:String,frame:uniffi.harw_mobile_ffi.LocalPageFrame):HarwLocalPageTranslation =
-            prepareOperation(context, { store -> store.prepareLocalPageTranslation(source,target,frame) }, { HarwLocalPageTranslation(it) })
+        suspend fun prepareBound(
+            context: Context, source: String, target: String, owner: HarwRendererOwner,
+        ): HarwLocalPageTranslation? {
+            val frame = owner.reviewFrame() ?: return null
+            return prepareOperation(context, { store ->
+                store.prepareLocalPageTranslation(source, target, frame)
+            }, { HarwLocalPageTranslation(owner, it) })
+        }
     }
 }
 
@@ -195,16 +289,25 @@ class HarwLocalChat private constructor(
 
 /** A whole frozen renderer document and its model-aware planned request count. */
 class HarwLocalDocumentTranslation private constructor(
+    private val renderer: HarwRendererOwner,
     private val permit: uniffi.harw_mobile_ffi.LocalDocumentPermit,
     private val lifetime: HarwOperationLifetime = HarwOperationLifetime({ permit.cancel() }, { permit.close() }),
 ) : HarwOperation by lifetime {
     val review:uniffi.harw_mobile_ffi.LocalDocumentReview=permit.review()
     fun progress():uniffi.harw_mobile_ffi.DocumentProgress?=lifetime.whileActive({ null }) { permit.progress() }
-    suspend fun executeConfirmed(fresh:uniffi.harw_mobile_ffi.LocalPageFrame):uniffi.harw_mobile_ffi.LocalPageCandidate=
-        lifetime.onIo { permit.executeConfirmed(fresh) }
+    suspend fun executeAndCommit(): HarwRenderReceipt =
+        lifetime.renderConfirmed(renderer, { permit.executeBound(it) }) { fresh, revision ->
+            permit.takeBoundIfCurrent(fresh, revision).also { check(it.usage != null) }
+        }
     companion object {
-        suspend fun prepare(context:Context,source:String,target:String,frame:uniffi.harw_mobile_ffi.LocalPageFrame):HarwLocalDocumentTranslation =
-            prepareOperation(context, { store -> store.prepareLocalDocumentTranslation(source,target,frame) }, { HarwLocalDocumentTranslation(it) })
+        suspend fun prepareBound(
+            context: Context, source: String, target: String, owner: HarwRendererOwner,
+        ): HarwLocalDocumentTranslation? {
+            val frame = owner.reviewFrame() ?: return null
+            return prepareOperation(context, { store ->
+                store.prepareLocalDocumentTranslation(source, target, frame)
+            }, { HarwLocalDocumentTranslation(owner, it) })
+        }
     }
 }
 
@@ -213,18 +316,35 @@ class HarwLocalDocumentTranslation private constructor(
  * app owning the account and WebView independently validates both before every
  * batch and before applying the entire compiled candidate. */
 class HarwExternalDocumentTranslation private constructor(
+    private val renderer: HarwRendererOwner,
     private val permit: uniffi.harw_mobile_ffi.ExternalDocumentPermit,
     private val lifetime: HarwOperationLifetime = HarwOperationLifetime({ permit.cancel() }, { permit.close() }),
 ) : HarwOperation by lifetime {
     val review:uniffi.harw_mobile_ffi.ExternalDocumentReview=permit.review()
     fun progress():uniffi.harw_mobile_ffi.DocumentProgress?=lifetime.whileActive({ null }) { permit.progress() }
     fun isCurrent(frame:uniffi.harw_mobile_ffi.LocalPageFrame)=lifetime.whileActive({ false }) { permit.isCurrent(frame) }
-    suspend fun takeConfirmedBatch(frame:uniffi.harw_mobile_ffi.LocalPageFrame,index:UInt)=
-        lifetime.onIo { permit.takeConfirmedBatch(frame,index) }
-    suspend fun acceptBatch(frame:uniffi.harw_mobile_ffi.LocalPageFrame,index:UInt,json:String,tokens:ULong)=
-        lifetime.onIo { permit.acceptBatch(frame,index,json,tokens) }
-    suspend fun finishConfirmed(frame:uniffi.harw_mobile_ffi.LocalPageFrame)=
-        lifetime.onIo { permit.finishConfirmed(frame) }
+    private suspend fun approvedFrame(frame: LocalPageFrame): LocalPageFrame {
+        try {
+            val current = withContext(Dispatchers.Main.immediate) { renderer.probe() }
+            check(current == frame) { "Renderer approval changed" }
+            return current
+        } catch (failure: Throwable) {
+            lifetime.cancel()
+            throw failure
+        }
+    }
+    suspend fun takeConfirmedBatch(frame: LocalPageFrame, index: UInt): uniffi.harw_mobile_ffi.ExternalDocumentBatch {
+        val current = approvedFrame(frame)
+        return lifetime.onIo { permit.takeConfirmedBatch(current, index) }
+    }
+    suspend fun acceptBatch(frame: LocalPageFrame, index: UInt, json: String, tokens: ULong) {
+        val current = approvedFrame(frame)
+        lifetime.onIo { permit.acceptBatch(current, index, json, tokens) }
+    }
+    suspend fun finishAndCommit(): HarwRenderReceipt =
+        lifetime.renderConfirmed(renderer, { permit.finishBound(it) }) { fresh, revision ->
+            permit.takeBoundIfCurrent(fresh, revision).also { check(it.usage == null) }
+        }
     companion object {
         data class Choice(val provider:String,val accountRef:String,val model:String)
         suspend fun selected(context:Context,role:AppProviderRole):Choice?=withContext(Dispatchers.IO){
@@ -234,8 +354,14 @@ class HarwExternalDocumentTranslation private constructor(
                 (assignment.selection as? AppModelChoice.External)?.let{Choice(it.provider,it.account,it.model)}
             }
         }
-        suspend fun prepare(context:Context,choice:Choice,source:String,target:String,frame:uniffi.harw_mobile_ffi.LocalPageFrame):HarwExternalDocumentTranslation =
-            prepareOperation(context, { store -> store.prepareExternalDocumentTranslation(choice.provider,choice.accountRef,choice.model,source,target,frame) }, { HarwExternalDocumentTranslation(it) })
+        suspend fun prepareBound(
+            context: Context, choice: Choice, source: String, target: String, owner: HarwRendererOwner,
+        ): HarwExternalDocumentTranslation? {
+            val frame = owner.reviewFrame() ?: return null
+            return prepareOperation(context, { store ->
+                store.prepareExternalDocumentTranslation(choice.provider, choice.accountRef, choice.model, source, target, frame)
+            }, { HarwExternalDocumentTranslation(owner, it) })
+        }
     }
 }
 

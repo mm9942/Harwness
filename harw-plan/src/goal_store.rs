@@ -126,6 +126,59 @@ struct MemoryInner {
     next_revision: u64,
 }
 
+// Called under the same lock as the transition. Old evidence remains visible
+// for audit, but cannot cross Set/Refine/BindPlan or an uncommitted event.
+fn verify_current_receipts(goal: &Goal, events: &[GoalEvent]) -> PlanResult<()> {
+    let mut revision = goal.revision;
+    let mut count = 0;
+    for (event, item) in events.iter().rev().zip(goal.evidence.iter().rev()) {
+        let GoalAction::AttachEvidence { evidence } = &event.action else { break };
+        if event.revision != revision || revision == 0
+            || event.actor != evidence.actor || evidence.actor != item.actor
+            || evidence.locator != item.locator || evidence.kind != item.kind
+            || evidence.digest != item.digest || evidence.attached_at != item.attached_at
+        {
+            return Err(PlanError::StoreContended);
+        }
+        count += 1;
+        revision -= 1;
+    }
+    let suffix = &goal.evidence[goal.evidence.len() - count..];
+    let mut proven = Vec::new();
+    let mut cursor = suffix.len();
+    let mut batch_seen = false;
+    while cursor > 0 {
+        cursor -= 1;
+        let item = &suffix[cursor];
+        if item.kind == crate::EvidenceKind::Manual && item.actor.starts_with("human:") {
+            proven.push(item.clone());
+            continue;
+        }
+        if batch_seen {
+            break; // An earlier run never fills gaps in a later one.
+        }
+        let payload = item.locator.strip_prefix("verification/v1/").ok_or(PlanError::StoreContended)?;
+        let observation: crate::goal::Observation = serde_json::from_str(payload)?;
+        let start = cursor.checked_sub(observation.count).ok_or(PlanError::StoreContended)?;
+        let items = &suffix[start..cursor];
+        let expected = observation.marker(goal, items)?;
+        if observation.revision != revision.checked_add(start as u64).ok_or(PlanError::StoreContended)?
+            || item.kind != expected.kind || item.actor != expected.actor
+            || item.digest != expected.digest || item.locator != expected.locator
+            || item.attached_at != expected.attached_at
+        {
+            return Err(PlanError::StoreContended);
+        }
+        proven.extend_from_slice(items);
+        cursor = start;
+        batch_seen = true;
+    }
+    if !crate::goal::completion_supported(goal, &proven) {
+        return Err(PlanError::GoalTransitionReserved { status: "Evidence predates the current goal definition".into() });
+    }
+    Ok(())
+}
+
 /// Interner Zustand des Datei-Goal-Stores.
 #[derive(Debug)]
 struct FileInner {
@@ -320,6 +373,9 @@ impl GoalStore for InMemoryGoalStore {
 
         // Erste Amtshandlung: die Regeln. Alles danach ist bereits Mutation.
         validate_goal_action(inner.goal.as_ref(), &action, actor)?;
+        if matches!(&action, GoalAction::SetStatus { status: crate::GoalStatus::Achieved, .. }) {
+            verify_current_receipts(inner.goal.as_ref().ok_or(PlanError::GoalNotFound)?, &inner.history)?;
+        }
 
         let now = OffsetDateTime::now_utc();
         let revision = inner.next_revision;
@@ -493,6 +549,18 @@ impl FileGoalStore {
         self.refresh(&mut inner, state)?;
         guard(inner.goal.as_ref(), inner.next_revision)?;
         validate_goal_action(inner.goal.as_ref(), &action, actor)?;
+        if matches!(&action, GoalAction::SetStatus { status: crate::GoalStatus::Achieved, .. }) {
+            let goal = inner.goal.as_ref().ok_or(PlanError::GoalNotFound)?;
+            let file = std::fs::File::open(Self::history_path(&inner.root))?;
+            let mut events = Vec::new();
+            for line in BufReader::new(file).lines() {
+                let line = line?;
+                if !line.trim().is_empty() {
+                    events.push(serde_json::from_str::<GoalEvent>(&line)?);
+                }
+            }
+            verify_current_receipts(goal, &events)?;
+        }
 
         let now = OffsetDateTime::now_utc();
         let revision = inner.next_revision;
@@ -964,7 +1032,7 @@ impl GoalStore for FileGoalStore {
 mod tests {
     use super::*;
     use crate::goal::{GoalId, GoalPatch, GoalStatus, Invariant};
-    use crate::test_support::TestResult;
+    use crate::test_support::{TestError, TestResult};
     use crate::types::{Criterion, VerificationStep};
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -1179,19 +1247,69 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_human_actor_may_declare_achieved() -> TestResult {
-        let store = seeded_memory_store()?;
-
-        let event = apply_ok(
-            &store,
-            GoalAction::SetStatus {
-                status: GoalStatus::Achieved,
-                reason: None,
+    fn achievement_requires_contiguous_actor_bound_events() -> TestResult {
+        let store = InMemoryGoalStore::default();
+        let mut goal = make_goal(GoalStatus::Active);
+        goal.open_questions.clear();
+        let achieve = GoalAction::SetStatus { status: GoalStatus::Achieved, reason: None };
+        apply_ok(&store, GoalAction::Set { goal }, "human:alice")?;
+        assert!(store.apply(achieve.clone(), "human:alice").is_err());
+        let attach = |kind, locator: &str, actor: &str| GoalAction::AttachEvidence {
+            evidence: crate::EvidenceRef {
+                kind, locator: locator.to_owned(), actor: actor.to_owned(),
+                attached_at: OffsetDateTime::UNIX_EPOCH,
+                digest: Some(harw_types::ContentDigest::of(locator.as_bytes())),
             },
-            "human:alice",
+        };
+        let command = attach(
+            crate::EvidenceKind::CargoTest, &crate::goal::command_receipt_locator("cargo test", 0),
+            "runtime:work-driver",
+        );
+        let review = attach(crate::EvidenceKind::Manual, "review", "human:alice");
+        apply_ok(&store, command.clone(), "runtime:work-driver")?;
+        apply_ok(&store, review.clone(), "model:spoof")?;
+        assert!(store.apply(achieve.clone(), "human:alice").is_err());
+        apply_ok(&store, GoalAction::Refine { patch: GoalPatch::default() }, "human:alice")?;
+        assert!(store.apply(achieve.clone(), "human:alice").is_err());
+        let current = current_ok(&store)?;
+        let GoalAction::AttachEvidence { evidence } = &command else {
+            return Err(TestError::Missing("command receipt"));
+        };
+        let marker = crate::goal::verification_marker(
+            &current, "job", 1, harw_types::ContentDigest::of(b"scope"), std::slice::from_ref(evidence)
         )?;
-
-        assert_eq!(event.revision, 2);
+        let mut changed = current.clone();
+        changed.acceptance_criteria[0].verification[0] = VerificationStep::Command {
+            cmd: "cargo test".into(), expect_exit: 1,
+        };
+        let other = crate::goal::verification_marker(
+            &changed, "job", 1, harw_types::ContentDigest::of(b"scope"), std::slice::from_ref(evidence)
+        )?;
+        assert_ne!(other.digest, marker.digest);
+        apply_ok(&store, command, "runtime:work-driver")?;
+        apply_ok(&store, GoalAction::AttachEvidence { evidence: marker }, "runtime:work-driver")?;
+        apply_ok(&store, review, "human:alice")?;
+        let current = current_ok(&store)?;
+        let batch = crate::goal::verified_batch(&current)?;
+        assert_eq!(batch.revision + 1, current.revision);
+        let mut result = serde_json::json!({
+            "source": "work-driver", "job_id": "job", "goal_id": current.id.as_str(),
+            "goal_revision": batch.revision, "proposal": {"status": "achieved"},
+            "receipts": batch.items, "verification": batch.marker,
+        });
+        assert!(batch.matches_result(&current, &result));
+        for field in ["job_id", "goal_revision", "goal_id", "receipts", "verification", "proposal"] {
+            let saved = result[field].take();
+            assert!(!batch.matches_result(&current, &result));
+            result[field] = saved;
+        }
+        let mut stale = current.clone();
+        stale.revision += 1;
+        assert!(crate::goal::verified_batch(&stale).is_err());
+        let mut replaced = current.clone();
+        replaced.statement.push_str(" changed");
+        assert!(crate::goal::verified_batch(&replaced).is_err());
+        apply_ok(&store, achieve, "human:alice")?;
         assert_eq!(current_ok(&store)?.status, GoalStatus::Achieved);
         Ok(())
     }

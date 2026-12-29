@@ -115,6 +115,16 @@ fn every_permission_subset() -> Vec<PermissionSet> {
 fn expected_role_table() -> Vec<(&'static str, RegistryProfile, AuthorityReducer)> {
     vec![
         (
+            role_names::ASSIGNED_READ_SUPERVISOR,
+            RegistryProfile::NoTools,
+            AuthorityReducer::ReadOnly,
+        ),
+        (
+            role_names::ASSIGNED_READER,
+            RegistryProfile::AssignedReader,
+            AuthorityReducer::ReadOnly,
+        ),
+        (
             role_names::ROOT_ORCHESTRATOR,
             RegistryProfile::Planning,
             AuthorityReducer::ReadRegistry,

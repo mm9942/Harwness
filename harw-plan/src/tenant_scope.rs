@@ -341,6 +341,27 @@ impl PlanStore for ScopedPlanStore<'_> {
             .apply_batch_checked(plan, actions, actor, expected_rev, before_publish)
     }
 
+    fn apply_snapshot_checked(
+        &self,
+        plan: &PlanId,
+        actions: Vec<PlanAction>,
+        actor: &str,
+        expected_rev: RevisionId,
+        check_target: &dyn Fn(&Plan, PlanMeta) -> PlanResult<()>,
+        before_publish: &dyn Fn() -> PlanResult<()>,
+    ) -> PlanResult<PlanRevision> {
+        self.inner.apply_snapshot_checked(
+            plan, actions, actor, expected_rev,
+            &|snapshot, meta| {
+                if !self.admits(snapshot) {
+                    return Err(PlanError::PlanNotFound);
+                }
+                check_target(snapshot, meta)
+            },
+            before_publish,
+        )
+    }
+
     fn list_plans(&self) -> PlanResult<Vec<PlanSummary>> {
         let summaries = self.inner.list_plans()?;
         if self.scope.is_none() {

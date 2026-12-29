@@ -2303,16 +2303,34 @@ fn dod_services(
     services
 }
 
-/// Die Reducer-Kennung, mit der `delegate_wave` ein Kind der Rolle `role`
-/// startet; ein benutzerdefinierter Agent bekommt die seiner Basisrolle.
-/// `None` (Rolle ohne Reducer) macht die Rolle unerreichbar.
+/// The clamped roster owns specialized writer profiles. The nominal analyst
+/// base is still used for composition, never as the writer's permission set.
+/// Coding supervisors need their own read profile plus a separate relay cut.
 fn wave_reducer_id(
     custom_agents: &HashMap<String, harw_registry_defaults::CustomAgentWiring>,
     role: &str,
 ) -> Option<&'static str> {
-    let role = custom_agents
-        .get(role)
-        .map_or(role, |wiring| wiring.base_role.as_str());
+    use harw_agent_dsl::roles::AgentRoleId;
+    use harw_registry_defaults::RegistryProfile;
+
+    if let Some(wiring) = custom_agents.get(role) {
+        if wiring.ir.specialization != role {
+            return None;
+        }
+        if (wiring.ir.role == AgentRoleId::Worker && wiring.profile == RegistryProfile::WorkspaceEdit)
+            || (wiring.ir.role == AgentRoleId::ChildOrchestrator
+                && wiring.ir.spawn.pass_on_tools.iter().any(|tool| matches!(
+                    tool.as_str(), "fs.write" | "fs.edit" | "shell.exec" | "job.start" | "cargo.test_one"
+                )))
+        {
+            return Some(harw_core_bridge::DelegateWavePolicy::ROSTER_REDUCER);
+        }
+        return harw_registry_defaults::authority_reducer_for_role(&wiring.base_role)
+            .map(|reducer| reducer.id());
+    }
+    if role == role_names::CODING_ORCHESTRATOR || role == role_names::ASSIGNED_READER {
+        return Some(harw_core_bridge::DelegateWavePolicy::ROSTER_REDUCER);
+    }
     harw_registry_defaults::authority_reducer_for_role(role).map(|reducer| reducer.id())
 }
 
@@ -2350,11 +2368,8 @@ fn definition_author_ceiling(
 /// Die `delegate_wave`-Policy: Reducer und Delegationsziele je Rolle, mit
 /// benutzerdefinierten Agenten über ihre Basisrolle (Plan R9, Teile B/C).
 ///
-/// Nur `executor` und benutzerdefinierte Agenten über ihm bekommen
-/// `reduce_to_read_execute` (Workspace lesen, Prozesse starten, nie
-/// schreiben); jede andere Rolle behält ihren bisherigen Reducer. Das
-/// Ergebnis wird weiter mit der Sandbox des Aufrufers geschnitten: ohne
-/// `ExecuteProcess` dort startet auch der `executor` keinen Prozess.
+/// Specialized profiles are clamped at admission after reserving the
+/// assignment. Other targets retain their original static reducers.
 fn delegate_wave_policy(
     custom_agents: &HashMap<String, harw_registry_defaults::CustomAgentWiring>,
 ) -> harw_core_bridge::DelegateWavePolicy {
@@ -3155,6 +3170,38 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
         self.builtin_definitions.get(role)
     }
 
+    fn wave_execution_ceiling(&self, role: &str) -> Option<harw_authority::PermissionSet> {
+        if wave_reducer_id(&self.custom_agents, role)?
+            != harw_core_bridge::DelegateWavePolicy::ROSTER_REDUCER
+        {
+            return None;
+        }
+        let ir = self.executable_agent_ir(role)?;
+        let profile = self.registry_profile_for(role)?;
+        if ir.specialization() != role || self.custom_agents.get(role).is_some_and(|wiring| {
+            ExecutableAgentIr::from(wiring.ir.as_ref()).snapshot_id() != ir.snapshot_id()
+        }) {
+            return None;
+        }
+        // Same profile, clamped manifest and capability labels as build_child_registry.
+        let own = self.granted_for(role, profile);
+        let supervisor = ir.role() == harw_agent_dsl::roles::AgentRoleId::ChildOrchestrator;
+        if supervisor && ir.tool_surface().admitted().iter().any(|name| {
+            let needs = harw_registry_defaults::authority::tool_needs(name);
+            matches!(needs, harw_registry_defaults::authority::ToolNeeds::Unknown
+                | harw_registry_defaults::authority::ToolNeeds::Unavailable { .. })
+                || needs.necessary().iter().any(|p| matches!(p,
+                    harw_authority::Permission::WriteWorkspace | harw_authority::Permission::ExecuteProcess))
+        }) {
+            // Never make an admitted execution tool usable through a relay dimension.
+            return None;
+        }
+        Some(harw_authority::PermissionSet::from_policy(own.iter().filter(|permission| {
+            !supervisor || !matches!(permission,
+                harw_authority::Permission::WriteWorkspace | harw_authority::Permission::ExecuteProcess)
+        })))
+    }
+
     /// Liefert Provider-/Modell-Reasoning-Effort-Defaults für eine Kind-Rolle
     /// ohne Aufgabenkomplexität (Welle 8).
     ///
@@ -3424,8 +3471,7 @@ fn child_callable_tools(
             })
         })
         .filter(|name| {
-            harw_registry_defaults::authority::tool_permission(name)
-                .is_none_or(|permission| permissions.contains(permission))
+            harw_registry_defaults::authority::tool_needs(name).covered_by(permissions)
         })
         .cloned()
         .collect();
@@ -3492,7 +3538,7 @@ fn child_capability_labels(
     // Je Recht die aufrufbaren Werkzeuge, die es tragen.
     let mut held: BTreeMap<Permission, BTreeSet<String>> = BTreeMap::new();
     for tool in callable {
-        if let Some(permission) = harw_registry_defaults::authority::tool_permission(tool) {
+        for &permission in harw_registry_defaults::authority::tool_needs(tool).necessary() {
             held.entry(permission).or_default().insert(tool.to_owned());
         }
     }
@@ -5808,6 +5854,10 @@ specialization = "web-scout"
     #[test]
     fn delegate_wave_is_offered_only_to_orchestrators() -> TestResult {
         assert!(role_gets_delegate_wave(role_names::ROOT_ORCHESTRATOR));
+        assert!(role_gets_delegate_wave(role_names::ASSIGNED_READ_SUPERVISOR));
+        assert!(!role_gets_delegate_wave(role_names::ASSIGNED_READER));
+        assert_eq!(wave_reducer_id(&HashMap::new(), role_names::ASSIGNED_READER),
+            Some(harw_core_bridge::DelegateWavePolicy::ROSTER_REDUCER));
         for role in role_names::CHILD_ORCHESTRATORS {
             assert!(role_gets_delegate_wave(role), "role {role}");
         }
@@ -6266,6 +6316,10 @@ specialization = "web-scout"
             "web.fetch",
             "dod.status",
             "sys.ps",
+            "extension.unknown",
+            "py3.exec",
+            "frontend.render",
+            "nodejs.exec",
             "fsread.ls",
         ]
         .into_iter()
@@ -7076,12 +7130,132 @@ specialization = "web-scout"
         )
     }
 
+    #[test]
+    fn roster_wave_rejects_stale_execution_snapshot() -> TestResult {
+        const WORKER: &str = "rust-implementer";
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let mut factory = factory_with_home_agents(dir.path(), &[WORKER], &[], &[])?;
+        assert!(factory.wave_execution_ceiling(WORKER).is_some());
+        let wiring = factory.custom_agents.get_mut(WORKER)
+            .ok_or(TestError::Missing("writer wiring"))?;
+        Arc::make_mut(&mut wiring.ir).tools.admitted.retain(|name| name != "fs.write");
+        // Same role, id and profile, different executable revision.
+        assert!(factory.wave_execution_ceiling(WORKER).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn roster_wave_keeps_relay_separate_from_assigned_writer() -> TestResult {
+        use harw_agent_dsl::roles::AgentRoleId;
+        use harw_authority::{Permission, PermissionSet};
+        const WORKER: &str = "rust-implementer";
+        const LEAD: &str = role_names::CODING_ORCHESTRATOR;
+        let marker = Some(harw_core_bridge::DelegateWavePolicy::ROSTER_REDUCER);
+        for disabled in [false, true] {
+            let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+            let factory = Arc::new(factory_with_home_agents(dir.path(), &[WORKER], &[], &[])?);
+            assert_eq!(wave_reducer_id(&factory.custom_agents, LEAD), marker);
+            assert_eq!(wave_reducer_id(&factory.custom_agents, WORKER), marker);
+            assert_eq!(factory.registry_profile_for(WORKER),
+                Some(harw_registry_defaults::RegistryProfile::WorkspaceEdit));
+            let ExplorerSpawner { spawner, manager, input, sandbox } = spawner_with_permissions(
+                dir.path(), if disabled { &["fs.write"] } else { &[] },
+                AgentRoleId::RootOrchestrator, vec![LEAD.to_owned()],
+                PermissionSet::from_policy([
+                    Permission::ReadWorkspace, Permission::WriteWorkspace, Permission::ExecuteProcess,
+                ]),
+            )?;
+            let mut writer = harw_extension_api::DelegationTargetInfo::named(WORKER.to_owned());
+            writer.custom = true;
+            writer.role = "worker".to_owned();
+            writer.required_tools = vec!["fs.write".to_owned()];
+            writer.required_permissions.insert(Permission::WriteWorkspace);
+            let mut spawner = spawner.with_delegation_catalog([writer]);
+            for (role, kind) in [(LEAD, AgentRoleId::ChildOrchestrator), (WORKER, AgentRoleId::Worker)] {
+                spawner = spawner.with_role(
+                    role, harw_types::AgentRole::Agent { name: role.to_owned() }, kind, factory.clone(),
+                );
+            }
+            let spawner = Arc::new(spawner);
+            assert_eq!(spawner.wave_return_pipeline(WORKER).and_then(|p| p.contract()),
+                Some("harwness.return.execution-summary@1"));
+            assert_eq!(spawner.wave_return_pipeline(LEAD).and_then(|p| p.contract()),
+                Some("harwness.return.envelope@1"));
+            let lead = spawner.spawn_wave_child_guarded(LEAD, input, sandbox)
+                .map_err(|error| TestError::Unexpected(error.message))?;
+            let relay = {
+                let guard = manager.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let session = guard.get(lead.child()).map_err(ctx("lead"))?;
+                for name in ["fs.write", "fs.edit", "shell.exec"] {
+                    assert!(!session.activation().is_tool_enabled(&harw_tools::ToolName::new(name)));
+                }
+                session.spawn_context().ok_or(TestError::Missing("lead context"))?.sandbox.clone()
+            };
+            assert!(relay.permissions().contains(Permission::ExecuteProcess));
+            assert!(relay.permissions().contains(Permission::WriteWorkspace));
+            if !disabled {
+                // Exercise the bridge preflight without starting a model turn. Both
+                // assignments must be runnable before the concurrency cap can fire.
+                let mut services = ServiceMap::new();
+                let store: Arc<dyn StateStore> = Arc::new(harw_core::InMemoryStateStore::default());
+                services.insert(Arc::clone(&spawner));
+                services.insert(store);
+                let context = OpContext::new(
+                    lead.child().clone(), harw_types::TurnId::new(), relay.clone(), services,
+                );
+                let request = harw_core_bridge::DelegateWaveRequest::parse(&serde_json::json!({
+                    "targets": [
+                        {"id": "a", "role": WORKER, "task": "write a"},
+                        {"id": "b", "role": WORKER, "task": "write b"}
+                    ],
+                    "max_parallel": 1
+                })).map_err(ctx("wave request"))?;
+                let error = harw_core_bridge::delegate_wave(
+                    &context, &request, &delegate_wave_policy(&factory.custom_agents),
+                ).await.err().ok_or(TestError::Missing("wave capacity refusal"))?;
+                assert!(error.to_string().contains("2 targets are runnable"), "{error}");
+            }
+            let mut task = test_spawn_input();
+            task.parent_session_id = lead.child().clone();
+            let worker = spawner.spawn_wave_child_guarded(WORKER, task, relay);
+            if disabled {
+                // fs.edit transit gives the same sandbox dimension, never the required fs.write.
+                let error = worker.err().ok_or(TestError::Missing("writer refusal"))?;
+                assert!(error.message.contains("fs.write"), "{}", error.message);
+                continue;
+            }
+            let worker = worker.map_err(|error| TestError::Unexpected(error.message))?;
+            let guard = manager.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let session = guard.get(worker.child()).map_err(ctx("writer"))?;
+            assert!(session.activation().is_tool_enabled(&harw_tools::ToolName::new("fs.write")));
+            let rights = session.spawn_context().ok_or(TestError::Missing("writer context"))?
+                .sandbox.permissions();
+            assert!(rights.contains(Permission::WriteWorkspace));
+            assert!(!rights.contains(Permission::ExecuteProcess));
+            assert!(!rights.contains(Permission::NetworkAccess));
+        }
+        Ok(())
+    }
+
     /// Wie [`explorer_spawner`], mit Rolle und Child-Orchestratoren der Wurzel.
     fn explorer_spawner_below(
         dir: &std::path::Path,
         disabled: &[&str],
         root_role: harw_agent_dsl::roles::AgentRoleId,
         allowed_child_orchestrators: Vec<String>,
+    ) -> TestResult<ExplorerSpawner> {
+        spawner_with_permissions(
+            dir, disabled, root_role, allowed_child_orchestrators,
+            harw_authority::PermissionSet::from_policy([harw_authority::Permission::ReadWorkspace]),
+        )
+    }
+
+    fn spawner_with_permissions(
+        dir: &std::path::Path,
+        disabled: &[&str],
+        root_role: harw_agent_dsl::roles::AgentRoleId,
+        allowed_child_orchestrators: Vec<String>,
+        permissions: harw_authority::PermissionSet,
     ) -> TestResult<ExplorerSpawner> {
         use harw_agent_dsl::roles::AgentRoleId;
 
@@ -7109,7 +7283,7 @@ specialization = "web-scout"
             .map_err(ctx("resolve"))?;
         let sandbox = harw_authority::SandboxSpec::from_resolved(
             binding,
-            harw_authority::PermissionSet::from_policy([harw_authority::Permission::ReadWorkspace]),
+            permissions,
         );
 
         let mut root_activation = harw_core::SessionActivation::default();

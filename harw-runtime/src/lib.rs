@@ -14,6 +14,7 @@ pub mod agent_messaging_wiring;
 // Runde 5, Teil H: Montage von `agent.result`.
 pub mod agent_result_wiring;
 pub mod approval;
+pub mod assigned_read;
 pub mod assembly;
 // Runde 5, Teil E: Auto-Modus (Vorfilter, Klassifizierer, Deckel).
 pub mod auto_classifier;
@@ -45,6 +46,8 @@ pub mod live_model;
 pub mod mcp_wiring;
 pub mod memory_wiring;
 pub mod model;
+#[cfg(feature = "tool-python-plan")]
+pub mod python_plan;
 // Runde 5, Teil E: Lernen aus Freigaben.
 pub mod container_wiring;
 pub mod permission_rules;
@@ -56,6 +59,7 @@ pub mod services;
 pub mod session_title;
 pub mod spec;
 pub mod task_context;
+pub mod task_selection;
 pub mod trace;
 pub mod uia_capabilities;
 // Runde 5, Teil G: eigene Modellwahl je UIA-Worker-Rolle zur Laufzeit.

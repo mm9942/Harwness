@@ -55,6 +55,18 @@ impl CoreTurnDriver {
     }
 }
 
+// Show the extra purpose and immutable release pins in the human-facing
+// summary. Never interpolate unchecked strings supplied by a tool call.
+pub(super) fn history_notice(arguments: &serde_json::Value) -> Option<String> {
+    let v = arguments.get("hosted_review")?;
+    let asset: harw_types::ContentDigest = serde_json::from_value(v["asset"].clone()).ok()?;
+    let release: harw_types::ContentDigest = serde_json::from_value(v["release"].clone()).ok()?;
+    let through = v["through_revision"].as_u64()?;
+    if v["purpose"] != "review_command_history_v1" || !(2..=129).contains(&through)
+        || asset.as_bytes() == &[0; 32] || release.as_bytes() == &[0; 32] { return None; }
+    Some(format!("Also allow one model review of command history in this turn, job revisions 2 through {through}. Agent {asset}, model release {release}. No learning or additional actions. "))
+}
+
 pub(super) fn approved(
     store: &ApprovalStore,
     session: &SessionId,
@@ -63,7 +75,16 @@ pub(super) fn approved(
 ) -> Option<ApprovalResolutionRecord> {
     let id = &pending.request;
     let decision = store.resolution(session, id).ok()??;
-    let wire: ApprovalRequest = serde_json::from_value(store.payload(session, id).ok()??).ok()?;
+    let payload = store.payload(session, id).ok()??;
+    if pending.call.arguments.get("hosted_review").is_some()
+        && !store.witnessed_history_review(&decision, &payload, &harw_types::SystemClock)
+    {
+        return None;
+    }
+    let wire: ApprovalRequest = serde_json::from_value(payload).ok()?;
+    if pending.call.arguments.get("hosted_review").is_some()
+        && !wire.summary.starts_with(history_notice(&pending.call.arguments)?.as_str())
+    { return None; }
     if !store.is_hosted_turn(session, id).ok()?
         || decision.session != *session
         || decision.tenant.is_none()

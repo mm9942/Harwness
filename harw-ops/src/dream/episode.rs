@@ -5,7 +5,6 @@
 //! an independent association to this session can supply them. Never join on
 //! timestamps alone or re-pin old verifier results against a newer snapshot.
 
-use harw_job_runtime::SandboxRequirement;
 use harw_knowledge::diary::{DiaryDay, DiaryTrigger};
 use harw_knowledge::{AgentId, KnowledgeOrigin, OriginProjectId, VisibilityScope};
 use harw_plan::task_pin::TaskPin;
@@ -128,6 +127,7 @@ fn change(event: &PlanEvent, node: &PlanNode, plan: &Plan) -> Option<Change> {
         }
         PlanAction::AttachEvidence { id, evidence } if id == &node.id => node.evidence.iter()
             .any(|item| item.kind == evidence.kind && item.locator == evidence.locator
+                && item.actor == evidence.actor && item.digest == evidence.digest
                 && item.attached_at == event.applied_at)
             .then_some(Change::EvidenceAttached),
         PlanAction::Reopen { id, .. }
@@ -164,7 +164,7 @@ fn checked(plan: &Plan, node: &PlanNode, report: &StepReport) -> Option<(Content
     let [step] = criterion.verification.as_slice() else {
         return None;
     };
-    if report.index != 0 || !report.trace.as_ref()?.sandbox.satisfies(SandboxRequirement::Required) {
+    if report.index != 0 || report.verified_command_terminal().is_none() {
         return None;
     }
     // A report that predates its purported snapshot cannot verify it.
@@ -175,7 +175,7 @@ fn checked(plan: &Plan, node: &PlanNode, report: &StepReport) -> Option<(Content
         | VerifyOutcome::Failed { evidence: Some(evidence), .. } => evidence,
         _ => return None,
     };
-    if evidence.attached_at < plan.updated_at {
+    if evidence.actor != "runtime:work-driver" || evidence.attached_at < plan.updated_at {
         return None;
     }
     let observed = report.native_command_observation()?;
@@ -208,6 +208,7 @@ pub fn project(
     let mut observations = Vec::with_capacity(frames.len());
     let mut task: Option<&harw_plan::TaskId> = None;
     let mut previous = None;
+    let mut seen = std::collections::BTreeSet::new();
     let mut objective: Option<&str> = None;
     let mut failed = None;
     let mut capability_hypothesis = None;
@@ -232,7 +233,8 @@ pub fn project(
             Some(d) if d.pin == frame.pin => {
                 let (day, index) = d.value;
                 let entry = day.entries.get(index)?;
-                if &day.agent_id != scope.agent || !day.visibility.visible_to_caller(scope.caller)
+                if !day.structured || entry.recorded_at.strftime("%Y-%m-%d").to_string() != day.date
+                    || &day.agent_id != scope.agent || !day.visibility.visible_to_caller(scope.caller)
                     || !matches!(&entry.origin, KnowledgeOrigin::Project(p) if p == scope.project)
                 {
                     return None;
@@ -246,7 +248,14 @@ pub fn project(
         let own_attempt = node.assignment.as_ref()
             .is_some_and(|a| a.worker == scope.agent.as_str() && a.attempt > 0);
         let result = match &frame.report {
-            Some(r) if r.pin == frame.pin => checked(plan, node, r.value),
+            Some(r) if r.pin == frame.pin => {
+                if let Some(terminal) = r.value.verified_command_terminal()
+                    && !seen.insert((terminal.job.as_str(), terminal.attempt.as_str()))
+                {
+                    return None;
+                }
+                checked(plan, node, r.value)
+            }
             Some(_) => return None,
             None => None,
         };
@@ -282,6 +291,41 @@ pub fn project(
         });
     }
     current(scope, frames).then_some(Episode { observations, capability_hypothesis })
+}
+
+/// Project an already authorized WorkDriver history. The journal owner
+/// has matched each historical TaskPin. No fabricated StepReport, event,
+/// diary entry, turn, retry or worker attribution can be recovered here.
+pub(super) fn consolidate(summary: &crate::work_driver::observations::Summary) -> Option<String> {
+    use harw_plan_bridge::native_work_state::HistoricalCheck;
+    let revision = summary.revision?;
+    if revision == 0 || !(1..=512).contains(&summary.checks.len()) {
+        return None;
+    }
+    let mut met = 0;
+    let mut violated = 0;
+    let mut conflicting = 0;
+    let mut unknown = 0;
+    for check in &summary.checks {
+        match check {
+            HistoricalCheck::Met => met += 1,
+            HistoricalCheck::Violated => violated += 1,
+            HistoricalCheck::Conflicting => conflicting += 1,
+            HistoricalCheck::Unknown => unknown += 1,
+        }
+    }
+    if unknown == summary.checks.len()
+        || (met, violated, conflicting, unknown)
+            != (summary.met, summary.violated, summary.conflicting, summary.unknown)
+    {
+        return None;
+    }
+    Some(format!(
+        "Lokale Dream-Auswertung (Planrevision {revision})\n\
+         Historische Prüferwartungen: {met} erfüllt, {violated} verletzt, \
+         {conflicting} widersprüchlich, {unknown} unbekannt. \
+         Der aktuelle Zielstand bleibt offen."
+    ))
 }
 
 #[cfg(test)]

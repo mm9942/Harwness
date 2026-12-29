@@ -198,6 +198,57 @@ fn preflight_cannot_replace_observed_enforcement_or_owner_scope() -> TestResult 
 }
 
 #[test]
+fn loss_of_isolation_at_factory_boundaries_blocks_load_or_publication() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Revoking<'a> {
+        fixture: &'a Fixture,
+        reads: AtomicUsize,
+        revoke_at: usize,
+    }
+
+    impl Owner for Revoking<'_> {
+        fn namespaces(&self) -> &NamespaceRegistry {
+            self.fixture.namespaces()
+        }
+
+        fn current(&self, work: &WorkId) -> Option<LiveAttempt> {
+            let mut live = self.fixture.current(work)?;
+            // A transient loss must be observed even if a later read
+            // would report enforced isolation again.
+            if self.reads.fetch_add(1, Ordering::SeqCst) + 1 == self.revoke_at {
+                live.sandbox.network = EnforcementState::Partial;
+            }
+            Some(live)
+        }
+
+        fn drained(&self, work: &WorkId, epoch: u64, proof: ContentDigest) -> bool {
+            self.fixture.drained(work, epoch, proof)
+        }
+    }
+
+    for (revoke_at, expected_calls) in [(1, 0), (2, 0), (3, 1), (4, 1)] {
+        let fixture = Fixture::new()?;
+        let claim = fixture.claim()?;
+        let owner = Revoking { fixture: &fixture, reads: AtomicUsize::new(0), revoke_at };
+        let mut calls = 0;
+        let result = NativeUnit::start(
+            &owner, &fixture.parent, &claim, fixture.scope, package(), |_| {
+                calls += 1;
+                Ok(Toy)
+            },
+        );
+        assert_eq!(result.err(), Some(Error::Missing("network")));
+        assert_eq!(calls, expected_calls);
+        assert_eq!(owner.reads.load(Ordering::SeqCst), revoke_at);
+        // A refused start must not leave the private slot occupied.
+        let retry = fixture.start(&claim)?;
+        retry.stop(retry.id())?;
+    }
+    Ok(())
+}
+
+#[test]
 fn losing_the_lease_during_load_releases_the_leaf() -> TestResult {
     let f = Fixture::new()?;
     let claim = f.claim()?;
@@ -241,5 +292,146 @@ fn enforced_permissive_policy_cannot_satisfy_the_offline_profile() -> TestResult
     f.state()?.spec.sandbox_profile = SandboxProfileName::NoNetwork;
     f.state()?.spec.resources.memory_max = None;
     assert_eq!(f.start(&claim).err(), Some(Error::Missing("bounded_resources")));
+    Ok(())
+}
+
+struct MetadataProbe;
+impl Engine for MetadataProbe {
+    type Request = crate::NativeRecallMetadata;
+    type Response = crate::NativeMemoryAdvice;
+
+    fn infer(&self, input: Self::Request, _: &Cancellation) -> Result<Self::Response, ModelError> {
+        Ok(crate::NativeMemoryAdvice::ProposeReview { revision: input.revision })
+    }
+}
+
+#[test]
+fn isolated_review_rejects_foreign_instance_attempt_scope_and_package_before_read() -> TestResult {
+    let f = Fixture::new()?;
+    let claim = f.claim()?;
+    let unit = NativeUnit::start(&f, &f.parent, &claim, f.scope, package(), |_| Ok(MetadataProbe))?;
+    let check = |id: &InstanceId, row: &JobClaim, scope, pin| unit.admitted_review(id, row, scope, pin);
+    let id = unit.id();
+    let pin = package().pin;
+    assert_eq!(check(id, &claim, f.scope, pin), Ok(()));
+    assert_eq!(check(&InstanceId(WorkId::new()), &claim, f.scope, pin), Err(Error::StaleInstance));
+    let mut stale = claim.clone();
+    stale.token.epoch += 1;
+    assert_eq!(check(id, &stale, f.scope, pin), Err(Error::StaleClaim));
+    stale = claim.clone();
+    stale.job.attempts += 1;
+    assert_eq!(check(id, &stale, f.scope, pin), Err(Error::StaleClaim));
+    let other = ContentDigest::of(b"other synthetic scope");
+    assert_eq!(check(id, &claim, other, pin), Err(Error::WrongScope));
+    for wrong in [PackagePin { interface: other, ..pin }, PackagePin { weights: other, ..pin }] {
+        assert_eq!(check(id, &claim, f.scope, wrong), Err(Error::Model(ModelError::PackageMismatch)));
+    }
+    unit.stop(id)?;
+    assert_eq!(check(id, &claim, f.scope, pin), Err(Error::Model(ModelError::NotRunning)));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_fact_review_discards_proof_if_lease_is_lost_during_verification() -> TestResult {
+    use harw_memory::{
+        Fact, FactScope, FactStore, FactType,
+        facts::{FactTerms, Sensitivity},
+        project_part::{OriginLabel, ProjectId},
+        routing::MemoryStorageScope,
+    };
+    use crate::{BridgeError, CurrentFactAccess, MemorySpaceRef, MountedFactSource, NativeFactRevalidation};
+    let f = Fixture::new()?;
+    let claim = f.claim()?;
+    let unit = NativeUnit::start(&f, &f.parent, &claim, f.scope, package(), |_| Ok(MetadataProbe))?;
+    let dir = tempfile::tempdir()?;
+    let source = MemorySpaceRef {
+        owner: "fixture", space: "p", storage_node: "node",
+        scope: MemoryStorageScope::LegacyFacts(FactScope::Project),
+    };
+    let store = FactStore::open(dir.path(), FactScope::Project)?
+        .with_origin(OriginLabel::Project(ProjectId::parse(&"a".repeat(32)).unwrap()));
+    let fact = Fact {
+        name: "fixture".into(), description: "fixture".into(), fact_type: FactType::Fact,
+        scope: FactScope::Project, created: time::OffsetDateTime::UNIX_EPOCH,
+        updated: time::OffsetDateTime::UNIX_EPOCH, confidence: 0.75,
+        sources: vec!["synthetic".into()], tags: vec![], body: "synthetic observation".into(),
+    };
+    store.write_with_terms(&fact, FactTerms { sensitivity: Sensitivity::Normal, valid_until: None })?;
+    let mount = MountedFactSource::from_verified_mount(source, &store)?;
+    let run = |revoke| unit.review_fact(
+        unit.id(), &claim, f.scope, package().pin, &mount, "node", "fixture",
+        |s, name| (s == source && name == "fixture").then_some(CurrentFactAccess { processor: None }),
+        |metadata| {
+            if revoke {
+                f.state().unwrap().record.lease = None;
+            }
+            NativeFactRevalidation::Corroborated {
+                revision: metadata.revision, evidence: ContentDigest::of(b"independent fixture"),
+            }
+        },
+    );
+    let candidate = run(false).unwrap().unwrap();
+    assert!(candidate.observation().matches_source(source, "fixture"));
+    assert_eq!(run(true), Err(BridgeError::Host(Error::StaleClaim)));
+    Ok(())
+}
+
+#[cfg(feature = "session-context")]
+#[test]
+fn isolated_session_review_denies_revocation_and_same_counts_from_another_revision() -> TestResult {
+    use crate::session_context::{ContextAdmission, ContextAdvice, ContextRefusal};
+    use harw_context_ledger::{FileLedger, LedgerEntry, LedgerKind, LedgerSink, TurnActivity, MAX_OBSERVED_TURNS};
+    use harw_core::session::AgentSession;
+    use harw_extension_api::ExtensionRegistryBuilder;
+    use harw_types::AgentRole;
+    use std::sync::Arc;
+    struct CountsProbe;
+    impl Engine for CountsProbe {
+        type Request = TurnActivity;
+        type Response = ContextAdvice;
+        fn infer(&self, input: TurnActivity, _: &Cancellation) -> Result<ContextAdvice, ModelError> {
+            assert_eq!(input.offered_records, 1);
+            Ok(ContextAdvice::ReviewContext)
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let ledger = Arc::new(FileLedger::open(dir.path(), 4096)?);
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let mut session = AgentSession::new(
+        AgentRole::Assistant, None, ExtensionRegistryBuilder::default().build(), events,
+    ).with_context_ledger(Some(ledger.clone()));
+    let handle = session.try_start_turn().unwrap();
+    let f = Fixture::new()?;
+    let claim = f.claim()?;
+    let unit = NativeUnit::start(&f, &f.parent, &claim, f.scope, package(), |_| Ok(CountsProbe))?;
+    let admission = ContextAdmission::new(f.scope, &session, &handle).unwrap();
+    let offered = || LedgerEntry::new(
+        session.id().as_str(), handle.turn_id.as_str(), LedgerKind::Offered, "synthetic",
+    );
+    let run = |current: &mut dyn FnMut(&ContextAdmission) -> bool| unit.review_session(
+        unit.id(), &claim, package().pin, &session, &handle, &admission, current,
+    );
+    assert_eq!(run(&mut |_| true), Ok(None));
+    ledger.record(&[offered()]);
+    assert_eq!(run(&mut |_| true), Ok(Some(ContextAdvice::ReviewContext)));
+    let mut first = true;
+    assert_eq!(run(&mut |_| std::mem::take(&mut first)), Err(ContextRefusal::Denied));
+    let before = session.native_context_snapshot(&handle).unwrap();
+    let mut reads = 0;
+    let result = run(&mut |_| {
+        reads += 1;
+        if reads == 2 {
+            for i in 0..MAX_OBSERVED_TURNS {
+                ledger.record(&[LedgerEntry::new("other", &format!("t{i}"), LedgerKind::Used, "x")]);
+            }
+            ledger.record(&[offered()]);
+        }
+        true
+    });
+    let after = session.native_context_snapshot(&handle).unwrap();
+    assert_eq!(before.0, after.0);
+    assert_ne!(before.1, after.1);
+    assert_eq!(result, Err(ContextRefusal::Stale));
     Ok(())
 }

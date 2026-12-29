@@ -58,7 +58,8 @@ use fs4::FileExt;
 #[cfg(unix)]
 use harw_fsutil::OpenMode;
 use harw_types::{
-    APPROVAL_TIMEOUT_REASON, ApprovalActor, Clock, ItemId, ReviewDecision, SessionId, TenantId,
+    APPROVAL_TIMEOUT_REASON, ApprovalActor, Clock, ContentDigest, ItemId, Principal, PrincipalKind,
+    ReviewDecision, SessionId, TenantId,
     ToolCallId,
 };
 use jiff::{SignedDuration, Timestamp};
@@ -132,17 +133,56 @@ pub struct HostedApprovalResponse<'a> {
     pub payload: &'a serde_json::Value,
 }
 
+mod patch;
+pub use patch::PendingPatch;
+
 enum ResolutionCheck<'a> {
     BoundActor(&'a ApprovalActor),
     AnyActor(&'a ApprovalActor),
     HostedResponse {
         deadline: Timestamp,
         expected: HostedApprovalResponse<'a>,
+        human: Option<(&'a Principal, &'a TenantId)>,
+        patch: Option<&'a PendingPatch>,
     },
     HostDeadline {
         deadline: Timestamp,
         payload: &'a serde_json::Value,
     },
+}
+
+// A transcript, never a deserializable Principal. Stored atomically inside
+// the decision so a crash cannot promote a legacy approval with a sidecar.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HumanWitness {
+    human: serde_json::Value,
+    expires: Timestamp,
+    digest: ContentDigest,
+}
+
+impl HumanWitness {
+    fn bind(
+        human: serde_json::Value, expires: Timestamp, record: &ApprovalRecord,
+        resolution: &ApprovalResolutionRecord, payload: &serde_json::Value,
+    ) -> SessionStoreResult<Self> {
+        let bytes = serde_json::to_vec(&("harw.hosted.human/v1", &human, expires,
+            record, resolution, payload))?;
+        Ok(Self { human, expires, digest: ContentDigest::of(&bytes) })
+    }
+}
+
+/// Expected facts supplied by the session owner, never by model arguments.
+/// The job owner must separately bind the wire operation to its frozen effect.
+pub struct HostedJobReview<'a> {
+    pub session: &'a SessionId,
+    pub call: &'a ToolCallId,
+    pub request: &'a ItemId,
+    pub payload: &'a serde_json::Value,
+    pub scope: &'a harw_job_core::JobScope,
+    pub actor: &'a Principal,
+    pub reviewer: &'a ApprovalActor,
+    pub reviewer_principal: &'a Principal,
 }
 
 /// Per-session file store for approval state.
@@ -158,7 +198,59 @@ pub struct ApprovalStore {
     ttl: SignedDuration,
 }
 
+fn history_request(payload: &serde_json::Value) -> bool {
+    let kind = &payload["kind"];
+    kind["kind"] == "dynamic_tool" && kind["tool_name"] == "work_driver.enqueue"
+        && kind["arguments"]["hosted_review"]["purpose"] == "review_command_history_v1"
+}
+
 impl ApprovalStore {
+    /// Check the authenticated human witness from the original hosted
+    /// response. This authorizes no job or later turn by itself.
+    #[must_use]
+    pub fn witnessed_history_review(
+        &self, response: &ApprovalResolutionRecord, payload: &serde_json::Value, clock: &dyn Clock,
+    ) -> bool {
+        self.history_witness(response, payload, clock).is_some()
+    }
+
+    fn history_witness(
+        &self, response: &ApprovalResolutionRecord, payload: &serde_json::Value, clock: &dyn Clock,
+    ) -> Option<()> {
+        let session = &response.session;
+        let request = &response.request;
+        let ApprovalActor::Operator { id } = &response.actor else { return None };
+        if !history_request(payload) || response.decision != ReviewDecision::Approved
+            || response.tenant.is_none() || id.trim().is_empty()
+            || payload["id"].as_str()? != request.as_str()
+        { return None; }
+        let _lock = self.lock_session(session).ok()?;
+        let record = self.pending(session, request).ok()?;
+        let bytes = read_pending(&self.resolved_path(session, request).ok()?).ok()?;
+        #[derive(Deserialize)]
+        struct Decision {
+            #[serde(flatten)]
+            response: ApprovalResolutionRecord,
+            hosted_human_v1: HumanWitness,
+        }
+        let saved: Decision = serde_json::from_slice(&bytes).ok()?;
+        let witness = saved.hosted_human_v1;
+        let deadline: Timestamp = serde_json::from_value(payload["timeout_at"].clone()).ok()?;
+        let now = clock.now();
+        if saved.response != *response || record.session != *session || record.request != *request
+            || response.actor != record.actor || response.call_id != record.call_id
+            || response.tenant != record.tenant || response.resolved_at < record.issued_at
+            || now < response.resolved_at || now >= witness.expires || now >= deadline
+            || now >= record.issued_at.checked_add(self.ttl).ok()?
+            || witness.human["kind"] != "human" || witness.human["id"].as_str()? != id.as_str()
+            || !matches!(witness.human["tier"].as_str()?, "operator" | "maintainer" | "owner")
+            || !self.is_hosted_turn(session, request).ok()?
+            || self.payload(session, request).ok()?? != *payload
+        { return None; }
+        let expected = HumanWitness::bind(witness.human, witness.expires, &record, response, payload).ok()?;
+        (expected.digest == witness.digest).then_some(())
+    }
+
     /// Creates a store under `<root>/approvals` with [`DEFAULT_APPROVAL_TTL`].
     ///
     /// # Arguments
@@ -342,8 +434,29 @@ impl ApprovalStore {
             decision,
             comment,
             clock,
-            ResolutionCheck::HostedResponse { deadline, expected },
+            ResolutionCheck::HostedResponse { deadline, expected, human: None, patch: None },
         )
+    }
+
+    /// Resolve on a live authenticated human connection. Only this entry can
+    /// leave a hosted job witness. An actor label alone never qualifies.
+    ///
+    /// # Errors
+    /// Same conflicts, actor checks and expiry as the hosted response.
+    #[allow(clippy::too_many_arguments, reason = "separately authenticated human and session tenant")]
+    pub fn resolve_hosted_human(
+        &self, session: &SessionId, request: &ItemId, decision: ReviewDecision,
+        comment: Option<String>, expected: HostedApprovalResponse<'_>, clock: &dyn Clock,
+        principal: &Principal, tenant: &TenantId,
+    ) -> SessionStoreResult<ApprovalResolutionRecord> {
+        if principal.kind() != PrincipalKind::Human || principal.id().trim().is_empty()
+            || !matches!(expected.actor, ApprovalActor::Operator { id } if id == principal.id())
+        {
+            return Err(SessionStoreError::ApprovalActorMismatch { request: request.clone() });
+        }
+        let deadline = serde_json::from_value(expected.payload["timeout_at"].clone())?;
+        self.resolve_inner(session, request, decision, comment, clock,
+            ResolutionCheck::HostedResponse { deadline, expected, human: Some((principal, tenant)), patch: None })
     }
 
     /// Record a rejection at the stored wire deadline for this exact request.
@@ -422,7 +535,27 @@ impl ApprovalStore {
                     request: request.clone(),
                 });
             }
+            if let ResolutionCheck::HostedResponse { expected, patch, .. } = &check
+                && patch::is_patch(expected.payload)
+                && patch.is_none_or(|p| !p.matches(self, &record, expected.payload))
+            {
+                return Err(SessionStoreError::ApprovalActorMismatch { request: request.clone() });
+            }
             let now = clock.now();
+            let proof = match &check {
+                ResolutionCheck::HostedResponse {
+                    expected, human: Some((principal, tenant)), deadline, ..
+                } if (decision == ReviewDecision::ApprovedOnce
+                    || (decision == ReviewDecision::Approved && history_request(expected.payload)))
+                    && expected.actor == &record.actor
+                    && record.tenant.as_ref() == Some(*tenant) && now >= record.issued_at
+                    && self.is_hosted_turn(session, request)? => {
+                    let expires = record.issued_at.checked_add(self.ttl)
+                        .map_err(|_| SessionStoreError::ApprovalActorMismatch { request: request.clone() })?;
+                    Some((serde_json::to_value(principal)?, expected.payload, expires.min(*deadline)))
+                }
+                _ => None,
+            };
             let actor = match check {
                 ResolutionCheck::BoundActor(actor) if &record.actor != actor => {
                     return Err(SessionStoreError::ApprovalActorMismatch {
@@ -439,7 +572,7 @@ impl ApprovalStore {
                     }
                     actor.clone()
                 }
-                ResolutionCheck::HostedResponse { deadline, expected } => {
+                ResolutionCheck::HostedResponse { deadline, expected, .. } => {
                     let expires_at = self
                         .expiry_if_expired(&record, now)
                         .into_iter()
@@ -461,21 +594,27 @@ impl ApprovalStore {
                             request: request.clone(),
                         });
                     }
-                    record.actor
+                    record.actor.clone()
                 }
             };
 
             let resolution = ApprovalResolutionRecord {
                 request: request.clone(),
                 session: session.clone(),
-                call_id: record.call_id,
+                call_id: record.call_id.clone(),
                 actor,
                 decision,
                 comment,
                 resolved_at: now,
-                tenant: record.tenant,
+                tenant: record.tenant.clone(),
             };
-            self.persist_resolution(&resolved_path, &resolution)?;
+            let witness = match proof {
+                Some((human, payload, expires)) => Some(HumanWitness::bind(
+                    human, expires, &record, &resolution, payload,
+                )?),
+                None => None,
+            };
+            self.persist_resolution(&resolved_path, &resolution, witness)?;
             Ok(resolution)
         })();
         let unlock = FileExt::unlock(&lock).map_err(SessionStoreError::Io);
@@ -787,6 +926,76 @@ impl ApprovalStore {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    /// Verify a live one-shot human decision. The return value is evidence
+    /// only. The caller must fence the exact job attempt under its own lock.
+    ///
+    /// # Errors
+    /// Missing, old, unscoped, self-approved or mismatched decisions fail.
+    pub fn verify_hosted_job(
+        &self, review: &HostedJobReview<'_>, clock: &dyn Clock,
+    ) -> SessionStoreResult<ContentDigest> {
+        let _lock = self.lock_session(review.session)?;
+        self.verify_hosted_job_locked(review, clock)
+    }
+
+    fn verify_hosted_job_locked(
+        &self, review: &HostedJobReview<'_>, clock: &dyn Clock,
+    ) -> SessionStoreResult<ContentDigest> {
+        let session = review.session;
+        let request = review.request;
+        let denied = || SessionStoreError::ApprovalActorMismatch { request: request.clone() };
+        let ApprovalActor::Operator { id } = review.reviewer else { return Err(denied()) };
+        if review.actor.kind() != PrincipalKind::Model || review.actor.id().trim().is_empty()
+            || review.actor.approval_actor().is_some() || review.actor.id() == id
+            || review.scope.submitter() != review.reviewer || id.trim().is_empty()
+            || review.reviewer_principal.kind() != PrincipalKind::Human
+            || review.reviewer_principal.tier() < harw_types::PermissionTier::Operator
+            || review.reviewer_principal.id() != id
+            || review.payload["kind"]["kind"].as_str() != Some("dynamic_tool")
+            || review.payload["kind"]["arguments"]["actor"] != serde_json::to_value(review.actor)?
+            || review.payload["kind"]["arguments"]["reviewer"] != serde_json::to_value(review.reviewer_principal)?
+            || review.payload["kind"]["arguments"]["scope"] != serde_json::to_value(review.scope)?
+            || review.payload["kind"]["arguments"]["session"] != serde_json::to_value(review.session)?
+            || review.payload["kind"]["arguments"]["call"] != serde_json::to_value(review.call)?
+        {
+            return Err(denied());
+        }
+        let record = self.pending(session, request)?;
+        let response = self.resolution(session, request)?.ok_or_else(denied)?;
+        let persisted = read_pending(&self.resolved_path(session, request)?)?;
+        #[derive(Deserialize)]
+        struct Stamped {
+            #[serde(flatten)]
+            response: ApprovalResolutionRecord,
+            hosted_human_v1: HumanWitness,
+        }
+        let saved: Stamped = serde_json::from_slice(&persisted)?;
+        let witness = saved.hosted_human_v1;
+        let now = clock.now();
+        let limit = record.issued_at.checked_add(self.ttl).map_err(|_| denied())?;
+        if record.session != *session || record.request != *request || &record.call_id != review.call
+            || record.tenant.as_ref() != Some(review.scope.tenant()) || &record.actor != review.reviewer
+            || saved.response != response || response.call_id != record.call_id
+            || response.actor != record.actor || response.tenant != record.tenant
+            || response.decision != ReviewDecision::ApprovedOnce
+            || response.resolved_at < record.issued_at || response.resolved_at > now
+            || now >= witness.expires || now >= limit
+            || !self.is_hosted_turn(session, request)?
+            || self.payload(session, request)?.as_ref() != Some(review.payload)
+            || review.payload["id"].as_str() != Some(request.as_str())
+            || witness.human != serde_json::to_value(review.reviewer_principal)?
+            || witness.human["id"].as_str() != Some(id.as_str())
+            || witness.human["kind"].as_str() != Some("human")
+        {
+            return Err(denied());
+        }
+        let bound = HumanWitness::bind(witness.human, witness.expires, &record, &response, review.payload)?;
+        if witness.digest != bound.digest {
+            return Err(denied());
+        }
+        Ok(bound.digest)
+    }
+
     /// Reads the terminal resolution of a request, if one exists.
     ///
     /// # Description
@@ -1091,6 +1300,7 @@ impl ApprovalStore {
         &self,
         path: &Path,
         resolution: &ApprovalResolutionRecord,
+        witness: Option<HumanWitness>,
     ) -> SessionStoreResult<()> {
         let parent = path.parent().ok_or_else(|| {
             SessionStoreError::Io(std::io::Error::other("resolution path has no parent"))
@@ -1102,7 +1312,16 @@ impl ApprovalStore {
             });
         }
         let mut temp = temp_file_in(parent)?;
-        serde_json::to_writer(temp.as_file_mut(), resolution)?;
+        #[derive(Serialize)]
+        struct Decision<'a> {
+            #[serde(flatten)]
+            record: &'a ApprovalResolutionRecord,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            hosted_human_v1: Option<HumanWitness>,
+        }
+        serde_json::to_writer(temp.as_file_mut(), &Decision {
+            record: resolution, hosted_human_v1: witness,
+        })?;
         temp.as_file().sync_all()?;
         temp.persist(path)
             .map_err(|error| SessionStoreError::Io(error.error))?;
@@ -1305,6 +1524,144 @@ mod tests {
             issued_at,
             tenant: None,
         }
+    }
+
+    #[test]
+    fn hosted_patch_needs_live_continuation_and_can_be_spent_exactly_once() -> TestResult {
+        use harw_types::{IngressSurface, PermissionTier, WorkspaceId};
+        let root = tempfile::tempdir()?;
+        let store = ApprovalStore::new(root.path());
+        let tenant = TenantId::from_str("tenant");
+        let mut r = record();
+        r.actor = actor("uid:5");
+        r.tenant = Some(tenant.clone());
+        let model = Principal::trusted_ingress(PrincipalKind::Model, "worker",
+            IngressSurface::Child, PermissionTier::Observer);
+        let user = Principal::trusted_ingress(PrincipalKind::Human, "uid:5",
+            IngressSurface::Tui, PermissionTier::Operator);
+        let scope = harw_job_core::JobScope::new(tenant.clone(),
+            WorkspaceId::from_str("project"), r.actor.clone());
+        let clock = at_offset_mins(1)?;
+        let payload = serde_json::json!({
+            "id": r.request, "requested_at": ISSUED, "timeout_at": at_offset_mins(3)?.now(),
+            "work_id": "job", "kind": {"kind":"dynamic_tool", "tool_name":"coding.publish-reviewed.v1",
+                "arguments":{"actor":model, "reviewer":user, "scope":scope, "session":r.session,
+                    "call":r.call_id, "job":"job", "replacement":"prepared"}}
+        });
+        let mut review = HostedJobReview {
+            session: &r.session, request: &r.request, call: &r.call_id, payload: &payload,
+            scope: &scope, actor: &model, reviewer: &r.actor, reviewer_principal: &user,
+        };
+        let wait = store.issue_hosted_patch(&review)?;
+        assert!(store.issue_hosted_patch(&review).is_err());
+        assert!(store.resolve_hosted_human(&r.session, &r.request, ReviewDecision::ApprovedOnce,
+            None, HostedApprovalResponse { actor: &r.actor, payload: &payload },
+            &clock, &user, &tenant).is_err());
+        assert!(wait.resolve(&store, &model, &tenant, ReviewDecision::ApprovedOnce, None, &clock).is_err());
+        assert!(wait.resolve(&store, &user, &TenantId::from_str("other"),
+            ReviewDecision::ApprovedOnce, None, &clock).is_err());
+        assert!(wait.resolve(&store, &user, &tenant, ReviewDecision::Approved, None, &clock).is_err());
+        assert!(store.verify_hosted_job(&review, &clock).is_err());
+        wait.resolve(&store, &user, &tenant, ReviewDecision::ApprovedOnce, None, &clock)?;
+        let witness = store.verify_hosted_job(&review, &clock)?;
+        assert!(store.spend_hosted_patch(&review, ContentDigest::of(b"wrong"), &clock).is_err());
+        let mut altered = payload.clone();
+        altered["kind"]["arguments"]["replacement"] = serde_json::json!("unreviewed");
+        review.payload = &altered;
+        assert!(store.spend_hosted_patch(&review, witness, &clock).is_err());
+        review.payload = &payload;
+        store.spend_hosted_patch(&review, witness, &clock)?;
+        let reopened = ApprovalStore::new(root.path());
+        assert_eq!(reopened.verify_hosted_job(&review, &clock)?, witness);
+        assert!(reopened.spend_hosted_patch(&review, witness, &clock).is_err());
+        assert!(reopened.verify_hosted_job(&review, &at_offset_mins(3)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn history_authority_requires_the_live_human_witness() -> TestResult {
+        let human = Principal::trusted_ingress(PrincipalKind::Human, "alice",
+            harw_types::IngressSurface::Tui, harw_types::PermissionTier::Operator);
+        let tenant = TenantId::from_str("tenant");
+        let mut r = record();
+        r.tenant = Some(tenant.clone());
+        let clock = at_offset_mins(1)?;
+        let end = at_offset_mins(4)?;
+        let wire = serde_json::json!({"id":r.request.as_str(), "timeout_at":end.now(),
+            "kind":{"kind":"dynamic_tool","tool_name":"work_driver.enqueue",
+                "arguments":{"hosted_review":{"purpose":"review_command_history_v1"}}}});
+        for attested in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let store = ApprovalStore::new(temp.path());
+            store.issue_with_payload(&r, &wire)?;
+            store.mark_hosted_turn(&r.session, &r.request)?;
+            let expected = HostedApprovalResponse { actor: &r.actor, payload: &wire };
+            let decision = if attested {
+                store.resolve_hosted_human(&r.session, &r.request, ReviewDecision::Approved,
+                    None, expected, &clock, &human, &tenant)?
+            } else {
+                store.resolve_hosted_response(&r.session, &r.request, ReviewDecision::Approved,
+                    None, expected, &clock)?
+            };
+            assert_eq!(store.witnessed_history_review(&decision, &wire, &clock), attested);
+            assert!(!store.witnessed_history_review(&decision, &wire, &end));
+            let mut other = wire.clone();
+            other["kind"]["arguments"]["hosted_review"]["through_revision"] = serde_json::json!(129);
+            assert!(!store.witnessed_history_review(&decision, &other, &clock));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_current_independent_hosted_human_can_review_a_job() -> TestResult {
+        use harw_types::{IngressSurface, PermissionTier, WorkspaceId};
+        let human = Principal::trusted_ingress(PrincipalKind::Human, "alice",
+            IngressSurface::Tui, PermissionTier::Operator);
+        let model = Principal::trusted_ingress(PrincipalKind::Model, "worker",
+            IngressSurface::Child, PermissionTier::Observer);
+        let tenant = TenantId::from_str("tenant");
+        let mut r = record();
+        r.tenant = Some(tenant.clone());
+        let scope = harw_job_core::JobScope::new(tenant.clone(),
+            WorkspaceId::from_str("project"), r.actor.clone());
+        let clock = at_offset_mins(1)?;
+        let end = at_offset_mins(4)?;
+        let payload = serde_json::json!({"id":r.request.as_str(), "timeout_at":end.now(),
+            "kind": {"kind":"dynamic_tool", "arguments": {
+                "actor": model, "reviewer": human, "scope": scope, "session": r.session,
+                "call": r.call_id,
+            }}
+        });
+        for attested in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let store = ApprovalStore::new(temp.path());
+            store.issue_with_payload(&r, &payload)?;
+            store.mark_hosted_turn(&r.session, &r.request)?;
+            let expected = || HostedApprovalResponse { actor: &r.actor, payload: &payload };
+            assert!(store.resolve_hosted_human(&r.session, &r.request, ReviewDecision::ApprovedOnce,
+                None, expected(), &clock, &model, &tenant).is_err());
+            if attested {
+                store.resolve_hosted_human(&r.session, &r.request, ReviewDecision::ApprovedOnce,
+                    None, expected(), &clock, &human, &tenant)?;
+            } else {
+                store.resolve_hosted_response(&r.session, &r.request, ReviewDecision::ApprovedOnce,
+                    None, expected(), &clock)?;
+            }
+            let mut review = HostedJobReview {
+                session: &r.session, call: &r.call_id, request: &r.request,
+                payload: &payload, scope: &scope, actor: &model, reviewer: &r.actor,
+                reviewer_principal: &human,
+            };
+            assert_eq!(store.verify_hosted_job(&review, &clock).is_ok(), attested);
+            assert!(store.verify_hosted_job(&review, &end).is_err());
+            review.actor = &human;
+            assert!(store.verify_hosted_job(&review, &clock).is_err());
+            let swapped = ToolCallId::from_str("different");
+            review.actor = &model;
+            review.call = &swapped;
+            assert!(store.verify_hosted_job(&review, &clock).is_err());
+        }
+        Ok(())
     }
 
     #[test]

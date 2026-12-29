@@ -534,10 +534,7 @@ pub fn job_store_root(context: &ResolvedHomeContext) -> Option<PathBuf> {
 /// ledger of its part.
 #[must_use]
 pub fn ledger_matches(context: &ResolvedHomeContext, jobs: &JobStore) -> bool {
-    context
-        .memory
-        .part_layout()
-        .is_none_or(|layout| jobs.root().parent() == Some(layout.root.as_path()))
+    job_store_root(context).is_some_and(|root| jobs.root() == root.join("jobs"))
 }
 
 /// Opens the HOT/WARM/COLD tier: the one of the part, or `ordinary_root` for an
@@ -600,6 +597,19 @@ impl SharedFactReader {
                 None
             }
         }
+    }
+
+    /// Recheck both sides of selection. Automatic context never borrows the
+    /// looser explicit list/search path or records usage in a foreign store.
+    pub(crate) fn auto_recall(&self) -> RuntimeResult<Vec<(Fact, harw_types::ContentDigest)>> {
+        recheck(&self.context)?;
+        let mut selected = self.store.auto_recall_facts(FactScope::Global)
+            .map_err(|_| store_error("shared recall unavailable"))?;
+        selected.retain(|(fact, _)| {
+            allows_fact_origin(&self.context.memory, &self.store.origin_of(fact, |_| false))
+        });
+        recheck(&self.context)?;
+        Ok(selected)
     }
 
     /// All visible facts, newest first. Empty if the rights changed.
@@ -2161,7 +2171,8 @@ mod tests {
             harw_home::knowledge_dir(&world.profile_dir())
         );
         assert_eq!(job_store_root(&context), Some(world.profile_dir()));
-        assert!(ledger_matches(
+        assert!(ledger_matches(&context, &JobStore::new(&world.profile_dir())));
+        assert!(!ledger_matches(
             &context,
             &JobStore::new(Path::new("/nonexistent/jobs"))
         ));
@@ -2195,6 +2206,7 @@ mod tests {
 
         assert_eq!(job_store_root(&context), Some(part.clone()));
         assert!(ledger_matches(&context, &JobStore::new(&part)));
+        assert!(!ledger_matches(&context, &JobStore::new(&part.join("knowledge"))));
         assert!(!ledger_matches(
             &context,
             &JobStore::new(&world.profile_dir())

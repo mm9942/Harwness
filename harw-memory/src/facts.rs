@@ -1219,6 +1219,34 @@ fn read_optional_no_symlink(path: &Path, mode: FactRead) -> MemoryResult<Option<
 // FactStore
 // ---------------------------------------------------------------------
 
+const MAX_RECALL_BYTES: usize = 16 * 1024;
+
+/// Unlike explicit legacy reads, automatic selection must never infer a name,
+/// scope, date or classification. Round-tripping also rejects duplicate keys.
+fn decode_auto_recall(
+    scope: FactScope,
+    name: &str,
+    bytes: &[u8],
+    now: OffsetDateTime,
+) -> Option<(Fact, FactTerms)> {
+    if !FactStore::is_valid_name(name) || bytes.len() > MAX_RECALL_BYTES {
+        return None;
+    }
+    let raw = std::str::from_utf8(bytes).ok()?;
+    let (fact, terms) = fact_from_markdown(raw, name, scope).ok()?;
+    if fact.name != name
+        || fact.scope != scope
+        || !terms.auto_recall(now)
+        || !(0.0..=1.0).contains(&fact.confidence)
+        || fact.created > fact.updated
+        || fact.updated > now
+        || to_markdown(&fact, terms).as_bytes() != bytes
+    {
+        return None;
+    }
+    Some((fact, terms))
+}
+
 /// A normal, valid, exact-revision fact from one already-authorized mounted
 /// record. This contains no approval or proof that a source claim is true.
 /// The trusted host must independently bind the record to the current part,
@@ -1681,23 +1709,11 @@ impl FactStore {
         expected: &OriginLabel,
         now: OffsetDateTime,
     ) -> Option<NativeRecallSnapshot> {
-        if !matches!(expected, OriginLabel::Project(_))
-            || !Self::is_valid_name(name)
-            || bytes.len() > 16 * 1024
-        {
+        if !matches!(expected, OriginLabel::Project(_)) {
             return None;
         }
-        let raw = std::str::from_utf8(bytes).ok()?;
-        let (fact, terms) = fact_from_markdown(raw, name, FactScope::Project).ok()?;
-        if fact.name != name
-            || fact.scope != FactScope::Project
-            || !terms.auto_recall(now)
-            || !(0.0..=1.0).contains(&fact.confidence)
-            || fact.created > fact.updated
-            || fact.updated > now
-            || Origin::from_sources(&fact.sources, |_| false) != Origin::from(expected)
-            || to_markdown(&fact, terms).as_bytes() != bytes
-        {
+        let (fact, _) = decode_auto_recall(FactScope::Project, name, bytes, now)?;
+        if Origin::from_sources(&fact.sources, |_| false) != Origin::from(expected) {
             return None;
         }
         Some(NativeRecallSnapshot {
@@ -1722,7 +1738,7 @@ impl FactStore {
         let Some(bytes) = read_optional_no_symlink(
             &path,
             FactRead::Mounted {
-                max_bytes: 16 * 1024,
+                max_bytes: MAX_RECALL_BYTES,
             },
         )?
         else {
@@ -1756,6 +1772,111 @@ impl FactStore {
         fact_from_markdown(&raw, name, self.scope)
             .map(Some)
             .map_err(|reason| MemoryError::FrontmatterInvalid { path, reason })
+    }
+
+    /// One bounded read per record for automatic context selection, newest
+    /// first. Each revision covers the same bytes as its fact and terms.
+    /// The caller owns authorization of the store and its ancestry,
+    /// including origin filtering for shared stores. A matching scope alone
+    /// grants no read rights. Unclassified or noncanonical facts are omitted.
+    ///
+    /// # Errors
+    /// A mismatched store, unsafe directory or file, or failed read invalidates
+    /// the selection. Callers must not substitute an explicit list or search.
+    #[cfg(unix)]
+    pub fn auto_recall_facts(
+        &self,
+        expected: FactScope,
+    ) -> MemoryResult<Vec<(Fact, harw_types::ContentDigest)>> {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::MetadataExt;
+
+        let failed = |source| MemoryError::Io {
+            path: self.root.join("facts"),
+            source,
+        };
+        let denied = || failed(io::ErrorKind::PermissionDenied.into());
+        if self.scope != expected {
+            return Err(denied());
+        }
+        let root = fs::File::from(harw_fsutil::open_dir_nofollow(&self.root).map_err(failed)?);
+        harw_fsutil::ensure_owned_directory(&root).map_err(failed)?;
+        let facts = Path::new("facts");
+        let dir = harw_fsutil::open_dir_at(root.as_fd(), facts).map_err(failed)?;
+        harw_fsutil::ensure_owned_directory(&dir).map_err(failed)?;
+        let mut selected = Vec::new();
+        let now = OffsetDateTime::now_utc();
+        for entry in harw_fsutil::read_dir_names(dir.as_fd()).map_err(failed)? {
+            let Some(name) = entry.to_str().and_then(|s| s.strip_suffix(".md")) else {
+                continue;
+            };
+            if !Self::is_valid_name(name) {
+                continue;
+            }
+            let path = Path::new(&entry);
+            let record = harw_fsutil::open_beneath(
+                dir.as_fd(),
+                path,
+                harw_fsutil::OpenMode::read_only(),
+            )
+            .map_err(failed)?;
+            harw_fsutil::ensure_private_regular(&record).map_err(failed)?;
+            if record.metadata().map_err(failed)?.nlink() != 1 {
+                return Err(denied());
+            }
+            let mut bytes = Vec::new();
+            (&record)
+                .take(MAX_RECALL_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(failed)?;
+            if !harw_fsutil::same_file_at(dir.as_fd(), path, &record).map_err(failed)?
+                || record.metadata().map_err(failed)?.nlink() != 1
+            {
+                return Err(denied());
+            }
+            let Some((fact, terms)) = decode_auto_recall(expected, name, &bytes, now) else {
+                continue;
+            };
+            if expected == FactScope::Project
+                && let Some(origin) = self.origin_label()
+                && (!matches!(origin, OriginLabel::Project(_))
+                    || self.origin_of(&fact, |_| false) != Origin::from(origin))
+            {
+                continue;
+            }
+            selected.push((fact, terms, harw_types::ContentDigest::of(&bytes)));
+        }
+        let current = fs::File::from(harw_fsutil::open_dir_nofollow(&self.root).map_err(failed)?);
+        let before = root.metadata().map_err(failed)?;
+        let after = current.metadata().map_err(failed)?;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino())
+            || !harw_fsutil::same_file_at(current.as_fd(), facts, &dir).map_err(failed)?
+        {
+            return Err(denied());
+        }
+        let finished = OffsetDateTime::now_utc();
+        let mut facts: Vec<_> = selected
+            .into_iter()
+            .filter(|(fact, terms, _)| fact.updated <= finished && terms.auto_recall(finished))
+            .map(|(fact, _, digest)| (fact, digest))
+            .collect();
+        facts.sort_by(|(a, _), (b, _)| b.updated.cmp(&a.updated).then_with(|| a.name.cmp(&b.name)));
+        Ok(facts)
+    }
+
+    /// Automatic recall requires verified directory and file descriptors.
+    ///
+    /// # Errors
+    /// Unsupported where that confinement is unavailable.
+    #[cfg(not(unix))]
+    pub fn auto_recall_facts(
+        &self,
+        _expected: FactScope,
+    ) -> MemoryResult<Vec<(Fact, harw_types::ContentDigest)>> {
+        Err(MemoryError::Io {
+            path: self.root.join("facts"),
+            source: io::ErrorKind::Unsupported.into(),
+        })
     }
 
     /// Listet alle gültigen Fakten, sortiert nach `updated` absteigend.
@@ -1841,22 +1962,45 @@ impl FactStore {
     /// # Errors
     /// Fehler von [`Self::list`].
     pub fn search(&self, keywords: &[&str], limit: usize) -> MemoryResult<Vec<Fact>> {
-        let facts = self.list()?;
+        Ok(Self::rank_by_keywords(self.list()?, keywords, limit, |fact| fact))
+    }
+
+    /// Rank only the supplied selection, without reopening the store. For
+    /// automatic recall, filter the snapshot by current access before ranking
+    /// so inaccessible records cannot displace visible ones at the cutoff.
+    #[must_use]
+    pub fn rank_recall(
+        facts: Vec<(Fact, harw_types::ContentDigest)>,
+        keywords: &[&str],
+        limit: usize,
+    ) -> Vec<(Fact, harw_types::ContentDigest)> {
+        Self::rank_by_keywords(facts, keywords, limit, |(fact, _)| fact)
+    }
+
+    fn rank_by_keywords<T>(
+        facts: Vec<T>,
+        keywords: &[&str],
+        limit: usize,
+        fact_of: impl Fn(&T) -> &Fact,
+    ) -> Vec<T> {
         let lowered: Vec<String> = keywords
             .iter()
             .map(|k| k.to_lowercase())
             .filter(|k| !k.is_empty())
             .collect();
-        let mut scored: Vec<(i64, Fact)> = facts
+        let mut scored: Vec<(i64, T)> = facts
             .into_iter()
             .filter_map(|fact| {
-                let score = score_fact(&fact, &lowered);
+                let score = score_fact(fact_of(&fact), &lowered);
                 (score > 0).then_some((score, fact))
             })
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.updated.cmp(&a.1.updated)));
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| fact_of(&b.1).updated.cmp(&fact_of(&a.1).updated))
+        });
         scored.truncate(limit);
-        Ok(scored.into_iter().map(|(_, fact)| fact).collect())
+        scored.into_iter().map(|(_, fact)| fact).collect()
     }
 
     /// Regeneriert `MEMORY.md`: eine Überschrift je [`FactType`] (in
@@ -3481,6 +3625,135 @@ mod tests {
             later.strictest(terms(Normal, Some(now))),
             terms(Normal, Some(now))
         );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn auto_recall_without_confined_open_is_unsupported() -> TestResult {
+        let root = tmp_root("no-confined-open");
+        let store = FactStore::open(&root, FactScope::Global).map_err(ctx("open"))?;
+        assert!(matches!(
+            store.auto_recall_facts(FactScope::Global),
+            Err(MemoryError::Io { source, .. }) if source.kind() == io::ErrorKind::Unsupported
+        ));
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_recall_binds_terms_origin_and_revision_to_the_same_record() -> TestResult {
+        let root = tmp_root("auto-recall");
+        let own = project_origin('a')?;
+        let other = project_origin('b')?;
+        let store = FactStore::open(&root, FactScope::Project)
+            .map_err(ctx("open"))?
+            .with_origin(own.clone());
+        let normal = FactTerms {
+            sensitivity: Sensitivity::Normal,
+            valid_until: None,
+        };
+        store.write_with_terms(&sample_fact("one"), normal).map_err(ctx("write"))?;
+        let path = store.path_for("one").map_err(ctx("path"))?;
+        let original = fs::read_to_string(&path).map_err(ctx("read"))?;
+        let recall = || store.auto_recall_facts(FactScope::Project).map_err(ctx("recall"));
+        assert!(store.auto_recall_facts(FactScope::Global).is_err());
+        let first = recall()?;
+        let [(fact, revision)] = first.as_slice() else {
+            return Err(TestError::Missing("one eligible fact"));
+        };
+        assert_eq!(*revision, harw_types::ContentDigest::of(original.as_bytes()));
+        let mut future = fact.clone();
+        future.updated += Duration::days(1);
+        let mut inverted = fact.clone();
+        inverted.created = inverted.updated + Duration::seconds(1);
+        let expired = FactTerms {
+            valid_until: Some(OffsetDateTime::UNIX_EPOCH),
+            ..normal
+        };
+        for changed in [
+            original.replace("name: one", "name: two"),
+            original.replace("scope: project", "scope: global"),
+            original.replace("scope: project\n", ""),
+            original.replace("sensitivity: normal", "sensitivity: sensitive"),
+            original.replace("sensitivity: normal\n", ""),
+            original.replace("sensitivity: normal", "sensitivity: sensitive\nsensitivity: normal"),
+            original.replace(&own.as_source(), &other.as_source()),
+            original.replace("confidence: 0.80", "confidence: NaN"),
+            to_markdown(&future, normal),
+            to_markdown(&inverted, normal),
+            to_markdown(fact, expired),
+            format!("{original}{}", "x".repeat(MAX_RECALL_BYTES)),
+        ] {
+            assert_ne!(original, changed);
+            fs::write(&path, changed).map_err(ctx("mutate"))?;
+            assert!(recall()?.is_empty());
+        }
+        let updated_terms = FactTerms {
+            valid_until: Some(OffsetDateTime::now_utc() + Duration::days(1)),
+            ..normal
+        };
+        fs::write(&path, to_markdown(fact, updated_terms)).map_err(ctx("renew terms"))?;
+        let later = recall()?;
+        let [(same, new_revision)] = later.as_slice() else {
+            return Err(TestError::Missing("renewed fact"));
+        };
+        assert_eq!(fact, same);
+        assert_ne!(revision, new_revision);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rank_recall_keeps_selected_revisions_and_never_rereads_or_writes_usage() -> TestResult {
+        let root = tmp_root("rank-recall");
+        let store = FactStore::open(&root, FactScope::Global).map_err(ctx("open"))?;
+        let normal = FactTerms {
+            sensitivity: Sensitivity::Normal,
+            valid_until: None,
+        };
+        for name in ["needle", "other", "private"] {
+            let mut fact = sample_fact(name);
+            fact.scope = FactScope::Global;
+            fact.body = "needle".to_owned();
+            if name == "private" {
+                store.write(&fact).map_err(ctx("unclassified"))?;
+            } else {
+                store.write_with_terms(&fact, normal).map_err(ctx("write"))?;
+            }
+        }
+        assert_eq!(store.search(&["needle"], 10).map_err(ctx("explicit"))?.len(), 3);
+        let selected = store.auto_recall_facts(FactScope::Global).map_err(ctx("snapshot"))?;
+        assert_eq!(selected.len(), 2);
+        let winner = selected.iter().find(|(fact, _)| fact.name == "needle")
+            .ok_or(TestError::Missing("eligible winner"))?.clone();
+        assert!(store.usage("needle").is_none());
+        fs::remove_dir_all(&root).map_err(ctx("remove store"))?;
+        assert!(FactStore::rank_recall(selected.clone(), &["needle"], 0).is_empty());
+        assert!(FactStore::rank_recall(selected.clone(), &["absent"], 10).is_empty());
+        assert_eq!(FactStore::rank_recall(selected, &["NEEDLE"], 1), vec![winner]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_recall_refuses_hardlinks_and_swapped_facts_directory() -> TestResult {
+        let root = tmp_root("recall-links");
+        let store = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
+        store.write_with_terms(
+            &sample_fact("one"),
+            FactTerms { sensitivity: Sensitivity::Normal, valid_until: None },
+        ).map_err(ctx("write"))?;
+        let path = store.path_for("one").map_err(ctx("path"))?;
+        fs::hard_link(&path, root.join("alias")).map_err(ctx("link"))?;
+        assert!(store.auto_recall_facts(FactScope::Project).is_err());
+        fs::remove_file(root.join("alias")).map_err(ctx("unlink"))?;
+        fs::rename(root.join("facts"), root.join("redirect")).map_err(ctx("rename"))?;
+        std::os::unix::fs::symlink("redirect", root.join("facts")).map_err(ctx("redirect"))?;
+        assert!(store.auto_recall_facts(FactScope::Project).is_err());
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]

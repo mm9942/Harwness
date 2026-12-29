@@ -52,6 +52,21 @@ pub enum AgentAction {
         #[arg(value_name = "NAME|PFAD", value_hint = ValueHint::AnyPath)]
         targets: Vec<String>,
     },
+    /// Prüft ein lokales Relationspaket und dessen UIA-Artefakt ohne Build oder Aktivierung.
+    CheckRelations {
+        /// Vertrauenswürdiges lokales Eingabeverzeichnis.
+        #[arg(value_name = "VERZEICHNIS", value_hint = ValueHint::DirPath)]
+        directory: PathBuf,
+        /// Separat freigegebener Digest der Relations-IR.
+        #[arg(long, value_parser = harw_agent_compiler::commands::parse_work_release)]
+        release: String,
+        /// Separat freigegebener Digest des Feldlayouts.
+        #[arg(long, value_parser = harw_agent_compiler::commands::parse_work_release)]
+        layout: String,
+        /// Erwartetes Ziel-Triple.
+        #[arg(long, value_name = "TRIPLE")]
+        target: String,
+    },
     /// Kompiliert einen Agenten nach `~/.harw/bin/<name>` (versioniert).
     Build {
         /// Definitionsname oder Pfad.
@@ -61,7 +76,7 @@ pub enum AgentAction {
         /// cli, repl, mcp, http, tui.
         #[arg(long = "interface", value_delimiter = ',', value_name = "LISTE")]
         interface: Vec<String>,
-        /// Natives Backend: erzeugte Crate plus `cargo build --release`.
+        /// Wählt das native Backend. Ohne `--check-work-product` baut Cargo die erzeugte Crate.
         #[arg(long, conflicts_with = "artifact_only")]
         native: bool,
         /// Nur das Artefakt (`.harwa`), ohne Runner.
@@ -80,6 +95,22 @@ pub enum AgentAction {
         /// Installationsvermerk von `make install`).
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         harw_src: Option<PathBuf>,
+        /// Bindet das Work-Modell der UIA an den freigegebenen ModelIR-Digest (64 Hexzeichen).
+        #[arg(
+            long,
+            value_name = "DIGEST",
+            value_parser = harw_agent_compiler::commands::parse_work_release,
+            requires_all = ["native", "harw_src"],
+            conflicts_with_all = ["runner", "artifact_only"]
+        )]
+        work_release: Option<String>,
+        /// Prüft das ausgewählte Work-Produkt ohne Cargo-Aufruf, Installation oder Ausführung.
+        #[arg(
+            long,
+            requires_all = ["native", "harw_src", "work_release"],
+            conflicts_with_all = ["runner", "artifact_only", "output"]
+        )]
+        check_work_product: bool,
         /// Auswahl des eingebetteten Transports durch den Betreiber.
         #[arg(long, value_name = "PROFIL")]
         transport_profile: Option<harw_agent_artifact::TransportProfile>,

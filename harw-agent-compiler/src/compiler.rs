@@ -277,6 +277,37 @@ impl Compiler {
         })
     }
 
+    /// A configured layer or standalone build cannot replace any seat in
+    /// an assigned chain, including via a different filename or a shadow ID.
+    fn check_assigned_ancestry(
+        &self, entry: &DefinitionEntry, unit: &CompileUnit, stack: &[String],
+    ) -> Result<(), CompileError> {
+        use crate::discovery::Origin;
+        let defaults = crate::builtins::require_builtin_defaults()?;
+        for name in [&entry.name, &unit.ir.id.name, &unit.ir.specialization] {
+            let Some(chain) = defaults.assigned_ancestry(name) else { continue };
+            let builtin = self.ceilings.role(name);
+            if chain.is_empty() || entry.origin != Origin::BuiltIn || entry.name != *name
+                || !builtin.is_some_and(|ir| ir.compute_snapshot() == unit.ir.compute_snapshot())
+                || stack.len() < chain.len()
+                || !stack.iter().rev().zip(chain.iter().rev()).all(|(actual, required)| {
+                    actual == *required && self.sources.find(actual).is_some_and(|parent| {
+                        parent.origin == Origin::BuiltIn && self.ceilings.role(required)
+                            .is_some_and(|ir| ir.id == parent.id && ir.role == parent.role
+                                && self.front_end(parent).is_ok_and(|lowered| {
+                                    ir.compute_snapshot() == lowered.ir.compute_snapshot()
+                                }))
+                    })
+                })
+            {
+                return Err(CompileError::Other(format!(
+                    "assigned role {name} requires its exact built-in parent chain"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Front end, passes and the final snapshot, without the artifact.
     fn compile_unit(
         &self,
@@ -285,6 +316,7 @@ impl Compiler {
         root: bool,
     ) -> Result<(CompileUnit, Diagnostics), CompileError> {
         let mut unit = self.front_end(entry)?;
+        self.check_assigned_ancestry(entry, &unit, stack)?;
         unit.depth = u32::try_from(stack.len()).unwrap_or(u32::MAX);
         crate::uia::embed_uia_bundle(&mut unit);
         if root {

@@ -68,6 +68,21 @@ pub(super) struct BoundPersonalRecall {
     pub processor_route: String,
 }
 
+// A fact disclosure is specific to one foreground conversation. Other
+// personal purposes have their own contracts, even on the same processor.
+fn valid_recall_turn(turn: &PersonalTurnCheck<'_>, route: &str) -> bool {
+    turn.purpose == PersonalTurnPurpose::Converse
+        && turn.expected_head.live == 0
+        && turn.binding.instance.validate().is_ok()
+        && turn.binding.definition.validate().is_ok()
+        && !turn.provider.as_str().trim().is_empty()
+        && !turn.model.as_str().trim().is_empty()
+        && !route.is_empty()
+        && route.len() <= 256
+        && route.trim() == route
+        && !route.chars().any(char::is_control)
+}
+
 impl BoundPersonalRecall {
     pub(super) fn prepare(
         self,
@@ -79,9 +94,15 @@ impl BoundPersonalRecall {
         let recheck_input = Arc::new(input);
         let send_input = Arc::clone(&recheck_input);
         let check = Arc::clone(&prepared.provider_check);
+        let original_expiry = prepared.commit_expires_at;
         prepared.provider_check = Arc::new(move || {
-            self.prepare_current(&send_input).is_ok_and(|current| {
-                current.fragment.digest == digest && (current.provider_check)() && check()
+            // Check the original grant before touching the store. A later
+            // approval of identical text cannot extend this prepared turn.
+            check() && self.prepare_current(&send_input).is_ok_and(|current| {
+                current.fragment.digest == digest
+                    && current.commit_expires_at == original_expiry
+                    && (current.provider_check)()
+                    && check()
             })
         });
         let gate = Arc::clone(&prepared.commit_gate);
@@ -130,6 +151,9 @@ impl BoundPersonalRecall {
             model: &self.model,
             purpose: self.purpose,
         };
+        if !valid_recall_turn(&turn, route.route) {
+            return Err(denied());
+        }
         let mount = PersonalRecallMount::from_verified_mount(&self.binding, source, &input.store)?;
         mount.prepare(&turn, route, &input.fact_name, input.authority.as_ref())
     }
@@ -431,7 +455,9 @@ impl PreparedPersonalRecall {
         turn: &PersonalTurnCheck<'_>,
         processor_route: &str,
     ) -> RuntimeResult<(Fragment, PersonalRecallSendCheck, super::DisclosureCommit)> {
-        if &self.binding != turn.binding
+        if !valid_recall_turn(turn, processor_route)
+            || jiff::Timestamp::now() >= self.commit_expires_at
+            || &self.binding != turn.binding
             || self.expected_head != turn.expected_head
             || &self.message_id != turn.message_id
             || self.message_digest != turn.message_digest
@@ -444,7 +470,14 @@ impl PreparedPersonalRecall {
         }
         let gate = self.commit_gate;
         let expires_at = self.commit_expires_at;
+        let original = self.provider_check;
+        let send: PersonalRecallSendCheck = Arc::new(move || {
+            jiff::Timestamp::now() < expires_at && original() && jiff::Timestamp::now() < expires_at
+        });
         let commit: PersonalRecallCommitGate = Arc::new(move |append| {
+            if jiff::Timestamp::now() >= expires_at {
+                return Err(recall_commit_denied());
+            }
             gate(&mut || {
                 // A shared disclosure lock excludes a concurrent withdrawal,
                 // but the grant can expire during configuration and fact I/O.
@@ -454,7 +487,7 @@ impl PreparedPersonalRecall {
                 append()
             })
         });
-        Ok((self.fragment, self.provider_check, (commit, expires_at)))
+        Ok((self.fragment, send, (commit, expires_at)))
     }
 }
 
@@ -528,6 +561,9 @@ impl<'store> PersonalRecallMount<'store> {
         let (commit_gate, commit_expires_at) = authority
             .commit_gate(&check, fragment_digest)
             .ok_or_else(denied)?;
+        if jiff::Timestamp::now() >= commit_expires_at {
+            return Err(denied());
+        }
         Ok(PreparedPersonalRecall {
             binding: turn.binding.clone(),
             expected_head: turn.expected_head,
@@ -569,13 +605,10 @@ impl<'store> PersonalRecallMount<'store> {
             PersonalRecallRoute<'turn>,
         ) -> Option<CurrentFactAccess<'turn>>,
     ) -> RuntimeResult<Option<Fragment>> {
-        if turn.binding != self.binding
+        if !valid_recall_turn(turn, route.route)
+            || turn.binding != self.binding
             || turn.provider != route.provider
             || turn.model != route.model
-            || route.route.is_empty()
-            || route.route.len() > 256
-            || route.route.trim() != route.route
-            || route.route.chars().any(char::is_control)
         {
             return Err(denied());
         }

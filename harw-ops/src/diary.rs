@@ -125,6 +125,7 @@ async fn diary(ctx: &OpContext, args: DiaryArgs) -> Result<OpOutput, OpError> {
 
 /// Wählt den Speicher der Sitzung und führt den Subcommand aus.
 fn dispatch(ctx: &OpContext, args: &DiaryArgs) -> Result<OpOutput, OpError> {
+    crate::plan::require_principal(ctx)?;
     let writes = args.tokens.first().map(String::as_str) == Some("note");
     if writes {
         project_memory::resolve_learnable(ctx)?;
@@ -133,6 +134,9 @@ fn dispatch(ctx: &OpContext, args: &DiaryArgs) -> Result<OpOutput, OpError> {
     let caller = KnowledgeCaller::from_context(ctx);
     let now = jiff::Timestamp::now();
     let output = run_diary_as(&store, &caller, &args.tokens, now)?;
+    if let Some(scope) = project_memory::resolve(ctx)? {
+        scope.check_current()?;
+    }
     if writes {
         publish_knowledge(
             ctx,
@@ -181,11 +185,29 @@ pub fn run_diary_as(
         None => show(store, caller, &[], now),
         Some("show") => show(store, caller, args.rest(), now),
         Some("today") => show(store, caller, &[], now),
-        Some("note") => note(store, &caller.agent, &args.rest_text(), now),
+        Some("note") if caller.can_read(&VisibilityScope::OperatorOnly) => {
+            note(store, &caller.agent, &args.rest_text(), now)
+        }
+        Some("note") => Err(OpError::NotAvailable("Nur der Operator kann eine Notiz schreiben".into())),
         Some("search") => search(store, caller, args.rest(), now),
         Some("agents") => agents(store, caller),
         // `/diary <agent>` ist Kurzform von `/diary show <agent>`.
         Some(_) => show(store, caller, tokens, now),
+    }
+}
+
+/// Operator reads of a dedicated store must not release another project's
+/// entries from the same physical day. The unlabelled shared profile keeps
+/// its existing operator read scope. This is not a learning grant.
+pub(crate) fn operator_origins(store: &KnowledgeStore) -> harw_knowledge::OriginFilter {
+    use harw_knowledge::{KnowledgeOrigin, OriginFilter, OriginProjects};
+    match store.write_origin() {
+        KnowledgeOrigin::Project(id) => OriginFilter {
+            projects: OriginProjects::Only([id.clone()].into_iter().collect()),
+            ..OriginFilter::default()
+        },
+        KnowledgeOrigin::General => OriginFilter { general: true, ..OriginFilter::default() },
+        KnowledgeOrigin::Unknown => OriginFilter::any(),
     }
 }
 
@@ -198,12 +220,29 @@ pub fn run_diary_as(
 /// selbst schon eine Auskunft.
 fn agents(store: &KnowledgeStore, caller: &KnowledgeCaller) -> Result<OpOutput, OpError> {
     let operator = caller.viewer == VisibilityScope::OperatorOnly;
-    let agents: Vec<String> = diary::list_agents(store)
-        .map_err(map_knowledge_error)?
-        .into_iter()
-        .filter(|agent| operator || *agent == caller.agent)
-        .map(|agent| agent.as_str().to_owned())
-        .collect();
+    let origins = operator_origins(store);
+    let mut agents = Vec::new();
+    for agent in diary::list_agents(store).map_err(map_knowledge_error)? {
+        if !operator && agent != caller.agent {
+            continue;
+        }
+        if !origins.is_unrestricted() {
+            let mut visible = false;
+            for date in diary::list_days(store, &agent).map_err(map_knowledge_error)? {
+                if diary::read_day_entries_from_origins(store, &agent, &date, &origins)
+                    .map_err(map_knowledge_error)?
+                    .is_some_and(|day| caller.can_read(&day.visibility))
+                {
+                    visible = true;
+                    break;
+                }
+            }
+            if !visible {
+                continue;
+            }
+        }
+        agents.push(agent.as_str().to_owned());
+    }
     let text = if agents.is_empty() {
         "Keine Tagebücher vorhanden.".to_owned()
     } else {
@@ -235,23 +274,26 @@ fn show(
         None => now.strftime("%Y-%m-%d").to_string(),
     };
     let agent = show_agent(&args, caller)?;
-    let day = diary::read_day(store, &agent, &date)
+    // Render text and JSON from one filtered snapshot. Reopening the raw
+    // Markdown after filtering would reintroduce foreign records.
+    let entries = diary::read_day_entries_from_origins(store, &agent, &date, &operator_origins(store))
         .map_err(map_knowledge_error)?
-        .filter(|artifact| caller.can_read(&artifact.frontmatter.visibility));
-    let entries = match &day {
-        Some(_) => diary::read_day_entries(store, &agent, &date)
-            .map_err(map_knowledge_error)?
-            .filter(|structured| caller.can_read(&structured.visibility)),
-        None => None,
-    };
-    let (Some(artifact), Some(entries)) = (day, entries) else {
+        .filter(|day| caller.can_read(&day.visibility));
+    let Some(entries) = entries else {
         return Ok(OpOutput {
             text: format!("Kein sichtbarer Tagebucheintrag für {agent} am {date}."),
             data: Some(day_data(&agent, &date, None)),
         });
     };
+    let mut text = format!("Tagebuch {agent} — {date}");
+    for entry in &entries.entries {
+        text.push_str(&format!(
+            "\n\n### {} — {}\n\n{}",
+            entry.recorded_at.strftime("%H:%M:%S"), entry.trigger.label(), entry.text
+        ));
+    }
     Ok(OpOutput {
-        text: format!("Tagebuch {agent} — {date}\n\n{}", artifact.body.trim_end()),
+        text,
         data: Some(day_data(&agent, &date, Some(&entries))),
     })
 }
@@ -280,7 +322,9 @@ fn show_range(
 ) -> Result<OpOutput, OpError> {
     let agent = show_agent(args, caller)?;
     let (from, to) = date_range(args, now)?;
-    let days: Vec<DiaryDay> = diary::read_range(store, &agent, &from, &to)
+    let days: Vec<DiaryDay> = diary::read_range_from_origins(
+        store, &agent, &from, &to, &operator_origins(store),
+    )
         .map_err(map_knowledge_error)?
         .into_iter()
         .filter(|day| caller.can_read(&day.visibility))
@@ -393,6 +437,7 @@ fn search(
 
     // (Datum, Zeit, Agent, Trigger, Text) aller Treffer.
     let mut hits: Vec<(String, String, String, &'static str, String)> = Vec::new();
+    let origins = operator_origins(store);
     for agent in &agents {
         for date in diary::list_days(store, agent).map_err(map_knowledge_error)? {
             if let Some((from, to)) = &range
@@ -401,7 +446,8 @@ fn search(
                 continue;
             }
             let Some(day) =
-                diary::read_day_entries(store, agent, &date).map_err(map_knowledge_error)?
+                diary::read_day_entries_from_origins(store, agent, &date, &origins)
+                    .map_err(map_knowledge_error)?
             else {
                 continue;
             };
@@ -525,6 +571,12 @@ fn note(
         body: text.to_owned(),
     };
     let artifact = diary::append(store, &entry).map_err(map_knowledge_error)?;
+    if !operator_origins(store).is_unrestricted() {
+        // The persisted entry_count covers all origins in the day.
+        return Ok(OpOutput::from(format!(
+            "Tagebucheintrag für {caller} am {} gespeichert.", now.strftime("%Y-%m-%d")
+        )));
+    }
     let count = artifact
         .frontmatter
         .extra
@@ -579,12 +631,24 @@ pub(crate) mod isolated_support {
     use crate::project_memory::fixture::IsolatedProject;
     use crate::test_support::{TestResult, ctx};
 
+    /// Only explicit test cases exercising an authenticated operator use
+    /// this helper. An empty service map must not grant operator access.
+    pub(crate) fn operator_context(mut services: harw_operations::context::ServiceMap)
+        -> TestResult<OpContext>
+    {
+        use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
+        services.insert(Principal::trusted_ingress(
+            PrincipalKind::Human, "operator", IngressSurface::Cli, PermissionTier::Operator,
+        ));
+        crate::knowledge_test_support::op_context(services)
+    }
+
     /// Kontext des Projekts; eingetragen ist der Speicher des Profils.
     pub(crate) fn context(project: &IsolatedProject) -> TestResult<OpContext> {
         let profile = harw_home::knowledge_dir(&project.profile_dir());
         let mut services = project.services();
         services.insert(Arc::new(KnowledgeStore::new(&profile)));
-        crate::knowledge_test_support::op_context(services)
+        operator_context(services)
     }
 
     /// Verzeichnet die Sitzung als Leser eines fremden Anteils.
@@ -660,6 +724,40 @@ mod tests {
         .map_err(ctx("explicit agent flag succeeds"))?;
         assert_eq!(typed.data, explicit.data);
         std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn project_day_filters_text_json_range_search_and_agent_names() -> TestResult {
+        use harw_knowledge::{KnowledgeOrigin, OriginProjectId};
+        let profile = temporary_store("mixed-diary")?;
+        let project = |digit: &str| -> TestResult<_> {
+            let id = OriginProjectId::parse(&digit.repeat(32)).ok_or(TestError::Missing("project"))?;
+            Ok(profile.clone().with_write_origin(KnowledgeOrigin::Project(id)))
+        };
+        let own = project("a")?;
+        let foreign = project("b")?;
+        let at = noon()?;
+        let agent = AgentId::new("operator");
+        for (store, text) in [(&profile, "entry-unknown"), (&foreign, "entry-foreign"), (&own, "entry-own")] {
+            run_diary(store, &agent, &toks(&["note", text]), at).map_err(ctx("mixed entry"))?;
+        }
+        run_diary(&foreign, &AgentId::new("hidden"), &toks(&["note", "entry-private"]), at)
+            .map_err(ctx("hidden entry"))?;
+        for args in [
+            vec!["today"], vec!["show", "--from=2025-09-24"], vec!["search", "entry"],
+        ] {
+            let output = run_diary(&own, &agent, &toks(&args), at).map_err(ctx("scoped read"))?;
+            let data = output.data.ok_or(TestError::Missing("data"))?.to_string();
+            for text in [output.text, data] {
+                assert!(text.contains("entry-own"));
+                assert!(!text.contains("entry-unknown") && !text.contains("entry-foreign")
+                    && !text.contains("entry-private"));
+            }
+        }
+        let output = run_diary(&own, &agent, &toks(&["agents"]), at).map_err(ctx("agents"))?;
+        assert_eq!(output.data.ok_or(TestError::Missing("agents"))?["agents"], serde_json::json!(["operator"]));
+        std::fs::remove_dir_all(profile.root()).ok();
         Ok(())
     }
 
@@ -765,6 +863,7 @@ mod tests {
             viewer: VisibilityScope::SelfOnly,
             identity: None,
         };
+        assert!(super::run_diary_as(&store, &agent, &toks(&["note", "denied"]), now).is_err());
         let shown = super::run_diary_as(&store, &agent, &toks(&["show", "operator"]), now)
             .map_err(ctx("show as agent"))?;
         assert!(shown.text.starts_with("Kein sichtbarer"), "{}", shown.text);

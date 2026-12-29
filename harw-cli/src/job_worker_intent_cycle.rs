@@ -76,9 +76,9 @@
 //! `intent_cycle.start` from the operator's resolved home); without it
 //! nothing is learned or recalled. Before the driver runs, the matching
 //! project lessons (at most eight lines) are handed to the proposer as
-//! low-trust data (`ModelCycleProposer::with_lessons`). After the run,
-//! whatever its result (wall-clock timeout included), the pending
-//! observations are drained once into project pitfall facts and acknowledged
+//! low-trust data (`ModelCycleProposer::with_lessons`). After the run, only
+//! reviewed completions and fenced negative terminals may publish lessons.
+//! Pending observations are drained into project pitfall facts and acknowledged
 //! under the claim's lease; that also settles entries an earlier claim left
 //! between commit and acknowledgement, including those it committed with a
 //! terminal step: the driver rebinds the cycle to the claim's lease before it
@@ -166,6 +166,11 @@ use harw_job_runtime::{JobClaim, JobKind, JobOutcome, LeaseToken, StoredJob};
 use harw_ops::intent_cycle::IntentCycleJobInput;
 use harw_ops::memory_job::{JobMemory, JobMemoryError, effective_job};
 use harw_plan::PlanNodeKind;
+use harw_plan_bridge::{
+    CycleProposer, CycleRunOutcome, CycleTerminal, ReadOnlyCyclePlan,
+    cycle_benchmark::{Assessment, assess_checkpoint},
+    cycle_compiled::CompiledRead, cycle_spec::Execution,
+};
 use harw_plan_bridge::{
     CeilingReissuer, CycleCheckpoint, CycleDriver, CycleRecord, CycleRunError, CycleStore,
     CycleStoreError, DEFAULT_CACHE_BYTES, DEFAULT_MAX_READ_BYTES, ExplorerCycleExecutor,
@@ -336,6 +341,90 @@ fn memory_refused(claim: &JobClaim, error: JobMemoryError, personal: bool) -> Jo
     }
 }
 
+enum WorkerProposer {
+    Compiled(CompiledRead),
+    Adaptive(ModelCycleProposer),
+}
+
+impl CycleProposer for WorkerProposer {
+    async fn propose(
+        &mut self,
+        admission: &harw_plan_bridge::CycleAdmission,
+        state: &CycleCheckpoint,
+        last_refusal: Option<harw_plan_bridge::CycleRefusal>,
+        cancel: &CancelToken,
+    ) -> Result<harw_plan_bridge::CycleProposal, harw_plan_bridge::StepFailure> {
+        match self {
+            Self::Compiled(read) => read.propose(admission, state, last_refusal, cancel).await,
+            Self::Adaptive(model) => model.propose(admission, state, last_refusal, cancel).await,
+        }
+    }
+}
+
+/// A terminal record can be replayed without consulting the proposer. Check
+/// its lineage again before projecting even a proposed completion to the job.
+fn reviewed_outcome(
+    input: &IntentCycleJobInput,
+    claim: &JobClaim,
+    plan: &ReadOnlyCyclePlan,
+    compiled: Option<&CompiledRead>,
+    result: Result<CycleRunOutcome, CycleRunError>,
+    ledger: &PromptTokenLedger,
+) -> JobOutcome {
+    let mut score = None;
+    if let Ok(CycleRunOutcome::Terminal { terminal: CycleTerminal::CompletionProposed, checkpoint }) = &result {
+        let usage = {
+            let state = ledger.state();
+            if state.unproven_spend || state.rounds_in_flight != 0 {
+                return JobOutcome::Blocked { reason: "cycle usage remains unproven".into() };
+            }
+            ledger.snapshot_of(&state)
+        };
+        if claim.job.budget.max_tokens.is_some_and(|limit| usage.tokens > limit)
+            || claim.job.budget.max_wall.is_some_and(|limit| usage.wall > limit)
+            || claim.job.budget.max_tool_calls.is_some_and(|limit| usage.tool_calls > limit)
+        {
+            return JobOutcome::Failed { reason: "budget: cycle completion exceeds its reservation".into() };
+        }
+        if checkpoint.fence.epoch != claim.token.epoch
+            || checkpoint.fence.sequence != u64::from(checkpoint.transitions_used)
+            || checkpoint.transitions_used > input.spec.limits.max_transitions
+            || plan.verified_criteria_at_completion(checkpoint).is_none()
+        {
+            return JobOutcome::Failed { reason: "cycle completion evidence mismatch".into() };
+        }
+        match (input.spec.execution, compiled) {
+            (Execution::CompiledRead { .. }, Some(read))
+                if read.completed(&plan.admission, checkpoint) && usage.tokens == 0 => {}
+            (Execution::Adaptive, None) => {}
+            (Execution::ScoredAdaptive { .. }, None) => {
+                match assess_checkpoint(&input.spec, plan, checkpoint, &claim.job.id, &usage) {
+                    Assessment::Accepted(verified) => score = Some(verified),
+                    Assessment::Rejected => return JobOutcome::Failed {
+                        reason: "cycle coverage or budget rejected".into(),
+                    },
+                    Assessment::Abstained => return JobOutcome::Blocked {
+                        reason: "cycle measurement incomplete".into(),
+                    },
+                }
+            }
+            _ => return JobOutcome::Failed { reason: "cycle execution lineage mismatch".into() },
+        }
+    }
+    let mut outcome = job_outcome(&input.cycle_id, result);
+    if let (Some(audit), JobOutcome::Succeeded { result }) = (score, &mut outcome) {
+        result["verified_coverage"] = serde_json::json!({
+            "intent_digest": plan.admission.intent().digest,
+            "path_accuracy_milli": audit.path_accuracy_milli,
+            "evidence_coverage_milli": audit.evidence_coverage_milli,
+            "unsupported_claims": audit.unsupported_claims,
+            "tokens": audit.tokens,
+            "wall_ms": audit.wall_ms,
+        });
+    }
+    outcome
+}
+
 /// Executes one claimed intent-cycle job (see module docs).
 pub(super) async fn execute_intent_cycle_claim(
     mut claim: JobClaim,
@@ -374,7 +463,7 @@ pub(super) async fn execute_intent_cycle_claim(
             reason: "intent-cycle input is malformed".to_owned(),
         };
     };
-    let plan = match cycle_input.spec.plan(&cycle_input.intent_id) {
+    let mut plan = match cycle_input.spec.plan(&cycle_input.intent_id) {
         Ok(plan) => plan,
         Err(error) => {
             return JobOutcome::Failed {
@@ -416,6 +505,21 @@ pub(super) async fn execute_intent_cycle_claim(
                     .to_owned(),
         };
     }
+    // Only the reviewed, durable field can select the compiled lane. Verify
+    // the graph pin after checking the claim and canonical workspace.
+    let compiled = match cycle_input.spec.execution {
+        Execution::CompiledRead { definition } => {
+            let Ok(graph) = cycle_input.spec.read_definition() else {
+                return JobOutcome::Failed { reason: "invalid cycle definition".into() };
+            };
+            let Ok((read, bound)) = CompiledRead::bind(graph, work_id.clone(), definition) else {
+                return JobOutcome::Failed { reason: "cycle definition differs from approval".into() };
+            };
+            plan = bound;
+            Some(read)
+        }
+        Execution::Adaptive | Execution::ScoredAdaptive { .. } => None,
+    };
     let authority = sandbox.authority().clone();
     let is_personal = harw_plan_bridge::cycle_job::needs_personal_launcher(record);
     let memory = match open_job_memory(&runtime_root.home, &runtime_root.cwd, &job_store, &stored) {
@@ -462,11 +566,13 @@ pub(super) async fn execute_intent_cycle_claim(
             None
         }
     };
-    let routes = if let Some(model) = exact_model {
-        exact_cycle_route(model)
+    let routes = if compiled.is_some() {
+        None
+    } else if let Some(model) = exact_model {
+        Some(exact_cycle_route(model))
     } else {
         match proposer_routes(context, runtime_root, &job_store, &provider, &claim) {
-            Ok(routes) => routes,
+            Ok(routes) => Some(routes),
             Err(failure) => return route_blocked(&failure),
         }
     };
@@ -551,7 +657,11 @@ pub(super) async fn execute_intent_cycle_claim(
     if let Err(error) = memory.check() {
         return memory_refused(&claim, error, is_personal);
     }
-    let lessons = recall_lessons(learning_root, plan.admission.objective()).await;
+    let lessons = if compiled.is_some() {
+        Vec::new()
+    } else {
+        recall_lessons(learning_root, plan.admission.objective()).await
+    };
 
     let ledger = PromptTokenLedger::persisted(
         claim.job.budget.clone(),
@@ -587,11 +697,15 @@ pub(super) async fn execute_intent_cycle_claim(
         }
         _ => guarded,
     };
-    let proposer = ModelCycleProposer::new(guarded, routes)
-        .with_excerpts(cache.clone())
-        .with_lessons(lessons);
-    let executor =
-        ExplorerCycleExecutor::new(authority.clone(), plan.targets, plan.checks).with_cache(cache);
+    let proposer = match (compiled.clone(), routes) {
+        (Some(read), None) => WorkerProposer::Compiled(read),
+        (None, Some(routes)) => WorkerProposer::Adaptive(ModelCycleProposer::new(guarded, routes)
+            .with_excerpts(cache.clone()).with_lessons(lessons)),
+        _ => return JobOutcome::Failed { reason: "ambiguous cycle execution binding".into() },
+    };
+    let executor = ExplorerCycleExecutor::new(
+        authority.clone(), plan.targets.clone(), plan.checks.clone(),
+    ).with_cache(cache);
     let mut driver = CycleDriver::new(
         Arc::clone(&store),
         proposer,
@@ -618,8 +732,6 @@ pub(super) async fn execute_intent_cycle_claim(
     };
 
     let cycle_id = cycle_input.cycle_id.clone();
-    // Borrow the field up front: `plan.targets`/`plan.checks` were moved out and an
-    // async block captures whole variables, not disjoint fields.
     let admission = &plan.admission;
     let run = async {
         let mut backoff = PROPOSER_RETRY_BACKOFF.iter();
@@ -658,28 +770,31 @@ pub(super) async fn execute_intent_cycle_claim(
         }
     };
     let finished = tokio::time::timeout(remaining, run).await;
-    // Learn from what the run committed, whatever its result; the drain never
-    // changes the outcome. Without a usable project memory nothing is drained:
-    // the observations stay pending.
+    // A failed deterministic check may teach a negative lesson. Failed
+    // review of a purported success, timeout and cancellation may not.
+    let negative_terminal = matches!(
+        &finished,
+        Ok(Ok(CycleRunOutcome::Terminal { terminal, checkpoint }))
+            if *terminal != CycleTerminal::CompletionProposed
+                && checkpoint.terminal == Some(*terminal)
+                && checkpoint.fence.epoch == claim.token.epoch
+                && checkpoint.fence.sequence == u64::from(checkpoint.transitions_used)
+                && checkpoint.intent_id == plan.admission.intent().id
+                && checkpoint.intent_digest == plan.admission.intent().digest
+                && checkpoint.intent_revision == plan.admission.intent().revision
+    );
     let memory_ended = memory.check().err();
-    if memory_ended.is_none() {
-        drain_learning(
-            &job_store,
-            &store,
-            &cycle_id,
-            &claim.token,
-            learning_root,
-            &memory,
-        )
-        .await;
-    }
+    let memory_live = memory_ended.is_none();
     let outcome = match finished {
         Ok(result) => {
             if let Err(error) = &result {
                 let error = withhold_part(&job_store, error);
                 tracing::warn!(work_id = %work_id.as_str(), error = %error, "intent cycle run ended with an error");
             }
-            super::withhold_part_in(&job_store, job_outcome(&cycle_id, result))
+            let reviewed = reviewed_outcome(
+                &cycle_input, &claim, &plan, compiled.as_ref(), result, &ledger,
+            );
+            super::withhold_part_in(&job_store, reviewed)
         }
         Err(_) => JobOutcome::Failed {
             reason: "budget: the intent cycle exceeded its wall-clock budget".to_owned(),
@@ -700,11 +815,27 @@ pub(super) async fn execute_intent_cycle_claim(
     let outcome = ledger.finish(outcome).await;
     // A budget stop surfaces as a blocked/failed proposer; report the budget.
     let outcome = match (outcome, ledger.exceeded()) {
-        (JobOutcome::Blocked { .. } | JobOutcome::Failed { .. }, Some(reason)) => {
+        (JobOutcome::Blocked { .. } | JobOutcome::Failed { .. } | JobOutcome::Succeeded { .. }, Some(reason)) => {
             JobOutcome::Failed { reason }
         }
         (other, _) => other,
     };
+    // Do not publish lessons until the completion proof and the final
+    // ledger flush have both been reviewed. The drain rechecks its lease
+    // and memory access before each effect. Personal jobs have no learning.
+    if !is_personal && memory_live && ledger.exceeded().is_none()
+        && (negative_terminal || matches!(&outcome, JobOutcome::Succeeded { .. }))
+    {
+        drain_learning(
+            &job_store,
+            &store,
+            &cycle_id,
+            &claim.token,
+            learning_root,
+            &memory,
+        )
+        .await;
+    }
     #[cfg(all(target_os = "linux", feature = "onion"))]
     if let Some(execution) = &personal {
         let verified = execution.verify_after_run().await;
@@ -915,8 +1046,8 @@ async fn warm_after_takeover(
 /// under the claim's lease. Does nothing without a learning root and never
 /// fails the claim: the result is only logged.
 ///
-/// Called once, after [`CycleDriver::run`] (on every result, the wall-clock
-/// timeout included). The store fence only lets the lease read and
+/// Called after [`CycleDriver::run`], terminal review and ledger settlement.
+/// The store fence only lets the lease read and
 /// acknowledge the outbox once the cycle is rebound to it, and that rebind
 /// happens inside `CycleDriver::run`; a drain before the run would always be
 /// refused (`NotRebound`). The drain after the run also settles entries an
@@ -928,7 +1059,7 @@ async fn warm_after_takeover(
 /// refused (`NotRebound`) and the entries pending for the next claim.
 /// `store` carries the claim's lease guard: if the job lease expired or was
 /// revoked meanwhile, the read and the decision are refused and no lesson is
-/// written, whichever way the run ended (cancellation and timeout included).
+/// written. Cancellation, timeout and rejected completion skip the drain.
 /// `memory` labels the lessons and is asked again before each of them.
 async fn drain_learning(
     job_store: &JobStore,
@@ -2272,6 +2403,36 @@ mod project_memory_tests {
                 .is_some_and(|name| name.starts_with("pl90-"))
         });
         Ok(found)
+    }
+
+    #[tokio::test]
+    async fn compiled_worker_binds_approval_and_never_asks_model() -> TestResult {
+        let world = world()?;
+        let garden = with_source(world.isolated("garden")?)?;
+        let (_, root) = part(&world, &garden)?;
+        let jobs = Arc::new(JobStore::new(&root));
+        for id in ["compiled-missing", "compiled-pass", "compiled-substitution"] {
+            if id == "compiled-pass" {
+                std::fs::write(garden.join("src/lib.rs"), "pub fn cycle_marker() {}")
+                    .map_err(ctx("write marker"))?;
+            }
+            let mut row = cycle(id, &garden, root.join("memories"))?;
+            let mut input = IntentCycleJobInput::from_job(&row).map_err(ctx("input"))?;
+            let definition = input.spec.read_definition().map_err(ctx("definition"))?.digest();
+            input.spec.execution = Execution::CompiledRead { definition };
+            if id == "compiled-substitution" { input.spec.objective.push('!'); }
+            row.input = serde_json::to_value(input).map_err(ctx("encode"))?;
+            let provider = Steps::new(id, None);
+            let outcome = execute(&world, &garden, &jobs, &row, &provider).await?;
+            match id {
+                "compiled-pass" => assert!(matches!(outcome, JobOutcome::Succeeded { result }
+                    if result["requires_owner_acceptance"] == true && result["sequence"] == 3)),
+                "compiled-missing" => assert!(matches!(outcome, JobOutcome::Blocked { .. })),
+                _ => assert!(matches!(outcome, JobOutcome::Failed { .. })),
+            }
+            assert_eq!(provider.calls(), 0);
+        }
+        Ok(())
     }
 
     #[tokio::test]

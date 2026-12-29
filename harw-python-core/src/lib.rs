@@ -192,7 +192,9 @@ pub use ir::{
     PyPlanDraft, ResourceBounds, SchemaVersion, assemble_catalog, decode_draft,
 };
 pub use operation::{
-    Catalog, ExportCsv, Filter, GroupSum, LoadCsv, OperationDescriptor, may_overlap,
+    AdapterRegistration, Catalog, ExportCsv, Filter, GroupSum, LoadCsv, OperationDescriptor,
+    ReviewAdapterFor, ReviewOperation, first_party_descriptors_adapters as first_party_registrations,
+    may_overlap,
     schema_definitions,
 };
 pub use validate::{CheckedDraft, MAX_EXPRESSION_DEPTH, validate};

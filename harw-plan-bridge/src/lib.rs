@@ -115,6 +115,7 @@ pub mod finding_store;
 pub mod fragment_registry;
 pub mod goal_context;
 pub mod intent_cycle;
+pub mod assigned_read;
 pub mod job_bridge;
 pub mod metrics;
 pub mod plan_context;

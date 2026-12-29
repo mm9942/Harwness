@@ -103,6 +103,7 @@ impl RootBudget {
     #[must_use]
     pub const fn unbounded_local() -> Self {
         Self {
+            max_tool_calls: None,
             max_model_rounds: LOCAL_MAX_ROUNDS,
             max_total_tokens: LOCAL_MAX_TOKENS,
             max_wall: Duration::from_secs(LOCAL_MAX_WALL_SECS),
@@ -163,11 +164,13 @@ impl RootBudget {
             // nimmt und nie erweitert.
             EntryKind::CompiledAgent => Self::unbounded_local(),
             EntryKind::McpServe | EntryKind::JobPrompt | EntryKind::JobPlanNode => Self {
+                max_tool_calls: None,
                 max_model_rounds: JOB_MAX_ROUNDS,
                 max_total_tokens: JOB_MAX_TOKENS,
                 max_wall: Duration::from_secs(JOB_MAX_WALL_SECS),
             },
             EntryKind::GatewayTelegram | EntryKind::GatewayDream => Self {
+                max_tool_calls: None,
                 max_model_rounds: GATEWAY_MAX_ROUNDS,
                 max_total_tokens: GATEWAY_MAX_TOKENS,
                 max_wall: Duration::from_secs(GATEWAY_MAX_WALL_SECS),
@@ -219,6 +222,10 @@ impl RootBudget {
             return base;
         };
         Self {
+            max_tool_calls: match (base.max_tool_calls, budget.max_tool_calls) {
+                (Some(base), Some(requested)) => Some(base.min(requested)),
+                (base, stated) => stated.or(base),
+            },
             max_model_rounds: budget
                 .max_tool_calls
                 .map_or(base.max_model_rounds, |calls| {
@@ -464,6 +471,24 @@ mod tests {
             limits.max_active_children_per_parent,
             usize::from(fallback.max_child_fanout)
         );
+    }
+
+    #[test]
+    fn embedded_tool_limit_is_not_a_round_multiplier() {
+        use crate::assembly::TurnLimits;
+        let config = ResolvedConfig::default();
+        for cap in [0, 1, 2, 7, 8, 9, 64, u32::MAX] {
+            let rights = rights_with_budget(Some(Budget {
+                max_tool_calls: Some(cap), ..Budget::default()
+            }));
+            let root = RootBudget::for_embedded(&rights, &config);
+            let limits = TurnLimits::from_root_budget(&root).to_core();
+            assert_eq!(root.max_tool_calls, Some(cap));
+            assert!(limits.max_tool_calls <= cap);
+            if cap <= 64 {
+                assert_eq!(limits.max_tool_calls, cap);
+            }
+        }
     }
 
     #[test]

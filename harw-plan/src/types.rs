@@ -225,6 +225,8 @@ pub enum EvidenceKind {
     CargoTest,
     /// Ergebnis eines `cargo clippy`-Laufs.
     Clippy,
+    /// A command trace checked against a typed, admitted expectation.
+    VerifiedCommand,
     /// Ein Code-Diff als Nachweis.
     Diff,
     /// Ein Tracing-Span als Nachweis (z. B. zur `TraceEvent`-Verifikation).
@@ -248,6 +250,7 @@ impl fmt::Display for EvidenceKind {
             Self::Finding => "finding",
             Self::CargoTest => "cargo_test",
             Self::Clippy => "clippy",
+            Self::VerifiedCommand => "verified_command",
             Self::Diff => "diff",
             Self::TraceSpan => "trace_span",
             Self::Manual => "manual",
@@ -273,6 +276,7 @@ impl FromStr for EvidenceKind {
             "finding" => Self::Finding,
             "cargo_test" => Self::CargoTest,
             "clippy" => Self::Clippy,
+            "verified_command" => Self::VerifiedCommand,
             "diff" => Self::Diff,
             "trace_span" => Self::TraceSpan,
             "manual" => Self::Manual,
@@ -310,7 +314,7 @@ impl<'de> Deserialize<'de> for EvidenceKind {
 /// [`digest`](Self::digest), ist sein Inhalt zitierfähig — ohne Digest kann
 /// ein Sicherheitsbefund auf nichts zeigen, das sich später als unverändert
 /// nachweisen lässt.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceRef {
     /// Art des Nachweises (siehe [`EvidenceKind`]). Deserialisierung ist
     /// tolerant gegenüber unbekannten oder alternativ geschriebenen
@@ -562,6 +566,7 @@ mod tests {
             (EvidenceKind::Finding, "\"finding\""),
             (EvidenceKind::CargoTest, "\"cargo_test\""),
             (EvidenceKind::Clippy, "\"clippy\""),
+            (EvidenceKind::VerifiedCommand, "\"verified_command\""),
             (EvidenceKind::Diff, "\"diff\""),
             (EvidenceKind::TraceSpan, "\"trace_span\""),
             (EvidenceKind::Manual, "\"manual\""),

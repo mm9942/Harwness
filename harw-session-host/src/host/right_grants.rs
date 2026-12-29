@@ -292,7 +292,7 @@ impl RightGrants {
                 right.id, right.receiver_role, right.receiver
             ));
             let workers = if right.workers.is_empty() {
-                "jeder, den er starten darf".to_owned()
+                "keine bestätigten Worker".to_owned()
             } else {
                 right.workers.join(", ")
             };
@@ -539,7 +539,7 @@ mod tests {
             [
                 "1 befristete(s) Recht(e):",
                 "- right-1 für lead (child-1)",
-                "  Worker: jeder, den er starten darf",
+                "  Worker: keine bestätigten Worker",
                 "  Werkzeuge: fs.write",
                 "  Rechte: WriteWorkspace",
                 "  übrige Starts: 3",

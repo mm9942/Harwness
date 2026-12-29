@@ -39,6 +39,7 @@ harw-core = { path = "../harw-core" }
 harw-explorer = { path = "../harw-explorer" }
 harw-step-list = { path = "../harw-step-list" }
 harw-context = { path = "../harw-context" }
+harw-job-core = { path = "../harw-job-core" }
 harw-lens-types = { path = "../harw-lens-types" }
 harw-extension-api = { path = "../harw-extension-api" }
 # Atomares, überschreibsicheres Schreiben der `/export`-Markdown-Datei (src/export.rs).
@@ -53,6 +54,7 @@ harw-memory = { path = "../harw-memory" }
 harw-ops = { path = "../harw-ops" }
 # Plan- und Ziel-Darstellung in der Verlaufsansicht (`PlanGraphCell`, `GoalCell`).
 harw-plan = { path = "../harw-plan" }
+harw-plan-bridge = { path = "../harw-plan-bridge" }
 harw-protocol = { path = "../harw-protocol" }
 harw-sandbox = { path = "../harw-sandbox" }
 harw-tool-shell = { path = "../harw-tool-shell" }

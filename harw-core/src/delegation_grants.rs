@@ -2,7 +2,7 @@
 //!
 //! What an orchestrator may pass on for good is part of its definition. For a
 //! while it may pass on a little more: the user interface at the root of the
-//! tree asks, the user agrees (or the session runs in full mode), and a
+//! tree asks, the user approves that specific call, and a
 //! *grant* is kept in the `GrantBook`. The orchestrator never uses such a
 //! right itself; it only reaches the workers it starts.
 //!
@@ -28,6 +28,7 @@
 //! called while it is held. Methods that depend on time take `now`.
 
 use crate::activation::SessionActivation;
+use crate::child_controller::assigned_read::{Release, Revocation};
 use crate::mode::InteractionMode;
 use harw_authority::{EgressTarget, NetworkScope, Permission, PermissionRequest, SandboxSpec};
 use harw_extension_api::{
@@ -61,8 +62,6 @@ const ERROR_MAX_CHARS: usize = 200;
 /// Longest question, in characters. A larger request is refused, because the
 /// user must see every right.
 const QUESTION_MAX_CHARS: usize = 4_000;
-/// Names of the way or of the workers shown before `+n`.
-const SHORT_LIST_MAX: usize = 8;
 /// Calls that may wait for an answer at once; the oldest is dropped beyond.
 const PREPARED_MAX: usize = 32;
 /// How long a call may wait for its answer and activation. Longer than the
@@ -109,7 +108,7 @@ impl GrantPolicy {
 
     /// Whether `tool` is excluded from every grant.
     fn never_grants(&self, tool: &str) -> bool {
-        NEVER_GRANTABLE.contains(&tool) || self.never_grantable.contains(tool)
+        !GrantDistribution::transferable(tool) || NEVER_GRANTABLE.contains(&tool) || self.never_grantable.contains(tool)
     }
 
     /// The permission a grantable tool needs. `None` for an excluded tool and
@@ -129,11 +128,22 @@ pub(crate) fn display_name(name: &str) -> String {
 
 // ── The call ───────────────────────────────────────────────────────────────
 
+use harw_agent_dsl::ir_v2::GrantDistribution;
+
+// Omission selects the documented Plan 27 limit, explicit null never does.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 /// The arguments of `agent.grant` as the model wrote them.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawGrantCall {
+    #[serde(default)]
+    distribution: GrantDistribution,
+    #[serde(default, deserialize_with = "present")]
     request_id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     run: Option<String>,
     #[serde(default)]
     tools: Vec<String>,
@@ -143,7 +153,9 @@ struct RawGrantCall {
     workers: Vec<String>,
     #[serde(default)]
     hosts: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
     uses: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
     minutes: Option<u32>,
     #[serde(default)]
     until_run_ends: bool,
@@ -170,6 +182,7 @@ struct GrantLimits {
 /// A parsed, not yet checked call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GrantCall {
+    pub(crate) distribution: GrantDistribution,
     subject: GrantSubject,
     tools: BTreeSet<String>,
     targets: BTreeSet<String>,
@@ -191,6 +204,10 @@ impl GrantCall {
                 escape_line(&error.to_string(), ERROR_MAX_CHARS)
             )
         })?;
+        raw.distribution.require_worker_only()?;
+        if raw.tools.iter().any(|tool| !GrantDistribution::transferable(tool)) {
+            return Err("administration is outside a worker grant".to_owned());
+        }
         let subject = match (raw.request_id, raw.run) {
             (Some(id), None) => {
                 GrantSubject::Request(checked_name(id, "request_id")?.trim().to_owned())
@@ -221,6 +238,7 @@ impl GrantCall {
             })?);
         }
         Ok(Self {
+            distribution: raw.distribution,
             subject,
             tools: names(raw.tools, "tools")?,
             targets: names(raw.targets, "targets")?,
@@ -360,7 +378,7 @@ pub(crate) struct GrantRights {
     pub(crate) hosts: BTreeSet<String>,
     /// Workers the receiver may start only because of this grant.
     pub(crate) targets: BTreeSet<String>,
-    /// Workers the grant counts for; empty means all the receiver may start.
+    /// Omission is resolved to exact worker names before review. Empty grants authorize none.
     pub(crate) workers: BTreeSet<String>,
 }
 
@@ -399,6 +417,7 @@ impl CheckedGrant {
     /// the user was shown.
     pub(crate) fn covers(&self, later: &Self) -> bool {
         self.receiver == later.receiver
+            && self.receiver_role == later.receiver_role
             && self.path == later.path
             && later.rights.within(&self.rights)
     }
@@ -413,15 +432,14 @@ pub(crate) fn question(call: &GrantCall, checked: &CheckedGrant) -> Result<Strin
     let rights = &checked.rights;
     let mut text = display_name(&checked.receiver_role);
     if !checked.path.is_empty() {
-        let roles = checked.path.iter().map(|(_, role)| role.as_str());
-        text.push_str(&format!(" (below {})", short_list(roles, " > ")));
+        let roles: Vec<_> = checked.path.iter()
+            .map(|(_, role)| format!("`{}`", display_name(role))).collect();
+        text.push_str(&format!(" (below {})", roles.join(" > ")));
     }
     if rights.workers.is_empty() {
-        text.push_str(" may start any of its workers");
-    } else {
-        let workers = rights.workers.iter().map(String::as_str);
-        text.push_str(&format!(" may start {}", short_list(workers, ", ")));
+        return Err("this grant has no verified worker scope".into());
     }
+    text.push_str(&format!(" may start {}", full_list(&rights.workers)));
     if !rights.tools.is_empty() {
         text.push_str(&format!(" with {}", full_list(&rights.tools)));
     }
@@ -482,21 +500,6 @@ fn full_list(names: &BTreeSet<String>) -> String {
         .map(|name| format!("`{}`", display_name(name)))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// The first names, quoted, and how many more there are.
-fn short_list<'a>(names: impl Iterator<Item = &'a str>, separator: &str) -> String {
-    let all: Vec<&str> = names.collect();
-    let mut shown: Vec<String> = all
-        .iter()
-        .take(SHORT_LIST_MAX)
-        .map(|name| format!("`{}`", display_name(name)))
-        .collect();
-    let more = all.len().saturating_sub(shown.len());
-    if more > 0 {
-        shown.push(format!("+{more}"));
-    }
-    shown.join(separator)
 }
 
 // ── What a start gets ──────────────────────────────────────────────────────
@@ -721,14 +724,12 @@ fn earlier(left: Option<Instant>, right: Option<Instant>) -> Option<Instant> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GrantApproval {
     User,
-    FullMode,
 }
 
 impl GrantApproval {
     fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
-            Self::FullMode => "full_mode",
         }
     }
 }
@@ -767,6 +768,8 @@ struct StartedWorker {
 #[derive(Debug, Clone)]
 struct Grant {
     id: String,
+    assigned: Option<Revocation>,
+    assigned_task: Option<String>,
     giver: SessionId,
     receiver: SessionId,
     receiver_role: String,
@@ -784,12 +787,12 @@ impl Grant {
     /// Whether the grant may count for a start of `facts`. Orchestrators on
     /// the way to the receiver hold it in transit only.
     fn offers(&self, facts: &StartFacts<'_>, now: Instant) -> bool {
-        !self.ended
+        self.assigned.is_none() && !self.ended
             && &self.receiver == facts.receiver
             && &self.giver == facts.root
             && self.uses_left != Some(0)
             && self.end.is_none_or(|end| now < end)
-            && (self.rights.workers.is_empty() || self.rights.workers.contains(facts.worker))
+            && self.rights.workers.contains(facts.worker)
     }
 
     /// Ends the grant, once.
@@ -859,13 +862,18 @@ struct BookState {
     prepared: Vec<PreparedGrant>,
     grants: Vec<Grant>,
     requests: Vec<RequestEntry>,
+    // Per-session replay guard. Saturation denies new ids rather than
+    // evicting an old one. A restarted host needs its own durable issuer.
+    spent: BTreeSet<String>,
 }
 
 impl BookState {
     /// Applies everything the passed time changes.
     fn sweep(&mut self, now: Instant) {
         for grant in &mut self.grants {
-            if grant.end.is_some_and(|end| end <= now) {
+            if grant.assigned.as_ref().is_some_and(Revocation::revoked) {
+                grant.finish("mandate_revoked");
+            } else if grant.end.is_some_and(|end| end <= now) {
                 grant.finish("time");
             } else if grant.uses_left == Some(0) && grant.reserved == 0 && grant.workers.is_empty()
             {
@@ -1099,6 +1107,8 @@ impl GrantBook {
         let limits = prepared.call.limits;
         let grant = Grant {
             id: prepared.id,
+            assigned: None,
+            assigned_task: None,
             giver: prepared.giver,
             receiver: checked.receiver,
             receiver_role: checked.receiver_role,
@@ -1205,6 +1215,52 @@ impl GrantBook {
         (!rights.grants.is_empty()).then_some(rights)
     }
 
+    /// One separate reservation. Never feed an issued start through the
+    /// ordinary grant union, and never make an aborted handoff reusable.
+    pub(crate) fn reserve_assigned(
+        &self, facts: &StartFacts<'_>, release: &Release, task: String, now: Instant,
+    ) -> Option<GrantReservation<'_>> {
+        let route = &release.route;
+        let id = release.id.to_string();
+        let mut state = self.state_at(now);
+        if state.spent.len() >= 4096 || !state.spent.insert(id.clone())
+            || release.fence.revoked() || release.expires <= now
+            || state.grants.iter().any(|g| g.id == id)
+            || facts.root != &route.root || facts.receiver != &route.supervisor.session
+            || facts.worker != route.worker || facts.closed || facts.blocked.is_some()
+            || !facts.tools.contains("fs.read")
+            || facts.policy.permission_of("fs.read") != Some(Permission::ReadWorkspace)
+            || !facts.sandbox.permissions().iter().eq([Permission::ReadWorkspace])
+            || facts.sandbox.workspace() != &route.workspace
+            || (facts.delegable.is_tool_enabled(&ToolName::new("fs.read"))
+                && !(route.worker == "assigned-reader" && route.supervisor.role == "assigned-read-supervisor"
+                    && route.issuer.role == "root-orchestrator"))
+            || facts.delegable.explicitly_denies_tool(&ToolName::new("fs.read"))
+        {
+            return None;
+        }
+        let tools = BTreeSet::from(["fs.read".to_owned()]);
+        let end = Some(release.expires);
+        state.grants.push(Grant {
+            id: id.clone(), giver: route.root.clone(), receiver: route.supervisor.session.clone(),
+            receiver_role: route.supervisor.role.clone(), path: vec![route.issuer.session.clone()],
+            assigned: Some(release.fence.clone()), assigned_task: Some(task), uses_left: Some(0), end, ended: false,
+            reserved: 1, workers: Vec::new(),
+            rights: GrantRights {
+                tools: tools.clone(), workers: BTreeSet::from([route.worker.clone()]),
+                ..GrantRights::default()
+            },
+        });
+        tracing::info!(target: "harw::audit", grant = %id, issuer = %route.issuer.session,
+            receiver = %route.supervisor.session, handoff = %route.handoff,
+            revision = release.assignment.revision, epoch = release.assignment.authority_epoch,
+            "delegation_grant.assigned_read_reserved");
+        Some(GrantReservation {
+            book: self, child: None, kept: false,
+            rights: StartRights { grants: vec![id], tools, end, ..StartRights::default() },
+        })
+    }
+
     /// Takes one use of every grant that adds something to this start.
     ///
     /// # Returns
@@ -1234,6 +1290,26 @@ impl GrantBook {
         })
     }
 
+    /// One assigned start may run only the observed task, exactly once.
+    /// The caller owns cancellation and budget control, never a new task.
+    pub(crate) fn claim_assigned_turn(
+        &self, child: &SessionId, input: &mut crate::turn_loop::TurnInput, now: Instant,
+    ) -> Result<(), &'static str> {
+        let mut state = self.state_at(now);
+        let Some(grant) = state.grants.iter_mut()
+            .find(|g| g.assigned.is_some() && g.started(child)) else { return Ok(()) };
+        let task = grant.assigned_task.as_ref().ok_or("assigned turn already consumed")?;
+        if grant.ended || input.user_text.as_ref().is_some_and(|text| text != task)
+            || !input.user_images.is_empty() || !input.files.is_empty() || !input.file_context.is_empty()
+            || !input.background_results.is_empty() || input.background_only
+            || !input.metadata.is_null() || input.rewind_before.is_some()
+        {
+            return Err("unapproved assigned turn");
+        }
+        input.user_text = grant.assigned_task.take();
+        Ok(())
+    }
+
     /// Whether every grant `child` was started with is still in force. `true`
     /// for a child started without one.
     pub(crate) fn worker_may_run(&self, child: &SessionId, now: Instant) -> bool {
@@ -1242,6 +1318,26 @@ impl GrantBook {
             .grants
             .iter()
             .any(|grant| grant.ended && grant.started(child))
+    }
+
+    /// Side-effect-free UI observation. Never sweep the grant book, wait for
+    /// a reservation, or infer a release from a tool name and an expiry.
+    pub(crate) fn assigned_worker_live(
+        &self, child: &SessionId, release: &Release, now: Instant,
+    ) -> bool {
+        let Ok(state) = self.state.try_lock() else { return false };
+        let mut grants = state.grants.iter().filter(|g| g.started(child));
+        let Some(g) = grants.next() else { return false };
+        let r = &release.route;
+        grants.next().is_none() && g.id == release.id.to_string() && state.spent.contains(&g.id)
+            && release.covers(r, now) && !g.ended && g.end == Some(release.expires)
+            && g.assigned.as_ref().is_some_and(|f| !f.revoked())
+            && g.reserved == 0 && g.uses_left == Some(0) && g.workers.len() == 1
+            && g.giver == r.root && g.receiver == r.supervisor.session
+            && g.receiver_role == r.supervisor.role && g.path.iter().eq([&r.issuer.session])
+            && g.rights.workers.iter().eq([&r.worker])
+            && g.rights.tools.iter().map(String::as_str).eq(["fs.read"])
+            && g.rights.permissions.is_empty() && g.rights.hosts.is_empty() && g.rights.targets.is_empty()
     }
 
     /// When the time of `child` ends because of its grants.
@@ -1294,7 +1390,7 @@ impl GrantBook {
                 continue;
             };
             let worker = grant.workers.remove(position);
-            if !worker.ran && !grant.ended {
+            if !worker.ran && !grant.ended && grant.assigned.is_none() {
                 grant.uses_left = grant.uses_left.map(|uses| uses.saturating_add(1));
             }
         }
@@ -1314,7 +1410,7 @@ impl GrantBook {
             .prepared
             .retain(|call| &call.checked.receiver != session);
         for grant in &mut state.grants {
-            if &grant.receiver == session {
+            if &grant.receiver == session || &grant.giver == session || grant.path.contains(session) {
                 grant.finish("run");
                 for worker in &grant.workers {
                     if !workers.contains(&worker.child) {
@@ -1550,7 +1646,9 @@ impl Drop for GrantReservation<'_> {
         for grant in &mut state.grants {
             if self.rights.grants.contains(&grant.id) {
                 grant.reserved = grant.reserved.saturating_sub(1);
-                grant.uses_left = grant.uses_left.map(|uses| uses.saturating_add(1));
+                if grant.assigned.is_none() {
+                    grant.uses_left = grant.uses_left.map(|uses| uses.saturating_add(1));
+                }
                 grant
                     .workers
                     .retain(|worker| self.child.as_ref() != Some(&worker.child));
@@ -1834,6 +1932,13 @@ mod tests {
              ExecuteProcess. Reason given by the agent: \"reproduce\\u{000a}Approved: yes\""
         );
 
+        let mut altered = checked.clone();
+        altered.receiver_role = "substitute".to_owned();
+        assert!(!checked.covers(&altered));
+        altered = checked.clone();
+        altered.rights.workers.clear();
+        assert!(question(&call, &altered).is_err());
+        assert!(!checked.covers(&altered));
         let mut large = checked;
         large.rights.tools = (0..200)
             .map(|index| format!("{index}{}", "t".repeat(60)))
@@ -2141,4 +2246,25 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn cannot_delegate_the_ability_to_grant() {
+        let valid = serde_json::json!({"request_id":"request", "reason":"one worker"});
+        assert!(GrantCall::parse(&valid).is_ok());
+        for mode in ["issue_derived", "distribute_derived", "appoint_supervisor", "unknown"] {
+            let mut args = valid.clone();
+            args["distribution"] = serde_json::json!(mode);
+            assert!(GrantCall::parse(&args).is_err());
+        }
+        for key in ["distribution", "uses", "minutes", "run"] {
+            let mut args = valid.clone();
+            args[key] = serde_json::Value::Null;
+            assert!(GrantCall::parse(&args).is_err());
+        }
+        for tool in ["*", "agent.grant", "agent.revoke_grant", "agent.issue_derived"] {
+            let mut args = valid.clone();
+            args["tools"] = serde_json::json!([tool]);
+            assert!(GrantCall::parse(&args).is_err());
+        }
+    }
+
 }

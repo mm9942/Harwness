@@ -48,6 +48,16 @@ pub fn run(g: &GlobalArgs, a: AgentAction) -> Result<(), String> {
     match a {
         #[cfg(all(target_os = "linux", feature = "onion"))]
         AgentAction::Tools { action } => crate::agent_tool_policy::run(g, action),
+        AgentAction::CheckRelations { directory, release, layout, target } => {
+            let root = working_dir(g)?.join(directory);
+            let report = harw_agent_compiler::backend::native::check_relation_product(
+                &root, &release, &layout, &target,
+            ).map_err(|error| error.to_string())?;
+            Printer::new(g.output()).value(
+                "Relationspaket und UIA-Artefakt geprüft. Factory ungeprüft, kein Build, keine Aktivierung.",
+                report,
+            )
+        }
         AgentAction::UiaNew => {
             Printer::new(g.output()).require_text("harw agent uia-new")?;
             crate::uia_bootstrap::run_new_uia_command(g.home.clone())?;
@@ -230,6 +240,8 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
             output,
             target_triple,
             harw_src,
+            work_release,
+            check_work_product,
             transport_profile,
         } => AgentCommand::Build(BuildArgs {
             target: agent,
@@ -244,6 +256,8 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
             output,
             target_triple,
             harw_src,
+            work_release,
+            check_work_product,
             transport_profile,
         }),
         AgentAction::Inspect { target } => AgentCommand::Inspect { target },
@@ -302,7 +316,8 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
         AgentAction::AutoBuildUia { .. } => AgentCommand::AutoBuildUia,
         #[cfg(all(target_os = "linux", feature = "onion"))]
         AgentAction::Tools { .. } => return Err("kein Compiler-Befehl".to_owned()),
-        AgentAction::UiaNew
+        AgentAction::CheckRelations { .. }
+        | AgentAction::UiaNew
         | AgentAction::UiaExport(_)
         | AgentAction::UiaImport(_)
         | AgentAction::List { .. }

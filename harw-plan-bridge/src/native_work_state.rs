@@ -6,6 +6,10 @@ use crate::work_driver::{VerificationState, WorkDriveInput, WorkerOutcome};
 use harw_plan::goal::{Goal, GoalStatus};
 use harw_plan::types::{EvidenceKind, Plan, PlanNodeKind, PlanNodeStatus, VerificationStep};
 use serde::Serialize;
+mod specialist;
+pub use specialist::{
+    JudgeView, NativeWorkSpecialistInput, Row, SpecialistNode, WorkView, project_specialist_input,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeWorkPlanMode {
@@ -365,16 +369,24 @@ pub fn read_claimed_work_fence(
     latest: impl FnOnce() -> Option<(Goal, Plan)>,
 ) -> Result<NativeWorkFence, NativeWorkProjectionError> {
     use NativeWorkProjectionError::Denied;
-    use harw_job_runtime::JobState;
     let read = || {
         let row = jobs.get(&token.work_id).map_err(|_| Denied)?;
+        let now = jiff::Timestamp::now();
+        let lease = row.lease.as_ref().ok_or(Denied)?;
+        let attempt = row.job.attempts.checked_add(1).ok_or(Denied)?;
         if row.scope != *scope
-            || row.job.state != JobState::Running
-            || row.cancellation.is_some()
-            || row.lease_epoch != token.epoch
-            || row.lease.as_ref().is_none_or(|lease| {
-                !lease.matches_token(token) || lease.is_expired(jiff::Timestamp::now())
-            })
+            || row.job.id != token.work_id
+            || row.revision == 0 || row.revision == u64::MAX
+            || attempt > row.job.retry.max_attempts
+            || !row.admits_endpoint_attempt(attempt, token.epoch, token.endpoint_commitment(), now)
+            || !lease.matches_token(token)
+            || token.nonce.trim().is_empty() || lease.holder.trim().is_empty()
+            || row.submitted_at > lease.acquired_at || row.not_before > lease.acquired_at
+            || lease.acquired_at > lease.heartbeat_at || lease.heartbeat_at > now
+            || lease.ttl <= jiff::SignedDuration::ZERO
+            || lease.heartbeat_at.checked_add(lease.ttl).ok() != Some(lease.expires_at)
+            || row.job.usage.wall.is_negative()
+            || row.job.budget.check(&row.job.usage).is_err()
         {
             return Err(Denied);
         }
@@ -403,12 +415,23 @@ pub fn read_claimed_work_fence(
         return Err(Denied);
     }
     let after = read()?;
-    if before.input != after.input || before.scope != after.scope {
+    // A renewal or usage post can leave both the endpoint token and
+    // payload unchanged. Never mix revisions across the owner read.
+    if before != after {
         return Err(Denied);
     }
+    let lease = after.lease.as_ref().ok_or(Denied)?;
+    // The local holder belongs to this lease only. It is not a hardware
+    // identity. Bind the actual accounting record without exposing names,
+    // a nonce, or private budgets in the diagnostic model's feature ABI.
     let owner =
-        harw_types::ContentDigest::of_domain_stream("harwness.native-work-owner.v1", |writer| {
-            serde_json::to_writer(writer, &(&after.scope, &token.work_id))
+        harw_types::ContentDigest::of_domain_stream("harwness.native-work-owner.v2", |writer| {
+            serde_json::to_writer(writer, &(
+                &after.scope, &after.job.id, &after.job.kind, &after.input,
+                after.revision, after.job.attempts, &after.job.retry,
+                &after.job.budget, &after.job.usage, after.submitted_at, after.not_before,
+                &lease.holder, lease.epoch, lease.acquired_at, lease.heartbeat_at, lease.expires_at,
+            ))
         })
         .map_err(|_| NativeWorkProjectionError::Inconsistent)?;
     Ok(NativeWorkFence {
@@ -427,3 +450,113 @@ fn ratio(a: u64, b: u64) -> f32 {
 
 #[cfg(test)]
 mod lease_tests;
+
+/// Command history alongside the current WorkState. The trained V1 global
+/// verification slots are for one current aggregate, so this projection is
+/// disjoint from the tensor. Never convert a past result into a current pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoricalCheck {
+    #[default]
+    Unknown,
+    Met,
+    Violated,
+    /// Both exits were observed. No inferred remediation or causal claim.
+    Conflicting,
+}
+
+/// Input indices are positions in the original admitted command list after
+/// the caller has checked source revision, obligation and process ownership.
+/// Duplicate expectations do not add votes. An out-of-range index invalidates
+/// the projection rather than silently omitting an observation.
+pub fn project_command_history(
+    count: usize,
+    observations: impl IntoIterator<Item = (usize, crate::verify_exec::NativeExpectation)>,
+) -> Result<Vec<HistoricalCheck>, NativeWorkProjectionError> {
+    use crate::verify_exec::NativeExpectation;
+    use HistoricalCheck::{Conflicting, Met, Unknown, Violated};
+    if count > 512 { return Err(NativeWorkProjectionError::Unsupported); }
+    let mut result = vec![Unknown; count];
+    for (index, observation) in observations {
+        let state = result.get_mut(index).ok_or(NativeWorkProjectionError::Inconsistent)?;
+        *state = match (*state, observation) {
+            (Unknown | Met, NativeExpectation::Met) => Met,
+            (Unknown | Violated, NativeExpectation::Violated) => Violated,
+            (Conflicting, _) | (Met, NativeExpectation::Violated) | (Violated, NativeExpectation::Met) => Conflicting,
+        };
+    }
+    Ok(result)
+}
+
+/// Reduce only the command positions of this exact, already authorized
+/// Goal/Plan pair. The owner supplies the checks in admitted order from its
+/// live journal and checks the journal commitment again at handoff. No
+/// spec-only commands, plan-only goals or older snapshots may fill gaps.
+/// A missing command list is distinct from a list of unknown outcomes.
+/// This diagnostic never changes the verification slots of the trained ABI.
+///
+/// # Errors
+/// Denies stale or inconsistent report, revision, order or expectation data.
+pub fn command_history_check(
+    input: &WorkDriveInput<'_>, plan: &Plan, checks: &[HistoricalCheck],
+) -> Result<Option<HistoricalCheck>, NativeWorkProjectionError> {
+    use HistoricalCheck::{Conflicting, Met, Unknown, Violated};
+    use NativeWorkProjectionError::{Denied, Inconsistent, Unsupported};
+    if checks.len() > 512 {
+        return Err(Unsupported);
+    }
+    let goal = input.goal;
+    if goal.status != GoalStatus::Active {
+        return Err(Denied);
+    }
+    let current = harw_plan::goal::evaluate_goal_with_evidence(goal, Some(plan));
+    let refreshed = WorkDriveInput { report: &current, ..*input };
+    if exact_work_source_receipt(input, plan)? != exact_work_source_receipt(&refreshed, plan)? {
+        return Err(Inconsistent);
+    }
+    let steps = goal.acceptance_criteria.iter().flat_map(|c| &c.verification)
+        .chain(goal.invariants.iter().flat_map(|c| &c.verification))
+        .filter(|step| matches!(step, VerificationStep::Command { .. }));
+    let mut positions = std::collections::BTreeMap::new();
+    let mut result = None;
+    let mut count = 0;
+    for (index, step) in steps.enumerate() {
+        let VerificationStep::Command { cmd, expect_exit } = step else { return Err(Inconsistent) };
+        let check = *checks.get(index).ok_or(Inconsistent)?;
+        if cmd.trim().is_empty() || crate::verify_exec::native_command_step_digest(step).is_none() {
+            return Err(Inconsistent);
+        }
+        // The journal attributes a command only when there is a unique
+        // obligation. One execution can never certify two duplicate slots.
+        if let Some((prior, previous)) = positions.insert(cmd.as_str(), (*expect_exit, check))
+            && (prior != *expect_exit || previous != Unknown || check != Unknown)
+        {
+            return Err(Inconsistent);
+        }
+        count += 1;
+        result = Some(match (result, check) {
+            (Some(Conflicting), _) | (_, Conflicting) => Conflicting,
+            (Some(Violated), _) | (_, Violated) => Violated,
+            (Some(Unknown), _) | (_, Unknown) => Unknown,
+            (None | Some(Met), Met) => Met,
+        });
+    }
+    if count != checks.len() {
+        return Err(Inconsistent);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::verify_exec::NativeExpectation::{Met, Violated};
+
+    #[test]
+    fn history_preserves_missing_and_conflicting_checks_without_changing_current_state() {
+        let output = project_command_history(3, [(0, Violated), (1, Met), (0, Met), (1, Met)]);
+        assert_eq!(output, Ok(vec![HistoricalCheck::Conflicting, HistoricalCheck::Met, HistoricalCheck::Unknown]));
+        assert_eq!(project_command_history(1, [(1, Met)]), Err(NativeWorkProjectionError::Inconsistent));
+        assert_eq!(project_command_history(513, []), Err(NativeWorkProjectionError::Unsupported));
+    }
+}

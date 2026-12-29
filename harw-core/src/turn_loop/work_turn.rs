@@ -103,6 +103,19 @@ impl WorkTurn {
         self.enqueue.get().is_some() && self.bound.set(()).is_ok()
     }
 
+    /// Exact decision, used only inside a revalidated current_work scope.
+    #[must_use]
+    pub fn operator_review(&self) -> Option<&serde_json::Value> {
+        let e = self.enqueue.get()?;
+        let harw_types::ApprovalActor::Operator { id } = &e.decision.actor else { return None };
+        if id.trim().is_empty() || e.origin.pending.actor != e.decision.actor
+            || (e.principal.kind() != harw_types::PrincipalKind::Human && e.principal.id() == id.as_str())
+            || !e.origin.live()
+            || (self.verify)(&e.origin.pending, &e.origin.turn, &e.principal)? != e.decision
+        { return None; }
+        e.origin.pending.call.arguments.get("hosted_review")
+    }
+
     /// Typed, process-local admission. Use only after current_work succeeds.
     #[must_use]
     pub fn observation<T: Any>(&self) -> Option<(&T, NonZeroU64, NonZeroU64, jiff::Timestamp)> {
@@ -138,10 +151,8 @@ impl Origin {
         if spawn.approval_actor.as_ref() != Some(&pending.actor) || !control.work_live() {
             return None;
         }
-        session.native_context_activity(handle)?;
+        let (_, revision) = session.native_context_snapshot(handle)?;
         let ledger = session.context_ledger()?;
-        let revision =
-            ledger.observed_turn_revision(handle.session_id.as_str(), handle.turn_id.as_str())?;
         Some((
             control.clone(),
             Self {

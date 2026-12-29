@@ -485,6 +485,8 @@ pub const fn agent_role_from_wire(role: AgentRole) -> Option<AgentRoleId> {
 /// Budget des Root-Agenten eines Laufs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootBudget {
+    /// Independent manifest ceiling. None leaves the entry's finite round ceiling intact.
+    pub max_tool_calls: Option<u32>,
     /// Maximale Anzahl Modell-Runden.
     pub max_model_rounds: u32,
     /// Maximale Gesamtzahl Tokens.
@@ -985,6 +987,7 @@ mod tests {
             ceiling_sections: Vec::new(),
             spawner_roles: Vec::new(),
             budget: RootBudget {
+                max_tool_calls: None,
                 max_model_rounds: 8,
                 max_total_tokens: 100_000,
                 max_wall: Duration::from_secs(60),

@@ -25,6 +25,8 @@ pub enum ContextAdvice {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextRefusal {
+    #[cfg(feature = "os-lifecycle")]
+    Host(crate::os_lifecycle::Error),
     Denied,
     Stale,
     Model(ModelError),
@@ -81,21 +83,33 @@ pub fn infer_context_advice<E: Engine<Request = TurnActivity, Response = Context
     session: &AgentSession,
     handle: &TurnHandle,
     binding: &ContextAdmission,
+    current: impl FnMut(&ContextAdmission) -> bool,
+) -> Result<Option<ContextAdvice>, ContextRefusal> {
+    review_activity(session, handle, binding, current, |activity| {
+        model.infer(binding.scope, activity).map_err(ContextRefusal::Model)
+    })
+}
+
+/// No ledger sequence, identity or grant crosses the engine interface.
+/// Equal counters after eviction cannot validate the previous observation.
+pub(crate) fn review_activity(
+    session: &AgentSession,
+    handle: &TurnHandle,
+    binding: &ContextAdmission,
     mut current: impl FnMut(&ContextAdmission) -> bool,
+    dispatch: impl FnOnce(TurnActivity) -> Result<ContextAdvice, ContextRefusal>,
 ) -> Result<Option<ContextAdvice>, ContextRefusal> {
     if !binding.matches(session, handle) || !current(binding) {
         return Err(ContextRefusal::Denied);
     }
-    let Some(activity) = session.native_context_activity(handle) else {
+    let Some(row) = session.native_context_snapshot(handle) else {
         return Ok(None);
     };
-    let advice = model
-        .infer(binding.scope, activity)
-        .map_err(ContextRefusal::Model)?;
+    let advice = dispatch(row.0)?;
     if !binding.matches(session, handle) || !current(binding) {
         return Err(ContextRefusal::Denied);
     }
-    if session.native_context_activity(handle) != Some(activity) {
+    if session.native_context_snapshot(handle) != Some(row) {
         return Err(ContextRefusal::Stale);
     }
     Ok(Some(advice))

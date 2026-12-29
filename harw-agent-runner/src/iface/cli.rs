@@ -9,9 +9,9 @@
 //! less`, `... > answer.txt`). `--json` replaces both with one JSON object
 //! per [`harwness_sdk::SdkEvent`] on stdout instead.
 //!
-//! Approval uses [`super::approval::TerminalApproval`]: interactive by
-//! default (asks at the terminal), or, with `--full-access`, approves
-//! everything the manifest already allows without asking.
+//! This compiled model cannot supply its own approval actor. An explicit
+//! automatic policy is limited to the narrowed manifest. Requests that
+//! still require an authenticated person fail closed without such an owner.
 //!
 //! # Exit codes
 //! - `0`: the turn completed.
@@ -41,6 +41,15 @@ const EXIT_APPROVAL_DENIED: u8 = 3;
 
 /// Entry point for `iface::Interface` (feature `cli`).
 pub fn run(ctx: RunnerContext) -> ExitCode {
+    run_with_session(ctx, harwness_sdk::Harwness::session)
+}
+
+/// Both local entry points pass through the same verified builder and CLI
+/// turn. The host can bind one attachment when opening this session only.
+pub(crate) fn run_with_session(
+    ctx: RunnerContext,
+    open: impl FnOnce(&harwness_sdk::Harwness) -> harwness_sdk::Result<harwness_sdk::Session>,
+) -> ExitCode {
     let prompt = match resolve_prompt(&ctx) {
         Ok(prompt) => prompt,
         Err(message) => {
@@ -49,7 +58,9 @@ pub fn run(ctx: RunnerContext) -> ExitCode {
         }
     };
     let json = ctx.args.json;
-    let approvals = Arc::new(TerminalApproval::new(ctx.args.flags.full_access));
+    let approvals = Arc::new(TerminalApproval::new(
+        ctx.args.flags.full_access && ctx.agent.rights().full_access,
+    ));
     let harwness = match build_harwness(&ctx, approvals.clone()) {
         Ok(harwness) => harwness,
         Err(error) => {
@@ -69,7 +80,10 @@ pub fn run(ctx: RunnerContext) -> ExitCode {
         }
     };
 
-    let status = runtime.block_on(run_one_shot(harwness, prompt, json));
+    let status = runtime.block_on(async {
+        let session = open(&harwness)?;
+        run_one_shot(session, prompt, json).await
+    });
     let status = match status {
         Ok(status) => status,
         Err(error) => {
@@ -112,11 +126,10 @@ fn resolve_prompt(ctx: &RunnerContext) -> Result<String, String> {
 
 /// Drives one turn, streaming its events, and returns how it ended.
 async fn run_one_shot(
-    harwness: harwness_sdk::Harwness,
+    mut session: harwness_sdk::Session,
     prompt: String,
     json: bool,
 ) -> Result<TurnStatus, harwness_sdk::SdkError> {
-    let mut session = harwness.session()?;
     let mut events = session.events();
     let printer = tokio::spawn(async move {
         let mut streamed_root_text = false;

@@ -16,6 +16,11 @@
 //! [`build_harwness`] is that one extra step, kept here next to the handler
 //! it wires in so `cli.rs` and `repl.rs` do not each repeat it.
 //!
+//! # Authority
+//! The handler only answers an existing request. The SDK checks for an
+//! independently authenticated approval actor before invoking it. A model
+//! identity alone never reaches the interactive prompt.
+//!
 //! # Behaviour
 //! - `--full-access`: every call is approved without asking — the manifest
 //!   (narrowed by [`harw_runtime::embedded::RightsFlags`] before this
@@ -182,7 +187,7 @@ impl ApprovalHandler for TerminalApproval {
 /// Builds this invocation's [`Harwness`] with `approvals` wired in.
 ///
 /// # Description
-/// Starts from [`RunnerContext::builder`] — the same `.embedded(..)`,
+/// Starts from [`RunnerContext::builder`] — the same `.embedded_at(..)`,
 /// `.cwd(..)`, conditional [`crate::job_child_backend::JobChildBackend`]
 /// wiring, and `HARW_OFFLINE_ECHO` pickup [`RunnerContext::harwness`] uses —
 /// and adds `.approval_handler_arc(approvals)` on top, so `iface::cli` and
@@ -201,10 +206,16 @@ pub fn build_harwness(
     ctx: &RunnerContext,
     approvals: Arc<dyn ApprovalHandler>,
 ) -> Result<Harwness, RunnerError> {
-    ctx.builder()?
-        .approval_handler_arc(approvals)
-        .build()
-        .map_err(RunnerError::from)
+    let builder = ctx.builder()?.approval_handler_arc(approvals);
+    // CLI/REPL may opt into the existing automatic policy only inside
+    // both the explicit host request and the agent's narrowed ceiling.
+    // A callback by itself is never an authenticated approval principal.
+    let builder = if ctx.args.flags.full_access && ctx.agent.rights().full_access {
+        builder.approval_policy(harwness_sdk::ApprovalPolicy::FullAccess)
+    } else {
+        builder
+    };
+    builder.build().map_err(RunnerError::from)
 }
 
 #[cfg(test)]

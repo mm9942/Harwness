@@ -324,6 +324,21 @@ pub fn render_turn_context<M: crate::store::Memory>(
     namespace: Option<&str>,
     keywords: &[&str],
 ) -> MemoryResult<RenderedContext> {
+    render_turn_context_with_stm(store, policy, namespace, keywords, |max_tokens| {
+        stm.render(max_tokens)
+    })
+}
+
+/// Rendert den STM genau einmal innerhalb des Policy-Budgets. Der Selector
+/// kann so vor der Auswahl nach Salience filtern, ohne erst eine ungefilterte
+/// Momentaufnahme aufzubauen und deren Kosten nachträglich zu ersetzen.
+pub(crate) fn render_turn_context_with_stm<M: crate::store::Memory>(
+    store: &M,
+    policy: ContextPolicy,
+    namespace: Option<&str>,
+    keywords: &[&str],
+    render_stm: impl FnOnce(usize) -> String,
+) -> MemoryResult<RenderedContext> {
     let budget = ContextBudget::for_policy(policy);
 
     // Schritt 1–2: Token-Kontingente berechnen.
@@ -335,7 +350,7 @@ pub fn render_turn_context<M: crate::store::Memory>(
     let hot = truncate_hot_to_tokens(&raw_hot, hot_tokens_max);
 
     // Schritt 4: STM rendern.
-    let stm_rendered = stm.render(stm_tokens_max);
+    let stm_rendered = render_stm(stm_tokens_max);
 
     // Schritt 5: WARM abrufen (kein COLD).
     let query = RecallQuery {

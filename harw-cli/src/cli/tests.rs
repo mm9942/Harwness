@@ -2186,6 +2186,8 @@ fn test_agent_compiler_subcommands_parse() -> TestResult {
         output,
         target_triple,
         harw_src,
+        work_release,
+        check_work_product,
         transport_profile,
     } = agent_action(&[
         "build",
@@ -2214,6 +2216,8 @@ fn test_agent_compiler_subcommands_parse() -> TestResult {
     assert_eq!(output, Some(PathBuf::from("out")));
     assert_eq!(target_triple.as_deref(), Some("aarch64-unknown-linux-gnu"));
     assert_eq!(harw_src, Some(PathBuf::from("/src")));
+    assert_eq!(work_release, None);
+    assert!(!check_work_product);
     assert_eq!(
         transport_profile,
         Some(harw_agent_artifact::TransportProfile::AgentOutbound)
@@ -2322,6 +2326,88 @@ fn test_agent_compiler_subcommands_parse() -> TestResult {
 }
 
 #[test]
+fn test_agent_work_product_check_and_build_forward_the_exact_release() -> TestResult {
+    use harw_agent_compiler::commands::AgentCommand;
+    let release = "0123456789abcdef".repeat(4);
+    for check in [true, false] {
+        let mut args = vec![
+            "build", "uia", "--native", "--harw-src", "/trusted",
+            "--work-release", release.as_str(),
+        ];
+        if check {
+            args.push("--check-work-product");
+        } else {
+            args.extend(["-o", "out"]);
+        }
+        let command = crate::agent_cmd::compiler_command(agent_action(&args)?)
+            .map_err(TestError::Unexpected)?;
+        let AgentCommand::Build(build) = command else {
+            return Err(TestError::Unexpected("build".into()));
+        };
+        assert!(build.native && !build.artifact_only);
+        assert_eq!(build.harw_src, Some(PathBuf::from("/trusted")));
+        assert_eq!(build.work_release.as_deref(), Some(release.as_str()));
+        assert_eq!(build.check_work_product, check);
+        assert_eq!(build.output, (!check).then(|| PathBuf::from("out")));
+        assert!(build.runner.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_agent_work_product_requires_explicit_source_native_and_release() {
+    let release = "a".repeat(64);
+    let pin = release.as_str();
+    let invalid: &[&[&str]] = &[
+        &["--work-release", pin],
+        &["--native", "--work-release", pin],
+        &["--harw-src", "/src", "--work-release", pin],
+        &["--native", "--harw-src", "/src", "--check-work-product"],
+        &["--native", "--work-release", pin, "--check-work-product"],
+        &["--harw-src", "/src", "--work-release", pin, "--check-work-product"],
+        &["--native", "--harw-src", "/src", "--work-release"],
+        &["--native", "--harw-src", "/src", "--work-release", pin, "--runner", "/r"],
+        &["--artifact-only", "--harw-src", "/src", "--work-release", pin],
+    ];
+    for args in invalid {
+        let mut argv = vec!["harw", "agent", "build", "uia"];
+        argv.extend_from_slice(args);
+        assert!(Cli::try_parse_from(argv).is_err(), "accepted {args:?}");
+    }
+    let conflicts: &[&[&str]] = &[
+        &["-o", "out"], &["--output", "out"], &["--runner", "/r"],
+        &["--artifact-only"], &["--work-release", pin],
+    ];
+    for extra in conflicts {
+        let mut argv = vec![
+            "harw", "agent", "build", "uia", "--native", "--harw-src", "/src",
+            "--work-release", pin, "--check-work-product",
+        ];
+        argv.extend_from_slice(extra);
+        assert!(Cli::try_parse_from(argv).is_err(), "accepted {extra:?}");
+    }
+}
+
+#[test]
+fn test_agent_work_product_rejects_malformed_release_in_both_modes() {
+    for malformed in [
+        String::new(), "a".repeat(63), "b".repeat(65), "g".repeat(64),
+        format!("{} ", "a".repeat(63)),
+    ] {
+        for check in [true, false] {
+            let mut argv = vec![
+                "harw", "agent", "build", "uia", "--native", "--harw-src", "/src",
+                "--work-release", malformed.as_str(),
+            ];
+            if check {
+                argv.push("--check-work-product");
+            }
+            assert!(Cli::try_parse_from(argv).is_err(), "accepted {malformed:?}");
+        }
+    }
+}
+
+#[test]
 fn test_agent_compiler_actions_map_to_commands() -> TestResult {
     use harw_agent_compiler::commands::AgentCommand;
     let command = crate::agent_cmd::compiler_command(agent_action(&[
@@ -2336,6 +2422,8 @@ fn test_agent_compiler_actions_map_to_commands() -> TestResult {
     let AgentCommand::Build(args) = command else {
         return Err(TestError::Unexpected("build".into()));
     };
+    assert_eq!(args.work_release, None);
+    assert!(!args.check_work_product);
     assert_eq!(
         args.interfaces,
         Some(vec![
@@ -3672,5 +3760,53 @@ fn gateway_control_requires_one_unambiguous_target_and_named_session_action() ->
         .is_err()
     );
     assert!(Cli::try_parse_from(["harw", "gateway", "control", "create-empty",]).is_err());
+    Ok(())
+}
+
+#[test]
+fn jobs_verify_artifact_requires_an_explicit_project_task_and_revision() -> TestResult {
+    let args = ["harw", "jobs", "verify-artifact", "--project", ".", "--plan-id", "p-a",
+        "--task-id", "proof", "--revision", "3"];
+    let cli = Cli::try_parse_from(args).map_err(ctx("artifact verification"))?;
+    assert!(matches!(cli.command, Some(Command::Jobs {
+        action: JobsAction::VerifyArtifact { revision: 3, plan_id, task_id, .. }
+    }) if plan_id == "p-a" && task_id == "proof"));
+    for key in [3, 5, 7, 9] {
+        let mut missing = args.to_vec();
+        missing.drain(key..key + 2);
+        assert!(Cli::try_parse_from(missing).is_err());
+    }
+    for bad in ["0", "-1", "current"] {
+        let mut invalid = args;
+        invalid[10] = bad;
+        assert!(Cli::try_parse_from(invalid).is_err());
+    }
+    let mut impersonate = args.to_vec();
+    impersonate.extend(["--tenant", "tui"]);
+    assert!(Cli::try_parse_from(impersonate).is_err());
+    Ok(())
+}
+
+#[test]
+fn check_relations_requires_independent_pins_and_has_no_build_mode() -> TestResult {
+    let release = "12".repeat(32);
+    let layout = "ab".repeat(32);
+    let args = ["check-relations", "fixture", "--release", &release,
+        "--layout", &layout, "--target", "x86_64-unknown-linux-gnu"];
+    let parsed = agent_action(&args)?;
+    assert!(matches!(parsed, AgentAction::CheckRelations {
+        release: ref r, layout: ref l, ..
+    } if r == &release && l == &layout));
+    for skip in [2, 4, 6] {
+        let mut incomplete = args.to_vec();
+        incomplete.drain(skip..skip + 2);
+        assert!(agent_action(&incomplete).is_err());
+    }
+    let mut invalid = args;
+    invalid[5] = "unknown";
+    assert!(agent_action(&invalid).is_err());
+    let mut build = args.to_vec();
+    build.push("--native");
+    assert!(agent_action(&build).is_err());
     Ok(())
 }

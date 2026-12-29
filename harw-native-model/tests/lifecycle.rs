@@ -206,3 +206,28 @@ fn unwind_keeps_instance_busy_until_engine_drops() {
     );
     assert_eq!(m.status(), Status::Stopped);
 }
+
+#[test]
+fn ready_package_tracks_verified_scope_across_inference_and_reload() {
+    let model = NativeModel::<Echo>::default();
+    let owner = scope("owner");
+    let other = scope("other");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let zero = "0".repeat(64).parse::<ContentDigest>().unwrap();
+    assert_eq!(
+        model.start(pin(), ABI, W, zero, |_| panic!("empty scope")),
+        Err(Error::ScopeMismatch)
+    );
+    assert_eq!(model.ready_package(owner), Err(Error::NotRunning));
+    model.start(pin(), ABI, W, owner, |_| Ok(Echo(calls.clone()))).unwrap();
+    assert_eq!(model.ready_package(other), Err(Error::ScopeMismatch));
+    assert_eq!(model.ready_package(owner), Ok(pin()));
+    assert_eq!(model.infer(owner, 1), Ok(2));
+    assert_eq!(model.ready_package(owner), Ok(pin()));
+    model.stop().unwrap();
+    assert_eq!(model.ready_package(owner), Err(Error::NotRunning));
+    let next = PackagePin { weights: ContentDigest::of(b"next"), ..pin() };
+    model.start(next, ABI, b"next", other, |_| Ok(Echo(calls))).unwrap();
+    assert_eq!(model.ready_package(other), Ok(next));
+    assert_eq!(model.ready_package(owner), Err(Error::ScopeMismatch));
+}

@@ -6,8 +6,8 @@ use harw_memory::{
     routing::{
         MemorySpaceRef, MemoryStorageScope,
         mounted_facts::{
-            CurrentFactAccess, MountedFactSource, NativeFactRevalidation, NativeRecallMetadata,
-            NativeReviewRefusal,
+            CurrentFactAccess, MountedFactSource, NativeEvidenceVerdict, NativeFactRevalidation,
+            NativeRecallMetadata, NativeReviewRefusal,
         },
     },
 };
@@ -112,6 +112,25 @@ fn one_compiled_engine_uses_real_store_and_late_results_cannot_override_new_expe
         .unwrap();
     let a = candidate.revision();
     assert_eq!(
+        candidate.observation().verdict(),
+        NativeEvidenceVerdict::Corroborated
+    );
+    assert!(candidate.observation().matches_source(SOURCE, "lesson"));
+    assert_eq!(candidate.observation().evidence(), proof);
+    assert!(!candidate.observation().matches_source(SOURCE, "other"));
+    for source in [
+        MemorySpaceRef { owner: "other", ..SOURCE },
+        MemorySpaceRef { space: "other", ..SOURCE },
+        MemorySpaceRef { storage_node: "other", ..SOURCE },
+        MemorySpaceRef { scope: MemoryStorageScope::PrivateLocal, ..SOURCE },
+    ] {
+        assert!(!candidate.observation().matches_source(source, "lesson"));
+    }
+    let debug = format!("{candidate:?}");
+    for private in [SOURCE.owner, SOURCE.space, SOURCE.storage_node, "lesson", "synthetic-source"] {
+        assert!(!debug.contains(private));
+    }
+    assert_eq!(
         bridge.review("lesson", allow, |m| NativeFactRevalidation::Contradicted {
             revision: m.revision,
             evidence: proof
@@ -174,4 +193,91 @@ fn one_compiled_engine_uses_real_store_and_late_results_cannot_override_new_expe
     assert_eq!(candidate.revision(), a);
     assert_eq!(calls.load(Ordering::SeqCst), 5);
     model.stop().unwrap();
+}
+
+#[test]
+fn native_review_keeps_identical_bytes_scoped_and_rejects_stale_or_unknown_relations() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FactStore::open(dir.path(), FactScope::Project)
+        .unwrap()
+        .with_origin(OriginLabel::Project(ProjectId::parse(&"b".repeat(32)).unwrap()));
+    let fact = Fact {
+        name: "lesson".into(),
+        description: "synthetic claim".into(),
+        fact_type: FactType::Fact,
+        scope: FactScope::Project,
+        created: OffsetDateTime::UNIX_EPOCH,
+        updated: OffsetDateTime::UNIX_EPOCH,
+        confidence: 1.0,
+        sources: vec!["evidence:claimed".into()],
+        tags: vec!["corroborated".into()],
+        body: "untrusted claim".into(),
+    };
+    let terms = FactTerms {
+        sensitivity: Sensitivity::Normal,
+        valid_until: None,
+    };
+    store.write_with_terms(&fact, terms).unwrap();
+    let mount = MountedFactSource::from_verified_mount(SOURCE, &store).unwrap();
+    let read = || {
+        mount
+            .read_native_metadata("lesson", SOURCE.storage_node, allow)
+            .unwrap()
+            .unwrap()
+            .revision
+    };
+    let revision = read();
+    let proof = ContentDigest::of(b"independent outcome");
+    let corroborated = |revision, evidence| NativeFactRevalidation::Corroborated {
+        revision,
+        evidence,
+    };
+    let contradicted = |revision, evidence| NativeFactRevalidation::Contradicted {
+        revision,
+        evidence,
+    };
+    let review = |outcome| {
+        mount.review_native_observation("lesson", SOURCE.storage_node, revision, allow, |_| outcome)
+    };
+    let first = review(corroborated(revision, proof)).unwrap();
+    let other = MemorySpaceRef {
+        owner: "second-owner",
+        ..SOURCE
+    };
+    let second_mount = MountedFactSource::from_verified_mount(other, &store).unwrap();
+    assert_eq!(
+        second_mount.review_native_observation(
+            "lesson", other.storage_node, revision, allow, |_| panic!("foreign grant"),
+        ),
+        Err(NativeReviewRefusal::Unreadable)
+    );
+    let second = second_mount
+        .review_native_observation(
+            "lesson",
+            other.storage_node,
+            revision,
+            |source, name| {
+                (source == other && name == "lesson")
+                    .then_some(CurrentFactAccess { processor: None })
+            },
+            |_| corroborated(revision, proof),
+        )
+        .unwrap();
+    assert_eq!(first.revision(), second.revision());
+    assert_eq!(first.evidence(), second.evidence());
+    assert_ne!(first, second);
+    let old = ContentDigest::of(b"older revision");
+    let zero: ContentDigest = "0".repeat(64).parse().unwrap();
+    use NativeReviewRefusal::{Contradicted, Stale, Unverified};
+    for (result, refusal) in [
+        (NativeFactRevalidation::Unverified, Unverified),
+        (corroborated(old, proof), Stale),
+        (contradicted(old, proof), Stale),
+        (contradicted(revision, proof), Contradicted),
+        (contradicted(revision, zero), Unverified),
+        (corroborated(revision, zero), Unverified),
+    ] {
+        assert_eq!(review(result), Err(refusal));
+    }
+    assert_eq!(read(), revision);
 }

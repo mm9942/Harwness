@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use harw_agent_artifact::{Artifact, Bundle, TransportProfile};
+use harw_agent_artifact::{Artifact, ArtifactDigest, Bundle, TransportProfile};
 use serde::Serialize;
 
 use crate::env::{CompilerEnv, HARW_VERSION};
@@ -94,7 +94,7 @@ pub fn native_crate(spec: &NativeSpec) -> NativeCrate {
         .and_then(|artifact| Bundle::from_artifact(&artifact).ok())
         .map(|bundle| IrChecks::of(&bundle))
         .unwrap_or_default();
-    native_crate_with_checks(spec, checks)
+    native_crate_with_checks(spec, checks, None)
 }
 
 /// The IR extensions the linked decoder must know, per bundle.
@@ -103,6 +103,7 @@ struct IrChecks {
     persona: bool,
     persona_fields: bool,
     selection: bool,
+    bound: bool,
 }
 
 impl IrChecks {
@@ -111,11 +112,219 @@ impl IrChecks {
             persona: crate::artifact_out::requires_persona_ir(bundle),
             persona_fields: crate::artifact_out::requires_persona_fields_ir(bundle),
             selection: crate::artifact_out::requires_selection_ir(bundle),
+            bound: crate::artifact_out::requires_bound_runner(bundle),
         }
     }
 }
 
-fn native_crate_with_checks(spec: &NativeSpec, checks: IrChecks) -> NativeCrate {
+pub(crate) fn release_pin(raw: &str) -> Result<ArtifactDigest, CompileError> {
+    raw.parse::<ArtifactDigest>().ok()
+        .filter(|digest| digest.as_bytes() != &[0; 32] && digest.to_hex() == raw)
+        .ok_or_else(|| CompileError::Other(
+            "native Work release must be an independent nonzero lowercase BLAKE3 digest".into(),
+        ))
+}
+
+// Do not let an inherited environment replace an explicit review. Reading
+// the selector once also prevents changes during generation from rebinding it.
+fn select_release(
+    explicit: Option<ArtifactDigest>, inherited: Option<&std::ffi::OsStr>,
+) -> Result<Option<ArtifactDigest>, CompileError> {
+    let legacy = inherited.map(|raw| {
+        let value = raw.to_str().ok_or_else(|| CompileError::Other(
+            "invalid HARW_NATIVE_WORK_RELEASE".into(),
+        ))?;
+        release_pin(value)
+    }).transpose()?;
+    if explicit.is_some_and(|pin| pin.as_bytes() == &[0; 32]
+        || legacy.is_some_and(|other| other != pin))
+    {
+        return Err(CompileError::Other(
+            "invalid or conflicting native Work release selectors".into(),
+        ));
+    }
+    Ok(explicit.or(legacy))
+}
+
+/// Public metadata only. Validation never claims to authenticate the issuer
+/// of the operator's release pin, compile the supplied Rust, or run a model.
+#[derive(Serialize)]
+pub(crate) struct WorkProductReport {
+    pub(crate) release: ArtifactDigest,
+    pub(crate) owner: ArtifactDigest,
+    pub(crate) target: String,
+    model_ir: crate::model_pack::ModelIr,
+    model_pack: crate::model_pack::ModelPack,
+    weight_bytes: usize,
+    host_bytes: usize,
+    built: bool,
+    activated: bool,
+}
+
+fn product_file(root: &Path, name: &str, limit: usize) -> Result<Vec<u8>, CompileError> {
+    use std::io::Read;
+    let path = root.join(name);
+    let invalid = || CompileError::Other(format!(
+        "native input {name} must be a nonempty regular file of at most {limit} bytes"
+    ));
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(CompileError::io(format!("inspect {}", path.display())))?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > limit as u64 {
+        return Err(invalid());
+    }
+    let file = std::fs::File::open(&path)
+        .map_err(CompileError::io(format!("open {}", path.display())))?;
+    let opened = file.metadata().map_err(CompileError::io(format!("inspect open {name}")))?;
+    if !opened.is_file() || opened.len() != meta.len() { return Err(invalid()); }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)
+        .map_err(CompileError::io(format!("read {name}")))?;
+    if bytes.len() as u64 != opened.len() || bytes.len() > limit { return Err(invalid()); }
+    Ok(bytes)
+}
+
+/// Offline preflight of a distinct structured review product. Read only the
+/// six fixed inputs under the operator-selected directory. Never resolve a
+/// factory symbol, inherit a Work release, run a build or change an install.
+///
+/// # Errors
+/// Missing, malformed, incompatible or substituted inputs.
+pub fn check_relation_product(
+    root: &Path, release: &str, layout: &str, target: &str,
+) -> Result<serde_json::Value, CompileError> {
+    use crate::model_pack::{
+        MAX_MODEL_HOST_BYTES, MAX_MODEL_IR_BYTES, MAX_MODEL_PACK_BYTES, MAX_MODEL_WEIGHTS_BYTES,
+        Storage, relation_pack::{RelationBuild, assemble_relations},
+    };
+    let release = release_pin(release)?;
+    let reviewed_layout = release_pin(layout)?;
+    if !std::fs::symlink_metadata(root)
+        .map_err(CompileError::io("inspect relation product"))?.is_dir()
+    {
+        return Err(CompileError::Other("expected a local relation product directory".into()));
+    }
+    let bytes = product_file(root, NATIVE_ARTIFACT_FILE, harw_agent_artifact::MAX_ARTIFACT_LEN)?;
+    let artifact = Artifact::from_bytes(&bytes)
+        .map_err(|_| CompileError::Other("invalid relation consumer artifact".into()))?;
+    let bundle = Bundle::from_artifact(&artifact)
+        .map_err(|_| CompileError::Other("invalid relation consumer bundle".into()))?;
+    if bundle.header.ir.get("role").and_then(serde_json::Value::as_str) != Some("user-interface")
+        || bundle.header.transport.is_some_and(|t| t.profile != TransportProfile::Offline)
+    {
+        return Err(CompileError::Other("relation review requires a local UIA".into()));
+    }
+    let ir = product_file(root, "model-ir.json", MAX_MODEL_IR_BYTES)?;
+    let manifest = product_file(root, "model-pack.json", MAX_MODEL_PACK_BYTES)?;
+    let declaration = product_file(root, "layout.json", MAX_MODEL_IR_BYTES)?;
+    let implementation = product_file(root, "host.rs", MAX_MODEL_HOST_BYTES)?;
+    let weights = product_file(root, "weights.bin", MAX_MODEL_WEIGHTS_BYTES)?;
+    let checked = assemble_relations(RelationBuild {
+        owner: artifact.digest(), release, reviewed_layout, target,
+        implementation: &implementation, weights: &weights, storage: Storage::Embedded,
+    }, &ir, &manifest, &declaration)
+        .map_err(|error| CompileError::Other(error.to_string()))?;
+    Ok(serde_json::json!({
+        "owner": checked.owner(), "release": checked.release(),
+        "layout": checked.layout().digest(), "fields": checked.layout().fields(),
+        "abi": checked.pack().abi, "target": checked.pack().target,
+        "interface": checked.pack().interface, "implementation": checked.pack().implementation,
+        "weight_bytes": checked.weights().len(),
+        "factory_verified": false, "built": false, "activated": false,
+    }))
+}
+
+/// An explicitly selected, independently pinned product in the trusted
+/// --harw-src checkout. No path or Rust identifier comes from a model pack.
+struct NativeWorkProduct {
+    release: ArtifactDigest,
+    target: String,
+    ir: Vec<u8>,
+    pack: Vec<u8>,
+    host: Vec<u8>,
+    weights: Vec<u8>,
+    report: WorkProductReport,
+}
+
+impl NativeWorkProduct {
+    fn check_launch(home: Option<&str>, ir: &serde_json::Value) -> Result<(), CompileError> {
+        if !home.is_some_and(|name| !name.trim().is_empty()
+            && harw_home::paths::sanitize_home_name(name) == name)
+        {
+            return Err(CompileError::Other("native work requires a named home".into()));
+        }
+        if let Some(value) = ir.get("launch_contract") {
+            let contract: harw_agent_dsl::ir_v2::LaunchContract = serde_json::from_value(value.clone())
+                .map_err(|_| CompileError::Other("invalid native work launch contract".into()))?;
+            if !contract.valid() || contract.needs_enforced_launch() {
+                return Err(CompileError::Other(
+                    "native work has no attested launch isolation".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn read(
+        checkout: &Path,
+        release: ArtifactDigest,
+        owner: ArtifactDigest,
+        target: &str,
+    ) -> Result<Self, CompileError> {
+        use crate::model_pack::{
+            MAX_MODEL_HOST_BYTES, MAX_MODEL_IR_BYTES, MAX_MODEL_PACK_BYTES,
+            MAX_MODEL_WEIGHTS_BYTES, assemble_hosted_product,
+        };
+        let root = checkout.join("harw-native-work-product");
+        if !std::fs::symlink_metadata(&root)
+            .map_err(CompileError::io(format!("inspect {}", root.display())))?.is_dir()
+        {
+            return Err(CompileError::Other("expected a native Work product directory".into()));
+        }
+        // Fixed paths in the explicitly trusted source checkout only. Preserve
+        // the checked bytes for code generation instead of reopening the files.
+        let ir = product_file(&root, "model-ir.json", MAX_MODEL_IR_BYTES)?;
+        let pack = product_file(&root, "model-pack.json", MAX_MODEL_PACK_BYTES)?;
+        let host = product_file(&root, "host.rs", MAX_MODEL_HOST_BYTES)?;
+        let weights = product_file(&root, "weights.bin", MAX_MODEL_WEIGHTS_BYTES)?;
+        let assembled = assemble_hosted_product(release, owner, target, &ir, &pack, &host, &weights)
+            .map_err(|error| CompileError::Other(error.to_string()))?;
+        let report = WorkProductReport {
+            release: assembled.release(), owner: assembled.owner(), target: assembled.target().to_owned(),
+            model_ir: *assembled.ir(), model_pack: assembled.pack().clone(),
+            weight_bytes: weights.len(), host_bytes: host.len(), built: false, activated: false,
+        };
+        Ok(Self { release, target: target.to_owned(), ir, pack, host, weights, report })
+    }
+
+    fn build_identity(&self, home_name: &str) -> String {
+        // The release binds typed manifests and provider bytes. Also isolate
+        // different raw manifest encodings and named homes in Cargo's outputs.
+        format!("{}/work/{}/{}/{}/{}", self.report.owner, self.release,
+            ArtifactDigest::of(self.ir.as_slice()), ArtifactDigest::of(self.pack.as_slice()),
+            ArtifactDigest::of(home_name.as_bytes()))
+    }
+
+    fn entry(&self) -> String {
+        format!(r#"        harw_cli::native_work_claim::CompiledWorkInput {{
+            release: harw_agent_artifact::ArtifactDigest::from_bytes({:?}),
+            target: {:?},
+            ir: include_bytes!("../model-ir.json"),
+            pack: include_bytes!("../model-pack.json"),
+            weights: include_bytes!("../weights.bin"),
+            source: include_bytes!("work_host.rs"),
+            factory: work_host::factory,
+            availability: work_host::availability,
+            host: work_host::run,
+        }},
+"#, self.release.as_bytes(), self.target)
+    }
+}
+
+fn native_crate_with_checks(
+    spec: &NativeSpec,
+    checks: IrChecks,
+    work: Option<&NativeWorkProduct>,
+) -> NativeCrate {
     let package = match spec.flavor {
         NativeFlavor::Runner => package_name(&spec.binary),
         NativeFlavor::Harw => spec.binary.clone(),
@@ -126,18 +335,32 @@ fn native_crate_with_checks(spec: &NativeSpec, checks: IrChecks) -> NativeCrate 
             runner_main_rs(spec, checks),
         ),
         NativeFlavor::Harw => (
-            harw_cargo_toml(spec, &package, checks),
-            harw_main_rs(spec, checks),
+            harw_cargo_toml(spec, &package, checks, work.is_some()),
+            harw_main_rs(spec, checks, work),
         ),
     };
-    NativeCrate {
+    let mut generated = NativeCrate {
         package,
         files: vec![
             ("Cargo.toml".to_owned(), cargo_toml.into_bytes()),
             ("src/main.rs".to_owned(), main_rs.into_bytes()),
             (NATIVE_ARTIFACT_FILE.to_owned(), spec.artifact.clone()),
         ],
+    };
+    if let Some(product) = work {
+        let target_check = format!(
+            "fn main() {{ assert_eq!(std::env::var(\"TARGET\").as_deref(), Ok({:?})); }}\n",
+            product.target,
+        );
+        generated.files.extend([
+            ("build.rs".into(), target_check.into_bytes()),
+            ("src/work_host.rs".into(), product.host.clone()),
+            ("model-ir.json".into(), product.ir.clone()),
+            ("model-pack.json".into(), product.pack.clone()),
+            ("weights.bin".into(), product.weights.clone()),
+        ]);
     }
+    generated
 }
 
 /// A path as a TOML basic string (quoted, escaped).
@@ -149,6 +372,7 @@ fn runner_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks) -> Stri
     let dsl_dependency = dsl_dependency(spec, checks);
     let runner_path = toml_path(&spec.harw_src.join("harw-agent-runner"));
     let artifact_path = toml_path(&spec.harw_src.join("harw-agent-artifact"));
+    let macros_path = toml_path(&spec.harw_src.join("harw-macros"));
     let msrv = native_transport_msrv(spec);
     let mut selected = spec.features.clone();
     if let Some(feature) = spec.transport.and_then(TransportProfile::cargo_feature) {
@@ -173,6 +397,7 @@ fn runner_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks) -> Stri
          path = \"src/main.rs\"\n\
          \n\
          [dependencies]\n\
+         harw-macros = {{ path = {macros_path} }}\n\
          harw-agent-artifact = {{ path = {artifact_path} }}\n\
          {dsl_dependency}harw-agent-runner = {{ path = {runner_path}, default-features = false, features = [\n\
          {features}\
@@ -194,6 +419,7 @@ fn runner_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks) -> Stri
 fn runner_main_rs(spec: &NativeSpec, checks: IrChecks) -> String {
     let verification = native_verification();
     let source_check = decoder_source_check(checks);
+    let registration = native_registration(spec);
     format!(
         "//! `{binary}`: the agent {id} {version}, compiled by\n\
          //! `harw agent build --native` (harw {HARW_VERSION}).\n\
@@ -203,7 +429,7 @@ fn runner_main_rs(spec: &NativeSpec, checks: IrChecks) -> String {
          \n\
          #![forbid(unsafe_code)]\n\
          \n\
-         {source_check}fn main() -> std::process::ExitCode {{\n\
+         {source_check}{registration}fn main() -> std::process::ExitCode {{\n\
          {verification}\
          \x20   harw_agent_runner::run_embedded(include_bytes!(\"../{NATIVE_ARTIFACT_FILE}\"))\n\
          }}\n",
@@ -213,17 +439,32 @@ fn runner_main_rs(spec: &NativeSpec, checks: IrChecks) -> String {
     )
 }
 
-fn harw_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks) -> String {
+fn harw_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks, work: bool) -> String {
     let dsl_dependency = dsl_dependency(spec, checks);
     let cli_path = toml_path(&spec.harw_src.join("harw-cli"));
     let artifact_path = toml_path(&spec.harw_src.join("harw-agent-artifact"));
+    let macros_path = toml_path(&spec.harw_src.join("harw-macros"));
     let msrv = native_transport_msrv(spec);
-    let transport_feature = spec
-        .transport
-        .and_then(TransportProfile::cargo_feature)
-        .map_or_else(String::new, |feature| {
-            format!(", features = [\"{feature}\"]")
-        });
+    let transport_feature = if work {
+        ", features = [\"native-work-advice\"]".to_owned()
+    } else {
+        spec.transport.and_then(TransportProfile::cargo_feature)
+            .map_or_else(String::new, |feature| format!(", features = [\"{feature}\"]"))
+    };
+    let work_deps = if work {
+        [
+            "harw-core", "harw-job-runtime", "harw-native-model", "harw-native-model-bridge",
+            "harw-ops", "harw-plan", "harw-plan-bridge", "harw-runtime", "harw-session-driver",
+            "harw-session-store", "harw-types",
+        ].into_iter().map(|name| {
+            let features = if name == "harw-native-model-bridge" {
+                ", features = [\"work-state\", \"session-context\", \"os-lifecycle\"]"
+            } else { "" };
+            format!("{name} = {{ path = {}{features} }}\n", toml_path(&spec.harw_src.join(name)))
+        }).collect::<String>()
+    } else {
+        String::new()
+    };
     format!(
         "# Generated by `harw agent build --native` (harw {HARW_VERSION}) for the\n\
          # user-interface agent {id} {version}: a complete harw with this agent\n\
@@ -240,9 +481,10 @@ fn harw_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks) -> String
          path = \"src/main.rs\"\n\
          \n\
          [dependencies]\n\
+         harw-macros = {{ path = {macros_path} }}\n\
          harw-agent-artifact = {{ path = {artifact_path} }}\n\
          {dsl_dependency}# harw-cli with its default features: a normal harw.\n\
-         harw-cli = {{ path = {cli_path}{transport_feature} }}\n\
+         {work_deps}harw-cli = {{ path = {cli_path}{transport_feature} }}\n\
          \n\
          [profile.release]\n\
          lto = \"thin\"\n\
@@ -264,9 +506,19 @@ fn native_transport_msrv(spec: &NativeSpec) -> &'static str {
     }
 }
 
-fn harw_main_rs(spec: &NativeSpec, checks: IrChecks) -> String {
+fn harw_main_rs(spec: &NativeSpec, checks: IrChecks, work: Option<&NativeWorkProduct>) -> String {
+    let (module, entry, input) = if let Some(product) = work {
+        let module = "mod work_host;\n\
+            const _: fn(harw_native_model::VerifiedPackage<'static>) -> Result<harw_cli::ErasedWorkEngine, harw_native_model::Error> = work_host::factory;\n\
+            const _: fn(harw_native_model_bridge::registry::PackId) -> harw_cli::native_work_claim::Availability = work_host::availability;\n\
+            const _: harw_cli::native_work_claim::WorkHost = work_host::run;\n";
+        (module, "native_work_claim::run_compiled_work_product", product.entry())
+    } else {
+        ("", "run_with_embedded_uia", String::new())
+    };
     let verification = native_verification();
     let source_check = decoder_source_check(checks);
+    let registration = native_registration(spec);
     format!(
         "//! `{binary}`: a personalized harw (harw {HARW_VERSION}) with the\n\
          //! user-interface agent {id} {version} as its fixed root, compiled by\n\
@@ -278,12 +530,12 @@ fn harw_main_rs(spec: &NativeSpec, checks: IrChecks) -> String {
          \n\
          #![forbid(unsafe_code)]\n\
          \n\
-         {source_check}fn main() -> std::process::ExitCode {{\n\
+         {source_check}{module}{registration}fn main() -> std::process::ExitCode {{\n\
          {verification}\
-         \x20   harw_cli::run_with_embedded_uia(\n\
+         \x20   harw_cli::{entry}(\n\
          \x20       include_bytes!(\"../{NATIVE_ARTIFACT_FILE}\"),\n\
          \x20       harw_cli::HomeChoice::Named(\"{home}\"),\n\
-         \x20   )\n\
+         {input}\x20   )\n\
          }}\n",
         id = spec.definition_id,
         version = spec.version,
@@ -293,7 +545,7 @@ fn harw_main_rs(spec: &NativeSpec, checks: IrChecks) -> String {
 }
 
 fn dsl_dependency(spec: &NativeSpec, checks: IrChecks) -> String {
-    if checks.persona || checks.selection {
+    if checks.persona || checks.selection || checks.bound {
         let path = toml_path(&spec.harw_src.join("harw-agent-dsl"));
         format!("harw-agent-dsl = {{ path = {path} }}\n")
     } else {
@@ -316,10 +568,38 @@ fn decoder_source_check(checks: IrChecks) -> String {
     if checks.selection {
         source.push_str("const _: &str = harw_agent_dsl::ir_v2::SELECTION_IR_CAPABILITY;\n");
     }
+    if checks.bound {
+        source.push_str("const _: &str = harw_agent_dsl::ir_v2::BOUND_AGENT_IR_CAPABILITY;\n");
+    }
     if !source.is_empty() {
         source.push('\n');
     }
     source
+}
+
+fn native_registration(spec: &NativeSpec) -> String {
+    let invalid = || "compile_error!(\"unbound native agent\");\n".to_owned();
+    let Ok(artifact) = Artifact::from_bytes(&spec.artifact) else {
+        return invalid();
+    };
+    let Ok(bundle) = Bundle::from_artifact(&artifact) else {
+        return invalid();
+    };
+    let ir = &bundle.header.ir;
+    let Some(role) = ir.get("role").and_then(serde_json::Value::as_str) else {
+        return invalid();
+    };
+    if bundle.header.root != spec.definition_id
+        || ir.get("id").and_then(serde_json::Value::as_str) != Some(spec.definition_id.as_str())
+        || ir.get("version").and_then(serde_json::Value::as_str) != Some(spec.version.as_str())
+        || (spec.flavor == NativeFlavor::Harw) != (role == "user-interface")
+    {
+        return invalid();
+    }
+    format!(
+        "#[harw_macros::agent(name = {:?}, role = {role:?}, artifact = \"../{NATIVE_ARTIFACT_FILE}\", digest = {:?})]\n",
+        spec.definition_id, artifact.digest().to_hex()
+    )
 }
 
 fn native_verification() -> String {
@@ -461,7 +741,10 @@ pub struct NativeOutput {
     pub flavor: NativeFlavor,
     /// The generated crate directory.
     pub crate_dir: PathBuf,
-    /// The binary cargo produced (inside the shared target dir).
+    /// Pinned Work release when this was an explicitly selected product.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_release: Option<ArtifactDigest>,
+    /// The binary cargo produced (Work products have isolated target directories).
     pub binary: PathBuf,
     /// The harw sources used.
     pub harw_src: PathBuf,
@@ -480,6 +763,8 @@ pub struct NativeBackend<'a> {
     pub harw_src: Option<&'a Path>,
     /// Target triple (`--target`, else the host).
     pub target: &'a str,
+    /// Optional explicit selection. An inherited pin may only agree.
+    pub work_release: Option<ArtifactDigest>,
 }
 
 impl NativeBackend<'_> {
@@ -496,14 +781,44 @@ impl NativeBackend<'_> {
         Ok((src, origin, cargo))
     }
 
+    fn selected_product(
+        &self, flavor: NativeFlavor, home_name: Option<&str>, artifact: &Artifact,
+        bundle: &Bundle, harw_src: &Path,
+    ) -> Result<Option<NativeWorkProduct>, CompileError> {
+        let inherited = std::env::var_os("HARW_NATIVE_WORK_RELEASE");
+        let Some(release) = select_release(self.work_release, inherited.as_deref())? else {
+            return Ok(None);
+        };
+        if flavor != NativeFlavor::Harw || self.harw_src.is_none_or(|p| p.as_os_str().is_empty())
+            || bundle.header.ir.get("role").and_then(serde_json::Value::as_str) != Some("user-interface")
+            || bundle.header.transport.is_some_and(|t| t.profile != TransportProfile::Offline)
+        {
+            return Err(CompileError::Other(
+                "native Work requires an explicit --harw-src and a local UIA".into(),
+            ));
+        }
+        NativeWorkProduct::check_launch(home_name, &bundle.header.ir)?;
+        NativeWorkProduct::read(harw_src, release, artifact.digest(), self.target).map(Some)
+    }
+
+    pub(super) fn check_product(
+        &self, home_name: Option<&str>, artifact: &Artifact, bundle: &Bundle,
+    ) -> Result<WorkProductReport, CompileError> {
+        let (src, _) = find_sources(self.env, self.harw_src, NativeFlavor::Harw)?;
+        self.selected_product(NativeFlavor::Harw, home_name, artifact, bundle, &src)?
+            .map(|work| work.report)
+            .ok_or_else(|| CompileError::Other("missing native Work selection".into()))
+    }
+
     /// Generates the crate into the cache and runs `cargo build --release`.
     ///
     /// # Description
     /// The crate goes to `~/.harw/cache/agent-builds/<key>/` together with
     /// the source checkout's `rust-toolchain.toml` (so rustup picks the
     /// pinned toolchain) and `Cargo.lock` (same dependency versions as harw).
-    /// All builds share `~/.harw/cache/agent-builds/target`, so harw's crates
-    /// compile once. Cargo's output goes to stderr.
+    /// Ordinary builds share `~/.harw/cache/agent-builds/target`. A selected
+    /// Work product has a separate target directory per build key. Cargo's
+    /// output goes to stderr.
     ///
     /// # Errors
     /// Prerequisite errors, [`CompileError::Io`], or
@@ -520,12 +835,19 @@ impl NativeBackend<'_> {
         features: &BTreeSet<String>,
         progress: &mut dyn FnMut(&str),
     ) -> Result<NativeOutput, CompileError> {
-        let (harw_src, sources_origin, cargo) = self.prerequisites(flavor)?;
+        let (harw_src, sources_origin) = find_sources(self.env, self.harw_src, flavor)?;
         let digest = artifact.digest().to_hex();
-        let key = cache_key(&digest, features, self.target, &harw_src);
+        let bundle = Bundle::from_artifact(artifact).map_err(CompileError::Bundle)?;
+        let work = self.selected_product(flavor, home_name, artifact, &bundle, &harw_src)?;
+        let cargo = find_cargo(self.env)?;
+        let identity = match &work {
+            Some(product) => product.build_identity(home_name.ok_or_else(||
+                CompileError::Other("native Work requires a named home".into()))?),
+            None => digest.clone(),
+        };
+        let key = cache_key(&identity, features, self.target, &harw_src);
         let cache = self.env.build_cache_dir();
         let crate_dir = cache.join(&key);
-        let bundle = Bundle::from_artifact(artifact).map_err(CompileError::Bundle)?;
         let checks = IrChecks::of(&bundle);
         let generated = native_crate_with_checks(
             &NativeSpec {
@@ -540,6 +862,7 @@ impl NativeBackend<'_> {
                 artifact: artifact.to_bytes(),
             },
             checks,
+            work.as_ref(),
         );
         progress(&format!(
             "generating {} in {}",
@@ -565,7 +888,12 @@ impl NativeBackend<'_> {
         }
         .write(&crate_dir)?;
 
-        let target_dir = cache.join(crate::cache::TARGET_DIR);
+        let shared = cache.join(crate::cache::TARGET_DIR);
+        let target_dir = if work.is_some() {
+            shared.join("native-work").join(&key)
+        } else {
+            shared
+        };
         let mut command = Command::new(&cargo);
         command
             .arg("build")
@@ -607,6 +935,7 @@ impl NativeBackend<'_> {
             flavor,
             crate_dir,
             binary: release.join(file_name),
+            work_release: work.as_ref().map(|product| product.release),
             harw_src,
             sources_origin,
             cargo,
@@ -681,9 +1010,220 @@ mod tests {
         }
     }
 
+    fn bind_fixture(spec: &mut NativeSpec, role: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let artifact = harw_agent_artifact::BundleBuilder::new(harw_agent_artifact::AgentInput {
+            id: spec.definition_id.clone(),
+            name: spec.binary.clone(),
+            ir: serde_json::json!({"id": spec.definition_id, "version": spec.version, "role": role}),
+            files: Vec::new(),
+            children: Vec::new(),
+        }).build()?;
+        spec.artifact = artifact.to_bytes();
+        Ok(artifact.digest().to_hex())
+    }
+
     #[test]
-    fn test_native_codegen_matches_the_golden_files() {
-        let generated = native_crate(&spec());
+    fn native_work_requires_named_home_and_refuses_unattested_launch() {
+        let ir = serde_json::json!({});
+        assert!(NativeWorkProduct::check_launch(Some("work"), &ir).is_ok());
+        for home in [None, Some(""), Some("  "), Some("../work")] {
+            assert!(NativeWorkProduct::check_launch(home, &ir).is_err());
+        }
+        let limited = harw_agent_dsl::ir_v2::LaunchContract {
+            sandbox: Default::default(),
+            memory_max_bytes: Some(4096),
+            pids_max: None,
+        };
+        for ir in [
+            serde_json::json!({"launch_contract": limited}),
+            serde_json::json!({"launch_contract": null}),
+        ] {
+            assert!(NativeWorkProduct::check_launch(Some("work"), &ir).is_err());
+        }
+    }
+
+    #[test]
+    fn release_selection_never_substitutes_an_ambient_pin() -> Result<(), CompileError> {
+        use std::ffi::OsStr;
+        let release = ArtifactDigest::of(b"review");
+        let text = release.to_hex();
+        let same = Some(OsStr::new(&text));
+        assert_eq!(select_release(None, None)?, None);
+        assert_eq!(select_release(None, same)?, Some(release));
+        assert_eq!(select_release(Some(release), same)?, Some(release));
+        let other = ArtifactDigest::of(b"other");
+        assert!(select_release(Some(other), same).is_err());
+        assert!(select_release(Some(release), Some(OsStr::new(""))).is_err());
+        assert!(release_pin(&"0".repeat(64)).is_err());
+        assert!(release_pin(&"A".repeat(64)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn product_inputs_are_bounded_regular_files() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let input = root.join("host.rs");
+        std::fs::write(&input, b"")?;
+        assert!(product_file(root, "host.rs", 5).is_err());
+        std::fs::write(&input, b"12345")?;
+        assert_eq!(product_file(root, "host.rs", 5)?, b"12345");
+        assert!(product_file(root, "host.rs", 4).is_err());
+        std::fs::create_dir(root.join("folder"))?;
+        assert!(product_file(root, "folder", 5).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&input, root.join("alias"))?;
+            assert!(product_file(root, "alias", 5).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_product_pins_host_and_requires_all_symbols() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::model_pack::{
+            Capability, Component, ModelAbi, ModelIr, ModelPack, ModelSchema, PackSchema,
+            Requirement, Storage, WORK_INTERFACE_V1, Weights, WorkGuard,
+        };
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("harw-native-work-product");
+        std::fs::create_dir(&root)?;
+        let mut spec = spec();
+        spec.flavor = NativeFlavor::Harw;
+        spec.home_name = Some("work".to_owned());
+        spec.harw_src = dir.path().to_owned();
+        let owner = bind_fixture(&mut spec, "user-interface")?.parse::<ArtifactDigest>()?;
+        let source = b"// only source pinning is tested here";
+        let weights = b"fixture";
+        let target = "x86_64-unknown-linux-gnu";
+        let pack = ModelPack {
+            schema: PackSchema::V1,
+            product: harw_agent_dsl::ids::DefinitionId::parse("fixture.model.review@1")?,
+            version: serde_json::from_str(r#""1.0.0""#)?,
+            target: target.into(),
+            components: vec![Component {
+                capability: Capability::WorkAdvice,
+                abi: ModelAbi::WorkStateV1,
+                interface: ArtifactDigest::of(WORK_INTERFACE_V1),
+                implementation: ArtifactDigest::of(source),
+            }],
+            weights: Some(Weights { storage: Storage::Embedded, digest: ArtifactDigest::of(weights) }),
+        };
+        let ir = ModelIr {
+            schema: ModelSchema::V1,
+            owner,
+            pack: pack.digest()?,
+            work_advice: Requirement::Required,
+            work_guard: WorkGuard::HostedTurnV1,
+            memory_review: Requirement::Optional,
+            context_review: Requirement::Forbidden,
+            weights: Requirement::Required,
+        };
+        let release = ir.digest()?;
+        std::fs::write(root.join("model-ir.json"), serde_json::to_vec(&ir)?)?;
+        std::fs::write(root.join("model-pack.json"), serde_json::to_vec(&pack)?)?;
+        std::fs::write(root.join("weights.bin"), weights)?;
+        let read = || NativeWorkProduct::read(dir.path(), release, owner, target);
+        assert!(read().is_err());
+        std::fs::write(root.join("host.rs"), source)?;
+        let product = read()?;
+        assert_eq!(product.report.owner, owner);
+        assert_eq!(product.report.release, release);
+        assert_eq!(product.report.model_pack, pack);
+        assert!(!product.report.built && !product.report.activated);
+        assert_ne!(product.build_identity("one"), product.build_identity("two"));
+        // No tools are present in this isolated compiler environment.
+        // Match the exact fixture pin when an explicit operator selected one.
+        let env = CompilerEnv::isolated(dir.path().join("home"), dir.path().to_path_buf());
+        std::fs::write(dir.path().join("Cargo.toml"), "")?;
+        std::fs::create_dir(dir.path().join("harw-cli"))?;
+        std::fs::write(dir.path().join("harw-cli/Cargo.toml"), "")?;
+        let native = NativeBackend {
+            env: &env, harw_src: Some(dir.path()), target, work_release: Some(release),
+        };
+        let artifact = Artifact::from_bytes(&spec.artifact)?;
+        let bundle = Bundle::from_artifact(&artifact)?;
+        let result = native.check_product(Some("work"), &artifact, &bundle);
+        if select_release(Some(release), std::env::var_os("HARW_NATIVE_WORK_RELEASE").as_deref()).is_ok() {
+            let report = result?;
+            assert_eq!(report.model_ir, ir);
+            assert!(!report.built && !report.activated);
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(native.check_product(None, &artifact, &bundle).is_err());
+        assert!(!env.bin_dir().exists() && !env.build_cache_dir().exists());
+        for unsupported in [
+            ModelIr { work_guard: WorkGuard::LiveClaimV1, ..ir },
+            ModelIr { work_advice: Requirement::Forbidden, ..ir },
+            ModelIr { weights: Requirement::Forbidden, ..ir },
+            ModelIr { memory_review: Requirement::Required, ..ir },
+            ModelIr { context_review: Requirement::Required, ..ir },
+        ] {
+            assert!(unsupported.check_hosted_product(
+                unsupported.digest()?, owner, &pack, target, source, weights,
+            ).is_err());
+        }
+        let mut legacy = pack.clone();
+        legacy.components[0].interface =
+            ArtifactDigest::of(b"harwness.work-state/v1:NativeWorkState->NativeWorkAdvice");
+        let obsolete = ModelIr { pack: legacy.digest()?, ..ir };
+        assert_eq!(
+            obsolete.check_hosted_product(
+                obsolete.digest()?, owner, &legacy, target, source, weights,
+            ),
+            Err(crate::model_pack::LinkError::Interface),
+        );
+        let generated = native_crate_with_checks(&spec, IrChecks::default(), Some(&product));
+        let main = generated.text("src/main.rs").unwrap_or_default();
+        for required in ["mod work_host;", "native_work_claim::run_compiled_work_product(",
+            "const _: fn(harw_native_model::VerifiedPackage<'static>)",
+            "harw_cli::native_work_claim::Availability = work_host::availability;",
+            "const _: harw_cli::native_work_claim::WorkHost = work_host::run;",
+            "factory: work_host::factory", "availability: work_host::availability",
+            "host: work_host::run", "source: include_bytes!(\"work_host.rs\")"]
+        {
+            assert!(main.contains(required), "{main}");
+        }
+        assert!(!main.contains("run_with_embedded_uia("));
+        assert!(generated.text("build.rs").unwrap_or_default().contains(target));
+        assert!(generated.text("Cargo.toml").unwrap_or_default().contains("native-work-advice"));
+        assert!(generated.text("Cargo.toml").unwrap_or_default().contains("os-lifecycle"));
+        assert!(NativeWorkProduct::read(dir.path(), owner, owner, target).is_err());
+        assert!(NativeWorkProduct::read(dir.path(), release, release, target).is_err());
+        assert!(NativeWorkProduct::read(dir.path(), release, owner, "other").is_err());
+        std::fs::write(root.join("host.rs"), b"substituted")?;
+        let saved = native_crate_with_checks(&spec, IrChecks::default(), Some(&product));
+        assert_eq!(saved, generated);
+        assert!(read().is_err());
+        std::fs::write(root.join("host.rs"), source)?;
+        std::fs::write(root.join("weights.bin"), b"substituted")?;
+        assert!(read().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_native_identity_version_and_role_mismatch() -> Result<(), Box<dyn std::error::Error>> {
+        let mut input = spec();
+        assert!(native_registration(&input).starts_with("compile_error!"));
+        let digest = bind_fixture(&mut input, "worker")?;
+        assert!(native_registration(&input).contains(&digest));
+        input.flavor = NativeFlavor::Harw;
+        assert!(native_registration(&input).starts_with("compile_error!"));
+        input.flavor = NativeFlavor::Runner;
+        input.version = "1.0.1".into();
+        assert!(native_registration(&input).starts_with("compile_error!"));
+        input.version = "1.0.0".into();
+        input.definition_id = "other.agent.demo@1".into();
+        assert!(native_registration(&input).starts_with("compile_error!"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_native_codegen_matches_the_golden_files() -> Result<(), Box<dyn std::error::Error>> {
+        let mut input = spec();
+        let digest = bind_fixture(&mut input, "worker")?;
+        let generated = native_crate(&input);
         assert_eq!(generated.package, "harw-agent-evidence-critic");
         let paths: Vec<&str> = generated
             .files
@@ -699,21 +1239,23 @@ mod tests {
         );
         check_golden(
             "main.rs.golden",
-            &main_rs.replace(HARW_VERSION, "<harw-version>"),
+            &main_rs.replace(&digest, "<artifact-digest>").replace(HARW_VERSION, "<harw-version>"),
         );
         assert!(
             toml::from_str::<toml::Table>(&cargo_toml).is_ok(),
             "the generated Cargo.toml parses"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_native_codegen_for_the_uia_is_a_complete_harw() {
+    fn test_native_codegen_for_the_uia_is_a_complete_harw() -> Result<(), Box<dyn std::error::Error>> {
         let mut uia = spec();
         uia.flavor = NativeFlavor::Harw;
         uia.binary = "harw-mia".to_owned();
         uia.definition_id = "user.agent.mia@1".to_owned();
         uia.home_name = Some("mia".to_owned());
+        let digest = bind_fixture(&mut uia, "user-interface")?;
         let generated = native_crate(&uia);
         let cargo_toml = generated.text("Cargo.toml").unwrap_or_default();
         let main_rs = generated.text("src/main.rs").unwrap_or_default();
@@ -723,11 +1265,12 @@ mod tests {
         );
         check_golden(
             "main.uia.rs.golden",
-            &main_rs.replace(HARW_VERSION, "<harw-version>"),
+            &main_rs.replace(&digest, "<artifact-digest>").replace(HARW_VERSION, "<harw-version>"),
         );
         assert!(main_rs.contains("harw_cli::run_with_embedded_uia"));
         assert!(!cargo_toml.contains("harw-agent-runner"));
         assert!(toml::from_str::<toml::Table>(&cargo_toml).is_ok());
+        Ok(())
     }
 
     /// `Cargo.toml` and `src/main.rs` for a bundle whose root has this IR.
@@ -759,6 +1302,7 @@ mod tests {
         const FIELDS: &str =
             "const _: &str = harw_agent_dsl::ir_v2::PERSONA_FIELDS_IR_CAPABILITY;\n";
         const SELECTION: &str = "const _: &str = harw_agent_dsl::ir_v2::SELECTION_IR_CAPABILITY;\n";
+        let launch = serde_json::json!({"launch_contract": {"network": "required"}});
         let persona = serde_json::json!({"persona": {"identity": {}}});
         let selection = serde_json::json!({"spawn": {"pass_on_tools": ["shell.exec"]}});
         let both = serde_json::json!({"persona": {"identity": {}}, "selection": {}});
@@ -766,6 +1310,7 @@ mod tests {
         let all = serde_json::json!({"persona": {"by_language": {"de": {}}}, "selection": {}});
         for flavor in [NativeFlavor::Runner, NativeFlavor::Harw] {
             for (ir, checks) in [
+                (&launch, "const _: &str = harw_agent_dsl::ir_v2::BOUND_AGENT_IR_CAPABILITY;\n".to_owned()),
                 (&persona, PERSONA.to_owned()),
                 (&selection, SELECTION.to_owned()),
                 (&both, format!("{PERSONA}{SELECTION}")),
@@ -780,7 +1325,7 @@ mod tests {
                 );
                 assert_eq!(cargo_toml.matches("harw-agent-dsl = ").count(), 1);
                 assert!(
-                    main_rs.contains(&format!("#![forbid(unsafe_code)]\n\n{checks}\nfn main()")),
+                    main_rs.contains(&format!("#![forbid(unsafe_code)]\n\n{checks}\n")) && main_rs.contains("compile_error!"),
                     "{main_rs}"
                 );
             }

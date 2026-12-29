@@ -55,8 +55,23 @@ impl ProjectScan {
         should_stop: &dyn Fn() -> bool,
     ) -> ExplorerResult<Self> {
         let scan = Scan::new(root, should_stop)?;
-        let (nodes, truncated) = crate::walk::walk_scan(&scan, options, false)?;
-        let projects = detect_projects_with(&scan, &nodes)?;
+        Self::from_scan(&scan, options)
+    }
+
+    /// Capture the exact manifests actually read by the project detector.
+    pub fn build_with_sources(
+        root: &Path,
+        options: &crate::ExplorerOptions,
+        should_stop: &dyn Fn() -> bool,
+    ) -> ExplorerResult<(Self, crate::Sources)> {
+        let scan = Scan::new(root, should_stop)?.observing();
+        let projects = Self::from_scan(&scan, options)?;
+        Ok((projects, scan.into_sources()))
+    }
+
+    fn from_scan(scan: &Scan<'_>, options: &crate::ExplorerOptions) -> ExplorerResult<Self> {
+        let (nodes, truncated) = crate::walk::walk_scan(scan, options, false)?;
+        let projects = detect_projects_with(scan, &nodes)?;
         Ok(Self {
             projects,
             entries: nodes.len(),
@@ -271,7 +286,10 @@ fn detect_node(scan: &Scan<'_>, dir: &Path, tree: &Tree<'_>) -> Project {
     let manifest = dir.join("package.json");
     let json = scan.manifest(&manifest).and_then(|text| {
         serde_json::from_str::<serde_json::Value>(&text)
-            .map_err(|error| tracing::debug!(path = %manifest.display(), %error, "package.json nicht lesbar"))
+            .map_err(|error| {
+                scan.invalidate(&manifest);
+                tracing::debug!(path = %manifest.display(), %error, "package.json nicht lesbar");
+            })
             .ok()
     });
 
@@ -565,7 +583,10 @@ fn string_list(value: Option<&toml::Value>) -> Vec<String> {
 fn read_toml(scan: &Scan<'_>, manifest: &Path) -> Option<toml::Table> {
     let text = scan.manifest(manifest)?;
     toml::from_str::<toml::Table>(&text)
-        .map_err(|error| tracing::debug!(path = %manifest.display(), %error, "TOML-Manifest nicht lesbar"))
+        .map_err(|error| {
+            scan.invalidate(manifest);
+            tracing::debug!(path = %manifest.display(), %error, "TOML-Manifest nicht lesbar");
+        })
         .ok()
 }
 

@@ -1777,6 +1777,7 @@ mod tests {
             duration_ms: Some(3),
             attempts: 1,
             can_cancel: true,
+            lease: None,
             can_retry: false,
         }
     }

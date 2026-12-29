@@ -7,8 +7,8 @@
 //! (`active_uia_definition`), and only with the artifact backend:
 //! - disabled with `[agent_compiler] auto_build_uia = false`;
 //! - skipped silently without an active UIA or without an installed runner;
-//! - no rebuild while the artifact digest, the harw version and the runner
-//!   (size and modification time) are unchanged;
+//! - skip only if artifact, compiler version, runner content and the
+//!   verified current binary still match the successful build marker.
 //! - the result goes to `~/.harw/bin/<name>` like any build (versioned),
 //!   `<name>` = `[binary].name`, else `harw-uia-<specialization>`;
 //!   interfaces = `[binary].interfaces`, else `tui`, `repl`, `cli`.
@@ -190,7 +190,10 @@ pub struct AutoBuildState {
     pub artifact_digest: Option<String>,
     /// harw version of the attempt.
     pub harw_version: String,
-    /// Runner fingerprint (size and mtime).
+    /// Full file digest of the last installed binary, absent on older markers.
+    #[serde(default)]
+    pub installed_blake3: Option<String>,
+    /// Runner content fingerprint.
     pub runner: String,
     /// Failure message.
     pub message: Option<String>,
@@ -269,18 +272,12 @@ pub fn take_auto_build_notice(env: &CompilerEnv) -> Option<String> {
     })
 }
 
-/// Size and modification time of a runner (a cheap change detector).
+/// A runner replacement may preserve both its length and mtime.
 #[must_use]
 pub fn runner_fingerprint(path: &Path) -> String {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return String::new();
-    };
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |duration| duration.as_secs());
-    format!("{}-{modified}", metadata.len())
+    std::fs::read(path)
+        .map(|bytes| harw_agent_artifact::ArtifactDigest::of(&bytes).to_hex())
+        .unwrap_or_default()
 }
 
 /// Resolves the active UIA's definition entry.
@@ -316,6 +313,7 @@ pub fn auto_build_uia(env: &CompilerEnv, probe: &dyn RunnerProbe) -> AutoBuildOu
                 name: name.to_owned(),
                 status: "failed".to_owned(),
                 artifact_digest: None,
+                installed_blake3: None,
                 harw_version: HARW_VERSION.to_owned(),
                 runner: fingerprint.clone(),
                 message: Some(message.clone()),
@@ -368,8 +366,17 @@ pub fn auto_build_uia(env: &CompilerEnv, probe: &dyn RunnerProbe) -> AutoBuildOu
             && state.name == name
             && state.artifact_digest.as_deref() == Some(digest.as_str())
             && state.harw_version == HARW_VERSION
+            && !fingerprint.is_empty()
             && state.runner == fingerprint
-    }) && BinDir::new(env.bin_dir()).current(&name).is_some();
+            && BinDir::new(env.bin_dir()).current(&name).is_some_and(|current| {
+                current.record.artifact_digest == digest
+                    && current.record.backend == "artifact"
+                    && current.record.target == env.host_target
+                    && current.record.local.is_some_and(|local| {
+                        state.installed_blake3.as_ref() == Some(&local.file_blake3)
+                    })
+            })
+    });
     if unchanged {
         return AutoBuildOutcome::Unchanged { name };
     }
@@ -386,6 +393,12 @@ pub fn auto_build_uia(env: &CompilerEnv, probe: &dyn RunnerProbe) -> AutoBuildOu
                     name: name.clone(),
                     status: "built".to_owned(),
                     artifact_digest: Some(digest.clone()),
+                    installed_blake3: report
+                        .installed
+                        .record
+                        .local
+                        .as_ref()
+                        .map(|local| local.file_blake3.clone()),
                     harw_version: HARW_VERSION.to_owned(),
                     runner: fingerprint.clone(),
                     message: None,
@@ -427,8 +440,10 @@ mod tests {
                     .iter()
                     .map(|feature| (*feature).to_owned())
                     .chain(Interface::ALL.iter().map(|i| i.as_str().to_owned()))
+                    .chain([harw_agent_dsl::ir_v2::BOUND_AGENT_IR_CAPABILITY.to_owned(),
+                        harw_agent_dsl::ir_v2::SELECTION_IR_CAPABILITY.to_owned()])
                     .collect(),
-                child_protocol: None,
+                child_protocol: Some("harwness.agent-child/v2".to_owned()),
                 transport_manifest_versions: Vec::new(),
                 transport_profiles: Vec::new(),
             })

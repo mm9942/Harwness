@@ -1,11 +1,16 @@
 //! A per-claim native WorkDriver model. This is the host-side composition
 //! boundary for an embedded or externally verified engine, not a scheduler.
-use super::{NativeWorkAdvice, WorkAdmission, WorkRefusal, infer_work_advice};
+use super::{
+    NativeWorkAdvice, WorkAdmission, WorkRefusal, permits_review, specialist,
+    reconcile_checked_history,
+};
 use harw_digest::ContentDigest;
-use harw_native_model::{Engine, Error, NativeModel, Status};
+use crate::registry::{FeatureAbi, PackId, Registry, RegistryError};
+use harw_native_model::{Engine, Error, NativeModel, PackagePin, Status, VerifiedPackage};
 use harw_plan::Plan;
 use harw_plan_bridge::native_work_state::{
-    NativeWorkFence, NativeWorkState, exact_work_source_receipt,
+    HistoricalCheck, NativeWorkFence, NativeWorkSpecialistInput, NativeWorkState,
+    exact_work_source_receipt,
 };
 use harw_plan_bridge::work_driver::{WorkDriveInput, WorkDrivePlan, WorkDriver};
 
@@ -32,10 +37,62 @@ impl Engine for ErasedWorkEngine {
         self.0.infer(request, cancel)
     }
 }
-/// A compiled model loader, never an ambient model instance. This function
-/// pointer captures no tenant or session and must start a fresh verified
-/// NativeModel for the independently authenticated scope it receives.
-pub type CompiledWorkFactory = fn(ContentDigest) -> Result<NativeModel<ErasedWorkEngine>, Error>;
+/// A compiled constructor receives only the authenticated immutable package.
+/// It cannot choose the scope, pass back a previously running model, or claim
+/// that a different package was installed. The host owns the live instance.
+pub type CompiledWorkFactory = fn(VerifiedPackage<'static>) -> Result<ErasedWorkEngine, Error>;
+
+/// Resolved once for the exact ABI and package. This is not admission. Only
+/// activate after reading the live claim and consulting the host policy.
+#[derive(Clone, Copy)]
+pub struct WorkActivation {
+    expected: PackagePin,
+    interface: &'static [u8],
+    weights: &'static [u8],
+    factory: CompiledWorkFactory,
+}
+
+impl Registry<VerifiedPackage<'static>, Result<ErasedWorkEngine, Error>> {
+    /// Consume the build inventory. No lookup by an ambient alias on use.
+    pub fn bind_work(
+        self,
+        id: PackId,
+        expected: PackagePin,
+        weights: &'static [u8],
+    ) -> Result<WorkActivation, RegistryError> {
+        let abi = FeatureAbi::WorkStateV1;
+        let factory = self.resolve(id, abi, expected.interface)?;
+        let interface = self.registered_interface(id, abi)?;
+        if weights.is_empty() || ContentDigest::of(weights) != expected.weights {
+            return Err(RegistryError::InvalidPin);
+        }
+        Ok(WorkActivation { expected, interface, weights, factory })
+    }
+}
+
+impl WorkActivation {
+    /// The host creates a fresh empty slot. Re-read the entire live fence
+    /// after hashing and again after constructing the engine, before it can
+    /// become Ready. A revoked load drops the engine without publishing it.
+    pub fn activate(
+        &self,
+        scope: ContentDigest,
+        mut live: impl FnMut() -> Result<(), Error>,
+    ) -> Result<NativeModel<ErasedWorkEngine>, Error> {
+        let model = NativeModel::default();
+        model.start(self.expected, self.interface, self.weights, scope, |package| {
+            live()?;
+            let engine = (self.factory)(package)?;
+            live()?;
+            Ok(engine)
+        })?;
+        if model.ready_package(scope)? != self.expected {
+            model.stop()?;
+            return Err(Error::PackageMismatch);
+        }
+        Ok(model)
+    }
+}
 
 /// The model cannot outlive or rebind its original claimed job lease. The
 /// trusted host reads the actual current owner and store fence before loading,
@@ -56,8 +113,22 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
     pub fn start(
         input: &WorkDriveInput<'_>,
         plan: &Plan,
-        mut read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
+        read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
         load: impl FnOnce(ContentDigest) -> Result<NativeModel<E>, Error>,
+    ) -> Result<Self, WorkRefusal> {
+        Self::start_checked(input, plan, read, |scope, _| load(scope).map_err(WorkRefusal::Model))
+    }
+
+    /// Revalidate the same admission even inside the package loader. A
+    /// caller cannot replace a lease or source while the package is hashed.
+    pub fn start_checked(
+        input: &WorkDriveInput<'_>,
+        plan: &Plan,
+        mut read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
+        load: impl FnOnce(
+            ContentDigest,
+            &mut dyn FnMut() -> Result<(), WorkRefusal>,
+        ) -> Result<NativeModel<E>, WorkRefusal>,
     ) -> Result<Self, WorkRefusal> {
         let source = exact_work_source_receipt(input, plan).map_err(WorkRefusal::Projection)?;
         let first = read()?;
@@ -67,13 +138,22 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
         let admission =
             WorkAdmission::new(first.scope, first.lease, input, plan).ok_or(WorkRefusal::Denied)?;
         // Validate the actual feature boundary before any model load.
-        admission.observe(input, plan, first.source)?;
-        let model = load(first.scope).map_err(WorkRefusal::Model)?;
-        if model.status() != Status::Ready {
-            return Err(WorkRefusal::Model(Error::NotRunning));
+        if !WorkDriver::has_review_budget(input) {
+            return Err(WorkRefusal::Denied);
         }
-        if read()? != first {
-            return Err(WorkRefusal::Stale);
+        NativeWorkSpecialistInput::check_source(input, plan).map_err(WorkRefusal::Projection)?;
+        admission.observe(input, plan, first.source)?;
+        let mut live = || {
+            if read()? != first {
+                return Err(WorkRefusal::Stale);
+            }
+            Ok(())
+        };
+        let model = load(first.scope, &mut live)?;
+        model.ready_package(first.scope).map_err(WorkRefusal::Model)?;
+        if let Err(refusal) = live() {
+            model.stop().map_err(WorkRefusal::Model)?;
+            return Err(refusal);
         }
         Ok(Self {
             model,
@@ -85,13 +165,15 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
     /// Reuse a model only for a newly read round on the very same owner and
     /// lease. New rounds may legitimately change evidence and features, but
     /// every read for one invocation must match its exact current snapshot.
+    /// This diagnostic has no command journal. A goal with command obligations
+    /// requires the authenticated, history-bound turn instead.
     pub fn advise(
         &self,
         input: &WorkDriveInput<'_>,
         plan: &Plan,
         read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
     ) -> Result<NativeWorkAdvice, WorkRefusal> {
-        self.checked_advice(input, plan, read).map(|(hint, _)| hint)
+        self.checked_advice(input, plan, &[], read).map(|(hint, _)| hint)
     }
 
     /// Return one deterministic plan and a separate hint. The fifth live
@@ -100,9 +182,21 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
         &self,
         input: &WorkDriveInput<'_>,
         plan: &Plan,
+        read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
+    ) -> Result<(WorkDrivePlan, NativeWorkAdvice), WorkRefusal> {
+        self.decide_round_with_history(input, plan, &[], read)
+    }
+
+    /// Only the turn adapter supplies nonempty history. Its live callback
+    /// checks the exact authorized journal on every snapshot read.
+    pub(crate) fn decide_round_with_history(
+        &self,
+        input: &WorkDriveInput<'_>,
+        plan: &Plan,
+        checks: &[HistoricalCheck],
         mut read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
     ) -> Result<(WorkDrivePlan, NativeWorkAdvice), WorkRefusal> {
-        let (hint, expected) = self.checked_advice(input, plan, &mut read)?;
+        let (hint, expected) = self.checked_advice(input, plan, checks, &mut read)?;
         let decision = WorkDriver::decide_with_plan(input, plan);
         if read()? != expected {
             return Err(WorkRefusal::Stale);
@@ -117,21 +211,29 @@ impl<E: Engine<Request = NativeWorkState, Response = NativeWorkAdvice>> ClaimedW
         &self,
         input: &WorkDriveInput<'_>,
         plan: &Plan,
+        checks: &[HistoricalCheck],
         mut read: impl FnMut() -> Result<NativeWorkFence, WorkRefusal>,
     ) -> Result<(NativeWorkAdvice, NativeWorkFence), WorkRefusal> {
         let source = exact_work_source_receipt(input, plan).map_err(WorkRefusal::Projection)?;
-        let first = read()?;
-        if first.scope != self.scope || first.lease != self.lease || first.source != source {
-            return Err(WorkRefusal::Stale);
-        }
+        let first = NativeWorkFence { scope: self.scope, lease: self.lease, source };
         let admission =
             WorkAdmission::new(self.scope, self.lease, input, plan).ok_or(WorkRefusal::Denied)?;
-        let hint = infer_work_advice(&self.model, &admission, |a| {
-            if read()? != first {
-                return Err(WorkRefusal::Stale);
-            }
-            a.observe(input, plan, first.source)
-        })?;
+        // The claim reader also rechecks the full authorized journal, including
+        // changes that would leave the same reduced expectation vector.
+        let observation = specialist::observe(&admission, input, plan, first, checks, &mut read)?;
+        if !permits_review(input, observation.command_history) {
+            return Err(WorkRefusal::Denied);
+        }
+        // Only the existing linked V1 request crosses the engine boundary.
+        // Never reinterpret the host's additional observations as weights,
+        // new tensor columns or labels.
+        let hint = self.model.infer(first.scope, observation.state.clone())
+            .map_err(WorkRefusal::Model)?;
+        if read()? != first {
+            return Err(WorkRefusal::Stale);
+        }
+        let hint = reconcile_checked_history(input, observation.command_history, hint);
+        let hint = specialist::restrict(&observation, hint);
         Ok((hint, first))
     }
 

@@ -200,9 +200,12 @@ pub(super) async fn try_execute_parallel_calls(
     round_progressed: &mut bool,
     control: &TurnControl,
 ) -> CoreResult<ParallelOutcome> {
-    if calls.len() < 2
+    if session.assigned_read.is_some() || calls.len() < 2
         || calls.iter().any(|call| {
-            handoff_role(&call.name).is_some()
+            // Explorer admission must run on the owning session before
+            // approval and once more after metering, never in a detached job.
+            super::explorer_preflight::applies(session, &call.name)
+                || handoff_role(&call.name).is_some()
                 || call.name.as_str() == AGENTS_DELEGATE_TOOL
                 || call.name.as_str() == AGENTS_CATALOG_TOOL
                 || call.name.as_str() == harw_tools::discovery::TOOL_DISCOVER_NAME

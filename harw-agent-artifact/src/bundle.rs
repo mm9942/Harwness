@@ -159,6 +159,7 @@ pub struct AgentInput {
 pub struct BundleBuilder {
     root: AgentInput,
     others: BTreeMap<String, AgentInput>,
+    conflict: Option<String>,
     transport: Option<TransportManifest>,
 }
 
@@ -183,6 +184,7 @@ impl BundleBuilder {
         Self {
             root,
             others: BTreeMap::new(),
+            conflict: None,
             transport: None,
         }
     }
@@ -194,11 +196,12 @@ impl BundleBuilder {
         self
     }
 
-    /// Adds another agent of the closure (the first input per ID wins; the
-    /// root's ID is ignored).
+    /// Shared descendants must be identical across every parent.
     #[must_use]
     pub fn add_agent(mut self, agent: AgentInput) -> Self {
-        if agent.id != self.root.id {
+        if agent.id == self.root.id || self.others.get(&agent.id).is_some_and(|known| known != &agent) {
+            self.conflict = Some(agent.id);
+        } else {
             self.others.entry(agent.id.clone()).or_insert(agent);
         }
         self
@@ -209,6 +212,11 @@ impl BundleBuilder {
     /// # Errors
     /// Every [`ArtifactBuilder::build`] error (limits, paths).
     pub fn build(self) -> Result<Artifact, ArtifactError> {
+        if let Some(id) = self.conflict {
+            return Err(ArtifactError::InvalidHeader {
+                reason: format!("conflicting agent entries for {id}"),
+            });
+        }
         let mut pool: BTreeMap<ArtifactDigest, Vec<u8>> = BTreeMap::new();
         let mut index = BTreeMap::new();
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -354,6 +362,52 @@ pub struct Bundle {
     blob_sizes: BTreeMap<ArtifactDigest, u64>,
 }
 
+/// Validate explicit links before any consumer can select a child. Kahn's
+/// algorithm visits a shared descendant once, without recursion on input.
+fn verify_closure(header: &BundleHeader, agents: &BTreeMap<String, AgentEntry>) -> Result<(), BundleError> {
+    let mut incoming = BTreeMap::<&str, usize>::new();
+    let mut names = BTreeSet::new();
+    for (id, entry) in agents {
+        if entry.name.trim().is_empty() || !names.insert(&entry.name) {
+            return Err(BundleError::Entry {
+                id: id.clone(),
+                reason: "empty or ambiguous agent name".into(),
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for link in &entry.children {
+            if !matches!(link.via.as_str(), "delegation" | "child-orchestrator")
+                || !seen.insert(&link.name)
+                || link.id == header.root
+                || !agents.get(&link.id).is_some_and(|child| child.name == link.name)
+            {
+                return Err(BundleError::Entry {
+                    id: id.clone(),
+                    reason: format!("invalid {} link {} to {}", link.via, link.name, link.id),
+                });
+            }
+            *incoming.entry(&link.id).or_default() += 1;
+        }
+    }
+    let mut ready = vec![header.root.as_str()];
+    let mut visited = 0;
+    while let Some(id) = ready.pop() {
+        visited += 1;
+        for link in &agents[id].children {
+            let count = incoming.get_mut(link.id.as_str())
+                .ok_or_else(|| BundleError::Header("missing child indegree".into()))?;
+            *count -= 1;
+            if *count == 0 {
+                ready.push(&link.id);
+            }
+        }
+    }
+    if visited != agents.len() {
+        return Err(BundleError::Header("cyclic or unreachable child component".into()));
+    }
+    Ok(())
+}
+
 impl Bundle {
     /// Reads and verifies the bundle layout of an (already hash-verified)
     /// artifact (see module docs).
@@ -416,7 +470,23 @@ impl Bundle {
                     reason: format!("schema `{}` / id `{}`", entry.schema, entry.id),
                 });
             }
+            if index.entry != entry_path(id) || index.snapshot != snapshot_of(&entry.ir) {
+                return Err(BundleError::Entry {
+                    id: id.clone(),
+                    reason: "index path or IR snapshot mismatch".into(),
+                });
+            }
+            if *id == header.root && entry.ir != header.ir {
+                return Err(BundleError::Header("bundle root header differs from the indexed agent entry".into()));
+            }
+            let mut paths = BTreeSet::new();
             for reference in &entry.payload_refs {
+                if !paths.insert(&reference.logical_path) {
+                    return Err(BundleError::Entry {
+                        id: id.clone(),
+                        reason: format!("ambiguous file {}", reference.logical_path),
+                    });
+                }
                 if !blob_sizes.contains_key(&reference.blake3) {
                     return Err(BundleError::MissingBlob {
                         id: id.clone(),
@@ -436,6 +506,7 @@ impl Bundle {
         if let Some(unreferenced) = blob_sizes.keys().find(|hash| !referenced.contains(*hash)) {
             return Err(BundleError::UnreferencedBlob(blob_path(unreferenced)));
         }
+        verify_closure(&header, &agents)?;
         Ok(Self {
             header,
             agents,
@@ -561,6 +632,84 @@ mod tests {
         assert_eq!(skill, Some(&b"# shared skill"[..]));
         assert_eq!(bundle.root().map(|entry| entry.children.len()), Some(2));
         assert_eq!(bundle.header.agents["a"].snapshot, "s-a");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_explicit_links() -> TestResult {
+        let root = agent("r", &[], &["a"]);
+        let leaf = agent("a", &[], &[]);
+        let mut wrong_name = root.clone();
+        wrong_name.children[0].name = "alias".into();
+        let mut wrong_via = root.clone();
+        wrong_via.children[0].via = "implicit".into();
+        let mut missing = root.clone();
+        missing.children[0].id = "missing".into();
+        for malformed in [wrong_name, wrong_via, missing, agent("r", &[], &["a", "a"])] {
+            let artifact = BundleBuilder::new(malformed).add_agent(leaf.clone())
+                .build().map_err(ctx("build malformed edge"))?;
+            assert!(matches!(Bundle::from_artifact(&artifact), Err(BundleError::Entry { .. })));
+        }
+        for child in [
+            agent("a", &[], &["a"]),
+            agent("a", &[], &["r"]),
+            agent("a", &[], &["missing"]),
+        ] {
+            let artifact = BundleBuilder::new(root.clone()).add_agent(child)
+                .build().map_err(ctx("build malformed descendant"))?;
+            assert!(Bundle::from_artifact(&artifact).is_err());
+        }
+        let orphan = BundleBuilder::new(agent("r", &[], &[])).add_agent(leaf.clone())
+            .build().map_err(ctx("build orphan"))?;
+        assert!(Bundle::from_artifact(&orphan).is_err());
+        assert!(BundleBuilder::new(root).add_agent(leaf)
+            .add_agent(agent("a", &[], &["r"])).build().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_shared_descendants() -> TestResult {
+        let leaf = agent("leaf", &[], &[]);
+        let artifact = BundleBuilder::new(agent("r", &[], &["a", "b"]))
+            .add_agent(agent("a", &[], &["leaf"]))
+            .add_agent(leaf.clone())
+            .add_agent(agent("b", &[], &["leaf"]))
+            .add_agent(leaf)
+            .build().map_err(ctx("build diamond"))?;
+        assert_eq!(Bundle::from_artifact(&artifact).map_err(ctx("diamond"))?.agents.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn native_entry_refuses_substitution_before_calling_body() -> TestResult {
+        use std::process::ExitCode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLED: AtomicUsize = AtomicUsize::new(0);
+        fn entry() -> ExitCode {
+            CALLED.fetch_add(1, Ordering::SeqCst);
+            ExitCode::SUCCESS
+        }
+        let mut input = agent("lead", &[], &[]);
+        input.ir["role"] = serde_json::json!("worker");
+        input.ir["version"] = serde_json::json!("1.0.0");
+        let artifact = BundleBuilder::new(input).build().map_err(ctx("native artifact"))?;
+        let digest: &'static str = Box::leak(artifact.digest().to_hex().into_boxed_str());
+        let registration = || crate::NativeRegistration {
+            id: "lead", role: "worker", version: "1.0.0", digest,
+        };
+        let bytes = artifact.as_bytes();
+        for wrong in [
+            crate::NativeRegistration { id: "other", ..registration() },
+            crate::NativeRegistration { role: "root-orchestrator", ..registration() },
+            crate::NativeRegistration { version: "1.0.1", ..registration() },
+            crate::NativeRegistration { digest: "0", ..registration() },
+        ] {
+            assert_eq!(wrong.launch(bytes, entry), ExitCode::FAILURE);
+        }
+        assert_eq!(registration().launch(&[], entry), ExitCode::FAILURE);
+        assert_eq!(CALLED.load(Ordering::SeqCst), 0);
+        assert_eq!(registration().launch(bytes, entry), ExitCode::SUCCESS);
+        assert_eq!(CALLED.load(Ordering::SeqCst), 1);
         Ok(())
     }
 

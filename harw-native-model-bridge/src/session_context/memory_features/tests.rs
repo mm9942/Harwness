@@ -105,6 +105,7 @@ enum Scenario {
     Revoke,
     Regrant,
     NewContextRevision,
+    ReplayedCounts,
     NewFact,
 }
 
@@ -210,6 +211,18 @@ fn exercise(scenario: Scenario) -> (Result<Option<ContextAdvice>, ContextRefusal
                 Scenario::NewContextRevision => {
                     revisions.context = Some(ContentDigest::of(b"ledger generation B"));
                 }
+                Scenario::ReplayedCounts if !changed => {
+                    changed = true;
+                    for i in 0..harw_context_ledger::MAX_OBSERVED_TURNS {
+                        ledger.record(&[LedgerEntry::new(
+                            "other", &format!("other-{i}"), LedgerKind::Used, "synthetic",
+                        )]);
+                    }
+                    ledger.record(&[LedgerEntry::new(
+                        session.id().as_str(), handle.turn_id.as_str(),
+                        LedgerKind::Offered, "synthetic label",
+                    )]);
+                }
                 Scenario::NewFact if !changed => {
                     changed = true;
                     fact.body = "synthetic B".into();
@@ -255,4 +268,10 @@ fn recheck_even_an_abstention_against_both_sources_and_owner() {
     for scenario in [Scenario::NewFact, Scenario::NewContextRevision, Scenario::Regrant] {
         assert_eq!(exercise(scenario), (Err(ContextRefusal::Stale), 1));
     }
+}
+
+#[test]
+fn unchanged_grant_and_counts_do_not_validate_an_evicted_context() {
+    assert_eq!(exercise(Scenario::WithLedger), (Ok(Some(ContextAdvice::Abstain)), 1));
+    assert_eq!(exercise(Scenario::ReplayedCounts), (Err(ContextRefusal::Stale), 1));
 }

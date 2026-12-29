@@ -1677,6 +1677,9 @@ impl ReturnPipeline {
 /// ```
 pub fn lower(resolved: &ResolvedAgentDefinition) -> Result<ExecutableAgentIr, DslError> {
     resolved.validate_persona()?;
+    if resolved.config.contains_key("requires") {
+        return Err(DslError::Parse("[requires] needs the typed agent compiler and launch admission".into()));
+    }
     if resolved.specialization.is_empty() {
         return Err(DslError::Parse(format!(
             "cannot lower definition '{}': specialization field is empty (§10 requires non-empty specialization)",
@@ -2172,6 +2175,7 @@ mod tests {
                 budget: None,
                 required_env: Vec::new(),
             },
+            launch_contract: None,
             requirements: crate::ir_v2::ExecutionRequirements::default(),
             trace: crate::ir_v2::Trace::default(),
             snapshot: None,

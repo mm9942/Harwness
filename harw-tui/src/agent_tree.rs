@@ -1,6 +1,6 @@
 //! Interactive projection of the controller's agent tree. No execution authority lives here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -35,6 +35,50 @@ pub(crate) struct AgentRow {
     /// Runde 5, Teil I: Live-Werte aus dem Agenten-Monitor (`None` ohne
     /// Beobachtung, z. B. bei Kindern aus einem früheren Prozess).
     pub live: Option<crate::agent_tree_live::AgentRowLive>,
+}
+
+/// Live and historical rows have already been deduplicated by session ID.
+/// Collapse requires contiguous subtrees, including across the live/history
+/// boundary. Preserve sibling order and keep disconnected components separate.
+pub(crate) fn order_by_parent(rows: &mut Vec<AgentRow>) {
+    let ids: HashSet<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    let mut children = HashMap::<String, Vec<usize>>::new();
+    let mut roots = Vec::new();
+    for (slot, row) in rows.iter().enumerate() {
+        match row.parent.as_deref() {
+            Some(parent) if ids.contains(parent) => {
+                children.entry(parent.to_owned()).or_default().push(slot);
+            }
+            _ => roots.push(slot),
+        }
+    }
+
+    // The final sweep also renders a malformed cycle once, disconnected
+    // from the live root. Traversal depth never consumes the call stack.
+    let mut source = std::mem::take(rows);
+    rows.reserve(source.len());
+    let mut seen = HashSet::new();
+    for root in roots.into_iter().chain(0..source.len()) {
+        if seen.contains(&root) {
+            continue;
+        }
+        let mut pending = vec![(root, 0_usize)];
+        while let Some((slot, depth)) = pending.pop() {
+            if !seen.insert(slot) {
+                continue;
+            }
+            let mut row = std::mem::take(&mut source[slot]);
+            if depth == 0 {
+                row.parent = None;
+            }
+            row.depth = depth;
+            if let Some(branch) = children.remove(&row.id) {
+                let next = depth.saturating_add(1);
+                pending.extend(branch.into_iter().rev().map(|child| (child, next)));
+            }
+            rows.push(row);
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -228,6 +272,63 @@ mod tests {
     }
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn resumed_children_collapse_with_their_actual_parent() {
+        let mut rows = vec![
+            row("root", None, 0),
+            row("a", Some("root"), 1),
+            row("b", Some("root"), 1),
+            row("b1", Some("b"), 2),
+            row("a1", Some("a"), 2),
+            row("a2", Some("a1"), 7),
+        ];
+        for entry in &mut rows {
+            if matches!(entry.id.as_str(), "a" | "b") {
+                entry.role = "coding-orchestrator".to_owned();
+            }
+            if matches!(entry.id.as_str(), "a1" | "a2") {
+                entry.can_stop = false;
+                entry.status = "interrupted".to_owned();
+            }
+        }
+        order_by_parent(&mut rows);
+        let mut tree = AgentTree::default();
+        let visible = |tree: &AgentTree| {
+            tree.visible(&rows)
+                .into_iter()
+                .map(|entry| (entry.id.as_str(), entry.depth))
+                .collect::<Vec<_>>()
+        };
+        tree.collapsed.insert("b".to_owned());
+        assert_eq!(
+            visible(&tree),
+            [("root", 0), ("a", 1), ("a1", 2), ("a2", 3), ("b", 1)]
+        );
+        tree.collapsed.clear();
+        tree.collapsed.insert("a".to_owned());
+        assert_eq!(visible(&tree), [("root", 0), ("a", 1), ("b", 1), ("b1", 2)]);
+        assert!(rows.iter().filter(|r| r.status == "interrupted").all(|r| !r.can_stop));
+        assert!(rows.iter().any(|r| r.id == "b1" && r.can_stop));
+    }
+
+    #[test]
+    fn missing_parents_and_cycles_do_not_join_the_live_branch() {
+        let mut rows = vec![
+            row("root", None, 0),
+            row("missing", Some("gone"), 4),
+            row("x", Some("y"), 3),
+            row("y", Some("x"), 4),
+        ];
+        order_by_parent(&mut rows);
+        let positions: Vec<_> = rows.iter()
+            .map(|r| (r.id.as_str(), r.parent.as_deref(), r.depth))
+            .collect();
+        assert_eq!(
+            positions,
+            [("root", None, 0), ("missing", None, 0), ("x", None, 0), ("y", Some("x"), 1)]
+        );
     }
 
     #[test]

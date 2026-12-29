@@ -152,7 +152,8 @@ pub struct Selection<'a, 'store> {
 #[derive(PartialEq)]
 struct Snapshot {
     fact: NativeRecallMetadata,
-    activity: Option<TurnActivity>,
+    // Host-only sequence. A replay after eviction can have identical counts.
+    activity: Option<(TurnActivity, NonZeroU64)>,
 }
 
 impl<'store> Selection<'_, 'store> {
@@ -202,12 +203,15 @@ impl<'store> Selection<'_, 'store> {
             return Err(ContextRefusal::Stale);
         }
         let activity = if layout.uses_context() && self.expected.context.is_some() {
-            let activity = self.session.native_context_activity(self.handle);
+            let row = self.session.native_context_snapshot(self.handle)
+                .ok_or(ContextRefusal::Stale)?;
             admit(self.source, self.name)?;
-            if activity != authorized_activity {
+            if Some(row.0) != authorized_activity
+                || self.session.native_context_snapshot(self.handle) != Some(row)
+            {
                 return Err(ContextRefusal::Stale);
             }
-            activity
+            Some(row)
         } else {
             None
         };
@@ -261,7 +265,7 @@ impl<E: Engine<Request = FeatureRow, Response = ContextAdvice>> Advisor<E> {
             return Err(ContextRefusal::Denied);
         }
         let before = selection.snapshot(&self.layout, &mut current)?;
-        let Some(row) = FeatureRow::project(self.layout, &before.fact, before.activity) else {
+        let Some(row) = FeatureRow::project(self.layout, &before.fact, before.activity.map(|row| row.0)) else {
             return Ok(None);
         };
         let advice = self

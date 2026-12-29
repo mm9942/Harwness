@@ -130,15 +130,22 @@ impl NativeEvidenceObservation {
 /// must repeat the same currentness/authority checks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeReviewCandidate {
-    revision: harw_types::ContentDigest,
-    evidence: harw_types::ContentDigest,
+    // Keep the exact, redacted source binding when crossing the native
+    // review boundary. Identical bytes can belong to distinct owners.
+    observation: NativeEvidenceObservation,
 }
 impl NativeReviewCandidate {
     pub fn revision(&self) -> harw_types::ContentDigest {
-        self.revision
+        self.observation.revision()
     }
     pub fn evidence(&self) -> harw_types::ContentDigest {
-        self.evidence
+        self.observation.evidence()
+    }
+
+    /// Historical direct evidence for this revision, never a read grant.
+    /// Source identifiers remain private even for a successful review.
+    pub fn observation(&self) -> &NativeEvidenceObservation {
+        &self.observation
     }
 }
 
@@ -260,19 +267,21 @@ impl<'store> MountedFactSource<'store> {
         if after.revision != observed {
             return Err(NativeReviewRefusal::Stale);
         }
-        let (evidence, verdict) = match result {
-            NativeFactRevalidation::Corroborated { revision, evidence }
-                if revision == observed && evidence != observed =>
-            {
-                (evidence, NativeEvidenceVerdict::Corroborated)
+        let (revision, evidence, verdict) = match result {
+            NativeFactRevalidation::Corroborated { revision, evidence } => {
+                (revision, evidence, NativeEvidenceVerdict::Corroborated)
             }
-            NativeFactRevalidation::Contradicted { revision, evidence }
-                if revision == observed && evidence != observed =>
-            {
-                (evidence, NativeEvidenceVerdict::Contradicted)
+            NativeFactRevalidation::Contradicted { revision, evidence } => {
+                (revision, evidence, NativeEvidenceVerdict::Contradicted)
             }
-            _ => return Err(NativeReviewRefusal::Unverified),
+            NativeFactRevalidation::Unverified => return Err(NativeReviewRefusal::Unverified),
         };
+        if revision != observed {
+            return Err(NativeReviewRefusal::Stale);
+        }
+        if evidence == observed || evidence.as_bytes() == &[0; 32] {
+            return Err(NativeReviewRefusal::Unverified);
+        }
         Ok(NativeEvidenceObservation {
             scope: self.source.scope,
             owner: self.source.owner.to_owned(),
@@ -305,10 +314,7 @@ impl<'store> MountedFactSource<'store> {
         if observation.verdict() != NativeEvidenceVerdict::Corroborated {
             return Err(NativeReviewRefusal::Contradicted);
         }
-        Ok(NativeReviewCandidate {
-            revision: observation.revision(),
-            evidence: observation.evidence(),
-        })
+        Ok(NativeReviewCandidate { observation })
     }
 
     /// Gets one selected record after checking the read grant and processor
@@ -583,6 +589,8 @@ mod tests {
             .map_err(|_| TestError::Missing("verified corroboration"))?;
         assert_eq!(positive.verdict(), NativeEvidenceVerdict::Corroborated);
         assert_eq!(positive.revision(), observed);
+        assert_eq!(review.observation(), &positive);
+        assert_ne!(review.observation(), &negative);
         assert_eq!(
             mounted.observe_native_revalidation(
                 "allowed-note",
@@ -640,7 +648,7 @@ mod tests {
                     evidence
                 }
             ),
-            Err(NativeReviewRefusal::Unverified)
+            Err(NativeReviewRefusal::Stale)
         );
         assert_eq!(
             mounted.review_native_observation(

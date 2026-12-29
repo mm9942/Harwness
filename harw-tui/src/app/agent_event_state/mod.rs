@@ -45,9 +45,12 @@ impl ChatApp {
             return;
         }
         self.session_ui.total_usage = usage.clone();
-        self.monitoring
-            .agent_monitor
-            .seed_usage(agent, "assistant", usage.clone());
+        let label = self.admitted_root_label(agent);
+        self.monitoring.agent_monitor.seed_usage(
+            agent,
+            label.as_deref().unwrap_or("assistant"),
+            usage.clone(),
+        );
     }
 
     /// Leert den Live-Bus nicht-blockierend in den [`crate::agent_monitor::AgentMonitor`].

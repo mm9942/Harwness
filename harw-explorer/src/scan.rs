@@ -1,12 +1,58 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use harw_digest::ContentDigest;
 
 #[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
 
 use crate::{ExplorerError, ExplorerResult};
+
+/// Exact bytes handed to a parser during this scan. Never a later reopen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadPin {
+    pub digest: ContentDigest,
+    pub bytes: u64,
+}
+
+/// One-based line number and zero-based half-open source byte offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineSpan {
+    pub line: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+#[derive(Clone)]
+pub enum RelationOrigin {
+    Manifest(PathBuf),
+    Line(LineSpan),
+}
+
+/// In-memory receipts only for the selected scan. Repeated reads of a
+/// changing file permanently invalidate its pin for this observation.
+#[derive(Default)]
+pub struct Sources {
+    files: BTreeMap<PathBuf, Option<ReadPin>>,
+    relations: Vec<Option<RelationOrigin>>,
+}
+
+impl Sources {
+    pub fn file(&self, path: &Path) -> Option<ReadPin> {
+        self.files.get(path).copied().flatten()
+    }
+
+    pub fn unavailable(&self, path: &Path) -> bool {
+        matches!(self.files.get(path), Some(None))
+    }
+
+    /// Index in the original ordered, deduplicated relation list.
+    pub fn relation(&self, index: usize) -> Option<&RelationOrigin> {
+        self.relations.get(index)?.as_ref()
+    }
+}
 
 /// Gives all content reads the same root anchor and cancellation check.
 pub(crate) struct Scan<'a> {
@@ -15,6 +61,7 @@ pub(crate) struct Scan<'a> {
     anchor: OwnedFd,
     should_stop: &'a dyn Fn() -> bool,
     read_limit_reached: Cell<bool>,
+    sources: Option<RefCell<Sources>>,
 }
 
 impl<'a> Scan<'a> {
@@ -28,7 +75,40 @@ impl<'a> Scan<'a> {
             anchor: harw_fsutil::open_dir_anchor_nofollow(root)?,
             should_stop,
             read_limit_reached: Cell::new(false),
+            sources: None,
         })
+    }
+
+    pub(crate) fn observing(mut self) -> Self {
+        self.sources = Some(RefCell::default());
+        self
+    }
+
+    pub(crate) fn captures_sources(&self) -> bool {
+        self.sources.is_some()
+    }
+
+    pub(crate) fn into_sources(self) -> Sources {
+        self.sources.map(RefCell::into_inner).unwrap_or_default()
+    }
+
+    pub(crate) fn incomplete(&self) {
+        if self.sources.is_some() {
+            self.read_limit_reached.set(true);
+        }
+    }
+
+    pub(crate) fn relation(&self, origin: Option<RelationOrigin>) {
+        if let Some(sources) = &self.sources {
+            sources.borrow_mut().relations.push(origin);
+        }
+    }
+
+    pub(crate) fn invalidate(&self, path: &Path) {
+        if let Some(sources) = &self.sources {
+            sources.borrow_mut().files.insert(path.to_owned(), None);
+            self.incomplete();
+        }
     }
 
     pub(crate) fn checkpoint(&self) -> ExplorerResult<()> {
@@ -112,6 +192,25 @@ impl<'a> Scan<'a> {
     }
 
     pub(crate) fn bounded_file(&self, relative: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+        let result = self.read_bounded(relative, max_bytes);
+        if let Some(sources) = &self.sources {
+            match &result {
+                Ok(bytes) => {
+                    let pin = ReadPin { digest: ContentDigest::of(bytes), bytes: bytes.len() as u64 };
+                    let mut sources = sources.borrow_mut();
+                    let entry = sources.files.entry(relative.to_owned()).or_insert(Some(pin));
+                    if *entry != Some(pin) {
+                        *entry = None;
+                        self.incomplete();
+                    }
+                }
+                Err(_) => self.invalidate(relative),
+            }
+        }
+        result
+    }
+
+    fn read_bounded(&self, relative: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
         let (file, size) = self.open_regular(relative)?;
         if size > max_bytes {
             self.read_limit_reached.set(true);
@@ -136,7 +235,35 @@ impl<'a> Scan<'a> {
         self.bounded_file(relative, MAX_MANIFEST_BYTES)
             .and_then(|bytes| String::from_utf8(bytes)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)))
-            .map_err(|error| tracing::debug!(path = %relative.display(), %error, "manifest not readable"))
+            .map_err(|error| {
+                self.invalidate(relative);
+                tracing::debug!(path = %relative.display(), %error, "manifest not readable");
+            })
             .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_and_restored_manifest_cannot_regain_its_read_pin() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = Path::new("Cargo.toml");
+        let full = directory.path().join(path);
+        std::fs::write(&full, "first")?;
+        let scan = Scan::new(directory.path(), &|| false)
+            .map_err(io::Error::other)?.observing();
+        assert_eq!(scan.manifest(path).as_deref(), Some("first"));
+        std::fs::write(&full, "other")?;
+        assert_eq!(scan.manifest(path).as_deref(), Some("other"));
+        std::fs::write(&full, "first")?;
+        assert_eq!(scan.manifest(path).as_deref(), Some("first"));
+        assert!(scan.read_limit_reached());
+        let sources = scan.into_sources();
+        assert!(sources.unavailable(path));
+        assert_eq!(sources.file(path), None);
+        Ok(())
     }
 }

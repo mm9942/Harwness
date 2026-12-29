@@ -801,6 +801,17 @@ impl TurnControl {
         self
     }
 
+    /// Snapshot of the two counters enforced by tool_checkpoint and
+    /// split_over_tool_budget. No reservation or charge is made here.
+    pub(super) fn remaining_tool_calls(&self) -> u32 {
+        let meter = self.meter();
+        let turn = self.limits.max_tool_calls.saturating_sub(meter.tool_calls);
+        match meter.tool_call_budget {
+            Some((limit, before)) => turn.min(limit.saturating_sub(before.saturating_add(meter.tool_calls))),
+            None => turn,
+        }
+    }
+
     /// Anzahl der wegen des Werkzeug-Budgets nicht ausgeführten Aufrufe.
     #[must_use]
     pub fn tool_budget_skipped(&self) -> u32 {

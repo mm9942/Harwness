@@ -35,7 +35,6 @@ use harw_agent_dsl::executable::ExecutableAgentIr;
 use harw_agent_dsl::ir_v2::ANY_CHILD_ORCHESTRATOR;
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_authority::{Permission, PermissionSet, SandboxSpec};
-use harw_extension_api::approval_mode::ApprovalMode;
 use harw_extension_api::{
     AgentSpawnError, GrantSummary, GrantView, MissingRights, SelectionRecord, TargetOrigin,
     UnsuitableTarget,
@@ -517,14 +516,14 @@ impl ManagedAgentSpawner {
             DeclaredWorkers::SpawnMatrix => true,
             DeclaredWorkers::Only(names) => {
                 declared.names(target)
-                    || (!names.is_empty()
+                    || (!declared.names("assigned-reader") && !names.is_empty()
                         && custom(target)
                         && !names.iter().any(|name| custom(name)))
             }
         }
     }
 
-    fn definition_of(&self, target: &str) -> Option<&ExecutableAgentIr> {
+    pub(super) fn definition_of(&self, target: &str) -> Option<&ExecutableAgentIr> {
         self.roles
             .get(target)
             .and_then(|definition| definition.registry_factory.executable_agent_ir(target))
@@ -600,10 +599,15 @@ impl ManagedAgentSpawner {
         }
         let served = served_tools(child);
         tools.into_iter().find(|tool| {
-            !served.contains(tool)
-                || !child
-                    .activation()
-                    .is_tool_enabled(&ToolName::new(tool.as_str()))
+            use harw_tools::discovery::Binding;
+            // Do not re-enter the spawner while holding the session-manager
+            // lock. A generated edge must be resolved before the first turn.
+            let missing = match crate::session::tool_binding(child.registry(), tool) {
+                Binding::GeneratedPending => false,
+                Binding::Bound => !served.contains(tool),
+                _ => true,
+            };
+            tool == "py3.plan" || missing || !child.activation().is_tool_enabled(&ToolName::new(tool.as_str()))
         })
     }
 
@@ -743,10 +747,11 @@ impl ManagedAgentSpawner {
         &self,
         manager: &SessionManager,
         caller: &DelegationCaller,
+        assigned: bool,
     ) -> Option<GrantScope> {
         self.grant_policy.as_ref()?;
         if !may_receive_grants(caller.role)
-            || !self.grants.has_unspent(&caller.session, Instant::now())
+            || (!assigned && !self.grants.has_unspent(&caller.session, Instant::now()))
         {
             return None;
         }
@@ -1034,22 +1039,30 @@ impl ManagedAgentSpawner {
 
     /// The orchestrators between `giver` and the running `receiver`, from the
     /// top down.
-    fn grant_path(&self, giver: &SessionId, receiver: &ChildRecord) -> Vec<(SessionId, String)> {
+    fn grant_path(&self, giver: &SessionId, receiver: &ChildRecord) -> Option<Vec<(SessionId, String)>> {
         let mut path = Vec::new();
         let mut cursor = receiver.parent.clone();
-        // Bounded by the depth limit; the cap only guards a malformed tree.
+        let mut visited = BTreeSet::from([receiver.child.as_str().to_owned()]);
         for _ in 0..=self.limits.max_depth {
             if &cursor == giver {
-                break;
+                path.reverse();
+                return Some(path);
             }
-            let Some(record) = self.child_record(&cursor) else {
-                break;
-            };
+            if !visited.insert(cursor.as_str().to_owned()) {
+                return None;
+            }
+            let record = self.child_record(&cursor)?;
+            if record.child != cursor
+                || record.status.is_terminal()
+                || self.child_cancel_token(&cursor)?.is_cancelled()
+                || !may_receive_grants(self.roles.get(&record.role)?.organizational_role)
+            {
+                return None;
+            }
             path.push((record.child, record.role));
             cursor = record.parent;
         }
-        path.reverse();
-        path
+        None
     }
 
     /// Checks a call of `giver` against the tree as it is now. Asked before
@@ -1067,6 +1080,7 @@ impl ManagedAgentSpawner {
         call: &GrantCall,
         now: Instant,
     ) -> Result<CheckedGrant, String> {
+        call.distribution.require_worker_only()?;
         let policy = self
             .grant_policy
             .as_ref()
@@ -1102,7 +1116,7 @@ impl ManagedAgentSpawner {
                     .to_owned(),
             );
         }
-        let path = self.grant_path(giver, &running);
+        let path = self.grant_path(giver, &running).ok_or_else(unknown)?;
 
         let manager = self
             .manager
@@ -1255,6 +1269,13 @@ impl ManagedAgentSpawner {
         {
             return Err("the sandbox of this orchestrator cannot be widened that way".to_owned());
         }
+        // Resolve implicit targets once for the question. A different set
+        // at activation needs fresh consent, later roster growth never
+        // widens a grant. Do this after computing explicit worker needs.
+        if scope.is_empty() {
+            return Err("no eligible worker in the approved scope".to_owned());
+        }
+        rights.workers = scope.into_iter().collect();
         rights.permissions = permissions;
         if rights.is_empty() {
             return Err("this orchestrator already holds all of this".to_owned());
@@ -1326,8 +1347,8 @@ impl ManagedAgentSpawner {
     ///
     /// # Description
     /// The call must have been reviewed ([`harw_extension_api::AgentSpawner::review_grant`]),
-    /// also in full mode. It counts as approved if the user agreed to it, or
-    /// if the session is in full mode at this moment. Everything is checked
+    /// also in full mode. Only explicit consent for this exact call counts.
+    /// Everything is checked
     /// again, and the time of the right starts now. An approval works once,
     /// even if the activation fails.
     ///
@@ -1359,12 +1380,6 @@ impl ManagedAgentSpawner {
             .ok_or_else(|| Self::reject("no reviewed temporary right waits for this call"))?;
         let approval = if prepared.approved {
             GrantApproval::User
-        } else if self
-            .approval_mode
-            .as_ref()
-            .is_some_and(|mode| mode.get() == ApprovalMode::FullAccess)
-        {
-            GrantApproval::FullMode
         } else {
             return Err(Self::reject(
                 "the user has not approved this temporary right",

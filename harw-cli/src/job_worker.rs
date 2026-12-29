@@ -23,8 +23,10 @@
 //!   `EntryKind::JobPlanNode`, narrowed (`harw_runtime::RuntimeNarrowing`) to
 //!   the registry profile chosen by the node's kind and to the permissions of
 //!   a sandbox derived by *reduction* from the node's mutation contract.
-//!   Success and failure both flow back into the plan, so a node can never be
-//!   left `InProgress` forever.
+//!   Model text cannot settle a criterion. Without an independent receipt
+//!   the worker blocks completion. A single pinned artifact verification
+//!   bypasses the model entirely. The job result is a durable outbox and
+//!   the plan owner rechecks its observation before committing evidence.
 //!
 //! * [`JobKind::Custom`] named `kanban_card`
 //!   (`harw_runtime::job_ledger::KANBAN_JOB_KIND`) — eine Karte einer
@@ -178,8 +180,10 @@ use harw_core::{
 };
 use harw_home::{PartId, ProjectRegistry, RegistryState, project_parts_dir};
 use harw_job_runtime::{
-    Budget, JobClaim, JobKind, JobLanes, JobOutcome, JobScope, JobState, LaneStatus, RetryPolicy,
+    Budget, JobClaim, JobKind, JobLanes, JobOutcome, JobState, LaneStatus,
 };
+#[cfg(test)]
+use harw_job_runtime::{JobScope, RetryPolicy};
 use harw_memory::{PartState, ProjectPartStore};
 use harw_ops::memory_job::{RELEASED_SOURCE_JOB_KIND, effective_job, is_released_source_kind};
 use harw_plan::admission::{
@@ -187,9 +191,9 @@ use harw_plan::admission::{
     validate_patch,
 };
 use harw_plan::{Criterion, PlanNodeKind, PlanStore, TaskId, VerificationStep};
-use harw_plan_bridge::{
-    JobAdmissionTemplate, PlanBridgeError, PlanJobBridge, offset_from_timestamp,
-};
+use harw_plan_bridge::PlanJobBridge;
+#[cfg(test)]
+use harw_plan_bridge::{JobAdmissionTemplate, PlanBridgeError, offset_from_timestamp};
 use harw_protocol::{SessionEvent, TurnEvent};
 use harw_registry_defaults::profile::{IdentityOverrides, RegistryProfile};
 use harw_runtime::contributors::AssemblyContributor;
@@ -206,7 +210,14 @@ use jiff::{SignedDuration, Timestamp};
 use tokio::sync::watch;
 
 mod dependency_context;
+mod plan_receipt;
 mod profile;
+#[cfg(feature = "frontend-projection-worker")]
+pub(crate) mod projection;
+#[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+pub mod reviewed;
+#[cfg(feature = "reviewed-python-worker")]
+pub(crate) mod python;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) use profile::personal_admission;
 
@@ -215,6 +226,12 @@ mod kanban_card;
 
 #[path = "job_worker_work_driver.rs"]
 mod work_driver_job;
+#[cfg(feature = "native-work-advice")]
+pub(crate) use work_driver_job::limits_from_spec;
+#[cfg(target_os = "linux")]
+pub(crate) use work_driver_job::checkout;
+#[cfg(target_os = "linux")]
+pub(crate) mod checkout_owner;
 
 #[path = "job_worker_intent_cycle.rs"]
 mod intent_cycle_job;
@@ -509,6 +526,13 @@ pub(crate) struct PartSource {
 /// How [`run_job_worker_with_options`] serves its ledgers.
 #[derive(Default)]
 pub struct JobWorkerService {
+    #[cfg(target_os = "linux")]
+    pub(crate) checkout: Option<Arc<checkout::Registration>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) checkout_review: Option<Arc<checkout_owner::Review>>,
+    /// Only the trusted boot host can attach live reviewed execution owners.
+    #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+    pub(crate) reviewed: Option<reviewed::ReviewedOwners>,
     /// Lane sizes, for the profile and all its parts together.
     pub(crate) options: JobWorkerOptions,
     /// Isolated projects to serve; `None` serves only the given ledger.
@@ -518,6 +542,10 @@ pub struct JobWorkerService {
 /// Everything one claimed job needs to run; built per claim inside the
 /// [`DurableJobRunner`] operation and handed to the [`ClaimExecutor`].
 struct ClaimTask {
+    #[cfg(target_os = "linux")]
+    checkout: Option<checkout::Mount>,
+    #[cfg(target_os = "linux")]
+    checkout_review: Option<Arc<checkout_owner::Review>>,
     claim: JobClaim,
     input: serde_json::Value,
     provider: Arc<dyn ModelProvider>,
@@ -548,6 +576,14 @@ type ClaimExecutor = Arc<dyn Fn(ClaimTask) -> ClaimFuture + Send + Sync>;
 /// The services every poll shares; cloning only clones pointers.
 #[derive(Clone)]
 struct WorkerServices {
+    #[cfg(target_os = "linux")]
+    checkout: Option<checkout::Mount>,
+    #[cfg(target_os = "linux")]
+    checkout_review: Option<Arc<checkout_owner::Review>>,
+    #[cfg(feature = "reviewed-python-worker")]
+    python: Option<python::Slot>,
+    #[cfg(feature = "frontend-projection-worker")]
+    projection: Option<projection::Slot>,
     store: Arc<JobStore>,
     executions: Arc<JobExecutionRegistry>,
     provider: Arc<dyn ModelProvider>,
@@ -566,12 +602,20 @@ impl WorkerServices {
         context: Arc<JobWorkerContext>,
     ) -> Self {
         Self {
+            #[cfg(feature = "reviewed-python-worker")]
+            python: None,
+            #[cfg(feature = "frontend-projection-worker")]
+            projection: None,
             store,
             executions,
             provider,
             plan_services,
             context,
             executor: Arc::new(|task: ClaimTask| -> ClaimFuture { Box::pin(execute_claim(task)) }),
+            #[cfg(target_os = "linux")]
+            checkout: None,
+            #[cfg(target_os = "linux")]
+            checkout_review: None,
             driver_model_route: WorkDriverModelRoute::Configured,
         }
     }
@@ -583,6 +627,12 @@ impl WorkerServices {
         kanban: Option<kanban_card::KanbanGate>,
     ) -> (Arc<dyn ExecutionControl>, ClaimFuture) {
         let control = WorkerExecutionControl::new();
+        #[cfg(target_os = "linux")]
+        let checkout_review = self.checkout_review.filter(|review| review.targets(&claim.job.id));
+        // A request and its later publication can never share the same claim.
+        #[cfg(target_os = "linux")]
+        let checkout = self.checkout.filter(|(owner, _)|
+            checkout_review.is_none() && owner.work == claim.job.id);
         let task = ClaimTask {
             claim,
             input,
@@ -592,6 +642,10 @@ impl WorkerServices {
             control: Arc::clone(&control),
             context: self.context,
             kanban,
+            #[cfg(target_os = "linux")]
+            checkout,
+            #[cfg(target_os = "linux")]
+            checkout_review,
             driver_model_route: self.driver_model_route,
         };
         (control, (self.executor)(task))
@@ -618,6 +672,7 @@ impl WorkerServices {
         kanban: Option<kanban_card::KanbanGate>,
     ) -> bool {
         let runner = DurableJobRunner::new(Arc::clone(&self.store), Arc::clone(&self.executions));
+        let artifact = input.get("artifact_contract").is_some();
         let services = self.clone();
         let result = runner
             .run(
@@ -631,7 +686,12 @@ impl WorkerServices {
             )
             .await;
         match result {
-            Ok(_) => true,
+            Ok(_) => {
+                if artifact && let Some(plan) = &self.plan_services {
+                    plan_receipt::reconcile(plan, &self.store, Some(work_id.clone()), &self.context).await;
+                }
+                true
+            },
             Err(error) => {
                 let error = withhold_part(&self.store, error);
                 tracing::warn!(work_id = %work_id.as_str(), error = %error, "durable job execution failed");
@@ -884,6 +944,9 @@ pub async fn run_job_worker_once(
 // its commit in list order. Returns the jobs that reached a terminal state.
 async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -> usize {
     let mut completed = lane.reap();
+    if lane.assembles && let Some(plan) = &services.plan_services {
+        plan_receipt::reconcile(plan, &services.store, None, &services.context).await;
+    }
     if lane.assembles
         && let Some(plan) = services.plan_services.as_ref()
         && let Err(error) = PlanJobBridge::recover_pending_admissions(
@@ -912,7 +975,39 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
     lane.ready_cursor = page.next_cursor;
 
     for record in page.jobs {
-        if record.not_before > Timestamp::now() || !is_supported_kind(&record.job.kind) {
+        use harw_job_runtime::job::ReviewRoute;
+        if record.not_before > Timestamp::now() {
+            continue;
+        }
+        // Reserved jobs never pass through the ambient durable runner. The
+        // typed owner performs its own one-shot, reviewed claim under lock.
+        match record.job.kind.review_route() {
+            ReviewRoute::FrontendProjection => {
+                #[cfg(feature = "frontend-projection-worker")]
+                if lane.assembles && lane.admission_available
+                    && let Some(slot) = &services.projection
+                    && slot.dispatch(services, record).await
+                {
+                    completed += 1;
+                }
+                continue;
+            }
+            ReviewRoute::PythonReviewed => {
+                #[cfg(feature = "reviewed-python-worker")]
+                if lane.assembles && lane.admission_available
+                    && let Some(slot) = &services.python
+                {
+                    slot.dispatch(services, record).await;
+                }
+                // A sealed stage is not a completed user task.
+                continue;
+            }
+            // Claimed only at the admitted child’s fs.read boundary.
+            ReviewRoute::AssignedRead => continue,
+            ReviewRoute::MissingOwner => continue,
+            ReviewRoute::Ordinary => {}
+        }
+        if !is_supported_kind(&record.job.kind) {
             continue;
         }
         // Work with released sources is served as the work it contains.
@@ -922,7 +1017,9 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
             }
             _ => continue,
         };
-        if !lane.assembles && needs_assembly(&record.job.kind) {
+        if kind.review_route() != ReviewRoute::Ordinary
+            || (!lane.assembles && needs_assembly(&record.job.kind))
+        {
             continue;
         }
         if !profile::may_serve(
@@ -931,6 +1028,18 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
             &record,
         ) {
             continue;
+        }
+        // A shared profile can have several project workers. Never consume
+        // another project's one available attempt merely to reject it later.
+        if is_plan_node_kind(&kind) && record.input.get("artifact_contract").is_some() {
+            let Some(plan) = services.plan_services.as_ref() else { continue };
+            let Ok(payload) = PlanNodePayload::parse(&record.input) else { continue };
+            if local_artifact_base(plan.sandbox().workspace().canonical_root(), &record.scope,
+                &payload.plan_id, payload.task_id.as_str(), payload.plan_revision)
+                .as_ref().ok() != Some(&payload.contract.base_revision)
+            {
+                continue;
+            }
         }
         // Arbeitstreiber: eigene Lane, damit ein langer Lauf die übrigen
         // Arten nicht blockiert; ohne freien Platz bleibt der Job `Ready`.
@@ -1052,6 +1161,10 @@ pub(crate) async fn run_admitted_personal_cycle(
                 control: Arc::clone(&control),
                 context,
                 kanban: None,
+                #[cfg(target_os = "linux")]
+                checkout: None,
+                #[cfg(target_os = "linux")]
+                checkout_review: None,
                 driver_model_route: WorkDriverModelRoute::Configured,
             };
             (control as Arc<dyn ExecutionControl>, execute_claim(task))
@@ -1177,7 +1290,31 @@ async fn drive_worker_loop(
     mut shutdown: watch::Receiver<bool>,
     service: JobWorkerService,
 ) {
-    let JobWorkerService { options, parts } = service;
+    let JobWorkerService {
+        options, parts,
+        #[cfg(target_os = "linux")]
+        checkout,
+        #[cfg(target_os = "linux")]
+        checkout_review,
+        #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+        reviewed,
+    } = service;
+    #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+    let reviewed = reviewed.filter(|owners| owners.bound_to(services));
+    #[cfg(any(target_os = "linux", feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+    let mounted = WorkerServices {
+        #[cfg(target_os = "linux")]
+        checkout: checkout.map(|owner| (owner, shutdown.clone())),
+        #[cfg(target_os = "linux")]
+        checkout_review: checkout_review.filter(|review| review.start(&services.store, shutdown.clone())),
+        #[cfg(feature = "reviewed-python-worker")]
+        python: reviewed.as_ref().map(|owners| owners.python_slot(shutdown.clone())),
+        #[cfg(feature = "frontend-projection-worker")]
+        projection: reviewed.as_ref().map(|owners| owners.projection_slot(shutdown.clone())),
+        ..services.clone()
+    };
+    #[cfg(any(target_os = "linux", feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+    let services = &mounted;
     let mut lane =
         WorkDriverLane::with_lanes(JobLanes::new(options.lane_limit(), options.memory_limit()));
     let mut parts = parts.map(PartLanes::new);
@@ -1624,6 +1761,15 @@ fn open_part(
         part: part.clone(),
         folder,
         services: WorkerServices {
+            // A profile assignment cannot be inherited by a project ledger.
+            #[cfg(target_os = "linux")]
+            checkout: None,
+            #[cfg(target_os = "linux")]
+            checkout_review: None,
+            #[cfg(feature = "reviewed-python-worker")]
+            python: None,
+            #[cfg(feature = "frontend-projection-worker")]
+            projection: None,
             store: Arc::new(JobStore::new(&layout.root)),
             executions: Arc::new(JobExecutionRegistry::new()),
             plan_services,
@@ -1677,6 +1823,9 @@ fn withhold_part_in(jobs: &JobStore, outcome: JobOutcome) -> JobOutcome {
 // consumer and is left untouched (fail closed: an unknown `Custom` name is
 // neither a plan node nor a Telegram work request).
 fn is_supported_kind(kind: &JobKind) -> bool {
+    if kind.review_route() != harw_job_runtime::job::ReviewRoute::Ordinary {
+        return false;
+    }
     match kind {
         JobKind::Worker | JobKind::Dream => true,
         JobKind::Custom(name) => {
@@ -1726,6 +1875,9 @@ const MALFORMED_RELEASED_WORK: &str = "released source work is malformed or unre
 // released sources may come out of an envelope; anything else must not fall
 // through to the prompt path.
 fn claimed_kind(jobs: &JobStore, claim: &JobClaim) -> Result<JobKind, &'static str> {
+    if claim.job.kind.review_route() != harw_job_runtime::job::ReviewRoute::Ordinary {
+        return Err("reserved job requires its reviewed owner");
+    }
     if !is_released_source_kind(&claim.job.kind) {
         return Ok(claim.job.kind.clone());
     }
@@ -1757,6 +1909,10 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
         context,
         kanban,
         driver_model_route,
+        #[cfg(target_os = "linux")]
+        checkout,
+        #[cfg(target_os = "linux")]
+        checkout_review,
     } = task;
     // Only a ledger in a part is checked: the profile's jobs keep their path.
     if is_part_ledger(&job_store) {
@@ -1826,6 +1982,10 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
             Arc::clone(&control),
             &context,
             driver_model_route,
+            #[cfg(target_os = "linux")]
+            checkout,
+            #[cfg(target_os = "linux")]
+            checkout_review,
         )
         .await
     } else if is_plan_node_kind(&kind) {
@@ -4013,6 +4173,14 @@ async fn execute_plan_node_claim(
             return JobOutcome::Blocked { reason };
         }
     };
+    let services = if input.get("artifact_contract").is_some() {
+        match plan_receipt::local_services(&services, &job_store, context, &claim.scope, &payload) {
+            Ok(bound) => bound,
+            Err(reason) => return JobOutcome::Blocked { reason },
+        }
+    } else {
+        services
+    };
     let binding_revision = match PlanJobBridge::execution_binding_revision(
         services.plan(),
         &payload.plan_id,
@@ -4027,7 +4195,9 @@ async fn execute_plan_node_claim(
             };
         }
     };
-    let kind = match node_kind(services.plan(), &payload.task_id) {
+    let kind = match verify_plan_dispatch(
+        &services, &job_store, &claim, &payload, &input, binding_revision,
+    ) {
         Ok(kind) => kind,
         Err(reason) => {
             let reason = withhold_part(&job_store, reason);
@@ -4035,7 +4205,7 @@ async fn execute_plan_node_claim(
                 task = %payload.task_id,
                 work_id = %work_id,
                 reason = %reason,
-                "plan-node job has no node in the current plan"
+                "plan-node admission is stale, mismatched or unavailable"
             );
             return JobOutcome::Blocked { reason };
         }
@@ -4069,27 +4239,29 @@ async fn execute_plan_node_claim(
             }
         };
 
-    // Workspace-Schnappschuss vor dem Turn (Befund K36): ohne einen Vergleich
-    // vorher/nachher lässt sich kein `UnifiedDiff` bauen, gegen den
-    // `harw_plan::admission::validate_patch` den Mutationsvertrag prüfen
-    // könnte. Der Schnappschuss deckt den ganzen Workspace ab, nicht nur die
-    // vom Vertrag erlaubten Pfade — die abgeleitete Sandbox schneidet
-    // `WriteWorkspace` nicht auf Pfadebene, ein Turn könnte also technisch
-    // überall darunter schreiben (`snapshot_workspace`).
+    // A post-hoc diff can detect an unexpected mutation, never isolate it.
+    // This legacy route has no authenticated assigned-worker mapping and
+    // the local writer cannot publish to an exact file in isolation.
+    if requests_write {
+        return JobOutcome::Blocked {
+            reason: "plan-node write requires a bound worker grant and isolated file writer".into(),
+        };
+    }
+    // This route never snapshots the whole workspace or enters a model
+    // turn. A malformed opt-in cannot fall through to the generic worker.
+    if input.get("artifact_contract").is_some() {
+        return plan_receipt::verify(
+            services, job_store, claim, payload, input, binding_revision, sandbox, control,
+        ).await;
+    }
+    if !payload.read_scope.is_empty() || !payload.forbidden_scope.is_empty() {
+        return JobOutcome::Blocked {
+            reason: "plan-node exact read isolation unavailable on this worker".into(),
+        };
+    }
+    // Preserve the integrity check for the read-only worker.
     let workspace_root = sandbox.workspace().canonical_root().to_path_buf();
     let before_snapshot = snapshot_workspace(&workspace_root);
-
-    // Alles, was ein durch diesen Knoten neu bereiter Folgeknoten braucht, um
-    // unter genau derselben Autorität admittiert zu werden wie dieser Knoten
-    // selbst (Befund K37) — erfasst, bevor `claim`/`job_store` weiter unten
-    // verschoben werden.
-    let admission = ReadyNodeAdmission {
-        job_store: Arc::clone(&job_store),
-        scope: claim.scope.clone(),
-        budget: claim.job.budget.clone(),
-        retry: claim.job.retry.clone(),
-        base_revision: payload.contract.base_revision.clone(),
-    };
 
     let Some(runtime_root) = context.runtime_root.as_ref() else {
         tracing::error!(
@@ -4105,7 +4277,6 @@ async fn execute_plan_node_claim(
             JobOutcome::Blocked {
                 reason: MISSING_RUNTIME_ROOT.to_owned(),
             },
-            &admission,
         );
     };
 
@@ -4182,6 +4353,12 @@ async fn execute_plan_node_claim(
         }
     };
 
+    if let Err(reason) = verify_plan_dispatch(
+        &services, &callback_claim.jobs, &claim, &payload, &input, binding_revision,
+    ) {
+        return ledger.finish(JobOutcome::Blocked { reason }).await;
+    }
+
     tracing::info!(
         task = %payload.task_id,
         work_id = %work_id,
@@ -4192,7 +4369,7 @@ async fn execute_plan_node_claim(
     );
 
     let outcome = execute_turn(
-        claim,
+        claim.clone(),
         plan_node_prompt(&payload),
         model,
         control,
@@ -4227,6 +4404,11 @@ async fn execute_plan_node_claim(
     // Letzter Stand vor dem Bericht an den Plan: nicht festschreibbare Usage
     // macht auch einen Erfolg zum Fehlschlag.
     let outcome = ledger.finish(outcome).await;
+    if let Err(reason) = verify_plan_dispatch(
+        &services, &callback_claim.jobs, &claim, &payload, &input, binding_revision,
+    ) {
+        return JobOutcome::Blocked { reason };
+    }
 
     report_plan_node_outcome(
         &services,
@@ -4234,7 +4416,6 @@ async fn execute_plan_node_claim(
         &callback_claim,
         payload.assignment_attempt,
         outcome,
-        &admission,
     )
 }
 
@@ -4273,11 +4454,7 @@ fn plan_node_narrowing(
     sandbox: &SandboxSpec,
 ) -> (JobEntry, RuntimeNarrowing) {
     let may_write = sandbox.permissions().contains(Permission::WriteWorkspace);
-    let profile = if may_write && !sandbox.write_scope().is_workspace() {
-        RegistryProfile::WorkspaceEdit
-    } else {
-        profile_for_node_kind(kind, may_write)
-    };
+    let profile = profile_for_node_kind(kind, may_write);
     (
         JobEntry::PlanNode { kind, may_write },
         RuntimeNarrowing {
@@ -4529,7 +4706,7 @@ fn paused_turn_outcome(outcome: &TurnOutcome, disposition: PauseDisposition) -> 
 /// no authority and never relaxes the remaining contract checks.
 ///
 /// The node's *kind* is deliberately absent from the payload — it is read from
-/// the live plan instead (see [`node_kind`]), because the plan, not a stored
+/// the live plan instead (see [`verify_plan_dispatch`]), because the plan, not a stored
 /// payload, is the authority on what a node is.
 struct PlanNodePayload {
     /// The plan the node belongs to.
@@ -4663,21 +4840,47 @@ fn required_strings(
     Ok(parsed)
 }
 
+/// Continuity pin for one explicit local CLI admission. Neither this digest
+/// nor a matching UID is an approval, lease, or independent effect receipt.
+pub(crate) fn local_artifact_base(
+    root: &std::path::Path, scope: &harw_job_runtime::JobScope,
+    plan: &str, task: &str, revision: u64,
+) -> Result<RepoRevision, String> {
+    let local = harw_runtime::root_sandbox(harw_runtime::EntryKind::Tui, root)
+        .map_err(|_| "local project unavailable")?;
+    let workspace = local.workspace();
+    let principal = crate::runtime_entry::local_principal(harw_types::IngressSurface::Cli);
+    if scope.tenant() != workspace.tenant() || scope.workspace() != workspace.workspace()
+        || !matches!(scope.submitter(), harw_types::ApprovalActor::Operator { id } if id == principal.id())
+        || workspace.canonical_root() != root || plan.trim().is_empty() || task.trim().is_empty()
+        || revision == 0
+    {
+        return Err("artifact request is outside the local operator scope".into());
+    }
+    PlanJobBridge::artifact_base(root, scope, plan, task, revision)
+}
+
 // Reads the node's kind from the live plan. The payload does not carry it on
 // purpose: a stale payload must not be able to claim a different role.
-fn node_kind(plan: &dyn PlanStore, task: &TaskId) -> Result<PlanNodeKind, String> {
-    let snapshot = plan.current().map_err(|error| {
-        format!(
-            "plan snapshot unavailable for task '{task}': {}",
-            sanitize_failure(&error.to_string())
-        )
-    })?;
-    snapshot
-        .nodes
-        .iter()
-        .find(|node| &node.id == task)
-        .map(|node| node.kind)
-        .ok_or_else(|| format!("plan node '{task}' is not part of the current plan"))
+fn verify_plan_dispatch(
+    services: &PlanNodeServices, jobs: &JobStore, claim: &JobClaim,
+    payload: &PlanNodePayload, input: &serde_json::Value, revision: harw_plan::RevisionId,
+) -> Result<PlanNodeKind, String> {
+    let current = services.plan().current().map_err(|_| "plan snapshot unavailable".to_owned())?;
+    let meta = services.plan().plan_meta(&current.id)
+        .map_err(|_| "plan approval unavailable".to_owned())?;
+    if meta.archived || meta.approval != harw_plan::PlanApproval::Confirmed
+        || current.id.as_str() != payload.plan_id || current.goal_id.is_some()
+    {
+        // Legacy workers have no authenticated goal reader. Goal-bound work
+        // requires the WorkDriver or the typed host with a current Goal view.
+        return Err("plan approval or current goal binding unavailable".into());
+    }
+    let record = jobs.get(&claim.job.id).map_err(|_| "plan job unavailable".to_owned())?;
+    harw_runtime::task_selection::scoped::verify_worker_claim(
+        &current, revision, &payload.task_id, payload.assignment_attempt,
+        services.sandbox(), &record, claim, input, Timestamp::now(),
+    ).map_err(|reason| format!("plan-node admission rejected: {reason:?}"))
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -4824,11 +5027,8 @@ fn derive_plan_node_sandbox(
         ))
         .permissions()
         .clone();
-    // A legacy mutation contract is not opt-in to the unavailable scoped
-    // writer pilot. Only an already scoped trusted authority selects it.
-    let write_scope = if node_permissions.contains(Permission::WriteWorkspace)
-        && !inherited.write_scope().is_workspace()
-    {
+    // Even a workspace-wide parent does not erase the task's file bounds.
+    let write_scope = if node_permissions.contains(Permission::WriteWorkspace) {
         let paths = contract.allowed_paths.iter().map(|rule| match rule {
             PathRule::Exact(path) => Ok(path.clone()),
             _ => Err("writable plan nodes require exact-file contracts; directory, suffix and glob rules are not isolated".to_owned()),
@@ -4876,7 +5076,7 @@ fn profile_for_node_kind(kind: PlanNodeKind, may_write: bool) -> RegistryProfile
         | PlanNodeKind::Docs
         | PlanNodeKind::Contract => {
             if may_write {
-                RegistryProfile::Full
+                RegistryProfile::WorkspaceEdit
             } else {
                 RegistryProfile::ReadOnlyExplore
             }
@@ -5106,18 +5306,9 @@ fn enforce_patch_admission(
 // Plan reporting
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Alles, was `report_plan_node_outcome` nach einem erfolgreich
-/// abgeschlossenen Knoten braucht, um `PlanJobBridge::admit_ready_nodes`
-/// aufzurufen (Befund K37).
-///
-/// # Description
-/// Die Werte stammen bewusst nicht aus einer frisch konstruierten Vorlage,
-/// sondern aus dem bereits laufenden Job selbst (`JobClaim::scope`,
-/// `Job::budget`, `Job::retry`) und aus dessen eigenem Mutationsvertrag
-/// (`MutationContract::base_revision`). Ein neu bereiter Folgeknoten erbt so
-/// exakt die Autoritäts- und Ressourcengrenzen, unter denen der abschließende
-/// Knoten selbst lief — keine stillschweigende Rechteausweitung durch eine
-/// unabhängig gebaute Vorlage.
+// Fixtures for the lower bridge. No live turn may use the success
+// projection until an independent completion owner supplies a receipt.
+#[cfg(test)]
 struct ReadyNodeAdmission {
     /// Job-Speicher, in den neu bereite Folgeknoten als Jobs eingereiht werden.
     job_store: Arc<JobStore>,
@@ -5138,6 +5329,7 @@ struct ReadyNodeAdmission {
 // laut geloggt — dieselbe Regel wie bei `report_plan_node_failure`.
 // `PlanBridgeError::NoReadyNodes` ist der Normalfall, wenn dieser Knoten kein
 // Geschwister entsperrt hat.
+#[cfg(test)]
 fn admit_newly_ready_nodes(
     services: &PlanNodeServices,
     admission: &ReadyNodeAdmission,
@@ -5252,6 +5444,39 @@ fn report_plan_node_failure(
 // Revoked claims deliberately leave the plan untouched; a trusted recovery
 // path must reconcile a node left InProgress after cancellation or reclaim.
 fn report_plan_node_outcome(
+    services: &PlanNodeServices,
+    task: &TaskId,
+    claim: &PlanNodeCallbackClaim,
+    assignment_attempt: u32,
+    outcome: JobOutcome,
+) -> JobOutcome {
+    match outcome {
+        // A successful turn and the absence of observed out-of-scope writes
+        // do not prove the acceptance criteria. The legacy job format carries
+        // no verified receipt. Do not publish a locator, complete the node or
+        // admit successors. Preserve the assignment for reconciliation.
+        JobOutcome::Succeeded { .. } => JobOutcome::Blocked {
+            reason: "plan-node verification unavailable: no independent criterion receipt".into(),
+        },
+        JobOutcome::Failed { reason } => {
+            report_plan_node_failure(services, task, claim, assignment_attempt, &reason);
+            JobOutcome::Failed { reason }
+        }
+        JobOutcome::Blocked { reason } => {
+            report_plan_node_failure(services, task, claim, assignment_attempt, &reason);
+            JobOutcome::Blocked { reason }
+        }
+        JobOutcome::Cancelled { reason } => {
+            report_plan_node_failure(services, task, claim, assignment_attempt, &reason);
+            JobOutcome::Cancelled { reason }
+        }
+    }
+}
+
+// Isolated bridge fixture. Simulates the old successful callback to keep
+// testing its downstream routing logic without enabling it in a worker.
+#[cfg(test)]
+fn simulate_bridge_callback(
     services: &PlanNodeServices,
     task: &TaskId,
     claim: &PlanNodeCallbackClaim,
@@ -5467,6 +5692,7 @@ fn sanitize_failure(detail: &str) -> String {
 
 // Condenses the job result into the one-line summary the plan records as the
 // reason of the `Completed` status change.
+#[cfg(test)]
 fn plan_node_summary(result: &serde_json::Value) -> String {
     let text = result
         .get("assistant")
@@ -5736,6 +5962,142 @@ mod tests {
         assert!(needs_assembly(&released));
         // `harw_job_runtime::lanes::profile` führt dasselbe Literal.
         assert_eq!(RELEASED_SOURCE_JOB_KIND, "released_source_work");
+    }
+
+    #[tokio::test]
+    async fn reserved_jobs_without_host_never_enter_prompt_or_claim() -> TestResult {
+        let temp = temp_dir()?;
+        let store = Arc::new(JobStore::new(temp.path()));
+        let provider = Arc::new(RecordingModelProvider::new());
+        let services = WorkerServices::new(
+            Arc::clone(&store), Arc::new(JobExecutionRegistry::new()),
+            Arc::clone(&provider) as Arc<dyn ModelProvider>, None, job_context(temp.path())?,
+        );
+        let mut lane = WorkDriverLane::new(1);
+        for (index, kind) in [
+            JobKind::FRONTEND_PROJECTION, "frontend.projection.v10", "frontend.build",
+            JobKind::ASSIGNED_READ, "assigned-read.v2", JobKind::PYTHON_REVIEWED, "python.exec", "py3.run", "nodejs.eval",
+        ].into_iter().enumerate() {
+            let record = ready_record_of_kind(
+                &format!("reserved-{index}"), JobKind::Custom(kind.to_owned()),
+                serde_json::json!({"prompt": "must not run", "approved": true}),
+            )?;
+            assert!(!is_supported_kind(&record.job.kind));
+            admit(&store, &record)?;
+            assert_eq!(poll_ready_jobs(&services, &mut lane).await, 0);
+            assert_eq!(store.get(&record.job.id).map_err(ctx("unchanged job"))?, record);
+        }
+        assert!(provider.recorded().is_empty());
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "frontend-projection-worker"))]
+    #[tokio::test]
+    async fn reviewed_registry_binds_boot_handles_reviewer_revision_and_shutdown() -> TestResult {
+        let temp = temp_dir()?;
+        let root = temp.path().canonicalize().map_err(ctx("root"))?;
+        let store = Arc::new(JobStore::new(&root));
+        let knowledge = Arc::new(harw_knowledge::KnowledgeStore::new(&harw_home::knowledge_dir(&root)));
+        let human = harw_types::Principal::trusted_ingress(
+            harw_types::PrincipalKind::Human, "local-tui", harw_types::IngressSurface::Tui,
+            harw_types::PermissionTier::Operator,
+        );
+        let mut row = ready_record_of_kind("reviewed", JobKind::Custom(JobKind::FRONTEND_PROJECTION.into()),
+            serde_json::json!({"frontend_review_v1":harw_types::ContentDigest::of(b"test")}))?;
+        row.scope = JobScope::new(TenantId::from_str("tenant"), WorkspaceId::from_str("workspace"),
+            ApprovalActor::Operator { id: "local-tui".into() });
+        row.job.budget = Budget {
+            max_tokens: Some(0), max_tool_calls: Some(0), max_wall: Some(SignedDuration::from_secs(8)),
+        };
+        admit(&store, &row)?;
+        let (owners, offers) = reviewed::ReviewedOwners::bind(Arc::clone(&store), Arc::clone(&knowledge))
+            .map_err(TestError::Unexpected)?;
+        let mut context = job_context(&root)?;
+        Arc::get_mut(&mut context).ok_or(TestError::Missing("context"))?.knowledge =
+            Some(Arc::clone(&knowledge));
+        let provider = Arc::new(RecordingModelProvider::new());
+        let mut services = WorkerServices::new(
+            Arc::clone(&store), Arc::new(JobExecutionRegistry::new()),
+            Arc::clone(&provider) as Arc<dyn ModelProvider>, None, context,
+        );
+        assert!(owners.bound_to(&services));
+        assert!(!owners.matches_profile(&Arc::new(JobStore::new(&root)), &knowledge));
+        assert!(!owners.matches_profile(&store,
+            &Arc::new(harw_knowledge::KnowledgeStore::new(&harw_home::knowledge_dir(&root)))));
+        let (_shutdown, live) = watch::channel(false);
+        services.projection = Some(owners.projection_slot(live));
+        let runner = harw_job_runtime::RunnerId::new("reviewed").map_err(ctx("runner"))?;
+        let offer = |principal: &harw_types::Principal, expected: StoredJob| offers.offer_projection(
+            principal, expected, runner.clone(), SignedDuration::from_secs(5), move |_consume| {},
+        );
+        assert!(offer(&human.child_of("model"), row.clone()).is_err());
+        let other_user = harw_types::Principal::trusted_ingress(
+            harw_types::PrincipalKind::Human, "uid:7", harw_types::IngressSurface::Tui,
+            harw_types::PermissionTier::Operator,
+        );
+        // Same channel label does not make two humans interchangeable.
+        assert_eq!(human.approval_actor(), other_user.approval_actor());
+        assert!(offer(&other_user, row.clone()).is_err());
+        let mut stale = row.clone();
+        stale.revision += 1;
+        assert!(offer(&human, stale.clone()).is_err());
+        assert!(offer(&human, row.clone()).is_ok());
+        assert!(offer(&human, row.clone()).is_err());
+        assert!(!offers.withdraw(&stale));
+        assert!(offers.withdraw(&row));
+        assert!(!offers.withdraw(&row));
+        assert!(offer(&human, row.clone()).is_ok());
+        let mut lane = WorkDriverLane::new(1);
+        assert_eq!(poll_ready_jobs(&services, &mut lane).await, 0);
+        assert_eq!(store.get(&row.job.id).map_err(ctx("unchanged"))?, row);
+        assert!(!offers.withdraw(&row));
+        drop(owners);
+        assert!(offer(&human, row).is_err());
+        assert!(provider.recorded().is_empty());
+        Ok(())
+    }
+
+    #[cfg(feature = "frontend-projection-worker")]
+    #[tokio::test]
+    async fn projection_offer_is_exact_one_shot_and_cannot_report_its_own_success() -> TestResult {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = temp_dir()?;
+        let store = Arc::new(JobStore::new(temp.path()));
+        let provider = Arc::new(RecordingModelProvider::new());
+        let mut services = WorkerServices::new(
+            Arc::clone(&store), Arc::new(JobExecutionRegistry::new()),
+            Arc::clone(&provider) as Arc<dyn ModelProvider>, None, job_context(temp.path())?,
+        );
+        let kind = JobKind::Custom(JobKind::FRONTEND_PROJECTION.to_owned());
+        let row = ready_record_of_kind("projection", kind, serde_json::json!({}))?;
+        admit(&store, &row)?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (_shutdown, live) = watch::channel(false);
+        let offer = |expected: StoredJob, jobs: Arc<JobStore>| -> TestResult<projection::Slot> {
+            let count = Arc::clone(&calls);
+            let host = projection::Registration {
+                store: jobs, expected,
+                runner: harw_job_runtime::RunnerId::new("test-host").map_err(ctx("runner"))?,
+                lease_ttl: SignedDuration::from_secs(5),
+                offer: Box::new(move |_consume| { count.fetch_add(1, Ordering::SeqCst); }),
+            };
+            Ok(projection::Slot::new(host, live.clone()))
+        };
+        let mut lane = WorkDriverLane::new(1);
+        let mut stale = row.clone();
+        stale.revision += 1;
+        services.projection = Some(offer(stale, Arc::clone(&store))?);
+        assert_eq!(poll_ready_jobs(&services, &mut lane).await, 0);
+        services.projection = Some(offer(row.clone(), Arc::new(JobStore::new(temp.path())))?);
+        assert_eq!(poll_ready_jobs(&services, &mut lane).await, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        services.projection = Some(offer(row.clone(), Arc::clone(&store))?);
+        assert_eq!(poll_ready_jobs(&services, &mut lane).await, 0);
+        assert_eq!(poll_ready_jobs(&services, &mut lane).await, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.get(&row.job.id).map_err(ctx("unclaimed"))?, row);
+        assert!(provider.recorded().is_empty());
+        Ok(())
     }
 
     /// Eine Umhüllung, die nicht gelesen werden kann, ist weder ein Prompt noch
@@ -6030,25 +6392,21 @@ mod tests {
         assert!(!derived.permissions().contains(Permission::ExecuteProcess));
         assert!(!derived.permissions().contains(Permission::NetworkAccess));
         assert!(derived.ensure_child_of(&inherited).is_ok());
-        assert!(
-            derived.write_scope().is_workspace(),
-            "a legacy contract is not pilot opt-in"
-        );
+        assert!(!derived.write_scope().is_workspace());
+        assert!(derived.write_scope().allows_path(Path::new("src/lib.rs")));
+        assert!(!derived.write_scope().allows_path(Path::new("Cargo.toml")));
         Ok(())
     }
 
     #[test]
-    fn legacy_plan_directory_contract_keeps_workspace_write_authority() -> TestResult {
+    fn legacy_plan_directory_contract_cannot_widen_to_workspace() -> TestResult {
         let dir = temp_dir()?;
         let inherited = sandbox_with(
             dir.path(),
             &[Permission::ReadWorkspace, Permission::WriteWorkspace],
         )?;
         let contract = contract_for("legacy", &[PathRule::DirectoryPrefix("src".to_owned())]);
-        let derived = derive_plan_node_sandbox(&inherited, &contract, PlanNodeKind::Coding, true)
-            .map_err(ctx("legacy directory contract"))?;
-        assert!(derived.write_scope().is_workspace());
-        assert!(derived.permissions().contains(Permission::WriteWorkspace));
+        assert!(derive_plan_node_sandbox(&inherited, &contract, PlanNodeKind::Coding, true).is_err());
         Ok(())
     }
 
@@ -6225,7 +6583,7 @@ mod tests {
                     let writes = derived.permissions().contains(Permission::WriteWorkspace);
                     let expected = may_write
                         && !contract.allowed_paths.is_empty()
-                        && profile_for_node_kind(kind, true) == RegistryProfile::Full;
+                        && profile_for_node_kind(kind, true) == RegistryProfile::WorkspaceEdit;
                     assert_eq!(writes, expected, "{kind:?}/{may_write}: write mismatch");
                 }
             }
@@ -6256,11 +6614,11 @@ mod tests {
     fn test_profile_for_node_kind_separates_coding_from_research() {
         assert_eq!(
             profile_for_node_kind(PlanNodeKind::Coding, true),
-            RegistryProfile::Full
+            RegistryProfile::WorkspaceEdit
         );
         assert_eq!(
             profile_for_node_kind(PlanNodeKind::Docs, true),
-            RegistryProfile::Full
+            RegistryProfile::WorkspaceEdit
         );
         // Without write authority even a coding node stays read-only.
         assert_eq!(
@@ -6598,7 +6956,7 @@ mod tests {
             jobs: Arc::clone(&jobs),
             token: live_claim.token,
         };
-        let outcome = report_plan_node_outcome(
+        let outcome = simulate_bridge_callback(
             &services,
             &task,
             &callback_claim,
@@ -6810,7 +7168,7 @@ mod tests {
             jobs: Arc::clone(&jobs),
             token: live_claim.token,
         };
-        let outcome = report_plan_node_outcome(
+        let outcome = simulate_bridge_callback(
             &services,
             &task,
             &callback_claim,
@@ -6998,55 +7356,93 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn local_artifact_pin_rejects_another_operator_and_changes_with_revision() -> TestResult {
+        let temp = temp_dir()?;
+        let root = temp.path().canonicalize().map_err(ctx("canonical root"))?;
+        let target = harw_runtime::root_sandbox(harw_runtime::EntryKind::Tui, &root)
+            .map_err(ctx("workspace"))?;
+        let scope = |id: &str| JobScope::new(target.workspace().tenant().clone(),
+            target.workspace().workspace().clone(), harw_types::ApprovalActor::Operator { id: id.into() });
+        let owner = crate::runtime_entry::local_principal(harw_types::IngressSurface::Cli);
+        let pin = |id: &str, revision| local_artifact_base(&root, &scope(id), "p", "n", revision);
+        assert!(pin("foreign", 1).is_err());
+        assert_ne!(pin(owner.id(), 1).map_err(ctx("pin"))?, pin(owner.id(), 2).map_err(ctx("revision"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn real_bridge_claim_is_bound_to_plan_tenant_payload_and_live_epoch() -> TestResult {
+        let temp = temp_dir()?;
+        let jobs = JobStore::new(temp.path());
+        let plan = InMemoryPlanStore::new();
+        plan.create_for_tenant(PlanId::new("dispatch"), "scope".into(),
+            Some(TenantId::from_str("tenant")), "test").map_err(ctx("create"))?;
+        let mut node = harw_plan::testing::base_node("leaf");
+        node.write_scope.clear();
+        plan.apply(PlanAction::AddNode { node }, "test").map_err(ctx("add"))?;
+        plan.apply(PlanAction::SetStatus {
+            id: TaskId::new("leaf"), status: PlanNodeStatus::Ready, reason: None,
+        }, "test").map_err(ctx("ready"))?;
+        let seed = ready_record("fixture", serde_json::json!({}))?;
+        let template = JobAdmissionTemplate::new(
+            seed.scope, seed.job.budget, seed.job.retry, RepoRevision("base".into()), Timestamp::now(),
+        );
+        let assigned = PlanJobBridge::admit_ready_nodes(&plan, &jobs, &template, "test")
+            .map_err(ctx("admission"))?;
+        let (_, work) = assigned.first().ok_or(TestError::Missing("work"))?;
+        let id = WorkId::from_str(work);
+        let claim = jobs.claim(&id, &ClaimRequest {
+            worker_id: "fixture".into(), lease_ttl: SignedDuration::from_secs(60), now: Timestamp::now(),
+        }).map_err(ctx("claim"))?;
+        let input = jobs.get(&id).map_err(ctx("record"))?.input;
+        let payload = PlanNodePayload::parse(&input).map_err(ctx("payload"))?;
+        let revision = plan.revision();
+        let services = PlanNodeServices::new(Arc::new(plan),
+            sandbox_with(temp.path(), &[Permission::ReadWorkspace])?, "test".into());
+        let verify = |c, i| verify_plan_dispatch(&services, &jobs, c, &payload, i, revision);
+        assert_eq!(verify(&claim, &input), Ok(PlanNodeKind::Coding));
+        let mut edited = input.clone();
+        edited["objective"] = serde_json::json!("replacement");
+        assert!(verify(&claim, &edited).is_err());
+        let mut stale = claim.clone();
+        stale.token.epoch += 1;
+        assert!(verify(&stale, &input).is_err());
+        let mut other = claim.clone();
+        other.scope = JobScope::new(TenantId::from_str("foreign"), claim.scope.workspace().clone(),
+            claim.scope.submitter().clone());
+        assert!(verify(&other, &input).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_poller_recovers_bound_pending_plan_job_after_publication_gap() -> TestResult {
         let temp = temp_dir()?;
         let store = Arc::new(JobStore::new(temp.path()));
         let plan = InMemoryPlanStore::new();
-        plan.apply(
-            PlanAction::Create {
-                plan_id: PlanId::new("p-test"),
-                goal: "test".to_owned(),
-            },
-            "test",
-        )
-        .map_err(ctx("create"))?;
+        plan.create_for_tenant(
+            PlanId::new("p-test"), "test".into(), Some(TenantId::from_str("tenant")), "test",
+        ).map_err(ctx("create scoped plan"))?;
         let mut node = harw_plan::testing::base_node("t-1");
         node.write_scope.clear();
-        node.assignment = Some(harw_plan::types::Assignment {
-            worker: "test".to_owned(),
-            attempt: 0,
-            job: Some("staged-plan-job".to_owned()),
-        });
-        let contract = harw_plan::admission::contract_from_node(
-            &node,
-            RepoRevision("sha".to_owned()),
-            RevisionId::new(2),
+        node.kind = PlanNodeKind::Coding;
+        plan.apply(PlanAction::AddNode { node }, "test").map_err(ctx("add"))?;
+        plan.apply(PlanAction::SetStatus {
+            id: TaskId::new("t-1"), status: PlanNodeStatus::Ready, reason: None,
+        }, "test").map_err(ctx("ready"))?;
+        // Build the actual deterministic admission with a second fixture store.
+        let staged = JobStore::new(&temp.path().join("admission"));
+        let seed = ready_record("seed", serde_json::json!({}))?;
+        let template = JobAdmissionTemplate::new(
+            seed.scope, seed.job.budget, seed.job.retry, RepoRevision("sha".into()), Timestamp::now(),
         );
-        let input = serde_json::json!({
-            "plan_id": "p-test", "task_id": "t-1", "plan_revision": 2,
-            "assignment_attempt": 0, "contract": contract, "objective": node.objective,
-            "acceptance_criteria": [], "read_scope": [], "write_scope": [], "forbidden_scope": []
-        });
-        plan.apply(PlanAction::AddNode { node }, "test")
-            .map_err(ctx("add"))?;
-        for status in [PlanNodeStatus::Ready, PlanNodeStatus::InProgress] {
-            plan.apply(
-                PlanAction::SetStatus {
-                    id: TaskId::new("t-1"),
-                    status,
-                    reason: None,
-                },
-                "test",
-            )
-            .map_err(ctx("status"))?;
-        }
-        let mut record = ready_record_of_kind(
-            "staged-plan-job",
-            JobKind::Custom(PLAN_NODE_JOB_KIND.to_owned()),
-            input,
-        )?;
+        let assigned = PlanJobBridge::admit_ready_nodes(&plan, &staged, &template, "test")
+            .map_err(ctx("admit ready"))?;
+        let (_, work) = assigned.first().ok_or(TestError::Missing("assigned plan job"))?;
+        let mut record = staged.get(&WorkId::from_str(work)).map_err(ctx("staged job"))?;
         record.job.state = JobState::Pending;
+        record.revision = 0;
         admit(&store, &record)?;
         let plan: Arc<dyn PlanStore> = Arc::new(plan);
         let services = Arc::new(PlanNodeServices::new(
@@ -7071,15 +7467,12 @@ mod tests {
         )
         .await;
         assert_eq!(completed, 1, "poll must publish and run the staged job");
-        let outcome = completion_of(&store, "staged-plan-job")?;
-        assert!(
-            matches!(outcome, JobOutcome::Succeeded { .. }),
-            "{outcome:?}"
-        );
-        assert_eq!(
-            plan.current().map_err(ctx("current"))?.nodes[0].status,
-            PlanNodeStatus::Completed
-        );
+        let outcome = completion_of(&store, work.as_str())?;
+        assert!(matches!(outcome, JobOutcome::Blocked { reason }
+            if reason.contains("independent criterion receipt")));
+        let current = plan.current().map_err(ctx("current"))?;
+        assert_eq!(current.nodes[0].status, PlanNodeStatus::InProgress);
+        assert!(current.nodes[0].evidence.is_empty());
         Ok(())
     }
 
@@ -7795,12 +8188,20 @@ mod tests {
                 })
             };
             let services = WorkerServices {
+                #[cfg(feature = "reviewed-python-worker")]
+                python: None,
+                #[cfg(feature = "frontend-projection-worker")]
+                projection: None,
                 store: Arc::clone(store),
                 executions: Arc::clone(executions),
                 provider: Arc::new(EchoModelProvider::new("unused")),
                 plan_services: None,
                 context,
                 executor,
+                #[cfg(target_os = "linux")]
+                checkout: None,
+                #[cfg(target_os = "linux")]
+                checkout_review: None,
                 driver_model_route: WorkDriverModelRoute::Configured,
             };
             (
@@ -9154,18 +9555,10 @@ mod tests {
         .await;
 
         assert_eq!(completed, 1, "the plan job must reach a terminal state");
-        assert!(
-            !provider.recorded().is_empty(),
-            "a plan node below a marked parent directory must now reach the model"
-        );
-        match completion_of(&store, "marked-parent-job")? {
-            JobOutcome::Failed { reason } | JobOutcome::Blocked { reason } => assert!(
-                !reason.starts_with("plan node workspace root mismatch")
-                    && !reason.starts_with("could not assemble the job runtime"),
-                "the assembly must bind the workspace root: {reason}"
-            ),
-            JobOutcome::Succeeded { .. } | JobOutcome::Cancelled { .. } => {}
-        }
+        // An assignment label on a hand-built record cannot impersonate a
+        // bridge admission, even if the filesystem root itself is correct.
+        assert!(provider.recorded().is_empty());
+        assert!(matches!(completion_of(&store, "marked-parent-job")?, JobOutcome::Blocked { .. }));
 
         // The bound root itself: the same narrowing the worker uses binds the
         // assembly's sandbox (and spawn context) to exactly the derived root,

@@ -1070,7 +1070,83 @@ pub fn builtin_source_files() -> Vec<SourceFile> {
 pub fn builtin_agent_irs(
     now: OffsetDateTime,
 ) -> Result<HashMap<String, AgentIr>, RegistryDefaultsError> {
-    builtin_irs(role_names::ALL, now)
+    let roles = builtin_irs(role_names::ALL, now)?;
+    validate_assigned_read_route(&roles, &default_organization()?, &builtin_family_definitions()?)?;
+    Ok(roles)
+}
+
+/// The embedded compiler ceilings and the runtime roster use the same
+/// checked graph. This establishes only the static upper bound. The live
+/// assignment and human releases are checked by the spawner, per attempt.
+fn validate_assigned_read_route(
+    roles: &HashMap<String, AgentIr>,
+    organization: &ResolvedOrganization,
+    families: &HashMap<String, ResolvedFamily>,
+) -> RegistryDefaultsResult<()> {
+    use harw_agent_dsl::organization::{CellBarrier, CellKind, CellWritePartition};
+    use crate::profile::role_names::{
+        ASSIGNED_READ_SUPERVISOR as LEAD, ASSIGNED_READER as READER, ROOT_ORCHESTRATOR,
+    };
+
+    let invalid = |reason: &str| definition_error(
+        LEAD, DslError::Parse(format!("assigned-read: {reason}")),
+    );
+    let root = roles.get(ROOT_ORCHESTRATOR).ok_or_else(|| invalid("missing root"))?;
+    let lead = roles.get(LEAD).ok_or_else(|| invalid("missing supervisor"))?;
+    let reader = roles.get(READER).ok_or_else(|| invalid("missing reader"))?;
+    let (clan, cell) = clan_cell(organization, "assigned-read")
+        .ok_or_else(|| invalid("missing clan or cell"))?;
+    let family = families.get(ASSIGNED_READ_FAMILY_NAME)
+        .ok_or_else(|| invalid("missing family"))?;
+    if root.role != AgentRoleId::RootOrchestrator
+        || lead.role != AgentRoleId::ChildOrchestrator || reader.role != AgentRoleId::Worker
+        || root.id.as_string() != "harwness.agent.root-orchestrator@1"
+        || lead.id.as_string() != "harwness.agent.assigned-read-supervisor@1"
+        || reader.id.as_string() != "harwness.agent.assigned-reader@1"
+        || ![root, lead, reader].iter().all(|role| role.has_valid_binding(&role.id.as_string()))
+        || !root.spawn.pass_on_tools.iter().any(|tool| tool == "fs.read")
+        || !root.admits_child_binding(LEAD, lead) || !lead.admits_child_binding(READER, reader)
+        || !root.spawn.delegation_targets.iter().flatten().any(|name| name == LEAD)
+        || root.spawn.child_orchestrators.iter().any(|name| name == "*" || name == READER)
+        || roles.iter().any(|(name, ir)| name != LEAD
+            && ir.spawn.delegation_targets.iter().flatten().any(|target| target == READER))
+    {
+        return Err(invalid("wrong roles, identity or delegation edge"));
+    }
+    if root.spawn.max_depth != Some(2) || lead.spawn.max_depth != Some(1)
+        || !lead.spawn.child_orchestrators.is_empty()
+        || !lead.spawn.delegation_targets.as_ref().is_some_and(|targets| targets.as_slice() == [READER])
+        || lead.tools.admitted != ["delegate_wave", "agent.result", "agent.message"]
+        || lead.tools.forbidden.iter().any(|tool| tool == "fs.read")
+        || lead.permissions.filesystem.read || lead.permissions.filesystem.write
+        || lead.permissions.shell || lead.permissions.host
+        || lead.spawn.pass_on_tools != ["fs.read"]
+        || reader.tools.admitted != ["fs.read"] || reader.permissions.tools != ["fs.read"]
+        || !reader.permissions.filesystem.read || reader.permissions.filesystem.write
+        || reader.permissions.shell || reader.permissions.host
+        || reader.tools.forbidden.iter().any(|tool| tool == "fs.read")
+        || !reader.selection.as_ref().is_some_and(|s| s.requires == ["fs.read"])
+        || reader.spawn.max_depth != Some(0) || !reader.spawn.pass_on_tools.is_empty()
+        || !reader.spawn.child_orchestrators.is_empty() || reader.spawn.delegation_targets.is_some()
+    {
+        return Err(invalid("expected a relay-only supervisor and a read-only leaf"));
+    }
+    if organization.root.agent.id != root.id || organization.root.agent.version.is_some()
+        || clan.leader.id != lead.id || clan.leader.version.is_some()
+        || clan.family.id != family.id || clan.family.version.is_some()
+        || family.id.as_string() != "harwness.family.assigned-read@1"
+        || !matches!(family.orchestrators.as_slice(), [r] if r.id == lead.id && r.version.is_none())
+        || !matches!(family.workers.as_slice(), [r] if r.id == reader.id && r.version.is_none())
+        || family.universe.capabilities != ["fs.read"]
+        || clan.plan_scope != "assigned-read-*" || clan.child_depth_cost != 1
+        || cell.id != "assigned-read-wave" || cell.members_from_plan != clan.plan_scope
+        || cell.kind != CellKind::Sequential || cell.barrier != CellBarrier::AllTerminal
+        || cell.write_partition != CellWritePartition::None
+        || organization.cells.iter().filter(|c| c.clan == clan.id).count() != 1
+    {
+        return Err(invalid("wrong organization, family membership or cell scope"));
+    }
+    Ok(())
 }
 
 /// Wie [`builtin_agent_irs`], für die Basis-Layer ([`BASE_DEFINITION_NAMES`]).
@@ -1185,6 +1261,9 @@ pub const RESEARCH_FAMILY_NAME: &str = "family/research";
 
 /// Der Schlüssel der eingebauten Coding-Family in [`builtin_family_toml`].
 pub const CODING_FAMILY_NAME: &str = "family/coding";
+
+/// Lookup key in the embedded family registry, distinct from the versioned ID.
+pub const ASSIGNED_READ_FAMILY_NAME: &str = "family/assigned-read";
 
 /// Der Name der eingebauten Default-Organisation in Fehlermeldungen.
 pub const DEFAULT_ORGANIZATION_NAME: &str = "organization/default";
@@ -2288,8 +2367,9 @@ mod tests {
                 !ir.lifecycle_machine().allow_pause(),
                 "{role}: read-only Kinder dürfen nie auf eine Rückfrage warten"
             );
-            assert!(ir.lifecycle_machine().allow_rerun(), "{role}");
-            assert_eq!(ir.lifecycle_machine().max_attempts(), Some(4), "{role}");
+            let single = role == role_names::ASSIGNED_READ_SUPERVISOR;
+            assert_eq!(ir.lifecycle_machine().allow_rerun(), !single, "{role}");
+            assert_eq!(ir.lifecycle_machine().max_attempts(), Some(if single { 1 } else { 4 }), "{role}");
             assert!(
                 ir.return_pipeline().contract().is_some(),
                 "{role} braucht einen Rückgabevertrag"
@@ -2634,7 +2714,8 @@ mod tests {
     /// nicht; `analyst` trägt `review`. Die vier Sicherheits-Triage-Rollen
     /// binden seit PL-100 WP 1.3 `security-triage`, nicht mehr `triage`
     /// (Fehler-Triage); `triage` bleibt ungebundenes Bibliotheksprogramm.
-    const EXPECTED_CONTEXT_PROGRAM_BINDINGS: [(&str, &str); 15] = [
+    const EXPECTED_CONTEXT_PROGRAM_BINDINGS: [(&str, &str); 16] = [
+        (role_names::ASSIGNED_READ_SUPERVISOR, "orchestrate"),
         (role_names::EXPLORER, "explore"),
         (role_names::PLANNER, "plan"),
         (role_names::EXECUTOR, "implement"),
@@ -3462,7 +3543,8 @@ mod tests {
         // `intel-scout` und `context-steward` (PL-100 O11: reine, kinderlose
         // Korrelation bzw. Kuration, jeweils `[spawn] max_depth = 0`; seit
         // O11 in `role_names::ALL` und damit von `builtin()` geliefert).
-        const ZERO_DEPTH_ROLES: [&str; 18] = [
+        const ZERO_DEPTH_ROLES: [&str; 19] = [
+            role_names::ASSIGNED_READER,
             role_names::SECURITY_EGRESS_TRIAGE,
             role_names::SECURITY_BASELINE_TRIAGE,
             role_names::SECURITY_STRUCTURE_TRIAGE,
@@ -3689,6 +3771,8 @@ mod tests {
                 role_names::DEPENDENCY_RESEARCHER,
                 role_names::RESEARCHER_DEPS,
                 role_names::RESEARCHER_WEB,
+                role_names::ANALYST,
+                role_names::UIA_EXPLORER,
             ]
         );
         // Die Familien-Invarianten gelten für jeden Worker des Rosters:
@@ -3713,9 +3797,8 @@ mod tests {
         }
         assert_eq!(
             role_names_of(&resolved.orchestrators),
-            vec![role_names::RESEARCH_ORCHESTRATOR, role_names::ANALYST],
-            "der Research-Orchestrator führt, der Analyst bleibt als \
-             verdichtender Zwei-Ebenen-Worker zugelassen"
+            vec![role_names::RESEARCH_ORCHESTRATOR],
+            "nur der Research-Orchestrator führt"
         );
         Ok(())
     }
@@ -3944,11 +4027,7 @@ mod tests {
         Ok(())
     }
 
-    /// Die drei eingebauten Child-Orchestratoren: organisatorisch
-    /// `ChildOrchestrator`, darunter ausschließlich Worker (`max_depth = 1`,
-    /// leere eigene Freigabeliste), ein ReturnEnvelope-Vertrag und ein
-    /// Budget, das in keiner Dimension über dem des Root-Orchestrators liegt.
-    /// Der Root gibt mit `"*"` jeden Child-Orchestrator des Rosters frei.
+    /// Each builtin supervisor needs a literal root grant and a bounded budget.
     #[test]
     fn test_child_orchestrators_are_bounded_by_the_root_orchestrator() -> TestResult {
         let definitions = builtin()?;
@@ -3958,13 +4037,10 @@ mod tests {
         let root_budget = root.spawn_contract().budget().ok_or(TestError::Missing(
             "root-orchestrator braucht [spawn.budget]",
         ))?;
-        assert_eq!(
-            root.spawn_contract().child_orchestrators(),
-            [harw_agent_dsl::ir_v2::ANY_CHILD_ORCHESTRATOR],
-            "Freigabe des Roots"
-        );
-
+        let children = root.spawn_contract().child_orchestrators();
+        assert!(!children.iter().any(|name| name == "*"));
         for role in role_names::CHILD_ORCHESTRATORS {
+            assert!(children.iter().any(|name| name == role));
             let ir = definitions
                 .get(*role)
                 .ok_or_else(|| TestError::Unexpected(format!("{role} fehlt")))?;
@@ -4023,6 +4099,52 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn assigned_read_rejects_missing_pass_on_wildcards_and_ambient_execution() -> TestResult {
+        use crate::profile::role_names::{
+            ASSIGNED_READ_SUPERVISOR as LEAD, ASSIGNED_READER as READER, ROOT_ORCHESTRATOR as ROOT,
+        };
+        let original = builtin_agent_irs(OffsetDateTime::UNIX_EPOCH).map_err(ctx("roles"))?;
+        let org = organization()?;
+        let families = families()?;
+        let accepts = |roles| validate_assigned_read_route(roles, &org, &families).is_ok();
+        assert!(accepts(&original));
+        type Mutation = fn(&mut AgentIr);
+        let cases: [(&str, Mutation); 10] = [
+            (ROOT, |ir| ir.spawn.pass_on_tools.retain(|t| t != "fs.read")),
+            (ROOT, |ir| ir.spawn.child_orchestrators = vec!["*".into()]),
+            (ROOT, |ir| ir.spawn.delegation_targets = Some(vec![LEAD.into(), READER.into()])),
+            (LEAD, |ir| ir.spawn.pass_on_tools.clear()),
+            (LEAD, |ir| ir.tools.admitted.push("fs.read".into())),
+            (LEAD, |ir| ir.tools.forbidden.push("fs.read".into())),
+            (LEAD, |ir| ir.spawn.delegation_targets = Some(vec!["rust-implementer".into()])),
+            (READER, |ir| ir.selection = None),
+            (READER, |ir| ir.tools.admitted.push("fs.write".into())),
+            (READER, |ir| ir.spawn.pass_on_tools.push("fs.read".into())),
+        ];
+        for (name, mutate) in cases {
+            let mut roles = original.clone();
+            mutate(roles.get_mut(name).ok_or(TestError::Missing("seat"))?);
+            assert!(!accepts(&roles), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn assigned_read_rejects_wrong_family_member_and_widened_cell() -> TestResult {
+        let roles = builtin_agent_irs(OffsetDateTime::UNIX_EPOCH).map_err(ctx("roles"))?;
+        let mut org = organization()?;
+        let mut groups = families()?;
+        let group = groups.get_mut(ASSIGNED_READ_FAMILY_NAME).ok_or(TestError::Missing("family"))?;
+        group.workers.clear();
+        assert!(validate_assigned_read_route(&roles, &org, &groups).is_err());
+        let cell = org.cells.iter_mut().find(|c| c.clan == "assigned-read")
+            .ok_or(TestError::Missing("cell"))?;
+        cell.members_from_plan = "*".into();
+        assert!(validate_assigned_read_route(&roles, &org, &families()?).is_err());
         Ok(())
     }
 

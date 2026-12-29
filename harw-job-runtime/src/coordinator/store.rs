@@ -6,7 +6,8 @@
 //! [`FsJobRecordStore`] implements both on top of
 //! [`harw_job_store::RecordStore::write_sidecar`].
 
-use harw_job_core::{JobClaim, RunnerId, StoredJob};
+use harw_job_core::{JobClaim, JobOutcome, RunnerId, StoredJob};
+use super::runner::python::{DispatchKey, ReviewedPythonSpec};
 use harw_job_store::{
     ClaimTerms, Conflict, FsJobRecordStore, JobRecordStore, StoreError, StoreResult,
 };
@@ -64,6 +65,20 @@ pub trait CoordinatorStore: JobRecordStore + Send + Sync + 'static {
         })
     }
 
+    /// Explicit backend opt-in. The coordinator supplies a one-use key.
+    fn claim_python(
+        &self, _: DispatchKey, _: StoredJob, _: &RunnerId, _: ClaimTerms, _: ExistingJobReview,
+    ) -> StoreResult<JobClaim> {
+        Err(python_refusal())
+    }
+
+    /// The reserved lane cannot use a generic successful transition.
+    fn complete_python(
+        &self, _: DispatchKey, _: &JobClaim, _: &ReviewedPythonSpec, _: JobOutcome,
+    ) -> StoreResult<()> {
+        Err(python_refusal())
+    }
+
     /// Atomically writes (or replaces) the attempt sidecar `attempt`.
     ///
     /// # Errors
@@ -75,6 +90,13 @@ pub trait CoordinatorStore: JobRecordStore + Send + Sync + 'static {
     /// # Errors
     /// Invalid id, I/O.
     fn read_attempt(&self, attempt: &str) -> StoreResult<Option<Vec<u8>>>;
+}
+
+fn python_refusal() -> StoreError {
+    StoreError::Unsupported {
+        operation: "reviewed Python",
+        detail: "missing or changed locked Python admission".into(),
+    }
 }
 
 impl CoordinatorStore for FsJobRecordStore {
@@ -119,6 +141,67 @@ impl CoordinatorStore for FsJobRecordStore {
                 )
             },
             || review(&expected),
+        )
+    }
+
+    fn claim_python(
+        &self, _: DispatchKey, expected: StoredJob, runner: &RunnerId, terms: ClaimTerms,
+        review: ExistingJobReview,
+    ) -> StoreResult<JobClaim> {
+        let window = std::cell::Cell::new(None);
+        self.records().update_locked_checked(
+            expected.job.id.as_str(),
+            |record| {
+                if *record != expected { return Err(python_refusal()); }
+                let claim = harw_job_store::mechanics::claim_python(
+                    record, runner.as_str(), terms.lease_ttl, jiff::Timestamp::now(),
+                    WorkId::new().as_str().to_owned(),
+                )?;
+                let start = claim.lease.acquired_at;
+                let end = record.job.budget.max_wall.and_then(|wall| start.checked_add(wall).ok())
+                    .ok_or_else(python_refusal)?;
+                window.set(Some((start, end.min(claim.lease.expires_at))));
+                Ok(claim)
+            },
+            || {
+                review(&expected)?;
+                let now = jiff::Timestamp::now();
+                if window.get().is_none_or(|(start, end)| now < start || now >= end) {
+                    return Err(python_refusal());
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn complete_python(
+        &self, _: DispatchKey, claim: &JobClaim, spec: &ReviewedPythonSpec, outcome: JobOutcome,
+    ) -> StoreResult<()> {
+        let until = std::cell::Cell::new(None);
+        self.records().update_locked_checked(
+            claim.job.id.as_str(),
+            |record| {
+                if !spec.same_claim(record, claim) { return Err(python_refusal()); }
+                let lease = record.lease.as_ref().ok_or_else(python_refusal)?;
+                let end = if matches!(&outcome, JobOutcome::Succeeded { .. }) {
+                    let wall = record.job.budget.max_wall.ok_or_else(python_refusal)?;
+                    lease.acquired_at.checked_add(wall).map_err(|_| python_refusal())?
+                        .min(lease.expires_at)
+                } else {
+                    lease.expires_at
+                };
+                until.set(Some((lease.heartbeat_at, end)));
+                harw_job_store::mechanics::complete_python(
+                    record, &claim.token, jiff::Timestamp::now(), outcome,
+                ).map(|_| ())
+            },
+            || {
+                let now = jiff::Timestamp::now();
+                if until.get().is_none_or(|(start, end)| now < start || now >= end) {
+                    return Err(python_refusal());
+                }
+                Ok(())
+            },
         )
     }
 

@@ -460,6 +460,7 @@ fn entry_count(frontmatter: &Frontmatter) -> u64 {
 /// # Ok::<(), harw_knowledge::KnowledgeError>(())
 /// ```
 pub fn append(store: &KnowledgeStore, entry: &DiaryEntry) -> KnowledgeResult<KnowledgeArtifact> {
+    validate_agent_id(&entry.agent_id)?;
     let date = day_key(entry.recorded_at);
     let path = store.diary_path(&entry.agent_id, &date);
     let id = diary_artifact_id(&entry.agent_id, &date);
@@ -482,7 +483,12 @@ pub fn append(store: &KnowledgeStore, entry: &DiaryEntry) -> KnowledgeResult<Kno
         KnowledgeArtifact::new(id, ArtifactKind::DiaryEntry, frontmatter, String::new())
     };
 
-    let next_count = entry_count(&artifact.frontmatter) + 1;
+    verify_day_owner(&artifact, &entry.agent_id, &date)?;
+    if artifact.frontmatter.visibility != entry.visibility {
+        return Err(invalid_input("diary visibility changed within a day".into()));
+    }
+    let next_count = entry_count(&artifact.frontmatter).checked_add(1)
+        .ok_or_else(|| invalid_input("diary count overflow".into()))?;
     let labelled = !origin.is_unknown() || artifact.body.contains(ORIGIN_LINE_RESERVED);
     if labelled && !artifact.body.is_empty() && !artifact.body.ends_with('\n') {
         // Von Hand gekürzte Datei: der neue Kopf muss eine eigene Zeile sein,
@@ -566,7 +572,18 @@ pub fn read_day_entries(
     };
     let expected = entry_count(&artifact.frontmatter);
     let structured = read_records(&store.diary_log_path(agent_id, date))
-        .filter(|records| records.len() as u64 == expected && expected > 0);
+        .filter(|records| records.len() as u64 == expected && expected > 0)
+        .filter(|records| {
+            let mut canonical = String::new();
+            for record in records {
+                if day_key(record.recorded_at) != date {
+                    return false;
+                }
+                canonical.push_str(&render_entry(record.recorded_at, record.trigger, &record.origin, &record.text));
+                canonical.push('\n');
+            }
+            canonical.trim_end_matches('\n') == artifact.body.trim_end_matches('\n')
+        });
     let (entries, structured) = match structured {
         Some(records) => (records, true),
         None => (parse_markdown_entries(date, &artifact), false),
@@ -693,21 +710,37 @@ pub fn read_day(
 
 /// [`read_day`] mit dem Body, wie er gespeichert ist, einschließlich der
 /// Metadatenzeilen.
+fn verify_day_owner(artifact: &KnowledgeArtifact, agent: &AgentId, date: &str) -> KnowledgeResult<()> {
+    if &artifact.frontmatter.author_agent_id != agent {
+        return Err(invalid_input("diary author mismatch".into()));
+    }
+    for (key, expected) in [(AGENT_ID_KEY, agent.as_str()), (DATE_KEY, date)] {
+        if let Some(value) = artifact.frontmatter.extra.get(key)
+            && value.as_str() != Some(expected)
+        {
+            return Err(invalid_input("diary owner or date mismatch".into()));
+        }
+    }
+    Ok(())
+}
+
 fn read_day_raw(
     store: &KnowledgeStore,
     agent_id: &AgentId,
     date: &str,
 ) -> KnowledgeResult<Option<KnowledgeArtifact>> {
+    validate_agent_id(agent_id)?;
+    if date.len() != 10 || date.parse::<jiff::civil::Date>().is_err() {
+        return Err(invalid_input("invalid diary day".into()));
+    }
     let path = store.diary_path(agent_id, date);
     if !path.is_file() {
         return Ok(None);
     }
     let id = diary_artifact_id(agent_id, date);
-    Ok(Some(store.read_artifact_raw(
-        &path,
-        id,
-        ArtifactKind::DiaryEntry,
-    )?))
+    let artifact = store.read_artifact_raw(&path, id, ArtifactKind::DiaryEntry)?;
+    verify_day_owner(&artifact, agent_id, date)?;
+    Ok(Some(artifact))
 }
 
 /// Ergebnis eines `gc`-Laufs: welche Tagesdateien in welche Monats-Rollups
@@ -1029,6 +1062,58 @@ pub fn record(
     )
 }
 
+/// Target used only when the reflection has no explicit agent.
+pub const DEFAULT_REFLECTION_AGENT: &str = "root";
+
+/// Resolve an explicit target without rewriting malformed input.
+///
+/// # Errors
+/// Invalid or noncanonical agent identifiers are rejected.
+pub fn reflection_agent(target: Option<&str>) -> KnowledgeResult<AgentId> {
+    let raw = target.unwrap_or(DEFAULT_REFLECTION_AGENT);
+    if raw.trim() != raw {
+        return Err(invalid_input("noncanonical reflection agent".into()));
+    }
+    let agent = AgentId::new(raw);
+    validate_agent_id(&agent)?;
+    Ok(agent)
+}
+
+/// Persist the exact reviewed proposal with producer digest and suggestion id
+/// in both canonical Markdown and the structured record. A partial write
+/// leaves the owning review in Applying, never eligible for automatic retry.
+///
+/// # Errors
+/// Refuses a non-reflection, invalid agent or inconsistent destination.
+pub fn record_reviewed_reflection(
+    claim: &crate::dream::DreamReviewClaim<'_>,
+    now: Timestamp,
+) -> KnowledgeResult<AgentId> {
+    let proposal = claim.suggestion();
+    if proposal.kind != crate::dream::DreamSuggestionKind::DiaryReflection {
+        return Err(invalid_input("expected diary reflection".into()));
+    }
+    let store = claim.store();
+    let agent = reflection_agent(proposal.target.as_deref())?;
+    let body = indent_structure_lines(&strip_reserved_lines(proposal.text.trim()));
+    let text = format!("[{}]\n{body}", claim.source());
+    if body.trim().is_empty() || text.len() > MAX_AUTOMATIC_ENTRY_BYTES {
+        return Err(invalid_input("reflection missing or too long for provenance".into()));
+    }
+    claim.take_diary_attempt()?;
+    record_dream_reflection(store, &agent, &text, now)?;
+    let day = read_day_entries(store, &agent, &day_key(now))?
+        .ok_or_else(|| invalid_input("missing reflection".into()))?;
+    if !day.structured || !day.entries.iter().any(|item| {
+        item.recorded_at == now && item.trigger == DiaryTrigger::DreamReflection
+            && item.text == text && &item.origin == store.write_origin()
+    }) {
+        return Err(invalid_input("reflection not durably confirmed".into()));
+    }
+    claim.confirm_diary();
+    Ok(agent)
+}
+
 /// Schreib-API für die Traum-Reflexion (D5): [`record`] mit
 /// [`DiaryTrigger::DreamReflection`].
 ///
@@ -1318,6 +1403,26 @@ mod tests {
         );
 
         std::fs::remove_dir_all(root).map_err(crate::test_support::ctx("remove temporary root"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_count_does_not_authorize_replaced_text() -> TestResult {
+        let root = temporary_root("diary-substitution")?;
+        let store = KnowledgeStore::new(&root);
+        let agent = AgentId::new("one");
+        let at = Timestamp::UNIX_EPOCH;
+        append(&store, &entry(&agent, at, DiaryTrigger::Manual, "original"))?;
+        let path = store.diary_log_path(&agent, &day_key(at));
+        let content = std::fs::read_to_string(&path)?;
+        std::fs::write(path, content.replace("original", "substituted"))?;
+        let day = read_day_entries(&store, &agent, &day_key(at))?
+            .ok_or(TestError::Missing("day"))?;
+        assert!(!day.structured);
+        assert_eq!(day.entries[0].text, "original");
+        assert!(read_day_entries(&store, &agent, "../outside").is_err());
+        assert!(read_day_entries(&store, &AgentId::new("../one"), &day_key(at)).is_err());
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 

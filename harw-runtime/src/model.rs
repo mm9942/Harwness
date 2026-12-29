@@ -383,6 +383,9 @@ impl PersonalDriverTools {
 /// so they cannot safely launch, inspect or stop a Personal WorkDriver.
 #[must_use]
 pub fn personal_work_model_tool_allowed(name: &str) -> bool {
+    if name == "py3.plan" || harw_tools::discovery::execution_owner_missing(name) {
+        return false;
+    }
     if matches!(
         name,
         "work_driver.enqueue"

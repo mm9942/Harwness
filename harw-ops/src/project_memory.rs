@@ -306,8 +306,10 @@ impl<'a> MemoryScope<'a> {
     /// Ob `jobs` diesem Projekt gehört: bei einem isolierten nur das Ledger im
     /// eigenen Anteil.
     pub(crate) fn owns_ledger(&self, jobs: &JobStore) -> bool {
-        self.layout()
-            .is_none_or(|layout| jobs.root().starts_with(&layout.root))
+        if self.is_isolated() {
+            return self.layout().is_some_and(|layout| jobs.root() == layout.root.join("jobs"));
+        }
+        jobs.root() == self.home.profile_dir.join("jobs")
     }
 
     /// Lehnt ein fremdes Job-Ledger ab. Fehlt es ganz, meldet das der Aufrufer

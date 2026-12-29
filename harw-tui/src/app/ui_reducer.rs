@@ -41,9 +41,11 @@ impl ChatApp {
             UiEvent::Start(token, retry) => {
                 self.turn_ui.start(token, retry);
                 turn_safety::begin_turn(self);
-                self.monitoring
-                    .agent_monitor
-                    .begin_surface_root(self.session_id.as_str(), "assistant");
+                let label = self.admitted_root_label(self.session_id.as_str());
+                self.monitoring.agent_monitor.begin_surface_root(
+                    self.session_id.as_str(),
+                    label.as_deref().unwrap_or("assistant"),
+                );
             }
             UiEvent::Finish { failed } => {
                 let cancelled = self.turn_ui.cancel_requested_at.is_some();

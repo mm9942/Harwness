@@ -10,6 +10,7 @@ rust-version.workspace = true
 
 [features]
 default = ["browser"]
+tool-python-plan = ["dep:harw-tool-python"]
 browser = ["harw-registry-defaults/browser"]
 cloud-workload-placement = ["dep:harw-placement-model", "dep:blake3"]
 cloud-compile-owner = ["cloud-workload-placement", "dep:harw-job-store", "harw-job-runtime/bwrap", "dep:sha2"]
@@ -116,6 +117,7 @@ harw-session-store = { path = "../harw-session-store" }
 harw-tool-shell = { path = "../harw-tool-shell" }
 # Runde 5, Teil F: Plan-Werkzeuge der Wurzel, Plan-Sperre und angehefteter Plan.
 harw-tool-plan = { path = "../harw-tool-plan" }
+harw-tool-python = { path = "../harw-tool-python", optional = true }
 # Plan R9, Teil F: Job-Verwaltung je Sitzung (`job.*`), Freigabetext von
 # `job.start` und Zustellung der Job-Ereignisse.
 harw-tool-job = { path = "../harw-tool-job" }

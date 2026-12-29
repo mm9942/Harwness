@@ -3079,7 +3079,15 @@ impl CoreRuntime for HarwCoreRuntime {
                         tool_name: tool.clone(),
                         arguments: pending.call.arguments.clone(),
                     },
-                    summary: approval_summary(&tool, reason.as_deref()),
+                    summary: {
+                        let mut summary = approval_summary(&tool, reason.as_deref());
+                        if tool == "work_driver.enqueue"
+                            && let Some(prefix) = work_turn::history_notice(&pending.call.arguments)
+                        {
+                            summary.insert_str(0, &prefix);
+                        }
+                        summary
+                    },
                     risk: RiskLevel::Medium,
                     requested_at: pending.requested_at,
                     timeout_at: pending.timeout_at,

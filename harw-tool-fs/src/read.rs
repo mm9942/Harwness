@@ -275,6 +275,37 @@ pub struct FsReadExecutor {
 }
 
 impl FsReadExecutor {
+    /// No redirects, partial reads, lossy conversion, truncation or output
+    /// before the live owner accepts this exact descriptor observation.
+    fn assigned_file(&self, ctx: &ToolExecutionContext, call: &ToolCall,
+        binding: &harw_tools::executor::AssignedRead, path: &str) -> Option<ToolOutput> {
+        use std::os::unix::fs::MetadataExt;
+        if !call.arguments.as_object()?.iter().all(|(k, v)| match k.as_str() {
+            "path" => v.as_str() == Some(path),
+            _ => false,
+        }) { return None; }
+        let normalized = normalize_relative(path).ok()?;
+        if normalized.to_str()? != path { return None; }
+        let finish = binding.begin(ctx, call, path)?;
+        let root = crate::tree::Workspace::open_strict(ctx.sandbox().workspace().canonical_root()).ok()?;
+        let mut file = root.open_any(std::path::Path::new(path)).ok()?;
+        let before = file.metadata().ok()?;
+        if !before.is_file() || before.nlink() != 1
+            || before.len() > self.max_bytes.min(65_536).min(u64::try_from(MAX_OUTPUT_BYTES).ok()?)
+        { return None; }
+        let mut bytes = Vec::new();
+        (&mut file).take(before.len() + 1).read_to_end(&mut bytes).ok()?;
+        let after = file.metadata().ok()?;
+        if u64::try_from(bytes.len()).ok()? != before.len() || before.len() != after.len()
+            || before.ctime() != after.ctime() || before.ctime_nsec() != after.ctime_nsec()
+            || after.nlink() != 1 || ctx.cancel()?.is_cancelled()
+        { return None; }
+        let text = String::from_utf8(bytes).ok()?;
+        let digest = harw_types::ContentDigest::of(text.as_bytes());
+        if !finish(digest, &after) || ctx.cancel()?.is_cancelled() { return None; }
+        Some(ToolOutput::text(text))
+    }
+
     /// Descriptive activity metadata of `fs.read` (PL-71, PL-97 M2), written by
     /// hand in the form `#[harw_macros::tool(activity(...))]` generates: domain
     /// `filesystem`, verb `read`, resource field `path`, effect `observe`.
@@ -320,6 +351,11 @@ impl FsReadExecutor {
                 }
             };
 
+        if let Some(binding) = ctx.assigned_read() {
+            return Ok(self.assigned_file(ctx, call, binding, &args.path)
+                .unwrap_or_else(|| ToolOutput::error("fs.read: assigned file not verified")));
+        }
+
         // Modus bestimmen: `null`, sinnlose Nullen und harmlose Standardwerte
         // gelten als nicht gesetzt; nur echte Widersprüche werden abgelehnt
         // (siehe `resolve_read_mode`).
@@ -336,8 +372,21 @@ impl FsReadExecutor {
         // Symlinks im Pfad: nach innen frei, nach außen nur mit Freigabe;
         // geöffnet wird danach strikt symlinkfrei (kein TOCTOU, siehe
         // `crate::symlink`). Eine Ablehnung nennt Link und Ziel.
-        let opened = open_read_start(ctx, &relative, "fs.read", &args.path)
-            .and_then(|start| start.workspace.open_any(&start.rel));
+        let exact = harw_tools::sandbox_guard::exact_worker_view(ctx);
+        let opened = if exact {
+            let path = std::path::Path::new(&args.path);
+            if !ctx.sandbox().write_scope().allows_path(path)
+                || ctx.cancel().is_some_and(|stop| stop.is_cancelled())
+            {
+                return Ok(ToolOutput::error("fs.read: outside active exact assignment"));
+            }
+            // No symlink policy or approval can redirect an assigned literal.
+            crate::tree::Workspace::open_strict(ctx.sandbox().workspace().canonical_root())
+                .and_then(|root| root.open_any(path))
+        } else {
+            open_read_start(ctx, &relative, "fs.read", &args.path)
+                .and_then(|start| start.workspace.open_any(&start.rel))
+        };
         let mut file = match opened {
             Ok(file) => file,
             Err(err) => {
@@ -360,11 +409,23 @@ impl FsReadExecutor {
             ));
         }
 
-        match mode {
-            ReadMode::Tail => Ok(Self::read_tail_mode(&file, &args)),
-            ReadMode::Byte => Ok(self.read_byte_mode(&mut file, &args, metadata.len())),
-            ReadMode::Line => Ok(Self::read_line_mode(&file, &args)),
+        use std::os::unix::fs::MetadataExt;
+        if exact && (metadata.nlink() != 1 || metadata.len() > 65_536) {
+            return Ok(ToolOutput::error("fs.read: invalid exact target"));
         }
+        let output = match mode {
+            ReadMode::Tail => Self::read_tail_mode(&file, &args),
+            ReadMode::Byte => self.read_byte_mode(&mut file, &args, metadata.len()),
+            ReadMode::Line => Self::read_line_mode(&file, &args),
+        };
+        if exact && (ctx.cancel().is_some_and(|stop| stop.is_cancelled())
+            || !file.metadata().is_ok_and(|after| after.nlink() == 1
+                && after.len() == metadata.len() && after.ctime() == metadata.ctime()
+                && after.ctime_nsec() == metadata.ctime_nsec()))
+        {
+            return Ok(ToolOutput::error("fs.read: assignment stopped or changed"));
+        }
+        Ok(output)
     }
 
     // Byte-Modus (Rückfall): unverändertes Verhalten von vor W1-03. Liefert
@@ -721,6 +782,64 @@ mod tests {
             name: harw_tools::spec::ToolName::new("fs.read"),
             arguments: args,
         }
+    }
+
+    #[test]
+    fn assigned_reader_exposes_only_one_confirmed_whole_file() -> TestResult {
+        let dir = TempDir::new()?;
+        let sandbox = make_sandbox_with_permissions(dir.path(), vec![Permission::ReadWorkspace])?;
+        let root = sandbox.workspace().canonical_root();
+        fs::write(root.join("owned"), b"one")?;
+        fs::write(root.join("other"), b"two")?;
+        std::os::unix::fs::symlink("owned", root.join("alias"))?;
+        let context = make_ctx(sandbox).with_cancel(harw_types::cancel::CancelToken::new());
+        let bound = |path: &str, accept: bool| {
+            let binding = harw_tools::executor::AssignedRead::new(context.session_id().clone(),
+                path.to_owned(), std::sync::Arc::new(move |_| Some(Box::new(move |digest, stat| {
+                    accept && stat.len() == 3 && digest == harw_types::ContentDigest::of(b"one")
+                }))));
+            context.clone().with_assigned_read(Some(binding))
+        };
+        let read = |ctx: &ToolExecutionContext, args| FsReadExecutor { max_bytes: 65_536 }
+            .read_file(ctx, &make_call(args));
+        let ctx = bound("owned", true);
+        let spec = serde_json::to_value(ctx.assigned_read().map(|b| b.spec()))?;
+        assert_eq!(spec["parameters"]["properties"]["path"]["enum"], serde_json::json!(["owned"]));
+        let file = serde_json::json!({"path":"owned"});
+        for bad in [serde_json::json!({"path":"other"}), serde_json::json!({"path":"./owned"}),
+            serde_json::json!({"path":"owned","offset":1}), serde_json::json!({"path":"owned","limit":1})]
+        {
+            assert!(matches!(read(&ctx, bad)?, ToolOutput::Error { .. }));
+        }
+        assert!(matches!(read(&bound("alias", true), serde_json::json!({"path":"alias"}))?, ToolOutput::Error { .. }));
+        assert!(matches!(read(&bound("owned", false), file.clone())?, ToolOutput::Error { .. }));
+        assert!(matches!(read(&ctx, file.clone())?, ToolOutput::Text {content} if content == "one"));
+        assert!(matches!(read(&ctx.clone(), file)?, ToolOutput::Error { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn exact_worker_read_refuses_neighbor_alias_and_shared_inode() -> TestResult {
+        let dir = TempDir::new()?;
+        let base = make_sandbox_with_permissions(dir.path(),
+            vec![Permission::ReadWorkspace, Permission::WriteWorkspace])?;
+        let root = base.workspace().canonical_root();
+        fs::write(root.join("owned"), "one")?;
+        fs::write(root.join("other"), "two")?;
+        std::os::unix::fs::symlink("other", root.join("alias"))?;
+        let scope = harw_authority::FileWriteScope::exact_files(["owned", "alias"])
+            .map_err(ctx("exact scope"))?;
+        let context = make_ctx(base.restrict(&harw_authority::PermissionRequest::from_permissions(
+            base.permissions().iter()).with_write_scope(scope)));
+        let read = |path: &str| FsReadExecutor { max_bytes: 65_536 }.read_file(
+            &context, &make_call(serde_json::json!({"path":path,"offset":0})));
+        assert!(matches!(read("owned")?, ToolOutput::Text {content} if content == "one"));
+        for path in ["other", "alias", "./owned"] {
+            assert!(matches!(read(path)?, ToolOutput::Error { .. }));
+        }
+        fs::hard_link(root.join("owned"), root.join("copy"))?;
+        assert!(matches!(read("owned")?, ToolOutput::Error { .. }));
+        Ok(())
     }
 
     #[test]

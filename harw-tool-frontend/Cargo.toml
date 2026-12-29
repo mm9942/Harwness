@@ -8,6 +8,9 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+harw-job-runtime = { path = "../harw-job-runtime", default-features = false }
+harw-job-store = { path = "../harw-job-store" }
+harw-frontend-ir = { path = "../harw-frontend-ir" }
 harw-job-core = { path = "../harw-job-core" }
 harw-protocol = { path = "../harw-protocol" }
 harw-session-store = { path = "../harw-session-store" }

@@ -5,4 +5,4 @@
 
 mod provider;
 
-pub use provider::{EXPLORER_TOOL_NAMES, ExplorerToolProvider};
+pub use provider::{EXPLORER_TOOL_NAMES, ExplorerToolProvider, explorer_demand, validate_explorer_call};

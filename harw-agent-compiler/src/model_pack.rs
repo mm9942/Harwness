@@ -9,6 +9,13 @@
 use harw_agent_artifact::{ArtifactDigest, canonical_json};
 use harw_agent_dsl::ids::{DefinitionId, Version};
 use serde::{Deserialize, Serialize};
+mod hosted;
+pub mod relations;
+pub mod relation_pack;
+pub use hosted::{
+    HostedProduct, MAX_MODEL_HOST_BYTES, MAX_MODEL_IR_BYTES, MAX_MODEL_PACK_BYTES,
+    MAX_MODEL_WEIGHTS_BYTES, assemble_hosted_product,
+};
 
 /// The only wire schema implemented here. Unknown versions fail at decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,8 +90,13 @@ pub struct ModelPack {
     pub version: Version,
     pub target: String,
     pub components: Vec<Component>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_weights", skip_serializing_if = "Option::is_none")]
     pub weights: Option<Weights>,
+}
+
+// Only omission means code-only. Explicit null must not canonicalize to absence.
+fn present_weights<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Weights>, D::Error> {
+    Weights::deserialize(d).map(Some)
 }
 
 /// A trusted build input, deliberately without deserialization. Register only
@@ -103,8 +115,8 @@ pub struct CompiledComponent<S, R> {
 /// The host retains the verified borrow for as long as the link is used.
 pub struct ModelLink<'a, S, R> {
     digest: ArtifactDigest,
-    components: &'a [CompiledComponent<S, R>],
-    weights: Option<(Storage, &'a [u8])>,
+    components: Vec<(Component, &'a CompiledComponent<S, R>)>,
+    weights: Option<(Weights, &'a [u8])>,
 }
 
 impl<'a, S, R> ModelLink<'a, S, R> {
@@ -119,20 +131,34 @@ impl<'a, S, R> ModelLink<'a, S, R> {
     pub fn component(&self, capability: Capability) -> Option<&'a CompiledComponent<S, R>> {
         self.components
             .iter()
-            .find(|entry| entry.abi.capability() == capability)
+            .find(|(spec, _)| spec.capability == capability)
+            .map(|(_, entry)| *entry)
+    }
+
+    /// Return the immutable provider pins selected by the independently
+    /// reviewed manifest. A runtime package must match these pins even if
+    /// the provider supplied different bytes to a later registration step.
+    #[must_use]
+    pub fn descriptor(&self, capability: Capability) -> Option<(Component, Option<Weights>)> {
+        self.components.iter()
+            .find(|(spec, _)| spec.capability == capability)
+            .map(|(spec, _)| (*spec, self.weights.map(|(pin, _)| pin)))
     }
 
     /// Exact data checked by the linker. Absence is for code-only products.
     /// NativeModel::start still requires nonempty verified weight bytes.
     #[must_use]
     pub fn weights(&self) -> Option<(Storage, &'a [u8])> {
-        self.weights
+        self.weights.map(|(pin, bytes)| (pin.storage, bytes))
     }
 }
 
 /// A refused product. Errors carry no private bytes or producer strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkError {
+    Contract,
+    Missing(Capability),
+    Forbidden(Capability),
     Manifest,
     Product,
     Target,
@@ -162,6 +188,21 @@ impl ModelPack {
         Ok(ArtifactDigest::of(&canonical_json(&value)))
     }
 
+
+    fn check_manifest(
+        &self,
+        expected: ArtifactDigest,
+        target: &str,
+        weights: Option<(Storage, &[u8])>,
+    ) -> Result<(), LinkError> {
+        if self.digest()? != expected {
+            return Err(LinkError::Manifest);
+        }
+        check_product_inputs(
+            &self.product, &self.version, &self.target, target, self.weights, weights,
+        )
+    }
+
     /// Bind exactly the advertised component set. Supply the expected pin
     /// from the independently reviewed build configuration. Never compute
     /// that argument from an untrusted pack at verification time.
@@ -175,24 +216,7 @@ impl ModelPack {
         compiled: &'a [CompiledComponent<S, R>],
         weights: Option<(Storage, &'a [u8])>,
     ) -> Result<ModelLink<'a, S, R>, LinkError> {
-        if self.digest()? != expected {
-            return Err(LinkError::Manifest);
-        }
-        if self.product.kind != "model"
-            || u64::from(self.product.major) != self.version.0.major
-            || ![&self.product.namespace, &self.product.name]
-                .iter()
-                .all(|s| {
-                    !s.is_empty()
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                })
-        {
-            return Err(LinkError::Product);
-        }
-        if target.is_empty() || self.target != target {
-            return Err(LinkError::Target);
-        }
+        self.check_manifest(expected, target, weights)?;
         if compiled.is_empty()
             || compiled.len() != self.components.len()
             || !self
@@ -203,6 +227,7 @@ impl ModelPack {
         {
             return Err(LinkError::Components);
         }
+        let mut components = Vec::with_capacity(compiled.len());
         for spec in &self.components {
             if spec.abi.capability() != spec.capability {
                 return Err(LinkError::Abi);
@@ -214,22 +239,242 @@ impl ModelPack {
             if entry.interface.is_empty() || ArtifactDigest::of(entry.interface) != spec.interface {
                 return Err(LinkError::Interface);
             }
-            if entry.implementation != spec.implementation {
+            if entry.implementation.as_bytes() == &[0; 32]
+                || entry.implementation != spec.implementation
+            {
                 return Err(LinkError::Implementation);
             }
-        }
-        match (self.weights, weights) {
-            (None, None) => {}
-            (Some(spec), Some((storage, bytes)))
-                if !bytes.is_empty()
-                    && spec.storage == storage
-                    && spec.digest == ArtifactDigest::of(bytes) => {}
-            _ => return Err(LinkError::Weights),
+            components.push((*spec, entry));
         }
         Ok(ModelLink {
             digest: expected,
-            components: compiled,
-            weights,
+            components,
+            weights: self.weights.zip(weights).map(|(pin, (_, bytes))| (pin, bytes)),
         })
     }
+}
+
+/// Consumer contract, pinned independently of the provider manifest. The
+/// owner is the digest of the *consuming* agent artifact. A pack alone is
+/// never evidence of a consumer, or of permission to use a running model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelIr {
+    pub schema: ModelSchema,
+    pub owner: ArtifactDigest,
+    pub pack: ArtifactDigest,
+    pub work_advice: Requirement,
+    pub work_guard: WorkGuard,
+    pub memory_review: Requirement,
+    pub context_review: Requirement,
+    pub weights: Requirement,
+}
+
+/// Minimum live admission required by the consumer. A turn-bound product
+/// must never be downgraded to a job-only diagnostic review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkGuard {
+    Forbidden,
+    LiveClaimV1,
+    HostedTurnV1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelSchema {
+    #[serde(rename = "harwness.model-ir/v1")]
+    V1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Requirement {
+    Required,
+    Optional,
+    Forbidden,
+}
+
+/// A trusted host observation. Absence of an optional provider can skip
+/// registration only when nobody requested it. Other states are refusals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Availability {
+    Available,
+    NotInstalled,
+    Disabled,
+    Unavailable,
+    Unknown,
+}
+
+impl Requirement {
+    /// Returns whether to use the provider. A demand cannot override a ban.
+    ///
+    /// # Errors
+    /// The observed state is retained on refusal, including a forbidden
+    /// supplied provider and an unavailable demanded optional provider.
+    pub fn resolve(self, demanded: bool, state: Availability) -> Result<bool, Availability> {
+        match (self, demanded, state) {
+            (Self::Forbidden | Self::Optional, false, Availability::NotInstalled) => Ok(false),
+            (Self::Required | Self::Optional, _, Availability::Available) => Ok(true),
+            _ => Err(state),
+        }
+    }
+}
+
+/// Non-wire proof of an exact consumer contract and all linked providers.
+pub struct CompiledModel<'a, S, R> {
+    contract: ModelIr,
+    link: ModelLink<'a, S, R>,
+}
+
+impl<'a, S, R> CompiledModel<'a, S, R> {
+    #[must_use]
+    pub fn contract(&self) -> ModelIr {
+        self.contract
+    }
+
+    #[must_use]
+    pub fn link(&self) -> &ModelLink<'a, S, R> {
+        &self.link
+    }
+}
+
+impl ModelIr {
+    /// Canonical release pin, covering the owner, product and obligations.
+    ///
+    /// # Errors
+    /// Invalid serialized contract.
+    pub fn digest(&self) -> Result<ArtifactDigest, LinkError> {
+        let value = serde_json::to_value(self).map_err(|_| LinkError::Contract)?;
+        Ok(ArtifactDigest::of(&canonical_json(&value)))
+    }
+
+    /// Check every consumer edge before producing a link. The release pin,
+    /// target and compiled inputs come from the trusted build, never the IR.
+    ///
+    /// # Errors
+    /// Refuses unpinned consumers, missing, forbidden or mismatched providers.
+    pub fn compile<'a, S, R>(
+        &self,
+        expected: ArtifactDigest,
+        pack: &ModelPack,
+        target: &str,
+        compiled: &'a [CompiledComponent<S, R>],
+        weights: Option<(Storage, &'a [u8])>,
+    ) -> Result<CompiledModel<'a, S, R>, LinkError> {
+        if self.digest()? != expected
+            || self.owner.as_bytes() == &[0; 32]
+            || (self.work_advice == Requirement::Forbidden) != (self.work_guard == WorkGuard::Forbidden)
+        {
+            return Err(LinkError::Contract);
+        }
+        let link = pack.link(self.pack, target, compiled, weights)?;
+        let observed = |present| {
+            if present { Availability::Available } else { Availability::NotInstalled }
+        };
+        for (capability, requirement) in [
+            (Capability::WorkAdvice, self.work_advice),
+            (Capability::MemoryReview, self.memory_review),
+            (Capability::ContextReview, self.context_review),
+        ] {
+            let present = link.component(capability).is_some();
+            requirement.resolve(false, observed(present)).map_err(|_| {
+                if present { LinkError::Forbidden(capability) } else { LinkError::Missing(capability) }
+            })?;
+        }
+        self.weights.resolve(false, observed(link.weights().is_some()))
+            .map_err(|_| LinkError::Weights)?;
+        Ok(CompiledModel { contract: *self, link })
+    }
+}
+
+
+/// Pin both the typed review and the verified constructor. A pack for a
+/// legacy loader returning a running model must be reviewed and repinned.
+pub const WORK_INTERFACE_V1: &[u8] =
+    b"harwness.work-state/v1:NativeWorkState->NativeWorkAdvice;factory/v1:VerifiedPackage->ErasedWorkEngine";
+
+impl ModelIr {
+    /// Preflight the reviewed source before the generated crate may compile
+    /// it. The generated Rust entry must additionally resolve all three host
+    /// symbols. No synthetic function pointer can satisfy this preflight.
+    ///
+    /// # Errors
+    /// Denies foreign releases, unsupported edges and substituted inputs.
+    pub fn check_hosted_product(
+        &self,
+        release: ArtifactDigest,
+        owner: ArtifactDigest,
+        pack: &ModelPack,
+        target: &str,
+        source: &[u8],
+        weights: &[u8],
+    ) -> Result<(), LinkError> {
+        if self.digest()? != release || self.owner != owner || owner.as_bytes() == &[0; 32]
+            || self.work_guard != WorkGuard::HostedTurnV1
+            || self.work_advice == Requirement::Forbidden
+            || self.weights == Requirement::Forbidden
+        {
+            return Err(LinkError::Contract);
+        }
+        if self.memory_review == Requirement::Required {
+            return Err(LinkError::Missing(Capability::MemoryReview));
+        }
+        if self.context_review == Requirement::Required {
+            return Err(LinkError::Missing(Capability::ContextReview));
+        }
+        pack.check_manifest(self.pack, target, Some((Storage::Embedded, weights)))?;
+        let [entry] = pack.components.as_slice() else {
+            return Err(LinkError::Components);
+        };
+        if entry.capability != Capability::WorkAdvice || entry.abi != ModelAbi::WorkStateV1 {
+            return Err(LinkError::Abi);
+        }
+        if entry.interface != ArtifactDigest::of(WORK_INTERFACE_V1) {
+            return Err(LinkError::Interface);
+        }
+        if source.is_empty() || entry.implementation != ArtifactDigest::of(source) {
+            return Err(LinkError::Implementation);
+        }
+        Ok(())
+    }
+}
+
+
+/// Common product identity and exact payload checks. Neither entry point
+/// may coerce an ABI from the other contract family.
+fn check_product_inputs(
+    product: &DefinitionId,
+    version: &Version,
+    declared_target: &str,
+    target: &str,
+    declared_weights: Option<Weights>,
+    weights: Option<(Storage, &[u8])>,
+) -> Result<(), LinkError> {
+    if product.kind != "model"
+        || u64::from(product.major) != version.0.major
+        || ![&product.namespace, &product.name]
+            .iter()
+            .all(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+    {
+        return Err(LinkError::Product);
+    }
+    if target.is_empty()
+        || declared_target != target
+        || !target.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(LinkError::Target);
+    }
+    match (declared_weights, weights) {
+        (None, None) => {}
+        (Some(spec), Some((storage, bytes)))
+            if !bytes.is_empty()
+                && spec.storage == storage
+                && spec.digest == ArtifactDigest::of(bytes) => {}
+        _ => return Err(LinkError::Weights),
+    }
+    Ok(())
 }

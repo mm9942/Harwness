@@ -11,12 +11,29 @@ use serde_json::{Value, json};
 /// Supplied only by the shared admission owner. The tool cannot select a kind,
 /// change scope, or assign itself work. This ID is the durable WorkId.
 pub struct Route {
+    /// Authenticated executing model and compiled assignment from the host.
+    pub actor: harw_types::Principal,
+    pub reviewer_principal: harw_types::Principal,
+    pub agent_revision: ContentDigest,
     pub work: WorkId,
     pub scope: JobScope,
     pub kind: JobKind,
     pub budget: Budget,
     pub deadline: Timestamp,
     pub channel_policy: ContentDigest,
+}
+
+impl Route {
+    /// Compare the actual reviewer principal to the scoped submitter. The
+    /// surface alias cannot substitute for a saved hosted human witness.
+    pub(crate) fn independent_reviewer(&self) -> bool {
+        let human = &self.reviewer_principal;
+        human.kind() == harw_types::PrincipalKind::Human
+            && human.tier() >= harw_types::PermissionTier::Operator
+            && matches!(self.scope.submitter(), ApprovalActor::Operator { id }
+                if !id.is_empty() && id.trim() == id && !id.chars().any(char::is_control)
+                    && id == human.id() && id != self.actor.id())
+    }
 }
 
 /// Construct once from the exact reviewed step. Retain the server's copy.
@@ -35,7 +52,12 @@ impl<'a> Binding<'a> {
     {
         if !matches!(frozen.descriptor().effect,
             Effect::Compile | Effect::Derive | Effect::Render | Effect::Diff)
-            || !matches!(&route.kind, JobKind::Custom(s) if !s.is_empty() && s.len() <= 64)
+            || route.kind.review_route() != harw_job_core::job::ReviewRoute::FrontendProjection
+            || route.actor.kind() != harw_types::PrincipalKind::Model
+            || route.actor.approval_actor().is_some() || route.actor.id().trim().is_empty()
+            || !route.independent_reviewer()
+            || ctx.sandbox().workspace().tenant() != route.scope.tenant()
+            || ctx.sandbox().workspace().workspace() != route.scope.workspace()
             || route.budget.max_tokens != Some(0)
             || route.budget.max_tool_calls != Some(0)
             || !route.budget.max_wall.is_some_and(|d|
@@ -43,7 +65,7 @@ impl<'a> Binding<'a> {
         {
             return Err(Diagnostic::UnsupportedFeature);
         }
-        let data = serde_json::to_vec(&("harw.frontend.job/v1",
+        let data = serde_json::to_vec(&("harw.frontend.job/v2", &route.actor, &route.reviewer_principal, route.agent_revision,
             ctx.session_id(), ctx.turn_id(), call, frozen.effect_digest()?,
             &route.work, &route.scope, &route.kind, &route.budget,
             route.deadline, route.channel_policy))
@@ -58,7 +80,12 @@ impl<'a> Binding<'a> {
             turn_id: self.ctx.turn_id().clone(),
             tool_name: self.frozen.descriptor().name.to_owned(),
             arguments: json!({
-                "frontend_v1": self.digest,
+                "frontend_v2": self.digest,
+                "actor": &self.route.actor,
+                "call": self.call, "session": self.ctx.session_id(),
+                "scope": &self.route.scope, "job": &self.route.work,
+                "reviewer": &self.route.reviewer_principal,
+                "agent_revision": self.route.agent_revision,
                 "operation": self.frozen.draft(),
                 "target": self.frozen.binding().target,
                 "budget": &self.route.budget,
@@ -97,6 +124,11 @@ impl<'a> Binding<'a> {
         let id = ItemId::try_from_str(wire.id.as_str()).map_err(|_| reject)?;
         let session = self.ctx.session_id();
         let saved = store.payload(session, &id).map_err(|_| reject)?.ok_or(reject)?;
+        store.verify_hosted_job(&harw_session_store::approval::HostedJobReview {
+            session, call: self.call, request: &id, payload: &saved,
+            scope: &self.route.scope, actor: &self.route.actor, reviewer,
+            reviewer_principal: &self.route.reviewer_principal,
+        }, clock).map_err(|_| reject)?;
         let record = store.pending(session, &id).map_err(|_| reject)?;
         let done = store.resolution(session, &id).map_err(|_| reject)?.ok_or(reject)?;
         let now = clock.now();
@@ -104,6 +136,7 @@ impl<'a> Binding<'a> {
             saved != serde_json::to_value(wire).map_err(|_| reject)? ||
             record.request != id || &record.session != session || &record.call_id != self.call ||
             record.tenant.as_ref() != Some(self.route.scope.tenant()) ||
+            &record.actor != reviewer || record.issued_at != wire.requested_at ||
             record.issued_at > done.resolved_at || done.request != id ||
             &done.session != session || &done.call_id != self.call ||
             done.tenant != record.tenant || &done.actor != reviewer ||

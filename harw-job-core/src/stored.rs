@@ -251,7 +251,106 @@ pub enum ReclaimOutcome {
     Exhausted,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadPublication {
+    holder: String,
+    epoch: u64,
+    commitment: ContentDigest,
+    acquired: Timestamp,
+    deadline: Timestamp,
+    completed: Timestamp,
+    revision: u64,
+}
+
+impl ReadPublication {
+    fn wire(&self, record: &StoredJob, result: &serde_json::Value) -> Option<serde_json::Value> {
+        let wire = serde_json::to_vec(&("harw.assigned-read.publication.v1", self, result,
+            record.assigned_read_binding()?, &record.job.usage, record.job.created_at,
+            record.not_before, &record.trace)).ok()?;
+        Some(serde_json::json!({"owner": self, "digest": ContentDigest::of(&wire)}))
+    }
+}
+
 impl StoredJob {
+    /// Immutable admission facts shared by the read owner and the store.
+    /// This digest binds the result but confers no authority to claim it.
+    pub fn assigned_read_binding(&self) -> Option<ContentDigest> {
+        let facts = (&self.input, &self.scope, &self.job.id, &self.job.kind,
+            &self.job.budget, &self.job.retry, self.submitted_at);
+        serde_json::to_vec(&("harw.assigned-read.v1", facts)).ok()
+            .map(|bytes| ContentDigest::of(&bytes))
+    }
+
+    /// Build the immutable acknowledgement source while the real lease is
+    /// still held. Only its commitment is retained, never the bearer nonce.
+    /// This is a local integrity check, not an external attestation.
+    pub fn assigned_read_publication(
+        &self, completed_at: Timestamp, result: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let lease = self.lease.as_ref()?;
+        let commitment = lease.token().endpoint_commitment();
+        if !self.admits_endpoint_attempt(1, 1, commitment, completed_at)
+            || self.job.updated_at > completed_at || self.job.updated_at < lease.acquired_at
+            || lease.acquired_at != lease.heartbeat_at || lease.ttl != jiff::SignedDuration::from_secs(60)
+            || lease.holder.is_empty() || self.input["child"] != lease.holder.as_str()
+            || result["lease"] != serde_json::json!(commitment) || result.get("publication").is_some()
+        { return None; }
+        let owner = ReadPublication {
+            holder: lease.holder.clone(), epoch: lease.epoch, commitment,
+            acquired: lease.acquired_at, deadline: lease.expires_at,
+            completed: completed_at, revision: self.revision.checked_add(1)?,
+        };
+        owner.wire(self, result)
+    }
+
+    /// Check a durable terminal observation before projecting it into a plan.
+    /// Work id, operator, currently selected task and goal are additionally
+    /// checked by the plan owner. Historical deadlines are never renewed.
+    pub fn verified_assigned_read_at(&self, now: Timestamp) -> bool {
+        let Some(c) = &self.completion else { return false };
+        let JobOutcome::Succeeded { result } = &c.outcome else { return false };
+        let Ok(owner) = serde_json::from_value::<ReadPublication>(result["publication"]["owner"].clone())
+            else { return false };
+        let Ok(decisions) = serde_json::from_value::<[ContentDigest; 2]>(self.input["decisions"].clone())
+            else { return false };
+        if decisions[0] == decisions[1]
+            || serde_json::from_value::<ContentDigest>(self.input["authorization"].clone()).is_err()
+            || !self.job.id.as_str().starts_with("assigned-read-")
+            || self.input["call"].as_str().is_none_or(|v| v.trim().is_empty())
+        { return false; }
+        let ttl = jiff::SignedDuration::from_secs(60);
+        let Some(binding) = self.assigned_read_binding() else { return false };
+        let Some(bytes) = result["bytes"].as_u64() else { return false };
+        if self.job.kind.review_route() != crate::job::ReviewRoute::AssignedRead
+            || self.job.state != JobState::Completed || self.lease.is_some() || self.cancellation.is_some()
+            || self.lease_epoch != 1 || owner.epoch != self.lease_epoch
+            || self.job.attempts != 0 || self.job.retry.max_attempts != 1 || self.revision < 3
+            || owner.revision != self.revision || owner.completed != c.completed_at
+            || owner.completed != self.job.updated_at || owner.completed > now
+            || self.job.created_at > self.submitted_at || self.submitted_at > owner.acquired
+            || self.not_before > owner.acquired || owner.acquired > owner.completed
+            || owner.acquired.checked_add(ttl).ok() != Some(owner.deadline)
+            || owner.completed >= owner.deadline || owner.holder.is_empty()
+            || self.job.budget.max_tokens != Some(0) || self.job.budget.max_tool_calls != Some(2)
+            || self.job.budget.max_wall != Some(ttl) || self.job.usage.tokens != 0
+            || self.job.usage.tool_calls != 2 || self.job.usage.wall.is_negative()
+            || self.job.budget.check(&self.job.usage).is_err() || !(1..=65_536).contains(&bytes)
+            || self.input["schema"] != "harw.assigned-read.job.v1"
+            || self.input["job"] != self.job.id.as_str() || self.input["child"] != owner.holder.as_str()
+        { return false; }
+        let expected = serde_json::json!({
+            "schema": "harw.assigned-read.result.v1", "binding": binding,
+            "child": owner.holder, "call": self.input["call"], "attempt": 1,
+            "lease_epoch": owner.epoch, "lease": owner.commitment,
+            "digest": self.input["digest"], "bytes": bytes,
+        });
+        let Some(publication) = owner.wire(self, &expected) else { return false };
+        let mut complete = expected;
+        complete["publication"] = publication;
+        result == &complete
+    }
+
     /// Check the exact live job incarnation represented by an endpoint grant.
     #[must_use]
     pub fn admits_endpoint_attempt(

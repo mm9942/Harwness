@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use crate::scan::Scan;
+use crate::scan::{LineSpan, RelationOrigin, Scan};
 use crate::{ExplorerResult, FileKind, Node, Project, ProjectKind, Relation, RelationKind};
 
 /// Markdown-Dateien oberhalb dieser Größe werden nicht nach Links durchsucht.
@@ -49,6 +49,14 @@ pub(crate) fn find_relations_with(
     nodes: &[Node],
 ) -> ExplorerResult<Vec<Relation>> {
     let mut sink = RelationSink::default();
+    if scan.captures_sources() {
+        // Never follow a dependency path to an ignored or symlinked target.
+        // Only directories in this exact authorized traversal are candidates.
+        sink.directories = Some(nodes.iter()
+            .filter(|node| node.kind == FileKind::Dir && !node.ignored)
+            .map(|node| node.path.clone())
+            .collect());
+    }
 
     workspace_members(scan, projects, &mut sink)?;
     for project in projects {
@@ -58,15 +66,18 @@ pub(crate) fn find_relations_with(
                 cargo_dependencies(scan, project, projects, &mut sink);
             }
             ProjectKind::Node => npm_dependencies(scan, project, projects, &mut sink),
-            ProjectKind::Python => python_dependencies(scan, project, &mut sink),
+            ProjectKind::Python if project.manifest.as_deref().is_some_and(|p| p.ends_with("pyproject.toml"))
+                || !scan.captures_sources() => python_dependencies(scan, project, &mut sink),
+            ProjectKind::Python => {}
             ProjectKind::Go | ProjectKind::Git | ProjectKind::Documents => {}
         }
     }
+    sink.origin = None;
     nested_projects(scan, projects, &mut sink)?;
     doc_links(scan, nodes, &mut sink)?;
 
     scan.checkpoint()?;
-    Ok(sink.finish())
+    Ok(sink.finish(scan))
 }
 
 // ---------------------------------------------------------------------------
@@ -76,7 +87,9 @@ pub(crate) fn find_relations_with(
 /// Sammelt Relationen dedupliziert nach `(from, to, kind)`.
 #[derive(Default)]
 struct RelationSink {
-    entries: BTreeMap<(PathBuf, PathBuf, u8), Option<String>>,
+    entries: BTreeMap<(PathBuf, PathBuf, u8), (Option<String>, Option<RelationOrigin>)>,
+    origin: Option<RelationOrigin>,
+    directories: Option<BTreeSet<PathBuf>>,
 }
 
 impl RelationSink {
@@ -95,13 +108,13 @@ impl RelationSink {
         let key = (from, to, kind_rank(kind));
         match self.entries.get_mut(&key) {
             Some(existing) => {
-                if existing.is_none() && label.is_some() {
-                    *existing = label;
+                if existing.0.is_none() && label.is_some() {
+                    *existing = (label, self.origin.clone());
                 }
                 false
             }
             None => {
-                self.entries.insert(key, label);
+                self.entries.insert(key, (label, self.origin.clone()));
                 true
             }
         }
@@ -112,14 +125,12 @@ impl RelationSink {
             .contains_key(&(from.to_path_buf(), to.to_path_buf(), kind_rank(kind)))
     }
 
-    fn finish(self) -> Vec<Relation> {
+    fn finish(self, scan: &Scan<'_>) -> Vec<Relation> {
         self.entries
             .into_iter()
-            .map(|((from, to, rank), label)| Relation {
-                from,
-                to,
-                kind: kind_from_rank(rank),
-                label,
+            .map(|((from, to, rank), (label, origin))| {
+                scan.relation(origin);
+                Relation { from, to, kind: kind_from_rank(rank), label }
             })
             .collect()
     }
@@ -257,6 +268,12 @@ fn workspace_members(
         scan.checkpoint()?;
         for member in &project.members {
             scan.checkpoint()?;
+            // npm members may instead come from pnpm-workspace.yaml.
+            // The project detector doesn't retain that distinction.
+            sink.origin = match project.kind {
+                ProjectKind::CargoWorkspace => project.manifest.clone().map(RelationOrigin::Manifest),
+                _ => None,
+            };
             let label = project_name_at(projects, member, Some(project.kind)).map(str::to_owned);
             sink.push(
                 project.root.clone(),
@@ -313,7 +330,11 @@ fn push_path_dep(root: &Path, from: &Path, target: &str, label: &str, sink: &mut
         tracing::debug!(from = %from.display(), target, "path dependency outside explorer root");
         return;
     };
-    if !root.join(&to).is_dir() {
+    let present = sink.directories.as_ref().map_or_else(
+        || root.join(&to).is_dir(),
+        |visible| to.as_os_str().is_empty() || visible.contains(&to),
+    );
+    if !present {
         tracing::debug!(from = %from.display(), to = %to.display(), "path dependency target missing");
         return;
     }
@@ -416,10 +437,12 @@ fn cargo_dependencies(
     let manifest: toml::Table = match toml::from_str(&text) {
         Ok(table) => table,
         Err(error) => {
+            scan.invalidate(&rel);
             tracing::debug!(path = %rel.display(), %error, "Cargo.toml not parseable");
             return;
         }
     };
+    sink.origin = Some(RelationOrigin::Manifest(rel));
     let cargo_kinds = [ProjectKind::CargoCrate];
     for (key, dep) in cargo_dep_refs(&manifest) {
         match dep {
@@ -468,10 +491,12 @@ fn npm_dependencies(
     let manifest: serde_json::Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(error) => {
+            scan.invalidate(&rel);
             tracing::debug!(path = %rel.display(), %error, "package.json not parseable");
             return;
         }
     };
+    sink.origin = Some(RelationOrigin::Manifest(rel));
     let node_kinds = [ProjectKind::Node];
     for section in NPM_DEP_SECTIONS {
         let Some(deps) = manifest.get(section).and_then(serde_json::Value::as_object) else {
@@ -501,10 +526,12 @@ fn python_dependencies(scan: &Scan<'_>, project: &Project, sink: &mut RelationSi
     let manifest: toml::Table = match toml::from_str(&text) {
         Ok(table) => table,
         Err(error) => {
+            scan.invalidate(&rel);
             tracing::debug!(path = %rel.display(), %error, "pyproject.toml not parseable");
             return;
         }
     };
+    sink.origin = Some(RelationOrigin::Manifest(rel));
     let Some(tool) = manifest.get("tool").and_then(toml::Value::as_table) else {
         return;
     };
@@ -565,17 +592,24 @@ fn doc_links(scan: &Scan<'_>, nodes: &[Node], sink: &mut RelationSink) -> Explor
             break;
         }
         if node.size > MAX_MARKDOWN_BYTES {
+            scan.incomplete();
             continue;
         }
         let text = match scan.bounded_file(&node.path, MAX_MARKDOWN_BYTES) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(error) => {
+                    scan.invalidate(&node.path);
+                    String::from_utf8_lossy(error.as_bytes()).into_owned()
+                }
+            },
             Err(error) => {
                 tracing::debug!(path = %node.path.display(), %error, "markdown not readable");
                 continue;
             }
         };
         let base = node.path.parent().unwrap_or_else(|| Path::new(""));
-        for (text, target) in extract_links(&text) {
+        for (text, target, span) in extract_links(&text) {
             let Some(target) = local_link_target(&target) else {
                 continue;
             };
@@ -588,6 +622,7 @@ fn doc_links(scan: &Scan<'_>, nodes: &[Node], sink: &mut RelationSink) -> Explor
             if !to.as_os_str().is_empty() && !known.contains(to.as_path()) {
                 continue;
             }
+            sink.origin = Some(RelationOrigin::Line(span));
             if sink.push(
                 node.path.clone(),
                 to,
@@ -596,6 +631,7 @@ fn doc_links(scan: &Scan<'_>, nodes: &[Node], sink: &mut RelationSink) -> Explor
             ) {
                 count += 1;
                 if count >= MAX_DOC_LINKS {
+                    scan.incomplete();
                     break;
                 }
             }
@@ -676,10 +712,19 @@ fn link_label(text: &str) -> Option<String> {
 /// Extrahiert `(Text, Ziel)` aus Inline-Links `[text](ziel)` (inkl. Bildern)
 /// und Referenz-Definitionen `[id]: ziel`. Code-Blöcke und Inline-Code werden
 /// übersprungen; Links werden zeilenweise erkannt.
-fn extract_links(markdown: &str) -> Vec<(String, String)> {
+fn extract_links(markdown: &str) -> Vec<(String, String, LineSpan)> {
     let mut links = Vec::new();
     let mut fence: Option<&str> = None;
-    for line in markdown.lines() {
+    let mut offset = 0u64;
+    for (number, raw) in markdown.split_inclusive('\n').enumerate() {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let span = LineSpan {
+            line: number as u64 + 1,
+            start: offset,
+            end: offset + line.len() as u64,
+        };
+        offset += raw.len() as u64;
         let trimmed = line.trim_start();
         let marker = if trimmed.starts_with("```") {
             Some("```")
@@ -702,11 +747,13 @@ fn extract_links(markdown: &str) -> Vec<(String, String)> {
         }
 
         let line = strip_inline_code(line);
-        if let Some(link) = reference_definition(&line) {
-            links.push(link);
+        if let Some((text, target)) = reference_definition(&line) {
+            links.push((text, target, span));
             continue;
         }
-        inline_links(&line, &mut links);
+        let mut found = Vec::new();
+        inline_links(&line, &mut found);
+        links.extend(found.into_iter().map(|(text, target)| (text, target, span)));
     }
     links
 }
@@ -1292,7 +1339,7 @@ mod tests {
     #[test]
     fn extracts_nested_badge_links() {
         let links = extract_links("[![badge](img.svg)](target.md)");
-        let targets: Vec<&str> = links.iter().map(|(_, t)| t.as_str()).collect();
+        let targets: Vec<&str> = links.iter().map(|(_, t, _)| t.as_str()).collect();
         assert!(targets.contains(&"target.md"));
         assert!(targets.contains(&"img.svg"));
     }

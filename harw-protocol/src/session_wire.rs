@@ -2302,6 +2302,46 @@ pub struct JobsListParams {
     pub limit: Option<u32>,
 }
 
+/// A display-only sample of the active claim in a session graph. The holder
+/// is the JobStore worker, independent of any assigned child and of the chat.
+/// No lease secret, launch material, authorization or result is conveyed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobLeaseObservation {
+    pub work_id: String,
+    pub worker_id: String,
+    pub record_revision: u64,
+    pub lease_epoch: u64,
+    /// One-based live attempt, unlike the stored count of failures.
+    pub job_attempt: u32,
+    pub heartbeat_ms: u64,
+    pub expires_ms: u64,
+}
+
+impl JobLeaseObservation {
+    /// Check the claim against its source row, snapshot and display clock.
+    /// Rendering surfaces additionally bound how old their snapshot may be.
+    #[must_use]
+    pub fn current_at(
+        &self,
+        work: &str,
+        failures: u32,
+        started_ms: u64,
+        checked_ms: u64,
+        now_ms: u64,
+    ) -> bool {
+        !work.is_empty() && self.work_id == work
+            && (1..=96).contains(&self.worker_id.len())
+            && self.worker_id.bytes().all(|b| b.is_ascii_alphanumeric() || b".:-_@".contains(&b))
+            && self.record_revision > 0
+            && self.lease_epoch > 0
+            && failures.checked_add(1) == Some(self.job_attempt)
+            && started_ms <= self.heartbeat_ms
+            && self.heartbeat_ms <= checked_ms
+            && checked_ms <= now_ms
+            && now_ms < self.expires_ms
+    }
+}
+
 /// One durable job of the profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobRow {
@@ -2328,6 +2368,9 @@ pub struct JobRow {
     #[serde(default)]
     pub duration_ms: Option<u64>,
     pub attempts: u32,
+    /// Session graph only. Older hosts and inactive claims omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<JobLeaseObservation>,
     /// `cancel` would be accepted by the store.
     pub can_cancel: bool,
     /// `retry` would be accepted by the store.

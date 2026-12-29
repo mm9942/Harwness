@@ -207,6 +207,8 @@ impl RoundBudget {
 mod inspector;
 
 pub(super) struct RoundContext {
+    pub(super) registered_tools: Option<harw_types::ContentDigest>,
+    tool_capacity: Option<(TurnControl, u32)>,
     revisions: retrieval::ContextRevisions,
     admitted_cost: Option<harw_types::AdmittedContextCost>,
     skill_labels: Vec<String>,
@@ -231,6 +233,12 @@ impl RoundContext {
         if attempt
             .as_ref()
             .is_some_and(|attempt| !attempt.is_current())
+            || self.tool_capacity.as_ref().is_some_and(|(meter, expected)| {
+                meter.remaining_tool_calls() != *expected
+            })
+            || self.registered_tools.is_some_and(|expected| {
+                super::capabilities::registered_tool_revision(session).ok() != Some(expected)
+            })
         {
             return Err(CoreError::TurnRejected(retrieval::STALE_CONTEXT.to_owned()));
         }
@@ -376,14 +384,18 @@ pub(super) async fn assemble_round_request(
     }
     // PL-95 S3: getriggerte Skill-Auszüge dieser Runde (aus den seit der
     // letzten Runde angehängten Verlaufs-Items).
-    let (skill_fragments, mut tools, projection) = if personal.is_some() {
-        (Vec::new(), Vec::new(), None)
+    // A final answer can still be produced after the last admitted call.
+    // Avoid offering ordinary schemas or generated handoffs on that round.
+    let remaining = control.remaining_tool_calls();
+    let offer_tools = personal.is_none() && remaining > 0;
+    let (skill_fragments, mut tools, projection, registered_tools) = if !offer_tools {
+        (Vec::new(), Vec::new(), None, None)
     } else {
         let skills = prepare_skill_injection(session)
             .map(|round| round.fragments)
             .unwrap_or_default();
-        let (tools, projection) = super::discovery::prepare_model_catalog(session)?;
-        (skills, tools, projection)
+        let (tools, projection, revision) = super::discovery::prepare_model_catalog(session)?;
+        (skills, tools, projection, Some(revision))
     };
     let mut workflow_delegation_available = false;
 
@@ -399,7 +411,7 @@ pub(super) async fn assemble_round_request(
     // Modus wird vorher gemeldet, damit Kinder einer extern gefahrenen
     // Wurzel ihn erben. Ein benannter Grund ohne Ziele (Resttiefe 0, kein
     // Spawn-Kontext) lässt die Anfrage ohne Delegationswerkzeuge.
-    if personal.is_none()
+    if offer_tools
         && let Some(spawner) = session.registry().spawner()
     {
         let plan_mode = session.mode() == crate::mode::InteractionMode::Plan;
@@ -458,6 +470,21 @@ pub(super) async fn assemble_round_request(
             ),
         ) {
             fragments.push(fragment);
+        }
+    }
+
+    // Generated tools have no registered executor. Require exactly the
+    // advertised name on the live assignment, including the current mode.
+    // Never substitute a generic delegation menu for a named edge.
+    for required in session.required_tools().filter(|_| offer_tools) {
+        let name = ToolName::new(required);
+        if crate::child_approval::is_generated_delegation_tool(&name)
+            && (tools.iter().filter(|spec| spec.name() == required).count() != 1
+                || !super::generated_delegation_tool_available(session, &name))
+        {
+            return Err(CoreError::TurnRejected(format!(
+                "missing live delegation edge {required}"
+            )));
         }
     }
 
@@ -585,6 +612,8 @@ pub(super) async fn assemble_round_request(
     // for the inspector but never enter the triggered-delivery ledger.
     skill_labels.extend(selected.bound_skills);
     let round_context = RoundContext {
+        registered_tools,
+        tool_capacity: personal.is_none().then(|| (control.clone(), remaining)),
         revisions,
         admitted_cost: assembled.admitted_cost,
         skill_labels,
@@ -689,7 +718,7 @@ fn right_line(right: &GrantSummary, root: bool) -> String {
         ));
     }
     parts.push(if right.workers.is_empty() {
-        "for: every worker that may be started".to_owned()
+        "for: no verified workers".to_owned()
     } else {
         format!("for: {}", shown_names(&right.workers))
     });

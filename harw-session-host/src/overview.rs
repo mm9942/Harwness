@@ -19,7 +19,7 @@ use harw_job_core::{JobDisposition, JobKind, JobOutcome, JobState, StoredJob};
 use harw_protocol::agent_tree::{AgentRunKind, AgentTerminal, GraphAgent, MAX_TEXT_CHARS};
 use harw_protocol::channel::{JobCursor, JobTable};
 use harw_protocol::session_wire::{
-    AgentDefinition, CommandEffect, CommandRunResult, JobDetail, JobHistoryEntry, JobRow,
+    AgentDefinition, CommandEffect, CommandRunResult, JobDetail, JobHistoryEntry, JobLeaseObservation, JobRow,
     JobsListParams, JobsListResult, MAX_OVERVIEW_ROWS,
 };
 use harw_session_store::{CancelRequest, JobListQuery, JobStore, RetryRequest, SessionStoreError};
@@ -250,6 +250,7 @@ impl Overview {
                 }
                 let mut row = row_of(record, now);
                 row.session_id = Some(session.to_owned());
+                row.lease = lease_observation(record, now);
                 let agent = agent_of(record, session);
                 found.push((record.submitted_at, SessionJob { row, agent }));
             }
@@ -267,6 +268,19 @@ impl Overview {
         let limit = MAX_OVERVIEW_ROWS as usize;
         let truncated = unread || found.len() > limit;
         found.truncate(limit);
+        // A claim can move while we paginate. Only release a bounded
+        // sample after confirming the same admitted record and fence.
+        for (_, job) in &mut found {
+            if let Some(sample) = &job.row.lease {
+                let fresh = store.get(&WorkId::from_str(&job.row.work_id)).ok()
+                    .filter(|r| visible(store, tenant, r) && belongs_to(r, session))
+                    .and_then(|r| lease_observation(&r, Timestamp::now()));
+                if fresh.as_ref() != Some(sample) {
+                    job.row.lease = None;
+                    job.row.duration_ms = None;
+                }
+            }
+        }
         Ok(Some(SessionJobs {
             jobs: found.into_iter().map(|(_, job)| job).collect(),
             truncated,
@@ -882,9 +896,31 @@ fn active_lease(record: &StoredJob, now: Timestamp) -> Option<&harw_job_core::Le
             && record.cancellation.is_none()
             && lease.work_id == record.job.id
             && lease.epoch == record.lease_epoch
-            && lease.acquired_at <= now
+            && lease.epoch > 0
+            && !lease.nonce.trim().is_empty()
+            && lease.acquired_at <= lease.heartbeat_at
+            && lease.heartbeat_at <= now
             && !lease.is_expired(now)
     })
+}
+
+/// Only attach after tenant, visibility and session membership checks.
+fn lease_observation(record: &StoredJob, now: Timestamp) -> Option<JobLeaseObservation> {
+    let lease = active_lease(record, now)?;
+    let claim = JobLeaseObservation {
+        work_id: record.job.id.to_string(),
+        worker_id: lease.holder.clone(),
+        record_revision: record.revision,
+        lease_epoch: lease.epoch,
+        job_attempt: record.job.attempts.checked_add(1)?,
+        heartbeat_ms: u64::try_from(lease.heartbeat_at.as_millisecond()).ok()?,
+        expires_ms: u64::try_from(lease.expires_at.as_millisecond()).ok()?,
+    };
+    let checked = u64::try_from(now.as_millisecond()).ok()?;
+    claim.current_at(
+        record.job.id.as_str(), record.job.attempts,
+        u64::try_from(lease.acquired_at.as_millisecond()).ok()?, checked, checked,
+    ).then_some(claim)
 }
 
 /// One list row of a record.
@@ -931,6 +967,7 @@ fn row_of(record: &StoredJob, now: Timestamp) -> JobRow {
         finished_ms,
         duration_ms,
         attempts: record.job.attempts,
+        lease: None,
         can_cancel: matches!(
             state,
             JobState::Pending | JobState::Ready | JobState::Running
@@ -1244,6 +1281,25 @@ pub(crate) mod tests {
             Some("reader")
         );
         assert_eq!(row_of(&before, claim.lease.expires_at).duration_ms, None);
+        let sample = lease_observation(&before, live);
+        assert!(sample.as_ref().is_some_and(|s| s.worker_id == "reader"
+            && s.job_attempt == 1 && s.record_revision == before.revision
+            && s.lease_epoch == claim.lease.epoch));
+        assert!(row_of(&before, live).lease.is_none());
+        assert!(lease_observation(&before, claim.lease.expires_at).is_none());
+        let mut bad = before.clone();
+        bad.lease_epoch += 1;
+        assert!(lease_observation(&bad, live).is_none());
+        bad = before.clone();
+        if let Some(lease) = bad.lease.as_mut() {
+            lease.heartbeat_at = claim.lease.expires_at;
+        }
+        assert!(lease_observation(&bad, live).is_none());
+        bad = before.clone();
+        if let Some(lease) = bad.lease.as_mut() {
+            lease.holder = "bad\nworker".into();
+        }
+        assert!(lease_observation(&bad, live).is_none());
 
         let overview = Overview::new(Some(Arc::clone(&store)), None);
         let list = overview.jobs_list(Some(&tenant), &JobsListParams::default())?;
@@ -1331,6 +1387,13 @@ pub(crate) mod tests {
         ] {
             store.admit(&fixture_job(tenant, id, kind, input)?)?;
         }
+        for work in ["child", "foreign"] {
+            store.claim(&WorkId::from_str(work), &ClaimRequest {
+                worker_id: format!("executor-{work}"),
+                now: Timestamp::now(),
+                lease_ttl: SignedDuration::from_secs(60),
+            })?;
+        }
         let overview = Arc::new(Overview::new(Some(Arc::clone(&store)), None));
         let listed = overview.jobs_list(Some(&tenant), &JobsListParams::default())?;
         let found = overview
@@ -1352,16 +1415,20 @@ pub(crate) mod tests {
         );
         let agent = found.jobs[0].agent.as_ref().ok_or("missing agent")?;
         assert_eq!(agent.child, "c1");
+        assert_eq!(found.jobs[0].row.lease.as_ref().map(|l| l.worker_id.as_str()),
+            Some("executor-child"));
+        assert!(listed.jobs.iter().all(|row| row.lease.is_none()));
         assert_eq!(agent.parent.as_deref(), Some("chat"));
         assert_eq!(agent.role.as_deref(), Some("coder"));
         assert_eq!(agent.task.as_deref(), Some("Write tests"));
         assert!(found.jobs[1].agent.is_none());
 
         // The list of all jobs still does not link a child agent to its chat.
-        assert_eq!(
-            overview.jobs_list(Some(&tenant), &JobsListParams::default())?,
-            listed
-        );
+        let mut again = overview.jobs_list(Some(&tenant), &JobsListParams::default())?;
+        for (row, old) in again.jobs.iter_mut().zip(&listed.jobs) {
+            row.duration_ms = old.duration_ms;
+        }
+        assert_eq!(again, listed);
         assert!(
             listed
                 .jobs

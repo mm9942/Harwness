@@ -8,11 +8,11 @@
 //! Fortsetzen ([`Harwness::resume`]) nebeneinander funktionieren.
 //!
 //! # Einstieg und Rechte
-//! Die Montage läuft mit dem interaktiven Einstiegsprofil der Runtime
-//! (Lesen/Schreiben/Ausführen im Projekt, eingebaute Kind-Rollen,
-//! Rückfragen werden beantwortet statt verworfen). Beantwortet werden sie von
-//! [`crate::ApprovalHandler`] des Einbettenden; ohne eigenen Handler lehnt
-//! [`crate::AutoDeny`] jede Rückfrage ab.
+//! Lokale Sitzungen verwenden das interaktive Einstiegsprofil. Ihr
+//! [`crate::ApprovalHandler`] beantwortet Rückfragen, als Vorgabe lehnt
+//! [`crate::AutoDeny`] sie ab. Eingebettete Agenten verwenden die geprüfte
+//! Modellidentität und das eingegrenzte Manifest. Ein Handler begründet
+//! keine menschliche Identität und ersetzt keine unabhängige Freigabe.
 //!
 //! # Nebenläufigkeit
 //! `Clone` ist billig (`Arc`), `Send + Sync`. Sitzungen sind voneinander
@@ -30,7 +30,7 @@ use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
 
 use crate::adapter::{SdkContributor, SdkToolProvider};
 use crate::approval::{ApprovalHandler, ApprovalPolicy};
-use crate::builder::{HarwnessBuilder, Mode, ReasoningEffort};
+use crate::builder::{DEFAULT_PRINCIPAL_ID, EmbeddedIngress, HarwnessBuilder, Mode, ReasoningEffort};
 use crate::error::SdkError;
 use crate::ids::SessionId;
 use crate::session::Session;
@@ -79,7 +79,8 @@ pub(crate) struct SpecInputs {
     pub(crate) embedded_transport: Option<crate::TransportProfile>,
     pub(crate) home: PathBuf,
     pub(crate) cwd: PathBuf,
-    pub(crate) principal_id: String,
+    pub(crate) principal_id: Option<String>,
+    pub(crate) embedded_ingress: EmbeddedIngress,
     pub(crate) mode: Option<Mode>,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
     pub(crate) agent: Option<String>,
@@ -96,36 +97,24 @@ pub(crate) struct SpecInputs {
 }
 
 impl SpecInputs {
-    /// Die Eingangsbeschreibung eines Laufs.
-    ///
-    /// # Beschreibung
-    /// Ohne [`Self::embedded`] ist [`EntryKind::Tui`] der einzige Einstieg,
-    /// dessen Rückfragen jemand beantwortet
-    /// ([`harw_runtime::AskResolution::Interactive`]) — hier der
-    /// [`ApprovalHandler`] des Einbettenden. Der Principal ist ein lokaler
-    /// Mensch an der Terminal-Fläche, damit die Runtime ihm einen
-    /// Freigabe-Akteur zuordnet. Mit [`Self::embedded`] ist der Einstieg
-    /// [`EntryKind::CompiledAgent`] (#22 Welle 3A): dessen Zeile entsteht aus
-    /// den Manifest-Rechten des Artefakts
-    /// (`harw_runtime::spec::EntryProfile::for_embedded`), nicht aus dieser
-    /// Tabelle — der Principal bleibt trotzdem ein lokaler Mensch, denn ein
-    /// eingebetteter Lauf startet wie die TUI direkt am Terminal.
+    /// Keep the local interactive SDK identity separate from an executable
+    /// model. The same verified entry supplies the identity, activation and
+    /// embedded sandbox. No caller label or approval callback can replace it.
     pub(crate) fn spec(&self) -> RuntimeSpec {
-        let entry = if self.embedded.is_some() {
-            EntryKind::CompiledAgent
-        } else {
-            EntryKind::Tui
+        let (entry, principal) = match &self.embedded {
+            Some(agent) => (EntryKind::CompiledAgent, self.embedded_ingress.principal(agent)),
+            None => (EntryKind::Tui, Principal::trusted_ingress(
+                PrincipalKind::Human,
+                self.principal_id.as_deref().unwrap_or(DEFAULT_PRINCIPAL_ID),
+                IngressSurface::Tui,
+                PermissionTier::Operator,
+            )),
         };
         RuntimeSpec {
             entry,
             home: self.home.clone(),
             cwd: self.cwd.clone(),
-            principal: Principal::trusted_ingress(
-                PrincipalKind::Human,
-                self.principal_id.clone(),
-                IngressSurface::Tui,
-                PermissionTier::Operator,
-            ),
+            principal,
             mode_override: self.mode.map(Mode::to_core),
             active_agent: self.agent.clone(),
             reasoning_effort: self.reasoning_effort.map(ReasoningEffort::to_core),
@@ -193,6 +182,15 @@ impl std::fmt::Debug for Harwness {
     }
 }
 
+// A plan attachment is consumed by exactly one assembly. Never put it in
+// Inner, the shared builder, a resume token or a child context.
+enum SessionStart {
+    Fresh,
+    Resume(harw_types::SessionId),
+    #[cfg(feature = "tool-python-plan")]
+    Plan(harw_types::SessionId, harw_runtime::python_plan::PlanAttachment),
+}
+
 impl Harwness {
     /// Beginnt eine Konfiguration.
     #[must_use]
@@ -230,7 +228,7 @@ impl Harwness {
     /// [`SdkError::Config`], [`SdkError::Provider`], [`SdkError::Setup`] oder
     /// [`SdkError::Session`], wenn die Runtime nicht montiert werden kann.
     pub fn session(&self) -> Result<Session, SdkError> {
-        self.open(None)
+        self.open(SessionStart::Fresh)
     }
 
     /// Setzt eine gespeicherte Sitzung fort.
@@ -240,13 +238,38 @@ impl Harwness {
     /// - [`SdkError::Session`], wenn der Verlauf nicht lesbar ist.
     /// - alle Fehler von [`Self::session`].
     pub async fn resume(&self, id: &SessionId) -> Result<Session, SdkError> {
-        let mut session = self.open(Some(id.to_core()?))?;
+        let mut session = self.open(SessionStart::Resume(id.to_core()?))?;
         session.hydrate().await?;
         Ok(session)
     }
 
+    /// Opens a fresh local compiled root with the host's session-bound plan.
+    /// The authenticating host retains the PlanOwner for the entire use.
+    /// Dropping the owner revokes the attachment. No fallback or implicit
+    /// reattachment occurs on failure or resume.
+    ///
+    /// # Errors
+    /// Rejects a non-local root, a missing tool grant, or any mismatch
+    /// reported by the runtime when binding the mandate to this assembly.
+    #[cfg(feature = "tool-python-plan")]
+    pub fn session_with_plan(
+        &self, id: &SessionId, attachment: harw_runtime::python_plan::PlanAttachment,
+    ) -> Result<Session, SdkError> {
+        let spec = &self.inner.spec;
+        if !matches!(spec.embedded_ingress, EmbeddedIngress::Cli | EmbeddedIngress::Tui)
+            || !matches!(spec.embedded_transport, None | Some(crate::TransportProfile::Offline))
+            || self.inner.approval_policy == Some(ApprovalPolicy::FullAccess)
+            || !spec.embedded.as_ref().is_some_and(|agent| {
+                agent.assignment().len() == 1 && agent.rights().tools.contains("py3.plan")
+            })
+        {
+            return Err(SdkError::invalid("python_plan", "requires a local assigned root and py3.plan"));
+        }
+        self.open(SessionStart::Plan(id.to_core()?, attachment))
+    }
+
     /// Montiert eine Runtime und eröffnet deren Wurzelsitzung.
-    fn open(&self, id: Option<harw_types::SessionId>) -> Result<Session, SdkError> {
+    fn open(&self, start: SessionStart) -> Result<Session, SdkError> {
         let inner = &*self.inner;
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
         let (turn_tx, turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
@@ -290,9 +313,12 @@ impl Harwness {
             .map_err(|error| SdkError::invalid("remote_tools", error.to_string()))?;
             builder = builder.mixed_remote_tools(provider);
         }
-        if let Some(id) = id {
-            builder = builder.root_session_id(id);
-        }
+        builder = match start {
+            SessionStart::Fresh => builder,
+            SessionStart::Resume(id) => builder.root_session_id(id),
+            #[cfg(feature = "tool-python-plan")]
+            SessionStart::Plan(id, attachment) => builder.root_session_id(id).python_plan(attachment),
+        };
         let assembly = builder.build().map_err(SdkError::from_runtime)?;
 
         let root_id = assembly.root_session_id().clone();
@@ -333,5 +359,36 @@ impl Harwness {
             event_rx,
             Arc::clone(&inner.media),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_nonembedded_sdk_session_uses_the_local_operator() {
+        let mut inputs = SpecInputs {
+            deployment_profile: crate::DeploymentProfile::Coding,
+            embedded_transport: None,
+            home: PathBuf::new(),
+            cwd: PathBuf::new(),
+            principal_id: None,
+            embedded_ingress: EmbeddedIngress::Cli,
+            mode: None,
+            reasoning_effort: None,
+            agent: None,
+            embedded: None,
+            child_backend: None,
+        };
+        let local = inputs.spec();
+        assert_eq!(local.entry, EntryKind::Tui);
+        assert_eq!(local.principal.id(), DEFAULT_PRINCIPAL_ID);
+        assert_eq!(local.principal.kind(), PrincipalKind::Human);
+        assert_eq!(local.principal.surface(), IngressSurface::Tui);
+        assert_eq!(local.principal.tier(), PermissionTier::Operator);
+        assert!(local.principal.approval_actor().is_some());
+        inputs.principal_id = Some("local-operator".to_owned());
+        assert_eq!(inputs.spec().principal.id(), "local-operator");
     }
 }

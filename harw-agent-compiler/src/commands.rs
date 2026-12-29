@@ -62,6 +62,10 @@ pub struct BuildArgs {
     pub target_triple: Option<String>,
     /// `--harw-src`.
     pub harw_src: Option<PathBuf>,
+    /// Independently reviewed ModelIR digest from the operator CLI.
+    pub work_release: Option<String>,
+    /// Validate the explicit native product only, without invoking Cargo.
+    pub check_work_product: bool,
     /// `--transport-profile`, supplied by the operator at the build entry.
     pub transport_profile: Option<harw_agent_artifact::TransportProfile>,
 }
@@ -389,7 +393,39 @@ fn entry_for(
     }
 }
 
+/// Parse an independent, canonical release selector at both CLI boundaries.
+///
+/// # Errors
+/// Returns a diagnostic for a missing, zero, or noncanonical digest.
+pub fn parse_work_release(raw: &str) -> Result<String, String> {
+    crate::backend::native::release_pin(raw)
+        .map(|digest| digest.to_hex()).map_err(|error| error.to_string())
+}
+
+impl BuildArgs {
+    fn selected_work(&self) -> Result<Option<harw_agent_artifact::ArtifactDigest>, CompileError> {
+        if self.check_work_product && (self.work_release.is_none() || self.output.is_some()) {
+            return Err(CompileError::Other(
+                "--check-work-product requires --work-release and cannot write an output".into(),
+            ));
+        }
+        let Some(pin) = self.work_release.as_deref() else { return Ok(None) };
+        if !self.native || self.artifact_only || self.runner.is_some()
+            || self.harw_src.as_ref().is_none_or(|path| path.as_os_str().is_empty())
+        {
+            return Err(CompileError::Other(
+                "--work-release requires --native and --harw-src without a runner or artifact-only mode".into(),
+            ));
+        }
+        crate::backend::native::release_pin(pin).map(Some)
+    }
+}
+
 fn build_command(ctx: &mut CommandContext<'_>, args: &BuildArgs) -> CommandOutput {
+    let work_release = match args.selected_work() {
+        Ok(pin) => pin,
+        Err(error) => return CommandOutput::from_error(&error, &[]),
+    };
     let mut probe_compiler = match compiler(&ctx.env, CompilerOptions::default()) {
         Ok(compiler) => compiler,
         Err(error) => return CommandOutput::from_error(&error, &[]),
@@ -411,6 +447,7 @@ fn build_command(ctx: &mut CommandContext<'_>, args: &BuildArgs) -> CommandOutpu
         output: args.output.clone(),
         target: args.target_triple.clone(),
         harw_src: args.harw_src.clone(),
+        work_release,
         home_name: None,
     };
     if entry.role == AgentRoleId::UserInterface && args.native {
@@ -436,6 +473,18 @@ fn build_command(ctx: &mut CommandContext<'_>, args: &BuildArgs) -> CommandOutpu
         compiled.diagnostics.len(),
         compiled.artifact.digest()
     ));
+    // This branch ends before runner probing, build cache writes, Cargo
+    // and installation. The same product reader is used at the real build.
+    if args.check_work_product {
+        return match crate::backend::check_work_product(&ctx.env, &compiled, &build_options) {
+            Ok(report) => CommandOutput::ok(
+                format!("Checked native Work product {} for agent {} on {}. No build or activation.",
+                    report.release, report.owner, report.target),
+                json!(report),
+            ),
+            Err(error) => CommandOutput::from_error(&error, &[]),
+        };
+    }
     match build(&ctx.env, &compiled, &build_options, ctx.probe, ctx.progress) {
         Ok(report) => {
             let mut lines = vec![format!(
@@ -461,6 +510,9 @@ fn build_command(ctx: &mut CommandContext<'_>, args: &BuildArgs) -> CommandOutpu
                     .map(|path| format!("install file: {}", path.display())),
             );
             lines.push(format!("artifact {}", report.artifact_digest));
+            if let Some(release) = report.native.as_ref().and_then(|n| n.work_release) {
+                lines.push(format!("native Work release {release}"));
+            }
             if builtin {
                 lines.push(
                     "note: a built-in role is only copied; harw keeps running its embedded built-in".to_owned(),
@@ -534,7 +586,7 @@ fn inspect(ctx: &mut CommandContext<'_>, target: &str) -> CommandOutput {
 /// denied) passes through unchanged; a runner that cannot be found at all
 /// keeps reporting [`EXIT_RUNNER_UNAVAILABLE`], as `run` always has.
 fn run_agent(ctx: &mut CommandContext<'_>, target: &str, prompt: Option<&str>) -> CommandOutput {
-    let (path, _record) = match resolve_target(&ctx.env, target) {
+    let (path, installed) = match resolve_target(&ctx.env, target) {
         Ok(resolved) => resolved,
         Err(error) => return CommandOutput::from_error(&error, &[]),
     };
@@ -542,8 +594,38 @@ fn run_agent(ctx: &mut CommandContext<'_>, target: &str, prompt: Option<&str>) -
         Ok(read) => read,
         Err(error) => return CommandOutput::from_error(&error, &[]),
     };
+    let bundle = match crate::artifact_out::bundle_of(&artifact) {
+        Ok(bundle) => bundle,
+        Err(error) => return CommandOutput::from_error(&error, &[]),
+    };
+    let bound = crate::artifact_out::requires_bound_runner(&bundle);
     let (executable, temp) = if container == "binary" {
-        (path, None)
+        if bound || installed.as_ref().is_some_and(|r| r.executable_digest.is_some()) {
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(source) => return CommandOutput::from_error(&CompileError::Io {
+                    context: format!("read {}", path.display()), source,
+                }, &[]),
+            };
+            if !installed.as_ref().is_some_and(|record| record.matches_binary(
+                &ctx.env.host_target, &bundle.header.root, &artifact.digest().to_hex(), &bytes,
+            )) {
+                return CommandOutput::from_error(&CompileError::RunnerIncompatible {
+                    runner: path,
+                    reason: "missing or stale executable binding, rebuild and run the installed name".into(),
+                }, &[]);
+            }
+            // Execute the verified bytes, never reopen the mutable install path.
+            let written = match harw_agent_artifact::embed::TempExecutable::create(
+                &std::env::temp_dir(), "harw-agent-bound", &bytes,
+            ) {
+                Ok(written) => written,
+                Err(source) => return CommandOutput::from_error(&CompileError::Artifact(source), &[]),
+            };
+            (written.path().to_path_buf(), Some(written))
+        } else {
+            (path, None)
+        }
     } else {
         let runner = match locate_runner(&ctx.env, None, &ctx.env.host_target) {
             Ok(runner) => runner,
@@ -561,15 +643,28 @@ fn run_agent(ctx: &mut CommandContext<'_>, target: &str, prompt: Option<&str>) -
             runner.path.display(),
             runner.source
         ));
-        let bundle = match crate::artifact_out::bundle_of(&artifact) {
-            Ok(bundle) => bundle,
-            Err(error) => return CommandOutput::from_error(&error, &[]),
+        let runner_bytes = match std::fs::read(&runner.path) {
+            Ok(bytes) => bytes,
+            Err(source) => {
+                return CommandOutput::from_error(
+                    &CompileError::Io {
+                        context: format!("read {}", runner.path.display()),
+                        source,
+                    },
+                    &[],
+                );
+            }
         };
         let reads_persona = crate::artifact_out::requires_persona_ir(&bundle);
         let reads_persona_fields = crate::artifact_out::requires_persona_fields_ir(&bundle);
         let reads_selection = crate::artifact_out::requires_selection_ir(&bundle);
-        if reads_persona || reads_selection || bundle.header.transport.is_some() {
-            let capabilities = match ctx.probe.capabilities(&runner.path) {
+        if reads_persona || reads_selection || bound || bundle.header.transport.is_some() {
+            let probed = if bound {
+                crate::backend::runner::probe_image(ctx.probe, &runner_bytes)
+            } else {
+                ctx.probe.capabilities(&runner.path)
+            };
+            let capabilities = match probed {
                 Ok(capabilities) => capabilities,
                 Err(error) => return CommandOutput::from_error(&error, &[]),
             };
@@ -577,6 +672,21 @@ fn run_agent(ctx: &mut CommandContext<'_>, target: &str, prompt: Option<&str>) -
             problems.extend(capabilities.persona_problem(reads_persona));
             problems.extend(capabilities.persona_fields_problem(reads_persona_fields));
             problems.extend(capabilities.selection_problem(reads_selection));
+            problems.extend(capabilities.binding_problem(bound, bundle.agents.len() > 1, &ctx.env.host_target));
+            if bound {
+                for id in bundle.agents.keys() {
+                    let ir = match crate::artifact_out::entry_ir(&bundle, id) {
+                        Ok(ir) => ir,
+                        Err(error) => return CommandOutput::from_error(&error, &[]),
+                    };
+                    for tool in &ir.permissions.tools {
+                        match crate::builtins::builtin_defaults().capability(tool) {
+                            Some(provider) if capabilities.features.iter().any(|feature| feature == provider.feature) => {}
+                            _ => problems.push(format!("missing provider for {id} / {tool}")),
+                        }
+                    }
+                }
+            }
             problems.extend(
                 bundle
                     .header
@@ -594,18 +704,6 @@ fn run_agent(ctx: &mut CommandContext<'_>, target: &str, prompt: Option<&str>) -
                 );
             }
         }
-        let runner_bytes = match std::fs::read(&runner.path) {
-            Ok(bytes) => bytes,
-            Err(source) => {
-                return CommandOutput::from_error(
-                    &CompileError::Io {
-                        context: format!("read {}", runner.path.display()),
-                        source,
-                    },
-                    &[],
-                );
-            }
-        };
         let binary = harw_agent_artifact::append_to_executable(&runner_bytes, &artifact);
         let written = match harw_agent_artifact::embed::TempExecutable::create(
             &std::env::temp_dir(),
@@ -1100,6 +1198,13 @@ pub fn parse_tokens(tokens: &[String]) -> Result<Option<AgentCommand>, String> {
     if !COMPILER_ACTIONS.contains(&action.as_str()) {
         return Ok(None);
     }
+    // A native Work product contains trusted executable Rust. A slash
+    // command cannot supply its release pin or silently turn a check into a build.
+    if rest.iter().any(|token| matches!(token.split('=').next(),
+        Some("--work-release" | "--check-work-product")))
+    {
+        return Err("select native Work products on the operator CLI".to_owned());
+    }
     let mut positional: Vec<String> = Vec::new();
     let mut flags: Vec<(String, Option<String>)> = Vec::new();
     let takes_value = [
@@ -1171,6 +1276,8 @@ pub fn parse_tokens(tokens: &[String]) -> Result<Option<AgentCommand>, String> {
             output: value(&["-o", "--output"]).map(PathBuf::from),
             target_triple: value(&["--target"]),
             harw_src: value(&["--harw-src"]).map(PathBuf::from),
+            work_release: None,
+            check_work_product: false,
             transport_profile: None,
         }),
         "inspect" => AgentCommand::Inspect {
@@ -1330,6 +1437,29 @@ mod tests {
 
     fn tokens(raw: &str) -> Vec<String> {
         raw.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn work_check_cannot_degrade_to_an_install_or_slash_command() -> Result<(), String> {
+        let pin = harw_agent_artifact::ArtifactDigest::of(b"review");
+        let mut args = BuildArgs {
+            native: true, harw_src: Some(PathBuf::from("trusted")),
+            work_release: Some(pin.to_hex()), check_work_product: true, ..BuildArgs::default()
+        };
+        assert_eq!(args.selected_work().map_err(|error| error.to_string())?, Some(pin));
+        args.output = Some(PathBuf::from("unwanted"));
+        assert!(args.selected_work().is_err());
+        args.output = None;
+        args.work_release = None;
+        assert!(args.selected_work().is_err());
+        for command in [
+            "build sample --native --check-work-product",
+            "build sample --native --work-release=missing",
+            "build sample --harw-src --check-work-product",
+        ] {
+            assert!(parse_tokens(&tokens(command)).is_err());
+        }
+        Ok(())
     }
 
     #[test]

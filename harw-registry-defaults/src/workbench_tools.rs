@@ -575,6 +575,19 @@ impl WorkbenchContextProvider {
         self
     }
 
+    /// Return only the guarded session projection identity. This stricter
+    /// entry point always requires an explicitly bound project memory.
+    pub fn checked_session_revision(
+        &self, session: &harw_types::SessionId,
+    ) -> Option<harw_types::ContentDigest> {
+        let memory = self.memory.as_ref()?;
+        memory.check_knowledge_read(&self.store).ok()?;
+        let scope = WorkbenchScope::Session(session.as_str().to_owned());
+        let snapshot = workbench::read_context_snapshot(&self.store, &scope).ok()?;
+        memory.check_knowledge_read(&self.store).ok()?;
+        Some(snapshot.revision())
+    }
+
     /// Ob die Workbench der Sitzung jetzt gelesen werden darf.
     fn readable(&self) -> bool {
         let readable = self
@@ -1164,6 +1177,9 @@ mod tests {
         let count = || calls.lock().map(|calls| *calls).unwrap_or(usize::MAX);
 
         let garden = world.memory("garden")?;
+        let session = harw_types::SessionId::from_str("s");
+        let unbound = WorkbenchContextProvider::new(Arc::clone(&own));
+        assert!(unbound.checked_session_revision(&session).is_none());
         let wrong = error_of(note(&shared, garden.clone()))?;
         assert!(wrong.contains("gehört nicht"), "{wrong}");
         assert_eq!(count(), 0);
@@ -1180,6 +1196,7 @@ mod tests {
             let provider = WorkbenchContextProvider::new(Arc::clone(store))
                 .with_project_memory(Some(garden.clone()));
             assert_eq!(provider.readable(), !refused);
+            assert_eq!(provider.checked_session_revision(&session).is_some(), !refused);
         }
 
         write_fact(

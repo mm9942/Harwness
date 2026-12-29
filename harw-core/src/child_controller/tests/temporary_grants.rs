@@ -630,13 +630,17 @@ fn a_worker_with_a_grant_never_starts_detached_work() -> TestResult {
         "reason": "x",
     })))?;
 
-    // For any worker: `runner` is granted for good, but not suitable.
+    // An omitted worker list is frozen before approval. Runner is ineligible.
     tree.give(&json!({
         "run": tree.coding.as_str(),
         "tools": ["shell.exec"],
         "reason": "x",
     }))
     .map_err(TestError::Unexpected)?;
+    let snapshot = tree.view(&tree.root);
+    let scope = &snapshot.rights.first().ok_or(TestError::Missing("worker grant"))?.workers;
+    assert!(scope.contains("builder"));
+    assert!(!scope.contains("runner"));
     let message = refusal(tree.start("runner", &tree.coding))?;
     assert!(message.contains("it needs job.start"), "{message}");
     let targets = tree
@@ -651,6 +655,24 @@ fn a_worker_with_a_grant_never_starts_detached_work() -> TestResult {
     );
     let builder = started(tree.start("builder", &tree.coding))?;
     assert_eq!(tree.enabled(&builder)?, ["fs.read", "shell.exec"]);
+    Ok(())
+}
+
+#[test]
+fn cancelled_intermediate_orchestrator_breaks_approval_path() -> TestResult {
+    let tree = tree()?;
+    let call = ToolCallId::new();
+    let args = json!({
+        "run": tree.coding.as_str(), "targets": ["executor"],
+        "tools": ["shell.exec"], "uses": 1, "reason": "verify change",
+    });
+    tree.review(&call, &args).map_err(TestError::Unexpected)?;
+    tree.spawner.note_grant_answer(&tree.root, &call, GrantAnswer::Approved);
+    tree.spawner.child_cancel_token(&tree.top)
+        .ok_or(TestError::Missing("transit token"))?
+        .cancel(harw_types::cancel::CancelReason::Budget);
+    assert!(tree.spawner.activate_grant(&tree.root, &call).is_err());
+    assert!(tree.view(&tree.coding).rights.is_empty());
     Ok(())
 }
 
@@ -857,10 +879,9 @@ fn a_requested_worker_brings_the_tools_it_requires() -> TestResult {
     Ok(())
 }
 
-/// An approval counts once and for its own call; without one only full mode
-/// at the moment of the activation helps.
+/// An approval counts once and for its own call in every mode.
 #[test]
-fn an_activation_needs_an_approval_of_this_call_or_full_mode_now() -> TestResult {
+fn full_mode_never_substitutes_for_approval_of_this_grant() -> TestResult {
     let tree = tree()?;
     let arguments = json!({
         "run": tree.coding.as_str(),
@@ -901,7 +922,9 @@ fn an_activation_needs_an_approval_of_this_call_or_full_mode_now() -> TestResult
     refusal(activate(&left))?;
     tree.mode.set(ApprovalMode::FullAccess);
     refusal(activate(&left))?;
-    activate(&review(None)?).map_err(TestError::Unexpected)?;
+    refusal(activate(&review(None)?))?;
+    assert_eq!(tree.view(&tree.root).rights.len(), 1);
+    activate(&review(Some(GrantAnswer::Approved))?).map_err(TestError::Unexpected)?;
     assert_eq!(tree.view(&tree.root).rights.len(), 2);
     Ok(())
 }
@@ -1224,9 +1247,16 @@ fn backend_rights_follow_the_grants_of_the_worker() -> TestResult {
     let builder = started(tree.start("builder", &tree.coding))?;
     let executor = started(tree.start("executor", &tree.coding))?;
 
+    assert_eq!(
+        tree.spawner.backend_rights(&executor, &tree.top),
+        crate::child_backend::ChildBackendRights::default()
+    );
     let rights = tree.spawner.backend_rights(&executor, &tree.coding);
     assert!(rights.tools.contains("shell.exec"));
     assert!(rights.shell);
+    assert!(!rights.onward_write);
+    assert!(!rights.onward_edit);
+    assert!(!rights.onward_process);
     assert!(!rights.write);
     let sibling = tree.spawner.backend_rights(&builder, &tree.coding);
     assert!(!sibling.tools.contains("shell.exec"));
@@ -1683,5 +1713,176 @@ fn without_a_policy_everything_is_as_before() -> TestResult {
         ),
         None
     );
+    Ok(())
+}
+
+/// Check grant-book consumption separately from authentication. These are
+/// synthetic facts, never a production issuer or an actual file read.
+#[test]
+fn assigned_read_consumes_exactly_one_turn_and_propagates_revocation() -> TestResult {
+    use crate::child_controller::assigned_read::{Assignment, Powers, Release, Revocation, Route, Seat};
+    use crate::delegation_grants::{GrantBook, GrantPolicy, StartFacts};
+    use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
+
+    let book = GrantBook::default();
+    let policy = GrantPolicy::new(permission_of, Vec::new());
+    let sandbox = test_sandbox(PermissionSet::from_policy([Permission::ReadWorkspace]))?;
+    let delegable = SessionActivation::new(ToolProfile::Minimal);
+    let ir = test_agent_ir("[tools]\nadmitted = [\"fs.read\"]")?;
+    let now = Instant::now();
+    let seat = |name: &str| Seat {
+        session: SessionId::new(), role: name.to_owned(), handoff: ToolCallId::new(),
+        snapshot: ir.snapshot_id(),
+    };
+    let human = Principal::trusted_ingress(
+        PrincipalKind::Human, "fixture", IngressSurface::Tui, PermissionTier::Operator,
+    );
+    let route = Route {
+        actor: human.approval_actor().ok_or(TestError::Missing("operator"))?, human,
+        workspace: sandbox.workspace().clone(), root: SessionId::new(), root_snapshot: ir.snapshot_id(),
+        issuer: seat("top"), supervisor: seat("coding"), worker: "reader".to_owned(),
+        worker_snapshot: ir.snapshot_id(), handoff: ToolCallId::new(),
+    };
+    let powers = Powers {
+        appoint_supervisor: true, delegate_read_execution: true,
+        issue_derived_read: true, distribute_to_reader: true,
+    };
+    let release = Release {
+        id: Uuid::new_v4(), fence: Revocation::default(), route,
+        assignment: Assignment {
+            path: "src/lib.rs".into(), job: None, criterion: None,
+            family: "coding".into(), clan: "reviews".into(), cell: "docs".into(),
+            goal: "g".into(), plan: "p".into(), task: "inspect".into(), attempt: "1".into(),
+            goal_revision: 1, revision: 1, authority_epoch: 2,
+        },
+        decisions: [harw_types::ContentDigest::of(b"appoint"), harw_types::ContentDigest::of(b"execute")],
+        user_mandate: powers, inherited: powers, expires: now + Duration::from_secs(30),
+    };
+    let facts = StartFacts {
+        policy: &policy, root: &release.route.root, receiver: &release.route.supervisor.session,
+        worker: "reader", closed: false, tools: BTreeSet::from(["fs.read".to_owned()]),
+        required_permissions: BTreeSet::from([Permission::ReadWorkspace]),
+        delegable: &delegable, sandbox: &sandbox, root_sandbox: Some(&sandbox),
+        mode: None, blocked: None,
+    };
+    let mut res = book.reserve_assigned(&facts, &release, "inspect".into(), now)
+        .ok_or(TestError::Missing("assigned start"))?;
+    assert!(book.preview(&facts, now).is_none());
+    let child = SessionId::new();
+    assert!(res.attach(&child, now));
+    assert!(!book.assigned_worker_live(&child, &release, now));
+    res.keep();
+    assert!(book.assigned_worker_live(&child, &release, now));
+    assert!(!book.assigned_worker_live(&SessionId::new(), &release, now));
+    assert!(!book.assigned_worker_live(&child, &release, release.expires));
+    assert!(book.assigned_worker_live(&child, &release, now));
+    assert!(book.reserve_assigned(&facts, &release, "inspect".into(), now).is_none());
+    assert!(book.claim_assigned_turn(&child, &mut TurnInput::user("replace"), now).is_err());
+    let mut input = TurnInput::default();
+    book.claim_assigned_turn(&child, &mut input, now).map_err(ctx("consume read"))?;
+    assert_eq!(input.user_text.as_deref(), Some("inspect"));
+    assert!(book.claim_assigned_turn(&child, &mut input, now).is_err());
+    let cancel = CancelToken::new();
+    release.fence.attach(&cancel);
+    release.fence.invalidate();
+    assert!(!book.assigned_worker_live(&child, &release, now));
+    assert!(cancel.is_cancelled());
+    assert!(!book.worker_may_run(&child, now));
+    assert!(book.worker_rights(&child, now).is_none());
+    Ok(())
+}
+
+#[test]
+fn ending_an_intermediate_run_also_removes_transit_authority() -> TestResult {
+    let tree = tree()?;
+    tree.give_executor(1)?;
+    tree.spawner.end_grants_of_run(&tree.top);
+    assert!(tree.view(&tree.coding).rights.is_empty());
+    assert_eq!(refusal(tree.start("executor", &tree.coding))?, NOT_GRANTED);
+    Ok(())
+}
+
+/// Real ordinary admissions supply records for a synthetic registration
+/// check. The ordinary child must never acquire a receipt by matching roles.
+#[test]
+fn child_receipt_requires_registration_attempt_handoffs_and_live_parent_leases() -> TestResult {
+    use crate::child_controller::assigned_read::{Assignment, Powers, Release, Revocation, Route, Seat};
+    use crate::child_controller::assigned_receipt::AssignedChildReceipt;
+    use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
+
+    let tree = tree()?;
+    let reader = started(tree.start("reader", &tree.coding))?;
+    assert!(tree.spawner.assigned_children(&tree.root).is_empty());
+    let record = |id: &SessionId| tree.spawner.child_record(id).ok_or(TestError::Missing("registration"));
+    let top = record(&tree.top)?;
+    let sub = record(&tree.coding)?;
+    let worker = record(&reader)?;
+    let mut active = std::collections::BTreeMap::new();
+    for row in [&top, &sub, &worker] {
+        active.insert(row.child.as_str().to_owned(), (*row).clone());
+    }
+    let ir = test_agent_ir("[tools]\nadmitted = [\"fs.read\"]")?;
+    let seat = |row: &ChildRecord| Seat {
+        session: row.child.clone(), role: row.role.clone(), handoff: row.handoff_call_id.clone(),
+        snapshot: ir.snapshot_id(),
+    };
+    let human = Principal::trusted_ingress(
+        PrincipalKind::Human, "fixture", IngressSurface::Tui, PermissionTier::Operator,
+    );
+    let route = Route {
+        actor: human.approval_actor().ok_or(TestError::Missing("operator"))?, human,
+        workspace: tree.sandbox_of(&reader)?.workspace().clone(),
+        root: tree.root.clone(), root_snapshot: ir.snapshot_id(),
+        issuer: seat(&top), supervisor: seat(&sub), worker: worker.role.clone(),
+        worker_snapshot: ir.snapshot_id(), handoff: worker.handoff_call_id.clone(),
+    };
+    let powers = Powers {
+        appoint_supervisor: true, delegate_read_execution: true,
+        issue_derived_read: true, distribute_to_reader: true,
+    };
+    let fence = Revocation::default();
+    let release = |attempt: &str| Release {
+        id: Uuid::new_v4(), fence: fence.clone(), route: route.clone(),
+        assignment: Assignment {
+            path: "src/lib.rs".into(), job: None, criterion: None,
+            family: "coding".into(), clan: "reviews".into(), cell: "docs".into(),
+            goal: "g".into(), plan: "p".into(), task: "inspect".into(), attempt: attempt.into(),
+            goal_revision: 1, revision: 1, authority_epoch: 2,
+        },
+        decisions: [harw_types::ContentDigest::of(b"appoint"), harw_types::ContentDigest::of(b"execute")],
+        user_mandate: powers, inherited: powers, expires: Instant::now() + Duration::from_secs(30),
+    };
+    let mut replayed = release("1");
+    replayed.decisions[1] = replayed.decisions[0];
+    assert!(AssignedChildReceipt::registered(replayed, &reader, &active).is_none());
+    for bad in ["0", "01", "a1", "4294967296"] {
+        assert!(AssignedChildReceipt::registered(release(bad), &reader, &active).is_none());
+    }
+    assert!(AssignedChildReceipt::registered(release("1"), &tree.root, &active).is_none());
+    let receipt = AssignedChildReceipt::registered(release("1"), &reader, &active)
+        .ok_or(TestError::Missing("synthetic assigned registration"))?;
+    assert_eq!(receipt.child(), &reader);
+    assert_eq!(receipt.lease_expires_at(), worker.lease_expires_at);
+    assert!(receipt.current_chain(&active));
+    assert!(!tree.spawner.assigned_child_current(&receipt));
+    for row in [&top, &sub, &worker] {
+        let key = row.child.as_str().to_owned();
+        let mut bad = (*row).clone();
+        bad.handoff_call_id = ToolCallId::new();
+        active.insert(key.clone(), bad);
+        assert!(!receipt.current_chain(&active));
+        let mut bad = (*row).clone();
+        bad.lease_expires_at = bad.admitted_at;
+        active.insert(key.clone(), bad);
+        assert!(!receipt.current_chain(&active));
+        let mut bad = (*row).clone();
+        bad.status = ChildStatus::Completed;
+        active.insert(key.clone(), bad);
+        assert!(!receipt.current_chain(&active));
+        active.insert(key, (*row).clone());
+    }
+    assert!(receipt.current_chain(&active));
+    fence.invalidate();
+    assert!(!receipt.current_chain(&active));
     Ok(())
 }

@@ -453,6 +453,11 @@ pub fn reduce_to_read_execute(granted: &PermissionSet) -> PermissionSet {
 pub fn authority_reducer_for_role(role: &str) -> Option<AuthorityReducer> {
     match role {
         role_names::PRIVATE_TRANSLATOR => Some(AuthorityReducer::ProjectionOnly),
+        // The supervisor's sandbox is a ceiling for its child, never an
+        // activation of the file reader on the supervisor itself.
+        role_names::ASSIGNED_READ_SUPERVISOR | role_names::ASSIGNED_READER => {
+            Some(AuthorityReducer::ReadOnly)
+        }
         role_names::ROOT_ORCHESTRATOR => Some(AuthorityReducer::ReadRegistry),
         // Child-Orchestratoren (Plan Punkt 1) teilen das Profil `Planning`
         // des Root-Orchestrators: read-only, `deps.source_*` braucht
@@ -809,6 +814,7 @@ pub fn tool_permission(tool: &str) -> Option<Permission> {
         // list and the `/cycle` command surface (`intent_cycle`) therefore
         // need exactly the read right.
         || listed(INTENT_CYCLE_TOOLS)
+        || tool == "py3.plan"
     {
         Some(Permission::ReadWorkspace)
     } else if listed(&CONTAINER_TOOLS) {
@@ -822,6 +828,95 @@ pub fn tool_permission(tool: &str) -> Option<Permission> {
         Some(Permission::NetworkAccess)
     } else {
         None
+    }
+}
+
+/// Explicit sandbox needs. Operation-owned guards remain mandatory.
+/// Neither an unknown name nor an absent owner is a permission-free tool.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolNeeds {
+    Sandbox { all: Vec<Permission> },
+    OperationGuard,
+    Unavailable {
+        gap: crate::capability_catalog::RuntimeGap,
+        necessary: Vec<Permission>,
+        output_scope_required: bool,
+    },
+    Unknown,
+}
+
+impl ToolNeeds {
+    /// Necessary conditions for advertising a mounted operation. This
+    /// result never replaces a scoped grant or a dispatch-time decision.
+    #[must_use]
+    pub fn covered_by(&self, granted: &PermissionSet) -> bool {
+        match self {
+            Self::Sandbox { all } => !all.is_empty() && all.iter().all(|p| granted.contains(*p)),
+            Self::OperationGuard => true,
+            Self::Unavailable { .. } | Self::Unknown => false,
+        }
+    }
+
+    #[must_use]
+    pub fn necessary(&self) -> &[Permission] {
+        match self {
+            Self::Sandbox { all } => all,
+            Self::Unavailable { necessary, .. } => necessary,
+            Self::OperationGuard | Self::Unknown => &[],
+        }
+    }
+}
+
+/// Resolve only canonical names. Security-sensitive users must never
+/// substitute an empty set when this returns Unknown or Unavailable.
+#[must_use]
+pub fn tool_needs(name: &str) -> ToolNeeds {
+    use crate::capability_catalog::{CapabilityClass, lookup, runtime_gap};
+    use harw_tools::discovery::{RuntimeFamily, PYTHON_HOST_RIGHTS};
+    if let Some(gap) = runtime_gap(name) {
+        let host = gap.family == RuntimeFamily::Python;
+        return ToolNeeds::Unavailable {
+            gap,
+            necessary: if host { PYTHON_HOST_RIGHTS.to_vec() } else { Vec::new() },
+            output_scope_required: host,
+        };
+    }
+    if let Some(permission) = tool_permission(name) {
+        return ToolNeeds::Sandbox { all: vec![permission] };
+    }
+    match lookup(name).map(|entry| entry.class) {
+        Some(CapabilityClass::Agent | CapabilityClass::Meta | CapabilityClass::Interaction) =>
+            ToolNeeds::OperationGuard,
+        _ => ToolNeeds::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod compound_contract_tests {
+    use super::*;
+
+    #[test]
+    fn missing_metadata_never_means_permission_free() {
+        let empty = PermissionSet::empty();
+        assert!(!tool_needs("extension.unknown").covered_by(&empty));
+        assert!(tool_needs("agent.status").covered_by(&empty));
+        let rights = harw_tools::discovery::PYTHON_HOST_RIGHTS;
+        let required = ToolNeeds::Sandbox { all: rights.to_vec() };
+        for missing in rights {
+            let subset = PermissionSet::from_policy(rights.iter().copied().filter(|p| p != missing));
+            assert!(!required.covered_by(&subset));
+        }
+        let all = PermissionSet::from_policy(rights.iter().copied());
+        assert!(required.covered_by(&all));
+        assert_eq!(tool_needs("py3.exec").necessary(), rights);
+        for name in crate::capability_catalog::UNBOUND_SURFACES {
+            assert!(!tool_needs(name).covered_by(&all));
+            assert!(crate::capability_catalog::lookup(name).is_none());
+        }
+        assert!(!tool_needs("py3.exec").covered_by(&all));
+        assert!(!tool_needs("nodejs.exec").covered_by(&all));
+        assert!(!tool_needs("frontend.render").covered_by(&all));
     }
 }
 

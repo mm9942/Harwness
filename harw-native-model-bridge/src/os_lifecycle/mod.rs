@@ -266,9 +266,24 @@ impl<'a, E: Engine> NativeUnit<'a, E> {
             binding,
             id: InstanceId(WorkId::new()),
         };
-        unit.model
-            .start(package.pin, package.interface, package.weights, scope_pin, load)
-            .map_err(Error::Model)?;
+        // Hashing the package and allocating a namespace can outlive a
+        // grant. Re-read the exact attempt and leaf after both steps, and
+        // again before NativeModel can publish the loaded engine as Ready.
+        // Keep the owner's refusal across the narrower engine error ABI.
+        let mut refusal = None;
+        let started = unit.model.start(
+            package.pin, package.interface, package.weights, scope_pin, |verified| {
+                let mut check = || unit.current().map_err(|error| {
+                    refusal = Some(error);
+                    ModelError::Unavailable
+                });
+                check()?;
+                let engine = load(verified);
+                check()?;
+                engine
+            },
+        );
+        started.map_err(|error| refusal.unwrap_or(Error::Model(error)))?;
         unit.current()?;
         Ok(unit)
     }
@@ -341,5 +356,105 @@ impl<'a, E: Engine> NativeUnit<'a, E> {
         self.leaf.release()?;
         *self = Self::start(owner, &parent, claim, scope, package, load)?;
         Ok(())
+    }
+}
+
+impl<E: Engine> NativeUnit<'_, E> {
+    // Match the caller's independent admission to this exact load. The
+    // package and scope are supplied by the reviewing host, never by the
+    // engine. A fresh lease on the same job does not inherit this instance.
+    fn admitted_review(
+        &self,
+        id: &InstanceId,
+        claim: &JobClaim,
+        scope: ContentDigest,
+        package: PackagePin,
+    ) -> Result<(), Error> {
+        if id != &self.id {
+            return Err(Error::StaleInstance);
+        }
+        let binding = &self.binding;
+        if scope != binding.scope_pin || claim.scope != binding.scope {
+            return Err(Error::WrongScope);
+        }
+        if claim.job.id != binding.work
+            || claim.job.kind != binding.kind
+            || claim.job.state != JobState::Running
+            || claim.job.attempts.checked_add(1) != Some(binding.attempt)
+            || claim.token.work_id != binding.work
+            || claim.token.epoch != binding.epoch
+            || !claim.lease.matches_token(&claim.token)
+            || claim.token.endpoint_commitment() != binding.proof
+        {
+            return Err(Error::StaleClaim);
+        }
+        self.current()?;
+        if binding.package != package || self.model.ready_package(scope).map_err(Error::Model)? != package {
+            return Err(Error::Model(ModelError::PackageMismatch));
+        }
+        Ok(())
+    }
+}
+
+impl<E: Engine<Request = crate::NativeRecallMetadata, Response = crate::NativeMemoryAdvice>>
+    NativeUnit<'_, E>
+{
+    /// Review one already mounted project fact on the isolated worker.
+    /// The caller must derive the expected package, purpose, node and scope
+    /// from the same authorized job. Its grant resolver checks the exact
+    /// source and selector on every access. Only the verifier supplies proof.
+    /// Neither the mount nor its contents are handed to the engine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn review_fact<'store, 'turn>(
+        &self,
+        id: &InstanceId,
+        claim: &JobClaim,
+        scope: ContentDigest,
+        package: PackagePin,
+        mount: &crate::MountedFactSource<'store>,
+        node: &str,
+        name: &str,
+        current_access: impl FnMut(crate::MemorySpaceRef<'store>, &str) -> Option<crate::CurrentFactAccess<'turn>>,
+        verify: impl FnOnce(&crate::NativeRecallMetadata) -> crate::NativeFactRevalidation,
+    ) -> Result<Option<crate::NativeReviewCandidate>, crate::BridgeError> {
+        let check = || self.admitted_review(id, claim, scope, package)
+            .map_err(crate::BridgeError::Host);
+        check()?;
+        let result = crate::review_mounted(mount, name, node, current_access, verify, |metadata| {
+            self.infer(id, metadata).map_err(crate::BridgeError::Host)
+        });
+        // The verifier can outlive the isolated attempt.
+        check()?;
+        result
+    }
+}
+
+#[cfg(feature = "session-context")]
+impl<E: Engine<Request = harw_context_ledger::TurnActivity, Response = crate::session_context::ContextAdvice>>
+    NativeUnit<'_, E>
+{
+    /// Advisory counts for the admitted turn only. The caller must
+    /// independently establish current joint claim, session and purpose
+    /// authorization, including tenant and project, on both callbacks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn review_session(
+        &self,
+        id: &InstanceId,
+        claim: &JobClaim,
+        package: PackagePin,
+        session: &harw_core::session::AgentSession,
+        handle: &harw_core::session::TurnHandle,
+        admission: &crate::session_context::ContextAdmission,
+        current: impl FnMut(&crate::session_context::ContextAdmission) -> bool,
+    ) -> Result<Option<crate::session_context::ContextAdvice>, crate::session_context::ContextRefusal> {
+        use crate::session_context::{ContextRefusal, review_activity};
+        let check = || self.admitted_review(id, claim, admission.scope(), package)
+            .map_err(ContextRefusal::Host);
+        check()?;
+        let result = review_activity(session, handle, admission, current, |activity| {
+            self.infer(id, activity).map_err(ContextRefusal::Host)
+        });
+        check()?;
+        result
     }
 }

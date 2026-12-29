@@ -498,13 +498,15 @@ async fn drive(
         outcome =
             match outcome {
                 TurnOutcome::AwaitingApproval { .. } => {
-                    let resolution = decide(assembly, session, approvals, cancel).await?;
-                    asked = asked.saturating_add(1);
+                    // A callback answers an existing approval request. It
+                    // cannot authenticate a missing actor or promote a model.
                     let actor = assembly.principal().approval_actor().ok_or_else(|| {
                         SdkError::Approval {
                             detail: "the runtime principal has no approval actor".to_owned(),
                         }
                     })?;
+                    let resolution = decide(assembly, session, approvals, cancel).await?;
+                    asked = asked.saturating_add(1);
                     resume_after_approval(session, model, store, actor, resolution)
                         .await
                         .map_err(SdkError::turn)?

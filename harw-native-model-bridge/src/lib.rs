@@ -25,6 +25,8 @@ pub enum NativeMemoryAdvice {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeError {
+    #[cfg(feature = "os-lifecycle")]
+    Host(os_lifecycle::Error),
     Unreadable,
     InvalidAdvice,
     Model(ModelError),
@@ -71,37 +73,48 @@ impl<'a, 'store, E: Engine<Request = NativeRecallMetadata, Response = NativeMemo
     pub fn review<'turn>(
         &self,
         name: &str,
-        mut current_access: impl FnMut(MemorySpaceRef<'store>, &str) -> Option<CurrentFactAccess<'turn>>,
+        current_access: impl FnMut(MemorySpaceRef<'store>, &str) -> Option<CurrentFactAccess<'turn>>,
         verify: impl FnOnce(&NativeRecallMetadata) -> NativeFactRevalidation,
     ) -> Result<Option<NativeReviewCandidate>, BridgeError> {
-        let Some(observation) = self
-            .mount
-            .read_native_metadata(name, self.node, &mut current_access)
-            .map_err(|_| BridgeError::Unreadable)?
-        else {
-            return Ok(None);
-        };
-        let revision = observation.revision;
-        match self
-            .model
-            .infer(self.scope, observation)
-            .map_err(BridgeError::Model)?
-        {
-            NativeMemoryAdvice::Abstain => Ok(None),
-            NativeMemoryAdvice::ProposeReview { revision: proposed } if proposed == revision => {
-                self.mount
-                    .review_native_observation(
-                        name,
-                        self.node,
-                        revision,
-                        &mut current_access,
-                        verify,
-                    )
-                    .map(Some)
-                    .map_err(BridgeError::Review)
-            }
-            _ => Err(BridgeError::InvalidAdvice),
+        review_mounted(
+            self.mount, name, self.node, current_access, verify,
+            |observation| self.model.infer(self.scope, observation).map_err(BridgeError::Model),
+        )
+    }
+}
+
+// Both the in-process model and the isolated worker use precisely this
+// capture and independent review. The dispatch closure is crate-private.
+fn review_mounted<'store, 'turn>(
+    mount: &MountedFactSource<'store>,
+    name: &str,
+    node: &str,
+    mut current_access: impl FnMut(MemorySpaceRef<'store>, &str) -> Option<CurrentFactAccess<'turn>>,
+    verify: impl FnOnce(&NativeRecallMetadata) -> NativeFactRevalidation,
+    dispatch: impl FnOnce(NativeRecallMetadata) -> Result<NativeMemoryAdvice, BridgeError>,
+) -> Result<Option<NativeReviewCandidate>, BridgeError> {
+    let Some(observation) = mount
+        .read_native_metadata(name, node, &mut current_access)
+        .map_err(|_| BridgeError::Unreadable)?
+    else {
+        return Ok(None);
+    };
+    let revision = observation.revision;
+    match dispatch(observation)? {
+        NativeMemoryAdvice::Abstain => Ok(None),
+        NativeMemoryAdvice::ProposeReview { revision: proposed } if proposed == revision => {
+            mount
+                .review_native_observation(
+                    name,
+                    node,
+                    revision,
+                    &mut current_access,
+                    verify,
+                )
+                .map(Some)
+                .map_err(BridgeError::Review)
         }
+        _ => Err(BridgeError::InvalidAdvice),
     }
 }
 

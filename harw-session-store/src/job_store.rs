@@ -31,6 +31,8 @@
 mod driver_approval;
 mod driver_control;
 mod observed_control;
+mod observations;
+pub use observations::{DriverJournalPin, DriverObservation};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -325,6 +327,8 @@ impl JobEventSink for NoopJobEventSink {
 pub struct JobStore {
     root: PathBuf,
     event_sink: Arc<dyn JobEventSink>,
+    driver_pins: observations::DriverPins,
+    driver_starts: observations::DriverStarts,
 }
 
 impl JobStore {
@@ -333,6 +337,8 @@ impl JobStore {
         Self {
             root: root.join("jobs"),
             event_sink: Arc::new(NoopJobEventSink),
+            driver_pins: Default::default(),
+            driver_starts: Default::default(),
         }
     }
 
@@ -344,6 +350,8 @@ impl JobStore {
         Self {
             root: root.join("jobs"),
             event_sink,
+            driver_pins: Default::default(),
+            driver_starts: Default::default(),
         }
     }
 
@@ -634,6 +642,26 @@ impl JobStore {
     /// Persists a server-resolved job request. Existing work IDs are never
     /// overwritten, even if an earlier record has reached a terminal state.
     pub fn admit(&self, record: &StoredJob) -> SessionStoreResult<()> {
+        use harw_job_core::job::ReviewRoute;
+        // A quarantined one-shot request may already have reached the worker.
+        // Never reinterpret its absence as permission to use that review again.
+        if matches!(record.job.kind.review_route(), ReviewRoute::AssignedRead
+            | ReviewRoute::PythonReviewed | ReviewRoute::FrontendProjection)
+        {
+            if record.job.state != harw_job_core::JobState::Ready || record.revision != 0
+                || record.lease.is_some() || record.lease_epoch != 0 || record.job.attempts != 0
+                || record.completion.is_some() || record.cancellation.is_some()
+                || record.job.usage != harw_job_core::BudgetUsage::default()
+            {
+                return Err(SessionStoreError::JobClaimChanged { work_id: record.job.id.clone() });
+            }
+            return self.store()?.create_once(record).map_err(SessionStoreError::from);
+        }
+        // A quarantined driver may already have durable observations even if
+        // its checkpoint or final job outcome was never published.
+        if observations::driver_candidate(record) {
+            return self.store()?.create_once(record).map_err(SessionStoreError::from);
+        }
         // F-179: atomar und ohne Überschreiben — ein Absturz hinterlässt nie
         // eine halbe Datei, ein paralleler Eintrag wird nie ersetzt.
         self.store()?
@@ -742,6 +770,84 @@ impl JobStore {
         })
     }
 
+    /// Read the original immutable observation from this ledger after a
+    /// restart. Never upgrade legacy success rows, or return lease secrets.
+    pub fn verified_assigned_read(&self, id: &WorkId) -> SessionStoreResult<StoredJob> {
+        let record = self.get(id)?;
+        if record.job.id != *id || !record.verified_assigned_read_at(Timestamp::now()) {
+            return Err(SessionStoreError::JobCompletionRefused { work_id: id.clone() });
+        }
+        Ok(record)
+    }
+
+    /// Claim the exact new record. No ready queue worker can consume this job.
+    pub fn claim_assigned_read_exact(
+        &self, expected: &StoredJob, request: &ClaimRequest,
+    ) -> SessionStoreResult<JobClaim> {
+        let work_id = &expected.job.id;
+        let (claim, revision) = self.store()?.update_locked_checked(
+            work_id.as_str(),
+            |record| {
+                if &*record != expected || request.now > Timestamp::now() {
+                    return Err(SessionStoreError::JobClaimChanged { work_id: work_id.clone() });
+                }
+                let claim = mechanics::claim_assigned_read(record, &request.worker_id,
+                    request.lease_ttl, Timestamp::now(), WorkId::new().as_str().to_owned())?;
+                Ok((claim, record.revision))
+            },
+            || Ok::<_, SessionStoreError>(()),
+        )?;
+        self.publish(JobLifecycleEvent { work_id: work_id.clone(), state: claim.job.state, revision });
+        Ok(claim)
+    }
+
+    /// Under the job lock only check the live monotone grant fence and clock.
+    pub fn complete_assigned_read_checked(
+        &self,
+        work_id: &WorkId,
+        request: &CompleteRequest,
+        publish: impl FnOnce(Timestamp) -> bool,
+    ) -> SessionStoreResult<JobCompletion> {
+        if request.token.work_id != *work_id {
+            return Err(SessionStoreError::LeaseTokenMismatch {
+                work_id: work_id.clone(),
+            });
+        }
+        let deadline = std::cell::Cell::new(Timestamp::MIN);
+        let (completion, revision) = self.store()?.update_locked_checked(
+            work_id.as_str(),
+            |record| {
+                // A successful completion consumes the lease.
+                if let Some(lease) = &record.lease {
+                    deadline.set(lease.expires_at);
+                }
+                let completion = mechanics::complete_assigned_read(
+                    record,
+                    &request.token,
+                    request.completed_at,
+                    request.outcome.clone(),
+                )?;
+                Ok((completion, record.revision))
+            },
+            || {
+                if request.completed_at > Timestamp::now() || Timestamp::now() >= deadline.get()
+                    || !publish(deadline.get()) || Timestamp::now() >= deadline.get()
+                {
+                    return Err(SessionStoreError::JobCompletionRefused {
+                        work_id: work_id.clone(),
+                    });
+                }
+                Ok(())
+            },
+        )?;
+        self.publish(JobLifecycleEvent {
+            work_id: work_id.clone(),
+            state: mechanics::outcome_state(&request.outcome),
+            revision,
+        });
+        Ok(completion)
+    }
+
     fn claim_select(
         &self,
         work_id: &WorkId,
@@ -782,6 +888,11 @@ impl JobStore {
         let (claim, revision) =
             self.store()?
                 .update_locked_checked(work_id.as_str(), acquire, before_publish)?;
+        // Observe the actual committed claim before publishing or handing it
+        // out. Losing a race only removes continuity, never a successful claim.
+        if revision == 1 {
+            let _ = self.observe_driver_start(&claim);
+        }
         self.publish(JobLifecycleEvent {
             work_id: claim.job.id.clone(),
             state: claim.job.state,
@@ -1891,7 +2002,9 @@ enum DriverLaunch {
 // A Goal with an expected revision and a standalone Plan can both have
 // proposal IDs without a host launch. Keep profile visibility conservative,
 // and make the same narrower distinction for unblock, serve and claim.
-fn driver_launch(
+// The immutable launch binding also scopes observations. Reading those
+// cannot depend on a later pause state or a completed checkpoint.
+fn driver_launch_origin(
     record: &StoredJob,
     store: &RecordStore<StoredJob>,
 ) -> SessionStoreResult<DriverLaunch> {
@@ -1920,6 +2033,24 @@ fn driver_launch(
             binding: ContentDigest::of(&launch),
         });
     }
+    if let Some(launch) = launch {
+        return Ok(DriverLaunch::Local(
+            launch.as_slice().try_into().map_err(|_| mismatch())?,
+        ));
+    }
+    Ok(DriverLaunch::Direct)
+}
+
+fn driver_launch(
+    record: &StoredJob,
+    store: &RecordStore<StoredJob>,
+) -> SessionStoreResult<DriverLaunch> {
+    let origin = driver_launch_origin(record, store)?;
+    if matches!(&origin, DriverLaunch::Personal { .. }) { return Ok(origin); }
+    let id = record.job.id.as_str();
+    let mismatch = || SessionStoreError::JobApprovalMismatch {
+        work_id: record.job.id.clone(),
+    };
     if !record.input.is_object()
         || record.input.get("personal_execution").is_some()
         || !ordinary_driver_checkpoint(record, store)?
@@ -1927,11 +2058,7 @@ fn driver_launch(
     {
         return Err(mismatch());
     }
-    if let Some(launch) = launch {
-        return Ok(DriverLaunch::Local(
-            launch.as_slice().try_into().map_err(|_| mismatch())?,
-        ));
-    }
+    if matches!(&origin, DriverLaunch::Local(_)) { return Ok(origin); }
     let proposal = id
         .strip_prefix("work-driver-")
         .is_some_and(|suffix| suffix.parse::<ContentDigest>().is_ok());
@@ -2741,6 +2868,29 @@ mod tests {
             Err(SessionStoreError::Io(_))
         ));
         assert_eq!(std::fs::read(&external)?, external_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_routes_cannot_recreate_a_quarantined_attempt() -> TestResult {
+        for kind in [JobKind::PYTHON_REVIEWED, JobKind::FRONTEND_PROJECTION] {
+            let temp = tempfile::tempdir()?;
+            let store = JobStore::new(temp.path());
+            let mut row = record("reviewed-once")?;
+            row.job.kind = JobKind::Custom(kind.into());
+            row.job.retry.max_attempts = 1;
+            row.lease_epoch = 1;
+            assert!(store.admit(&row).is_err());
+            row.lease_epoch = 0;
+            store.admit(&row)?;
+            let path = store.record_path(&row.job.id)?;
+            std::fs::write(&path, b"{")?;
+            assert!(store.list(&JobListQuery::default())?.jobs.is_empty());
+            assert!(!path.exists());
+            let reopened = JobStore::new(temp.path());
+            assert!(reopened.admit(&row).is_err());
+            assert!(!path.exists());
+        }
         Ok(())
     }
 
@@ -4020,6 +4170,317 @@ mod tests {
             Err(SessionStoreError::LeaseTokenMismatch { .. })
         ));
         assert_eq!(store.get(&work_id)?, before);
+        Ok(())
+    }
+
+    fn released_driver_fixture() -> TestResult<StoredJob> {
+        let mut row = record("driver-released")?;
+        row.job.kind = JobKind::Custom("released_source_work".into());
+        row.input = serde_json::json!({
+            "schema_version": 1, "work_kind": "work_driver",
+            "reader": "a".repeat(32),
+            "sources": [{"project": "b".repeat(32), "part": "c".repeat(64), "epoch": 5}],
+            "input": {
+                "schema_version": 1, "goal_id": "original", "spec": {},
+                "requested_by": "test-operator", "orchestrator_role": "reviewer",
+                "tenant": "test-tenant"
+            }
+        });
+        Ok(row)
+    }
+
+    // Intentionally permissive. A caller-supplied decoder alone must not
+    // be able to relabel an unrelated job or substitute another assignment.
+    fn project_fixture(row: &StoredJob) -> Option<StoredJob> {
+        let mut inner = row.clone();
+        inner.job.kind = JobKind::Custom("work_driver".into());
+        inner.input = row.input.get("input")?.clone();
+        Some(inner)
+    }
+
+    #[test]
+    fn released_driver_observation_requires_exact_outer_and_inner_job() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let jobs = JobStore::new(temp.path());
+        let initial = released_driver_fixture()?;
+        let id = &initial.job.id;
+        jobs.admit(&initial)?;
+        let token = claim_for(&jobs, id, Timestamp::now())?.token;
+        assert!(jobs.append_driver_observation(&token, b"raw", |_| Ok(())).is_err());
+        let mut stale = token.clone();
+        stale.nonce.push('x');
+        assert!(jobs.append_effective_driver_observation(&stale, b"stale",
+            project_fixture, |_| Ok(())).is_err());
+        let forged = |row: &StoredJob| {
+            let mut projected = project_fixture(row)?;
+            projected.input["goal_id"] = serde_json::json!("substituted");
+            Some(projected)
+        };
+        assert!(jobs.append_effective_driver_observation(&token, b"forged",
+            forged, |_| Ok(())).is_err());
+        jobs.append_effective_driver_observation(&token, b"observed", project_fixture, |outer| {
+            assert_eq!(outer.input, initial.input);
+            assert_eq!(outer.job.kind, initial.job.kind);
+            Ok(())
+        })?;
+        let current = jobs.get(id)?;
+        assert!(jobs.driver_observations(&current).is_err());
+        assert!(jobs.effective_driver_observations(&current, forged).is_err());
+        let history = jobs.effective_driver_observations(&current, project_fixture)?;
+        assert_eq!(history.len(), 1);
+        assert!(history.first().is_some_and(|entry| entry.lease == token.endpoint_commitment()));
+        let mut changed_source = current.input.clone();
+        changed_source["sources"][0]["epoch"] = serde_json::json!(6);
+        let mut changed_task = current.input.clone();
+        changed_task["input"]["goal_id"] = serde_json::json!("other");
+        for changed in [changed_source, changed_task] {
+            jobs.with_locked(id, |stored| { stored.input = changed; Ok(()) })?;
+            let actual = jobs.get(id)?;
+            assert!(jobs.effective_driver_observations(&actual, project_fixture).is_err());
+            assert!(jobs.append_effective_driver_observation(&token, b"other",
+                project_fixture, |_| Ok(())).is_err());
+        }
+        let path = jobs.record_path(id)?;
+        std::fs::write(&path, b"{")?;
+        assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+        assert!(!path.exists());
+        assert!(JobStore::new(temp.path()).admit(&initial).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn released_driver_observation_rejects_spoofs_even_with_permissive_decoder() -> TestResult {
+        let template = released_driver_fixture()?;
+        let original = &template.input;
+        let mut source = original["sources"][0].clone();
+        source["project"] = original["reader"].clone();
+        let mut nested = original["input"].clone();
+        nested["work_kind"] = serde_json::json!("work_driver");
+        let mut personal = original["input"].clone();
+        personal["personal_execution"] = serde_json::Value::Null;
+        let mut foreign_pin = original["input"].clone();
+        foreign_pin["admitted_launch_digest"] = serde_json::json!(ContentDigest::of(b"foreign"));
+        let mut wrong_owner = original["input"].clone();
+        wrong_owner["requested_by"] = serde_json::json!("other");
+        let mut wrong_tenant = original["input"].clone();
+        wrong_tenant["tenant"] = serde_json::json!("other");
+        for (field, value) in [
+            ("work_kind", serde_json::json!("intent_cycle")),
+            ("work_kind", serde_json::json!("released_source_work")),
+            ("schema_version", serde_json::json!(2)),
+            ("reader", serde_json::json!("invalid")),
+            ("sources", serde_json::json!([])),
+            ("sources", serde_json::json!([source])),
+            ("sources", serde_json::json!([original["sources"][0], original["sources"][0]])),
+            ("input", original.clone()), ("input", nested), ("input", personal),
+            ("input", foreign_pin), ("input", wrong_owner), ("input", wrong_tenant),
+            ("unknown", serde_json::Value::Null),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let jobs = JobStore::new(temp.path());
+            let mut row = template.clone();
+            row.input[field] = value;
+            jobs.admit(&row)?;
+            let token = claim_for(&jobs, &row.job.id, Timestamp::now())?.token;
+            assert!(jobs.append_effective_driver_observation(&token, b"fake",
+                project_fixture, |_| Ok(())).is_err(), "{field}");
+            assert!(jobs.effective_driver_observations(&jobs.get(&row.job.id)?, project_fixture).is_err());
+        }
+        let temp = tempfile::tempdir()?;
+        let jobs = JobStore::new(temp.path());
+        let mut other = template;
+        other.job.kind = JobKind::Worker;
+        jobs.admit(&other)?;
+        let claim = claim_for(&jobs, &other.job.id, Timestamp::now())?;
+        assert!(jobs.append_effective_driver_observation(&claim.token, b"wrong kind",
+            project_fixture, |_| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn effective_driver_reads_the_existing_direct_chain_without_rekeying() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let jobs = JobStore::new(temp.path());
+        let mut row = record("direct-observation")?;
+        row.job.kind = JobKind::Custom("work_driver".into());
+        jobs.admit(&row)?;
+        let token = claim_for(&jobs, &row.job.id, Timestamp::now())?.token;
+        jobs.append_driver_observation(&token, b"original", |_| Ok(()))?;
+        let current = jobs.get(&row.job.id)?;
+        let first = jobs.driver_observations(&current)?;
+        let identity = |job: &StoredJob| Some(job.clone());
+        assert!(jobs.effective_driver_observations(&current, identity)? == first);
+        jobs.append_effective_driver_observation(&token, b"new", identity, |_| Ok(()))?;
+        let both = jobs.driver_observations(&jobs.get(&row.job.id)?)?;
+        assert_eq!(both.len(), 2);
+        assert!(both.starts_with(&first));
+        Ok(())
+    }
+
+    #[test]
+    fn driver_continuation_rejects_nonjournal_revisions_and_reopened_publishers() -> TestResult {
+        for gap in ["heartbeat", "denied", "reopened", "edited", "missing-tip"] {
+            let temp = tempfile::tempdir()?;
+            let store = JobStore::new(temp.path());
+            let mut initial = record("driver-pin")?;
+            initial.job.kind = JobKind::Custom("work_driver".into());
+            store.admit(&initial)?;
+            let id = &initial.job.id;
+            let watch = store.watch_driver_start(&initial).ok_or(TestError::Missing("watch"))?;
+            assert!(watch.get().is_none());
+            assert!(store.watch_driver_start(&initial).is_none());
+            let claim = claim_for(&store, id, Timestamp::now())?;
+            let first = store.get(id)?;
+            assert!(store.watch_driver_start(&initial).is_none());
+            let (seen, active) = watch.get().ok_or(TestError::Missing("published claim"))?;
+            assert_eq!(seen, &first);
+            let pin = store.pin_driver_first_claim(&first).ok_or(TestError::Missing("pin"))?;
+            assert!(Arc::ptr_eq(active, &pin));
+            assert!(store.continued_driver_row(id, &pin, &[]).is_none());
+            store.append_driver_observation(&claim.token, b"one", |_| Ok(()))?;
+            let second = store.get(id)?;
+            let observed = store.driver_observations(&second)?;
+            assert_eq!(store.continued_driver_row(id, &pin, &observed), Some(second.clone()));
+            assert!(store.pin_driver_first_claim(&first).is_none());
+            assert!(store.pin_driver_first_claim(&second).is_none());
+            let reopened = JobStore::new(temp.path());
+            assert!(reopened.continued_driver_row(id, &pin, &observed).is_none());
+            match gap {
+                "heartbeat" => {
+                    store.renew(&RenewalRequest { token: claim.token.clone(), now: Timestamp::now() })?;
+                }
+                "denied" => {
+                    assert!(store.append_driver_observation(&claim.token, b"denied", |_| {
+                        Err(SessionStoreError::JobClaimChanged { work_id: id.clone() })
+                    }).is_err());
+                }
+                "edited" => {
+                    store.with_locked(id, |row| {
+                        row.job.usage.tool_calls = 1;
+                        Ok(())
+                    })?;
+                }
+                "missing-tip" => {
+                    std::fs::remove_file(store.root().join("work-driver-observations-v1/tip-driver-pin.json"))?;
+                    assert!(store.continued_driver_row(id, &pin, &observed).is_none());
+                }
+                _ => {}
+            }
+            let publisher = if gap == "reopened" { &reopened } else { &store };
+            publisher.append_driver_observation(&claim.token, b"two", |_| Ok(()))?;
+            let latest = store.driver_observations(&store.get(id)?)?;
+            assert_eq!(latest.len(), 2);
+            assert!(store.continued_driver_row(id, &pin, &latest).is_none(), "{gap}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn driver_observation_survives_stop_only_after_its_own_commit() -> TestResult {
+        for committed in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let store = JobStore::new(temp.path());
+            let mut initial = record("observed-driver")?;
+            initial.job.kind = JobKind::Custom("work_driver".into());
+            store.admit(&initial)?;
+            let id = &initial.job.id;
+            let claim = claim_for(&store, id, Timestamp::now())?;
+            let before = store.get(id)?;
+            let stop = || store.cancel(id, &CancelRequest {
+                cancelled_at: Timestamp::now(),
+                cancelled_by: initial.scope.submitter().clone(),
+                reason: "stop before summary".into(),
+            });
+            let written = store.append_driver_observation(&claim.token, b"negative:step-1", |row| {
+                assert!(matches!(stop(), Err(SessionStoreError::JobLockContended { .. })));
+                assert_eq!(row.lease_epoch, claim.token.epoch);
+                if committed { Ok(()) } else {
+                    Err(SessionStoreError::JobCompletionRefused { work_id: id.clone() })
+                }
+            });
+            assert_eq!(written.is_ok(), committed);
+            assert!(store.driver_observations(&before).is_err());
+            stop()?;
+            let reopened = JobStore::new(temp.path());
+            let row = reopened.get(id)?;
+            assert_eq!(row.job.state, JobState::Cancelled);
+            assert!(reopened.read_work_driver_state(id)?.is_none());
+            assert!(reopened.append_driver_observation(&claim.token, b"late", |_| Ok(())).is_err());
+            let entries = reopened.driver_observations(&row)?;
+            if committed {
+                assert_eq!(entries.len(), 1);
+                let entry = entries.first().ok_or(TestError::Missing("durable observation"))?;
+                assert_eq!(entry.payload, b"negative:step-1");
+                assert_eq!(entry.epoch, claim.token.epoch);
+                assert_eq!(entry.attempt, 1);
+                assert_eq!(entry.lease, claim.token.endpoint_commitment());
+                assert!(before.revision < entry.revision && entry.revision < row.revision);
+            } else {
+                assert!(entries.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn driver_observation_chain_rejects_reuse_foreign_copy_and_truncated_tail() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = JobStore::new(temp.path());
+        let mut initial = record("driver-a")?;
+        initial.job.kind = JobKind::Custom("work_driver".into());
+        store.admit(&initial)?;
+        let id = &initial.job.id;
+        let token = claim_for(&store, id, Timestamp::now())?.token;
+        let append = |bytes: &[u8]| store.append_driver_observation(&token, bytes, |_| Ok(()));
+        assert!(append(&[]).is_err());
+        assert!(append(&vec![0; 128 * 1024 + 1]).is_err());
+        append(b"first")?;
+        assert!(append(b"first").is_err());
+        let root = store.root().join("work-driver-observations-v1");
+        // Crash after committing the first slot and before syncing its tip.
+        std::fs::remove_file(root.join("tip-driver-a.json"))?;
+        assert_eq!(store.driver_observations(&store.get(id)?)?.len(), 1);
+        append(b"second")?;
+        let current = store.get(id)?;
+        let entries = store.driver_observations(&current)?;
+        assert_eq!(entries.len(), 2);
+        let first = root.join("item-000-driver-a.json");
+        let second = root.join("item-001-driver-a.json");
+        let mut other = record("driver-b")?;
+        other.job.kind = initial.job.kind.clone();
+        store.admit(&other)?;
+        let foreign = claim_for(&store, &other.job.id, Timestamp::now())?;
+        store.hold_live_lease(&foreign.token).map(drop)?;
+        std::fs::copy(&first, root.join("item-000-driver-b.json"))?;
+        assert!(store.driver_observations(&store.get(&other.job.id)?).is_err());
+        std::fs::remove_file(&second)?;
+        assert!(store.driver_observations(&current).is_err());
+        assert!(append(b"new tail").is_err());
+        assert!(!second.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn driver_observation_damaged_slot_and_quarantine_are_never_reset() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = JobStore::new(temp.path());
+        let mut initial = record("driver-corrupt")?;
+        initial.job.kind = JobKind::Custom("work_driver".into());
+        store.admit(&initial)?;
+        let id = &initial.job.id;
+        let token = claim_for(&store, id, Timestamp::now())?.token;
+        store.append_driver_observation(&token, b"first", |_| Ok(()))?;
+        let path = store.root().join("work-driver-observations-v1/item-000-driver-corrupt.json");
+        let mut item: DriverObservation = serde_json::from_slice(&std::fs::read(&path)?)?;
+        item.payload = b"changed".to_vec();
+        let corrupt = serde_json::to_vec(&item)?;
+        std::fs::write(&path, &corrupt)?;
+        assert!(store.driver_observations(&store.get(id)?).is_err());
+        assert!(store.append_driver_observation(&token, b"second", |_| Ok(())).is_err());
+        assert_eq!(std::fs::read(&path)?, corrupt);
+        std::fs::write(store.record_path(id)?, b"{")?;
+        assert!(store.list(&JobListQuery::default())?.jobs.is_empty());
+        assert!(JobStore::new(temp.path()).admit(&initial).is_err());
         Ok(())
     }
 

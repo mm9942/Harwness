@@ -7,9 +7,10 @@
 //! boundary without zeroizing it.
 
 use std::fmt;
-use std::sync::Arc;
 #[cfg(feature = "app-provider-management")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use secrecy::SecretString;
 use zeroize::Zeroizing;
@@ -29,6 +30,53 @@ static ROUTE_CREDENTIAL_EPOCH: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "app-provider-management")]
 pub(crate) fn route_credential_epoch() -> u64 {
     ROUTE_CREDENTIAL_EPOCH.load(Ordering::Acquire)
+}
+
+// Settings handles can share a keystore. Keep only weak registrations for
+// outstanding discoveries, with no key bytes, key digest or per-slot history.
+static CATALOG_CREDENTIALS: Mutex<Vec<Weak<CatalogCredential>>> = Mutex::new(Vec::new());
+
+pub(crate) struct CatalogCredential {
+    slot: String,
+    revoked: AtomicBool,
+}
+
+impl CatalogCredential {
+    pub(crate) fn watch(slot: &str) -> Arc<Self> {
+        let pin = Arc::new(Self {
+            slot: slot.to_owned(),
+            revoked: AtomicBool::new(false),
+        });
+        let mut active = CATALOG_CREDENTIALS.lock().unwrap_or_else(PoisonError::into_inner);
+        active.retain(|entry| entry.strong_count() != 0);
+        active.push(Arc::downgrade(&pin));
+        pin
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+}
+
+// Called only after successful publication/removal by the keystore. Other
+// consumers still use the process epoch; catalogue refresh is slot-specific.
+fn credential_changed(slot: &str) {
+    if !slot.starts_with(ROUTE_SLOT_PREFIX) {
+        return;
+    }
+    #[cfg(feature = "app-provider-management")]
+    ROUTE_CREDENTIAL_EPOCH.fetch_add(1, Ordering::Release);
+    let mut active = CATALOG_CREDENTIALS.lock().unwrap_or_else(PoisonError::into_inner);
+    active.retain(|entry| {
+        let Some(pin) = entry.upgrade() else {
+            return false;
+        };
+        if pin.slot == slot {
+            pin.revoked.store(true, Ordering::Release);
+            return false;
+        }
+        true
+    });
 }
 
 /// Failure reported by the platform keystore.
@@ -221,10 +269,7 @@ impl KeystoreSecretResolver {
         }
         self.keystore
             .wrap(slot.to_owned(), std::mem::take(&mut *secret))?;
-        #[cfg(feature = "app-provider-management")]
-        if slot.starts_with(ROUTE_SLOT_PREFIX) {
-            ROUTE_CREDENTIAL_EPOCH.fetch_add(1, Ordering::Release);
-        }
+        credential_changed(slot);
         Ok(())
     }
 
@@ -234,10 +279,7 @@ impl KeystoreSecretResolver {
         }
         match self.keystore.delete(slot.to_owned()) {
             Ok(()) | Err(KeystoreError::Missing) => {
-                #[cfg(feature = "app-provider-management")]
-                if slot.starts_with(ROUTE_SLOT_PREFIX) {
-                    ROUTE_CREDENTIAL_EPOCH.fetch_add(1, Ordering::Release);
-                }
+                credential_changed(slot);
                 Ok(())
             }
             Err(error) => Err(error.into()),

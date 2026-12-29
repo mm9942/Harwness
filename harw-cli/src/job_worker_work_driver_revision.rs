@@ -61,6 +61,26 @@ impl Gate {
         })
     }
 
+    /// Private review materialization also requires an authenticated local
+    /// launch for ordinary work. Legacy plan jobs cannot supply that proof.
+    pub(super) fn review_current(&self) -> Result<harw_types::ContentDigest, String> {
+        self.current()?;
+        let parent = self.goals.parent.as_ref().ok_or(CHANGED)?;
+        let row = parent.jobs.get(&parent.token.work_id).map_err(|_| CHANGED)?;
+        // A valid launch is necessary for review. Even a second valid launch
+        // must not inherit this turn. Neither launch approves a checkout patch.
+        let binding = || parent.jobs.work_driver_launch_digest(&parent.token.work_id)
+            .map_err(|_| CHANGED)?.ok_or(CHANGED);
+        let before = binding()?;
+        crate::chat_work_driver::require_active_binding(
+            &parent.jobs, &self.cwd, &row, self.personal,
+        )?;
+        if binding()? != before {
+            return Err(CHANGED.into());
+        }
+        Ok(before)
+    }
+
     fn current(&self) -> Result<(), String> {
         let parent = self.goals.parent.as_ref().ok_or(CHANGED)?;
         let row = parent
@@ -116,6 +136,9 @@ impl Gate {
                     )
                     .map_err(|_| CHANGED)?;
                     reconciled_round_binding(&input, &goal, &view)?;
+                    if !harw_ops::work_driver::confirmed_work_plan(&scoped, view.plan()) {
+                        return Err(CHANGED.into());
+                    }
                     return Ok(());
                 }
                 let plan = match input.plan_id.as_deref() {
@@ -220,22 +243,149 @@ pub(super) struct Verifier<'a> {
     inner: &'a dyn VerificationRunner,
 }
 
+use harw_ops::work_driver::observations::{Source, claimed_history, effective_driver};
+
+impl Gate {
+    // This read also runs under the final job lock. Only read the current
+    // snapshots here. Never renew a lease or enter progress publication.
+    fn observation_source(&self) -> Result<Source, String> {
+        self.current()?;
+        let parent = self.goals.parent.as_ref().ok_or(CHANGED)?;
+        let row = parent.jobs.get(&parent.token.work_id).map_err(|_| CHANGED)?;
+        let wrapped = is_released_source_kind(&row.job.kind);
+        if wrapped && !matches!(self.goals.project.as_deref(), Some(ProjectGuard::Released(_))) {
+            return Err(CHANGED.into());
+        }
+        if let Some(project) = &self.goals.project { project.check()?; }
+        let origin = match WorkDriverRunInput::from_job(&row).map_err(|_| CHANGED)? {
+            WorkDriverRunInput::Plan(input) => {
+                let plan = self.goals.plan(Some(&input.target.plan_id))?.ok_or(CHANGED)?;
+                input.validate_snapshot(&plan)?;
+                if wrapped { return Err(CHANGED.into()); }
+                Source::capture(None, Some(&plan))
+            }
+            WorkDriverRunInput::Goal(input) => {
+                let goal = self.goals.goal(&input.goal_id)?;
+                if goal.tenant != input.tenant
+                    || input.tenant.as_ref().is_some_and(|t| t != row.scope.tenant())
+                    || !matches!(row.scope.submitter(), ApprovalActor::Operator { id }
+                        if id == &input.requested_by)
+                { return Err(CHANGED.into()); }
+                let plan = match input.plan_id.as_deref() {
+                    Some(id) => Some(self.goals.plan(Some(id))?.ok_or(CHANGED)?),
+                    None => None,
+                };
+                if input.prerequisites.is_none() {
+                    check_admitted_plan_revision(&input, plan.as_ref())?;
+                } else {
+                    let services = self.goals.plan.as_ref().ok_or(CHANGED)?;
+                    let scoped = ScopedPlanStore::new(services.plan(), input.tenant.clone());
+                    let view = harw_plan::PlanStore::reconcile_parent_progress(
+                        &scoped, &parent_admission(&input, &row.job.id)?,
+                    ).map_err(|_| CHANGED)?;
+                    reconciled_round_binding(&input, &goal, &view)?;
+                    if plan.as_ref().map(harw_plan::parent_progress::snapshot_digest)
+                        .transpose().map_err(|_| CHANGED)?
+                        != Some(harw_plan::parent_progress::snapshot_digest(view.plan()).map_err(|_| CHANGED)?)
+                    { return Err(CHANGED.into()); }
+                }
+                let source = Source::capture(Some(&goal), plan.as_ref()).ok_or(CHANGED)?;
+                if wrapped {
+                    let plan = plan.as_ref().ok_or(CHANGED)?;
+                    let services = self.goals.plan.as_ref().ok_or(CHANGED)?;
+                    let scoped = ScopedPlanStore::new(services.plan(), input.tenant.clone());
+                    source.bind_live_release(&row, &goal, plan, &scoped)
+                } else { Some(source) }
+            }
+        };
+        if let Some(project) = &self.goals.project { project.check()?; }
+        origin.ok_or_else(|| CHANGED.into())
+    }
+
+    fn persist_observation(&self, before: &Source, steps: &[VerificationStep],
+        report: &harw_plan_bridge::verify_exec::StepReport, task: Option<&TaskId>, round: u32) -> Result<(), String>
+    {
+        if &self.observation_source()? != before { return Err(CHANGED.into()); }
+        let parent = self.goals.parent.as_ref().ok_or(CHANGED)?;
+        before.record(steps, report, task, round, |payload| {
+            parent.jobs.append_effective_driver_observation(&parent.token, payload, effective_driver, |row| {
+                if row.scope != parent.scope || row.input != self.input
+                    || self.observation_source().as_ref().ok() != Some(before)
+                {
+                    return Err(harw_session_store::SessionStoreError::JobClaimChanged {
+                        work_id: row.job.id.clone(),
+                    });
+                }
+                if self.goals.project.as_ref().is_some_and(|p| p.check().is_err()) {
+                    return Err(harw_session_store::SessionStoreError::JobClaimChanged {
+                        work_id: row.job.id.clone(),
+                    });
+                }
+                Ok(())
+            }).map_err(|_| CHANGED.to_owned())
+        })?;
+        if let Some(project) = &self.goals.project { project.check()?; }
+        self.current()
+    }
+
+    fn current_checks(&self, goal: &Goal, plan: &Plan) -> Result<Option<Vec<HistoricalCheck>>, String> {
+        self.current()?;
+        let parent = self.goals.parent.as_ref().ok_or(CHANGED)?;
+        let row = parent.jobs.get(&parent.token.work_id).map_err(|_| CHANGED)?;
+        // Do not admit project releases to the direct model path. Their
+        // history is available only through the session-bound status view.
+        if is_released_source_kind(&row.job.kind) { return Ok(None); }
+        let expected = Source::capture(Some(goal), Some(plan)).ok_or(CHANGED)?;
+        if self.observation_source()? != expected { return Err(CHANGED.into()); }
+        let (checks, _) = claimed_history(&parent.jobs, &row, &parent.token, goal, plan)
+            .ok_or(CHANGED)?;
+        if self.observation_source()? != expected { return Err(CHANGED.into()); }
+        Ok(Some(checks))
+    }
+}
+
 impl VerificationRunner for Verifier<'_> {
     fn verify<'a>(&'a self, steps: &'a [VerificationStep]) -> BoxFuture<'a, VerificationReport> {
+        self.verify_obligations(steps, None, 0)
+    }
+
+    fn current_checks<'a>(&'a self, goal: &Goal, plan: &Plan)
+        -> BoxFuture<'a, Result<Option<Vec<HistoricalCheck>>, String>>
+    {
+        let gate = Arc::clone(&self.gate);
+        let (goal, plan) = (goal.clone(), plan.clone());
         Box::pin(async move {
-            if self.gate.validate().await.is_ok() {
-                let report = self.inner.verify(steps).await;
-                if self.gate.validate().await.is_ok() {
-                    return report;
-                }
-            }
-            VerificationReport {
+            tokio::task::spawn_blocking(move || gate.current_checks(&goal, &plan))
+                .await.map_err(|_| CHANGED.to_owned())?
+        })
+    }
+
+    fn verify_obligations<'a>(&'a self, steps: &'a [VerificationStep],
+        task: Option<&'a TaskId>, round: u32) -> BoxFuture<'a, VerificationReport>
+    {
+        Box::pin(async move {
+            let refused = || VerificationReport {
                 verdict: VerifyVerdict::Unverifiable,
-                failing: vec![],
-                unverifiable: vec![CHANGED.into()],
-                evidence: vec![],
-                failed_steps: 0,
-            }
+                failing: vec![], unverifiable: vec![CHANGED.into()],
+                evidence: vec![], failed_steps: 0,
+            };
+            let gate = Arc::clone(&self.gate);
+            let Ok(Ok(before)) = tokio::task::spawn_blocking(move || gate.observation_source()).await
+                else { return refused() };
+            let gate = Arc::clone(&self.gate);
+            let input = Arc::new((before, steps.to_vec(), task.cloned()));
+            let observer: Box<CommandObserver> = Box::new(move |step| {
+                let gate = Arc::clone(&gate);
+                let input = Arc::clone(&input);
+                Box::pin(async move {
+                    matches!(tokio::task::spawn_blocking(move ||
+                        gate.persist_observation(&input.0, &input.1, &step, input.2.as_ref(), round)
+                    ).await, Ok(Ok(())))
+                })
+            });
+            let report = self.inner.verify_observed(steps, Some(observer.as_ref())).await;
+            if self.gate.validate().await.is_err() { return refused(); }
+            report
         })
     }
 }

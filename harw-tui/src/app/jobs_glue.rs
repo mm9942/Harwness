@@ -24,6 +24,8 @@
 //! Läuft auf dem Thread der Ereignisschleife; die Verwaltung ist
 //! `Send + Sync` und wird nie über ein `await` gesperrt.
 
+pub(super) mod plan_jobs;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -74,11 +76,16 @@ pub(crate) struct PendingStop {
 /// TUI-Zustand der Jobs (Feld `ChatApp::jobs_ui`).
 #[derive(Debug, Default)]
 pub(crate) struct JobsUi {
+    plan_jobs: plan_jobs::Samples,
     /// Zeitpunkt des letzten Nachführens der Jobs-Gruppe.
     last_refresh: Option<Instant>,
     pub(super) work_driver: Option<WorkDriverActivity>,
     work_driver_last_refresh: Option<Instant>,
-    work_driver_read: Option<oneshot::Receiver<Option<WorkDriverActivity>>>,
+    work_driver_read: Option<oneshot::Receiver<Option<(WorkDriverActivity, Option<String>)>>>,
+    // Read-only attribution from the local session's last completed turn.
+    // These are never used as evidence about the verifier or job admission.
+    completed: Option<(SessionId, harw_types::TurnId, harw_authority::SandboxSpec)>,
+    command_history: Option<(harw_types::WorkId, String)>,
     /// PL-97 C4: zum Stoppen bestätigter Job (siehe [`note_stop_requested`]).
     pending_stop: Option<PendingStop>,
     /// Im Beenden-Dialog getroffene Wahl (wird beim nächsten Beenden
@@ -160,6 +167,7 @@ fn process_jobs_need_refresh(app: &ChatApp) -> bool {
 /// Keep the idle loop able to discover WorkDriver jobs admitted outside this TUI.
 pub(crate) fn needs_refresh(app: &ChatApp) -> bool {
     process_jobs_need_refresh(app) || work_driver_source(app).is_some()
+        || plan_jobs::enabled(app)
 }
 
 pub(super) fn work_driver_line(activity: &WorkDriverActivity) -> String {
@@ -183,25 +191,126 @@ pub(super) fn work_driver_line(activity: &WorkDriverActivity) -> String {
     line
 }
 
+pub(super) fn clear_review(app: &mut ChatApp) {
+    let ui = &mut app.monitoring.jobs_ui;
+    ui.completed = None;
+    ui.command_history = None;
+    ui.work_driver_read = None;
+    ui.work_driver_last_refresh = None;
+}
+
+pub(super) fn completed_turn(
+    app: &mut ChatApp, session: &harw_core::AgentSession, id: SessionId, turn: harw_types::TurnId,
+) {
+    clear_review(app);
+    if session.id() == &id && app.session_id() == &id
+        && session.parent_session_id().is_none()
+        && matches!(session.state(), harw_core::SessionState::Idle)
+        && let Some(spawn) = session.spawn_context()
+        && app.sandbox().is_ok_and(|sandbox| sandbox.workspace() == spawn.sandbox.workspace()
+            && sandbox.permissions().contains(harw_authority::Permission::ReadWorkspace))
+    {
+        app.monitoring.jobs_ui.completed = Some((id, turn, spawn.sandbox.clone()));
+    }
+}
+
+pub(super) fn check_review_session(app: &mut ChatApp, session: &harw_core::AgentSession) {
+    if let Some((id, _, sandbox)) = &app.monitoring.jobs_ui.completed
+        && (session.id() != id || app.session_id() != id || session.current_turn().is_some()
+            || !matches!(session.state(), harw_core::SessionState::Idle)
+            || session.spawn_context().is_none_or(|spawn| &spawn.sandbox != sandbox))
+    {
+        clear_review(app);
+    }
+}
+
+fn history_label(summary: &harw_ops::work_driver::observations::Summary) -> String {
+    let mut label = format!("Command history · {} met · {} violated · {} unknown",
+        summary.met, summary.violated, summary.unknown);
+    if summary.conflicting != 0 {
+        label.push_str(&format!(" · {} conflicting", summary.conflicting));
+    }
+    if let Some(revision) = summary.revision {
+        label.push_str(&format!(" · plan r{revision}"));
+    }
+    label
+}
+
+pub(super) fn command_history(app: &ChatApp) -> Option<&str> {
+    let ui = &app.monitoring.jobs_ui;
+    let (id, _, _) = ui.completed.as_ref()?;
+    let (job, label) = ui.command_history.as_ref()?;
+    (id == app.session_id() && &ui.work_driver.as_ref()?.work_id == job).then_some(label.as_str())
+}
+
+fn review_commands(
+    runtime: &harw_runtime::RuntimeAssembly, filter: &crate::WorkDriverActivityFilter,
+    completed: &(SessionId, harw_types::TurnId, harw_authority::SandboxSpec),
+    work: &harw_types::WorkId,
+) -> Option<String> {
+    use harw_ops::work_driver::{WorkDriverLaunchScope, admitted_launch_matches, has_admitted_launch};
+    use harw_types::{IngressSurface, PrincipalKind};
+    let (session, turn, sandbox) = completed;
+    let principal = runtime.principal();
+    if principal.kind() != PrincipalKind::Human || principal.surface() != IngressSurface::Tui
+        || sandbox.workspace() != runtime.sandbox().workspace()
+        || !sandbox.permissions().contains(harw_authority::Permission::ReadWorkspace)
+    {
+        return None;
+    }
+    let store = runtime.job_store()?;
+    let plans = runtime.plan_services()?;
+    // Same service map as the local WorkDriver approval path. Only this
+    // surface carries the pre-bound launch filter. No command is dispatched.
+    let ctx = runtime.op_context(harw_runtime::ServiceSurface::ModelTool,
+        session.clone(), turn.clone(), sandbox.clone());
+    ctx.service::<Arc<WorkDriverLaunchScope>>()?;
+    if !Arc::ptr_eq(ctx.service::<Arc<harw_session_store::JobStore>>()?, store)
+        || !Arc::ptr_eq(ctx.service::<Arc<dyn harw_plan::PlanStore>>()?, &plans.plan)
+        || !Arc::ptr_eq(ctx.service::<Arc<dyn harw_plan::GoalStore>>()?, &plans.goal)
+        || ctx.service::<harw_types::Principal>()? != principal
+    {
+        return None;
+    }
+    let root = sandbox.workspace().canonical_root();
+    let snapshot = || {
+        let row = store.get(work).ok()?;
+        let pin = store.work_driver_launch_digest(work).ok()??;
+        (filter(store, work) && store.prepared_local_work_driver(work, root).ok()?
+            && has_admitted_launch(&row) && admitted_launch_matches(&row, Some(pin)))
+            .then_some((row, pin))
+    };
+    let before = snapshot()?;
+    let summary = harw_ops::work_driver::observations::review(&ctx, work)?;
+    (snapshot()? == before).then(|| history_label(&summary))
+}
+
 fn refresh_work_driver(app: &mut ChatApp) -> bool {
     let Some((runtime, filter)) =
         work_driver_source(app).map(|(runtime, filter)| (Arc::clone(runtime), Arc::clone(filter)))
     else {
-        app.monitoring.jobs_ui.work_driver_read = None;
-        app.monitoring.jobs_ui.work_driver_last_refresh = None;
+        clear_review(app);
         return app.monitoring.jobs_ui.work_driver.take().is_some();
     };
+    if app.monitoring.jobs_ui.completed.as_ref().is_some_and(|(id, _, _)| id != app.session_id()) {
+        clear_review(app);
+    }
     let ui = &mut app.monitoring.jobs_ui;
     let mut changed = false;
     if let Some(read) = ui.work_driver_read.as_mut() {
         match read.try_recv() {
-            Ok(activity) => {
-                changed = ui.work_driver != activity;
+            Ok(result) => {
+                let (activity, history) = result.unzip();
+                let history = activity.as_ref().zip(history.flatten())
+                    .map(|(activity, label)| (activity.work_id.clone(), label));
+                changed = ui.work_driver != activity || ui.command_history != history;
                 ui.work_driver = activity;
+                ui.command_history = history;
             }
             Err(oneshot::error::TryRecvError::Empty) => return false,
             Err(oneshot::error::TryRecvError::Closed) => {
                 changed = ui.work_driver.take().is_some();
+                ui.command_history = None;
             }
         }
         ui.work_driver_read = None;
@@ -224,6 +333,7 @@ fn refresh_work_driver(app: &mut ChatApp) -> bool {
     let (send, receive) = oneshot::channel();
     ui.work_driver_read = Some(receive);
     ui.work_driver_last_refresh = Some(Instant::now());
+    let completed = ui.completed.clone();
     tokio::task::spawn_blocking(move || {
         let activity = runtime.job_store().and_then(|store| {
             latest_owned_activity_matching(
@@ -237,7 +347,11 @@ fn refresh_work_driver(app: &mut ChatApp) -> bool {
                 None
             })
         });
-        let _ = send.send(activity);
+        let _ = send.send(activity.map(|activity| {
+            let history = completed.as_ref().and_then(|turn|
+                review_commands(&runtime, &filter, turn, &activity.work_id));
+            (activity, history)
+        }));
     });
     changed
 }
@@ -262,11 +376,11 @@ fn refresh_idle_scoped(app: &mut ChatApp) -> bool {
     if app.monitoring.jobs_ui.last_refresh.is_none() || process_jobs_need_refresh(app) {
         return refresh_scoped(app, false);
     }
-    refresh_work_driver(app)
+    plan_jobs::refresh(app) | refresh_work_driver(app)
 }
 
 fn refresh_scoped(app: &mut ChatApp, force: bool) -> bool {
-    let work_driver_changed = refresh_work_driver(app);
+    let work_driver_changed = plan_jobs::refresh(app) | refresh_work_driver(app);
     let Some(manager) = manager(app) else {
         return work_driver_changed;
     };
@@ -819,6 +933,39 @@ mod tests {
         let mut app = ChatApp::new(Vec::new(), sandbox(dir)?, SessionId::new());
         app.monitoring.jobs_ui.test_manager = Some(Arc::clone(&manager));
         Ok((app, manager, status.meta.job_id))
+    }
+
+    #[test]
+    fn command_history_is_distinct_from_current_verification_and_bound_to_the_local_job() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let scope = sandbox(dir.path())?;
+        let session = SessionId::new();
+        let mut app = ChatApp::new(Vec::new(), scope.clone(), session.clone());
+        let work = harw_types::WorkId::from_str("job-a");
+        let summary = harw_ops::work_driver::observations::Summary {
+            met: 2, violated: 1, unknown: 3, revision: Some(19),
+            original_goal: Some("private-goal".into()), ..Default::default()
+        };
+        let label = history_label(&summary);
+        assert_eq!(label, "Command history · 2 met · 1 violated · 3 unknown · plan r19");
+        app.monitoring.jobs_ui.work_driver = Some(WorkDriverActivity {
+            work_id: work.clone(), state: harw_job_core::JobState::Running,
+            round: Some(2), effective_parallel: None, verification: Some("verification pending"),
+            work_scope: None, reason: None,
+        });
+        app.monitoring.jobs_ui.command_history = Some((work.clone(), label.clone()));
+        assert!(command_history(&app).is_none());
+        app.monitoring.jobs_ui.completed = Some((session, harw_types::TurnId::new(), scope));
+        assert_eq!(command_history(&app), Some(label.as_str()));
+        let activity = app.monitoring.jobs_ui.work_driver.as_mut()
+            .ok_or(TestError::Missing("work driver"))?;
+        assert_eq!(activity.verification, Some("verification pending"));
+        activity.work_id = harw_types::WorkId::from_str("job-b");
+        assert!(command_history(&app).is_none());
+        clear_review(&mut app);
+        assert!(app.monitoring.jobs_ui.command_history.is_none());
+        assert!(app.monitoring.jobs_ui.completed.is_none());
+        Ok(())
     }
 
     #[test]

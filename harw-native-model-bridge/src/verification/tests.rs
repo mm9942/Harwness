@@ -12,6 +12,7 @@ struct Runner(i32);
 impl VerifyRunner for Runner {
     async fn run(&self, _: &CommandRequest) -> Result<CommandRun, RunnerError> {
         Ok(CommandRun {
+            terminal: None,
             exit: CommandExit::Exited(self.0),
             stdout: b"synthetic outcome".to_vec(),
             stderr: Vec::new(),

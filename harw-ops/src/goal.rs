@@ -7,7 +7,7 @@
 //! Context-Compacts und Modellwechsel (philosophy.md §5). Der Plan ist nur die
 //! aktuell gewählte Strategie.
 //!
-//! # Die zentrale Regel: `achieve` und `abandon` sind Command-only
+//! # `evidence`, `achieve` und `abandon` sind Command-only
 //! Ein Modell darf ein Ziel schärfen, Kriterien ergänzen und es gegen den Plan
 //! bewerten. Es darf ein Ziel **nicht** für erreicht oder für aufgegeben
 //! erklären. Diese Grenze wird hier **zweifach und unabhängig** gezogen — das
@@ -15,7 +15,7 @@
 //!
 //! 1. **Flächen-Grenze (in diesem Modul).** Kommt der Aufruf über die
 //!    Modell-Tool- oder Agent-Tool-Fläche ([`CallSurface::Model`]) und lautet
-//!    die Aktion `achieve` oder `abandon`, endet die Operation vor jedem
+//!    die Aktion `evidence`, `achieve` oder `abandon`, endet die Operation vor jedem
 //!    Store-Zugriff mit [`OpError::NotAvailable`]. Der Store sieht die Aktion
 //!    nie.
 //! 2. **Akteur-Grenze (in `harw-plan`).** Selbst wenn Grenze 1 umgangen würde,
@@ -87,7 +87,7 @@ use harw_plan::goal::{
 };
 use harw_plan::ids::RevisionId;
 use harw_plan::tenant_scope::{FOREIGN_GOAL_SET_ACTION, ScopedGoalStore, ScopedPlanStore};
-use harw_plan::types::{Criterion, Plan, VerificationStep};
+use harw_plan::types::{Criterion, EvidenceKind, EvidenceRef, Plan, VerificationStep};
 use harw_plan_bridge::OpContextPlanExt;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -164,6 +164,20 @@ pub enum GoalArgs {
         #[raw(join_from = 0)]
         text: Option<String>,
     },
+    /// Nur Command. Manueller Beleg für eine konkrete Zielrevision.
+    #[serde(skip_deserializing)]
+    Evidence {
+        #[raw(nth = 0)]
+        id: Option<String>,
+        #[raw(nth = 1)]
+        revision: Option<String>,
+        #[raw(nth = 2)]
+        target: Option<String>,
+        #[raw(nth = 3)]
+        selector: Option<String>,
+        #[raw(join_from = 4)]
+        proof: Option<String>,
+    },
     /// `goal check` — Bewertung gegen den gebundenen Plan.
     Check,
     /// `goal bind <plan-id>` — Plan binden.
@@ -193,12 +207,10 @@ impl GoalArgs {
     /// `true`, wenn diese Aktion einem menschlichen Akteur vorbehalten ist.
     ///
     /// # Beschreibung
-    /// Nur `achieve` und `abandon` erklären einen Endzustand des Ziels. Alles
-    /// andere ist Vorschlag, Ergänzung oder Lesezugriff — dafür ist ein Modell
-    /// ausdrücklich zuständig.
+    /// Manuelle Belege und terminale Entscheidungen benötigen einen Menschen.
     #[must_use]
     pub fn is_human_only(&self) -> bool {
-        matches!(self, Self::Achieve { .. } | Self::Abandon { .. })
+        matches!(self, Self::Evidence { .. } | Self::Achieve { .. } | Self::Abandon { .. })
     }
 
     /// Der kanonische Subcommand-Name (identisch zum `action`-Tag der JSON-Fläche).
@@ -212,6 +224,7 @@ impl GoalArgs {
             Self::Invariant { .. } => "invariant",
             Self::Constraint { .. } => "constraint",
             Self::Question { .. } => "question",
+            Self::Evidence { .. } => "evidence",
             Self::Check => "check",
             Self::Bind { .. } => "bind",
             Self::Achieve { .. } => "achieve",
@@ -285,7 +298,26 @@ impl harw_operations::FromRawArgs for GoalCall {
 impl harw_operations::OpArgsSchema for GoalCall {
     /// Reicht das von [`GoalArgs`] abgeleitete Subcommand-Schema durch.
     fn json_schema() -> harw_tools::JsonSchema {
-        <GoalArgs as harw_operations::OpArgsSchema>::json_schema()
+        // OpArgs reflects every Rust variant, including command-only ones.
+        // Keep the evidence command and its payload off the model surface.
+        let mut schema = <GoalArgs as harw_operations::OpArgsSchema>::json_schema();
+        if let Some(properties) = &mut schema.properties {
+            for field in ["revision", "target", "selector", "proof"] {
+                properties.remove(field);
+            }
+            if let Some(action) = properties.get_mut("action") {
+                action.description = None;
+                if let Some(values) = &mut action.enum_values {
+                    values.retain(|value| value.as_str() != Some("evidence"));
+                }
+            }
+        }
+        if let Some(description) = &mut schema.description {
+            *description = description.lines()
+                .filter(|line| !line.contains("`evidence`"))
+                .collect::<Vec<_>>().join("\n");
+        }
+        schema
     }
 }
 
@@ -408,24 +440,26 @@ async fn goal(ctx: &OpContext, call: GoalCall) -> Result<OpOutput, OpError> {
 
         GoalArgs::Criteria { description } => {
             let description = require_arg(description, "goal criteria <beschreibung…>")?;
-            let event = apply(
+            let goal = current(store)?;
+            require_unused_manual_note(&goal, &description)?;
+            let count = goal.acceptance_criteria.len().saturating_add(1);
+            let event = apply_at(
                 store,
-                GoalAction::AddCriterion {
-                    criterion: new_criterion(&description),
-                },
+                Some(goal.revision),
+                GoalAction::AddCriterion { criterion: new_criterion(&description) },
                 &actor,
             )?;
-            let count = current(store)?.acceptance_criteria.len();
             format!(
                 "Kriterium {count} ergänzt (Revision {event}): {description}\n\
-                 Verifikation: manual '{description}' — belegbar mit \
-                 `plan evidence <task-id> manual {description}`."
+                 Manueller Beleg mit `/goal evidence {} {event} criterion {count} <Belegtext>`.",
+                goal.id
             )
         }
 
         GoalArgs::Invariant { description } => {
             let description = require_arg(description, "goal invariant <beschreibung…>")?;
             let goal = current(store)?;
+            require_unused_manual_note(&goal, &description)?;
             let invariant = new_invariant(goal.invariants.len(), &description);
             let id = invariant.id.clone();
             let event = apply_at(
@@ -436,7 +470,8 @@ async fn goal(ctx: &OpContext, call: GoalCall) -> Result<OpOutput, OpError> {
             )?;
             format!(
                 "Invariante '{id}' ergänzt (Revision {event}): {description}\n\
-                 Verifikation: manual '{description}'."
+                 Manueller Beleg mit `/goal evidence {} {event} invariant {id} <Belegtext>`.",
+                goal.id
             )
         }
 
@@ -524,14 +559,25 @@ async fn goal(ctx: &OpContext, call: GoalCall) -> Result<OpOutput, OpError> {
             )
         }
 
+        GoalArgs::Evidence { id, revision, target, selector, proof } => {
+            let usage = "goal evidence <goal-id> <revision> <criterion|invariant> <Nummer|inv-ID> <Belegtext…>";
+            let id = require_arg(id, usage)?;
+            let revision = require_arg(revision, usage)?.parse::<u64>()
+                .map_err(|_| OpError::InvalidArguments(usage.into()))?;
+            let target = require_arg(target, usage)?;
+            let selector = require_arg(selector, usage)?;
+            let proof = require_arg(proof, usage)?;
+            record_manual_receipt(ctx, store, &actor, &id, revision, &target, &selector, &proof)?
+        }
+
         GoalArgs::Achieve { reason } => {
             let reason = require_arg(reason, "goal achieve <begründung…>")?;
-            set_status(store, GoalStatus::Achieved, reason, &actor)?
+            set_status(ctx, store, GoalStatus::Achieved, reason, &actor)?
         }
 
         GoalArgs::Abandon { reason } => {
             let reason = require_arg(reason, "goal abandon <begründung…>")?;
-            set_status(store, GoalStatus::Abandoned, reason, &actor)?
+            set_status(ctx, store, GoalStatus::Abandoned, reason, &actor)?
         }
     };
 
@@ -563,6 +609,94 @@ fn apply_at(
         .apply_at_revision(expected, action, actor)
         .map(|event| event.revision)
         .map_err(map_goal_error)
+}
+
+fn manual_note_count(goal: &Goal, note: &str) -> usize {
+    goal.acceptance_criteria.iter().flat_map(|c| c.verification.iter())
+        .chain(goal.invariants.iter().flat_map(|i| i.verification.iter()))
+        .filter(|step| matches!(step, VerificationStep::Manual { note: other } if other == note))
+        .count()
+}
+
+fn require_unused_manual_note(goal: &Goal, note: &str) -> Result<(), OpError> {
+    if manual_note_count(goal, note) != 0 {
+        return Err(OpError::InvalidArguments("Prüfschritt bereits vergeben.".into()));
+    }
+    Ok(())
+}
+
+/// Record only a human attestation. The original text stays out of the
+/// response and event history. The digest commits to the normalized command
+/// text plus its issuer, tenant, workspace, goal, plan and verification step.
+fn record_manual_receipt(
+    ctx: &OpContext,
+    store: &dyn GoalStore,
+    actor: &str,
+    id: &str,
+    revision: u64,
+    target: &str,
+    selector: &str,
+    proof: &str,
+) -> Result<String, OpError> {
+    let principal = crate::plan::require_principal(ctx)?;
+    if principal.kind() != harw_types::PrincipalKind::Human
+        || principal.id().trim().is_empty()
+        || !actor.starts_with("human:")
+    {
+        return Err(OpError::NotAvailable("Manuelle Belege erfordern einen Menschen.".into()));
+    }
+    let goal = current(store)?;
+    if goal.id.as_str() != id || goal.revision != revision || revision == 0
+        || goal.status != GoalStatus::Active
+    {
+        return Err(OpError::InvalidArguments("Kein passendes aktives Ziel in dieser Revision.".into()));
+    }
+    let invalid = || OpError::InvalidArguments("Kein eindeutiger manueller Prüfschritt.".into());
+    let steps = match target {
+        "criterion" => {
+            let n = selector.parse::<usize>().map_err(|_| invalid())?;
+            let index = n.checked_sub(1).ok_or_else(invalid)?;
+            &goal.acceptance_criteria.get(index).ok_or_else(invalid)?.verification
+        }
+        "invariant" => {
+            let mut matching = goal.invariants.iter().filter(|item| item.id == selector);
+            let item = matching.next().ok_or_else(invalid)?;
+            if matching.next().is_some() {
+                return Err(invalid());
+            }
+            &item.verification
+        }
+        _ => return Err(invalid()),
+    };
+    let [VerificationStep::Manual { note }] = steps.as_slice() else {
+        return Err(invalid());
+    };
+    // EvidenceRef uses the locator for matching. Do not let one attestation
+    // discharge two different obligations with identical verification text.
+    if manual_note_count(&goal, note) != 1 || note.trim().is_empty() || proof.trim().is_empty() {
+        return Err(invalid());
+    }
+    let workspace = ctx.sandbox().workspace();
+    if goal.tenant.as_ref().is_some_and(|tenant| tenant != workspace.tenant()) {
+        return Err(OpError::NotAvailable("Ziel außerhalb des Arbeitsbereichs.".into()));
+    }
+    let digest = harw_types::ContentDigest::of_domain_stream("harw.goal.manual-receipt.v1", |writer| {
+        serde_json::to_writer(writer, &(
+            actor, &goal.tenant, workspace.tenant(), workspace.workspace(),
+            &goal.id, revision, &goal.plan_id, goal.plan_revision,
+            target, selector, note, proof,
+        ))
+    }).map_err(|_| OpError::Execution("Beleg konnte nicht gebunden werden.".into()))?;
+    let evidence = EvidenceRef {
+        kind: EvidenceKind::Manual,
+        locator: note.clone(),
+        actor: actor.to_owned(),
+        attached_at: OffsetDateTime::now_utc(),
+        digest: Some(digest),
+    };
+    let event = store.apply_at_revision(Some(revision), GoalAction::AttachEvidence { evidence }, actor)
+        .map_err(map_goal_error)?;
+    Ok(format!("Manueller Beleg für {target} {selector} gespeichert (Revision {}). Digest {digest}", event.revision))
 }
 
 /// Die strukturierten Angaben von `goal constraint` (siehe Modulkopf).
@@ -666,6 +800,45 @@ fn parse_due(raw: &str) -> Result<OffsetDateTime, OpError> {
     })
 }
 
+/// A verification marker can precede cancellation, lease loss or a failed
+/// accounting flush. Only the final job row authorizes using that batch.
+/// Terminal successful jobs cannot be reclaimed. Goal CAS below binds the
+/// inspected batch even when a concurrent editor changes the goal.
+fn require_driver_completion(ctx: &OpContext, goal: &Goal) -> Result<(), OpError> {
+    use harw_job_runtime::{JobOutcome, JobState, WorkId};
+    let machine = goal.acceptance_criteria.iter().flat_map(|c| &c.verification)
+        .chain(goal.invariants.iter().flat_map(|i| &i.verification))
+        .any(|step| !matches!(step, VerificationStep::Manual { .. }));
+    if !machine {
+        return Ok(());
+    }
+    let refused = || OpError::Execution("Kein passender abgeschlossener WorkDriver-Nachweis".into());
+    let batch = harw_plan::goal::verified_batch(goal).map_err(|_| refused())?;
+    let jobs = ctx.service::<std::sync::Arc<harw_session_store::JobStore>>()
+        .ok_or_else(refused)?;
+    if crate::project_memory::resolve(ctx)?.is_some_and(|scope| !scope.owns_ledger(jobs)) {
+        return Err(refused());
+    }
+    let row = crate::job_tenant::get_bound_workspace_job(ctx, jobs, &WorkId::from_str(&batch.work))
+        .map_err(|_| refused())?;
+    let input = crate::work_driver::WorkDriverJobInput::from_job(&row).map_err(|_| refused())?;
+    let material = serde_json::to_vec(&(
+        jobs.root(), &row.job.id, row.submitted_at, &row.scope, &row.input,
+    )).map_err(|_| refused())?;
+    let completion = row.completion.as_ref().ok_or_else(refused)?;
+    let JobOutcome::Succeeded { result } = &completion.outcome else { return Err(refused()) };
+    if row.job.state != JobState::Completed || row.cancellation.is_some() || row.lease.is_some()
+        || row.job.id.as_str() != batch.work || row.lease_epoch != batch.epoch
+        || row.revision == 0 || row.job.updated_at != completion.completed_at
+        || batch.scope != harw_types::ContentDigest::of(&material)
+        || input.goal_id != goal.id.as_str() || input.tenant != goal.tenant
+        || !batch.matches_result(goal, result)
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 /// Setzt einen terminalen Zielstatus und nennt Akteur und Begründung im Bericht.
 ///
 /// # Beschreibung
@@ -680,13 +853,19 @@ fn parse_due(raw: &str) -> Result<OffsetDateTime, OpError> {
 /// - [`OpError::Execution`]: der Übergang ist in der Status-Matrix nicht
 ///   vorgesehen oder es fehlt ein Akzeptanzkriterium.
 fn set_status(
+    ctx: &OpContext,
     store: &dyn GoalStore,
     status: GoalStatus,
     reason: String,
     actor: &str,
 ) -> Result<String, OpError> {
-    let event = apply(
+    let goal = current(store)?;
+    if status == GoalStatus::Achieved {
+        require_driver_completion(ctx, &goal)?;
+    }
+    let event = apply_at(
         store,
+        Some(goal.revision),
         GoalAction::SetStatus {
             status,
             reason: Some(reason.clone()),
@@ -1597,7 +1776,10 @@ mod tests {
     }
 
     #[test]
-    fn human_only_actions_are_exactly_achieve_and_abandon() {
+    fn human_only_actions_include_manual_receipts_and_terminal_states() {
+        assert!(GoalArgs::Evidence {
+            id: None, revision: None, target: None, selector: None, proof: None,
+        }.is_human_only());
         assert!(GoalArgs::Achieve { reason: None }.is_human_only());
         assert!(GoalArgs::Abandon { reason: None }.is_human_only());
         assert!(!GoalArgs::Show.is_human_only());
@@ -1657,7 +1839,7 @@ mod tests {
     // ── Autoritätsgrenze ─────────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn achieve_is_rejected_on_the_model_tool_surface_and_allowed_on_the_command_surface()
+    async fn achievement_requires_evidence_even_on_the_human_command_surface()
     -> TestResult {
         let (ctx, store, _plan, root) = context_with_stores()?;
 
@@ -1706,8 +1888,117 @@ mod tests {
             "der abgelehnte Versuch darf keinen Eintrag in der Goal-History hinterlassen"
         );
 
-        assert!(via_command.is_ok(), "Command-Fläche: {via_command:?}");
-        assert_eq!(status_after_command.ok(), Some(GoalStatus::Achieved));
+        assert!(via_command.is_err(), "Command-Fläche: {via_command:?}");
+        assert_eq!(status_after_command.ok(), Some(GoalStatus::Active));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_valid_driver_marker_without_terminal_job_cannot_close_the_goal() -> TestResult {
+        let (op, store, _plan, root) = context_with_stores()?;
+        run_command(&op, &["set", "g-1", "Check"]).await.map_err(ctx("set"))?;
+        run_command(&op, &["criteria", "Build"]).await.map_err(ctx("criterion"))?;
+        let mut goal = store.current().map_err(ctx("read"))?;
+        goal.acceptance_criteria[0].verification = vec![super::VerificationStep::Command {
+            cmd: "check".into(), expect_exit: 0,
+        }];
+        let receipt = EvidenceRef {
+            actor: "runtime:work-driver".into(), locator: harw_plan::goal::command_receipt_locator("check", 0),
+            attached_at: OffsetDateTime::UNIX_EPOCH, kind: EvidenceKind::VerifiedCommand,
+            digest: Some(harw_types::ContentDigest::of(b"observation")),
+        };
+        let marker = harw_plan::goal::verification_marker(
+            &goal, "work-1", 1, harw_types::ContentDigest::of(b"scope"),
+            std::slice::from_ref(&receipt),
+        ).map_err(ctx("marker"))?;
+        goal.evidence.extend([receipt, marker]);
+        goal.revision += 2;
+        assert!(harw_plan::goal::verified_batch(&goal).is_ok());
+        assert!(super::require_driver_completion(&op, &goal).is_err());
+        cleanup(root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_receipts_bind_criterion_and_invariant_before_achievement() -> TestResult {
+        let (op, store, _plan, root) = context_with_stores()?;
+        run_command(&op, &["set", "g-1", "Review"]).await.map_err(ctx("set"))?;
+        let criterion = run_command(&op, &["criteria", "Tests grün"]).await.map_err(ctx("criterion"))?;
+        assert!(criterion.contains("/goal evidence g-1 2 criterion 1"));
+        assert!(run_command(&op, &["invariant", "Tests grün"]).await.is_err());
+        assert!(run_command(&op, &["criteria", "Tests grün"]).await.is_err());
+        let invariant = run_command(&op, &["invariant", "Daten erhalten"]).await.map_err(ctx("invariant"))?;
+        assert!(invariant.contains("/goal evidence g-1 3 invariant inv-1"));
+        for invalid in [
+            ["evidence", "g-1", "2", "criterion", "1", "stale"],
+            ["evidence", "other", "3", "criterion", "1", "foreign"],
+            ["evidence", "g-1", "3", "criterion", "0", "zero"],
+            ["evidence", "g-1", "3", "criterion", "2", "absent"],
+            ["evidence", "g-1", "3", "invariant", "inv-2", "absent"],
+            ["evidence", "g-1", "3", "worker", "1", "unknown"],
+            ["evidence", "g-1", "3", "criterion", "1", "   "],
+        ] {
+            assert!(run_command(&op, &invalid).await.is_err());
+        }
+        assert_eq!(store.revision(), 3);
+        let receipt = run_command(&op, &["evidence", "g-1", "3", "criterion", "1", "Review", "R42"])
+            .await.map_err(ctx("manual criterion"))?;
+        assert!(!receipt.contains("R42"));
+        assert!(run_command(&op, &["achieve", "zu früh"]).await.is_err());
+        let goal = store.current().map_err(ctx("receipt"))?;
+        let item = &goal.evidence[0];
+        assert_eq!(item.kind, EvidenceKind::Manual);
+        assert_eq!(item.locator, "Tests grün");
+        assert!(item.actor.starts_with("human:uid:1000@"));
+        let workspace = op.sandbox().workspace();
+        let expected = harw_types::ContentDigest::of_domain_stream("harw.goal.manual-receipt.v1", |w| {
+            serde_json::to_writer(w, &(
+                &item.actor, &goal.tenant, workspace.tenant(), workspace.workspace(),
+                &goal.id, 3_u64, &goal.plan_id, goal.plan_revision,
+                "criterion", "1", "Tests grün", "Review R42",
+            ))
+        }).map_err(ctx("receipt digest"))?;
+        assert_eq!(item.digest, Some(expected));
+        run_command(&op, &["evidence", "g-1", "4", "invariant", "inv-1", "Abgleich R43"])
+            .await.map_err(ctx("manual invariant"))?;
+        run_command(&op, &["achieve", "geprüft"]).await.map_err(ctx("achieve"))?;
+        let goal = store.current().map_err(ctx("current"))?;
+        assert_eq!(goal.status, GoalStatus::Achieved);
+        assert_eq!(goal.evidence[1].locator, "Daten erhalten");
+        assert!(run_command(&op, &["evidence", "g-1", "6", "criterion", "1", "late"]).await.is_err());
+        cleanup(root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_receipts_are_unavailable_to_models_even_with_command_tokens() -> TestResult {
+        let (op, store, _plan, root) = context_with_stores()?;
+        run_command(&op, &["set", "g-1", "Review"]).await.map_err(ctx("set"))?;
+        run_command(&op, &["criteria", "Prüfen"]).await.map_err(ctx("criterion"))?;
+        let tokens = ["evidence", "g-1", "2", "criterion", "1", "R42"];
+        let args = GoalCall::from_raw_args(&toks(&tokens)).map_err(ctx("tokens"))?.args;
+        assert!(matches!(
+            super::goal(&op, GoalCall::from_model(args)).await, Err(OpError::NotAvailable(_))
+        ));
+        assert!(serde_json::from_value::<GoalCall>(serde_json::json!({
+            "action": "evidence", "id": "g-1", "revision": "2",
+            "target": "criterion", "selector": "1", "proof": "R42"
+        })).is_err());
+        let schema = <GoalCall as harw_operations::OpArgsSchema>::json_schema();
+        let json = serde_json::to_string(&schema).map_err(ctx("schema"))?;
+        assert!(!json.contains("evidence") && !json.contains("proof"));
+        let mut services = ServiceMap::new();
+        services.insert(Arc::clone(&store));
+        services.insert(PlanToolConfig::enabled_defaults());
+        services.insert(Principal::trusted_ingress(
+            PrincipalKind::Model, "mock", IngressSurface::Cli, PermissionTier::Operator,
+        ));
+        let (model, other) = context_with(services)?;
+        assert!(matches!(run_command(&model, &tokens).await, Err(OpError::NotAvailable(_))));
+        assert_eq!(store.revision(), 2);
+        assert!(store.current().map_err(ctx("unchanged"))?.evidence.is_empty());
+        cleanup(other);
+        cleanup(root);
         Ok(())
     }
 
@@ -2168,7 +2459,8 @@ mod tests {
         let (empty_goals, empty_plans) = fresh_stores();
         let (missing, missing_root) = tenant_context(&empty_goals, &empty_plans, Some("tenant-b"))?;
 
-        let commands: [&[&str]; 10] = [
+        let commands: [&[&str]; 11] = [
+            &["evidence", "g-a", "2", "criterion", "1", "Prüfbericht"],
             &["show"],
             &["check"],
             &["refine", "Neu"],

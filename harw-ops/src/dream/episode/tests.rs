@@ -25,7 +25,7 @@ fn report(code: i32) -> StepReport {
         kind: EvidenceKind::Other,
         locator: "hidden-locator".into(),
         attached_at: fixture_time(),
-        actor: "hidden-actor".into(),
+        actor: "runtime:work-driver".into(),
         digest: Some(ContentDigest::of(&material)),
     };
     StepReport {
@@ -40,6 +40,7 @@ fn report(code: i32) -> StepReport {
             }
         },
         trace: Some(CommandTrace {
+            terminal: None,
             exit: CommandExit::Exited(code),
             stdout_tail: vec![],
             stderr_tail: vec![],
@@ -108,7 +109,7 @@ fn event(plan: &Plan, action: PlanAction) -> PlanEvent {
 }
 
 #[test]
-fn failure_contradiction_reopen_edit_and_recheck() -> TestResult {
+fn synthetic_exits_cannot_teach_failure_correction_or_recovery() -> TestResult {
     fixture(|scope| {
         let id = TaskId::new("synthetic-task");
         let a = snapshot(scope, 7, 1);
@@ -139,6 +140,10 @@ fn failure_contradiction_reopen_edit_and_recheck() -> TestResult {
             id: TaskId::new("synthetic-task"), status: PlanNodeStatus::InProgress, reason: None,
         });
         let (bad, good) = (report(3), report(0));
+        assert!(bad.native_command_observation().is_some());
+        assert!(good.native_command_observation().is_some());
+        assert!(bad.verified_command_terminal().is_none());
+        assert!(good.verified_command_terminal().is_none());
         let mut frames = vec![
             Frame { report: Some(Pinned { pin: &pa, value: &bad }), ..frame(&a, &pa) },
             Frame { event: Some(Pinned { pin: &pb, value: &invalidation }), ..frame(&b, &pb) },
@@ -146,7 +151,7 @@ fn failure_contradiction_reopen_edit_and_recheck() -> TestResult {
             Frame { event: Some(Pinned { pin: &pd, value: &edit }), ..frame(&d, &pd) },
         ];
         let prior = project(scope, &frames, |_, _| true).ok_or(TestError::Missing("history"))?;
-        assert_eq!(prior.capability_hypothesis, Some(Hypothesis::PossibleCorrection));
+        assert_eq!(prior.capability_hypothesis, None);
         frames.push(Frame {
             event: Some(Pinned { pin: &pe, value: &started }),
             report: Some(Pinned { pin: &pe, value: &good }),
@@ -156,13 +161,13 @@ fn failure_contradiction_reopen_edit_and_recheck() -> TestResult {
         let [fail, conflict, retry, change, pass] = out.observations.as_slice() else {
             return Err(TestError::Missing("five snapshots"));
         };
-        assert_eq!(fail.check, Some(Check::Violated));
+        assert_eq!(fail.check, None);
         assert_eq!(conflict.change, Some(Change::ContradictionRecorded));
         assert_eq!((retry.change, retry.attempt), (Some(Change::Reopened), Some(2)));
         assert_eq!(change.check, None);
         assert_eq!(pass.change, Some(Change::StatusSet));
-        assert_eq!((pass.revision, pass.check), (11, Some(Check::Met)));
-        assert_eq!(out.capability_hypothesis, Some(Hypothesis::PossibleRecovery));
+        assert_eq!((pass.revision, pass.check), (11, None));
+        assert_eq!(out.capability_hypothesis, None);
         let json = serde_json::to_string(&out).map_err(ctx("features"))?;
         assert!(!json.contains("hidden") && !json.contains("synthetic"));
         Ok(())
@@ -240,6 +245,12 @@ fn completed_and_reflected_do_not_substitute_for_evidence() -> TestResult {
         let entry = out.observations.first().ok_or(TestError::Missing("observation"))?;
         assert_eq!(entry.reflection_recorded, Some(true));
         assert_eq!((entry.check, out.capability_hypothesis), (None, None));
+        day.structured = false;
+        assert!(read(&day).is_none());
+        day.structured = true;
+        day.date = "1970-01-02".into();
+        assert!(read(&day).is_none());
+        day.date = "1970-01-01".into();
         day.visibility = VisibilityScope::SelfOnly;
         assert!(read(&day).is_none());
         day.visibility = VisibilityScope::OperatorOnly;
@@ -263,7 +274,7 @@ fn step_mismatch_is_unknown_and_peer_failure_is_not_self_evaluation() -> TestRes
         };
         let peer = read(&plan)?;
         assert_eq!(peer.capability_hypothesis, None);
-        assert_eq!(peer.observations.first().and_then(|x| x.check), Some(Check::Violated));
+        assert_eq!(peer.observations.first().and_then(|x| x.check), None);
         let criterion = plan.nodes.first_mut().and_then(|n| n.acceptance_criteria.first_mut())
             .ok_or(TestError::Missing("criterion"))?;
         criterion.verification = vec![VerificationStep::Command {
@@ -273,4 +284,28 @@ fn step_mismatch_is_unknown_and_peer_failure_is_not_self_evaluation() -> TestRes
         assert_eq!(read(&plan)?.observations.first().and_then(|x| x.check), None);
         Ok(())
     })
+}
+
+#[test]
+fn consolidation_keeps_disagreement_and_omits_raw_identity_and_unknown_only_history() -> TestResult {
+    use crate::work_driver::observations::Summary;
+    use harw_plan_bridge::native_work_state::HistoricalCheck;
+    let mut summary = Summary {
+        met: 1, violated: 1, conflicting: 1, unknown: 1, revision: Some(19),
+        checks: vec![
+            HistoricalCheck::Met, HistoricalCheck::Violated, HistoricalCheck::Conflicting,
+            HistoricalCheck::Unknown,
+        ],
+        original_goal: Some("private-goal".into()), ..Summary::default()
+    };
+    let text = consolidate(&summary).ok_or(TestError::Missing("projection"))?;
+    assert!(text.contains("1 widersprüchlich") && text.contains("1 unbekannt"));
+    assert!(!text.contains("private-goal"));
+    summary.met = 2;
+    assert!(consolidate(&summary).is_none());
+    summary = Summary {
+        revision: Some(19), unknown: 1, checks: vec![HistoricalCheck::Unknown], ..Summary::default()
+    };
+    assert!(consolidate(&summary).is_none());
+    Ok(())
 }

@@ -6,12 +6,14 @@ use harw_native_model::{Engine, Error as ModelError, NativeModel};
 use harw_plan::goal::GoalId;
 use harw_plan::{Plan, PlanId, RevisionId};
 use harw_plan_bridge::native_work_state::{
-    NativeWorkPlanMode, NativeWorkProjectionError, NativeWorkState, exact_work_source_receipt,
+    HistoricalCheck, NativeWorkPlanMode, NativeWorkProjectionError, NativeWorkState,
+    command_history_check, exact_work_source_receipt,
     project_native_work_state,
 };
-use harw_plan_bridge::work_driver::WorkDriveInput;
+use harw_plan_bridge::work_driver::{VerificationState, WorkDriveInput};
 mod claimed;
-pub use claimed::{ClaimedWorkModel, CompiledWorkFactory, ErasedWorkEngine};
+mod specialist;
+pub use claimed::{ClaimedWorkModel, CompiledWorkFactory, ErasedWorkEngine, WorkActivation};
 
 /// The nine learned labels request review, never execution or acceptance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +36,64 @@ pub enum WorkRefusal {
     Stale,
     Projection(NativeWorkProjectionError),
     Model(ModelError),
+}
+
+/// A contradiction has no unambiguous representation in the V1 tensor.
+/// In particular a current aggregate pass cannot stand in for a missing
+/// command observation. Decide this before loading the optional engine.
+pub fn history_allows_advice(
+    input: &WorkDriveInput<'_>, plan: &Plan, checks: &[HistoricalCheck],
+) -> Result<bool, WorkRefusal> {
+    let history = command_history_check(input, plan, checks).map_err(WorkRefusal::Projection)?;
+    Ok(permits_review(input, history))
+}
+
+// The claimed path already validated this expensive reduction while building
+// the typed snapshot. Keep the final live read adjacent to dispatch.
+fn permits_review(input: &WorkDriveInput<'_>, history: Option<HistoricalCheck>) -> bool {
+    if !harw_plan_bridge::work_driver::WorkDriver::has_review_budget(input) {
+        return false;
+    }
+    match history {
+        Some(HistoricalCheck::Conflicting) => false,
+        Some(HistoricalCheck::Violated | HistoricalCheck::Unknown) =>
+            !matches!(input.verification, VerificationState::Passed),
+        Some(HistoricalCheck::Met) | None => true,
+    }
+}
+
+/// A historical command exit is never current evidence. At most retain a
+/// hint the model actually returned. An unsupported completion hint becomes
+/// abstention, never a new recommendation or a WorkDriver decision.
+pub fn reconcile_history(
+    input: &WorkDriveInput<'_>, plan: &Plan, checks: &[HistoricalCheck], advice: NativeWorkAdvice,
+) -> Result<NativeWorkAdvice, WorkRefusal> {
+    let history = command_history_check(input, plan, checks).map_err(WorkRefusal::Projection)?;
+    Ok(reconcile_checked_history(input, history, advice))
+}
+
+// Both callers validate the report and every command position before this
+// reduction. Only the claimed path also rechecks the live journal. Keep the
+// reduction private so a caller cannot substitute its own aggregate pass.
+fn reconcile_checked_history(
+    input: &WorkDriveInput<'_>, history: Option<HistoricalCheck>, advice: NativeWorkAdvice,
+) -> NativeWorkAdvice {
+    if !permits_review(input, history) {
+        return NativeWorkAdvice::Abstain;
+    }
+    // A report may count a completed plan node or a matching locator.
+    // Command-backed completion review also needs the goal's own receipts
+    // for every obligation. Only the store can establish their event tail.
+    if history.is_some() && advice == NativeWorkAdvice::ReviewCompletion
+        && (!matches!(input.verification, VerificationState::Passed)
+            || !input.report.criteria_open.is_empty()
+            || !input.report.invariants_violated.is_empty()
+            || input.report.criteria_met.len() != input.goal.acceptance_criteria.len()
+            || !harw_plan::goal::completion_supported(input.goal, &input.goal.evidence))
+    {
+        return NativeWorkAdvice::Abstain;
+    }
+    advice
 }
 
 /// A nonserializable correlation fence for the exact trusted owner admission,

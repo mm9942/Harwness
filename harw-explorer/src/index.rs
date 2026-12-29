@@ -54,11 +54,26 @@ impl ExplorerIndex {
         should_stop: &dyn Fn() -> bool,
     ) -> ExplorerResult<Self> {
         let scan = crate::scan::Scan::new(root, should_stop)?;
-        let (nodes, truncated) = crate::walk::walk_scan(&scan, opts, true)?;
-        let projects = crate::projects::detect_projects_with(&scan, &nodes)?;
-        let relations = crate::relations::find_relations_with(&scan, &projects, &nodes)?;
+        Self::from_scan(&scan, opts)
+    }
+
+    /// Build and retain only the source pins from this very traversal.
+    pub fn build_with_sources(
+        root: &Path,
+        opts: &ExplorerOptions,
+        should_stop: &dyn Fn() -> bool,
+    ) -> ExplorerResult<(Self, crate::Sources)> {
+        let scan = crate::scan::Scan::new(root, should_stop)?.observing();
+        let index = Self::from_scan(&scan, opts)?;
+        Ok((index, scan.into_sources()))
+    }
+
+    fn from_scan(scan: &crate::scan::Scan<'_>, opts: &ExplorerOptions) -> ExplorerResult<Self> {
+        let (nodes, truncated) = crate::walk::walk_scan(scan, opts, true)?;
+        let projects = crate::projects::detect_projects_with(scan, &nodes)?;
+        let relations = crate::relations::find_relations_with(scan, &projects, &nodes)?;
         Ok(Self {
-            root: root.to_path_buf(),
+            root: scan.root.to_path_buf(),
             nodes,
             projects,
             relations,

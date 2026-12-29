@@ -5176,6 +5176,7 @@ mod tests {
         // The cut runs from the first description into the second one, which
         // leaves the first name with the parameters of the second tool.
         let discovered = harw_tools::discovery::ToolDiscoveryPage {
+            capabilities: Vec::new(),
             tools: vec!["fs.read".to_owned(), "fs.write".to_owned()],
             next_cursor: None,
             described_tools: vec![

@@ -368,6 +368,14 @@ mod py_operation {
                 #[derive(Debug, Clone, Copy)]
                 pub struct #name;
 
+                impl #core::ReviewOperation for #name {
+                    fn review_descriptor(&self) -> ::core::result::Result<
+                        #core::OperationDescriptor, #core::PyError,
+                    > {
+                        Self::descriptor()
+                    }
+                }
+
                 impl #name {
                     const ID: &'static str = #id;
 
@@ -382,6 +390,17 @@ mod py_operation {
                         ::core::result::Result::Ok(
                             #core::PyNode::new(__step, Self::ID.parse()?) #steps
                         )
+                    }
+
+                    /// Bind host-supplied implementation metadata to this exact operation.
+                    /// No execution permission is conveyed by a registration.
+                    ///
+                    /// # Errors
+                    /// Returns an error if the operation contract is invalid.
+                    pub fn register_adapter(
+                        owner: &impl #core::ReviewAdapterFor<Self>,
+                    ) -> ::core::result::Result<#core::AdapterRegistration, #core::PyError> {
+                        #core::AdapterRegistration::bind(Self, owner)
                     }
 
                     /// Describe the same operation for discovery and validation.
@@ -415,9 +434,29 @@ mod py_operation {
         } = syn::parse2(tokens)?;
         let count = operations.len();
         let definitions = operations.iter().map(Declaration::emit);
-        let names = operations.iter().map(|op| &op.name);
+        let names: Vec<_> = operations.iter().map(|op| &op.name).collect();
+        let registrations = quote::format_ident!("{}_adapters", descriptors.unraw());
+        let declares = quote::format_ident!("{}_declares", descriptors.unraw());
         Ok(quote! {
             #(#definitions)*
+
+            fn #declares(marker: ::core::any::TypeId) -> bool {
+                [#(::core::any::TypeId::of::<#names>()),*].contains(&marker)
+            }
+
+            /// Require an explicit typed review provider for every declared operation.
+            /// A partial installation can use individual register_adapter methods.
+            ///
+            /// # Errors
+            /// Returns an error if a generated descriptor is invalid.
+            pub fn #registrations(
+                owner: &(impl #(::harw_python_core::ReviewAdapterFor<#names>)+*),
+            ) -> ::core::result::Result<
+                [::harw_python_core::AdapterRegistration; #count],
+                ::harw_python_core::PyError,
+            > {
+                ::core::result::Result::Ok([#(#names::register_adapter(owner)?),*])
+            }
 
             fn #descriptors() -> ::core::result::Result<
                 [::harw_python_core::OperationDescriptor; #count],

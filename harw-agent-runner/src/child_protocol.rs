@@ -1,4 +1,4 @@
-//! `harwness.agent-child/v1` — the JSON-lines protocol between a parent
+//! `harwness.agent-child/v2` — the JSON-lines protocol between a parent
 //! runner and a child agent it runs as a separate process (see
 //! `docs/adr/0001-agent-compiler.md`).
 //!
@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 /// The protocol this file implements. Sent by the child in
 /// [`ChildToParent::Hello`] and checked by the parent via [`verify_protocol`].
-pub const PROTOCOL_VERSION: &str = "harwness.agent-child/v1";
+pub const PROTOCOL_VERSION: &str = "harwness.agent-child/v2";
 
 /// Maximum `[`/`{` nesting depth a single protocol line — or, via
 /// `iface::mcp`, an MCP JSON-RPC message or Streamable HTTP request body —
@@ -58,6 +58,21 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ParentToChild {
+    /// Launcher-selected manifest path. It is never itself a rights grant.
+    Assignment {
+        /// Original bundle digest, expected on both sides of the handshake.
+        digest: String,
+        /// Direct assigned IDs in order, from the original root to this child.
+        path: Vec<String>,
+        /// Live controller decision for an explicit relay, independent of Rights.
+        onward_write: bool,
+        /// Additive v2 extensions. Legacy peers grant neither capability.
+        #[serde(default)]
+        onward_edit: bool,
+        /// Shell delegation requires its own live process permission.
+        #[serde(default)]
+        onward_process: bool,
+    },
     /// The current native job owner's verified read-only project package.
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     ProjectSnapshot {
@@ -582,6 +597,25 @@ mod tests {
 
     #[test]
     fn parent_to_child_every_variant_roundtrips() -> TestResult {
+        for bits in 0..8 {
+            roundtrip(ParentToChild::Assignment {
+                digest: "image".to_owned(), path: vec!["root".into(), "lead".into()],
+                onward_write: bits & 1 != 0,
+                onward_edit: bits & 2 != 0,
+                onward_process: bits & 4 != 0,
+            })?;
+        }
+        let legacy = r#"{"type":"assignment","digest":"image","path":["root","lead"],"onward_write":true}"#;
+        assert!(matches!(decode_line::<ParentToChild>(legacy), Ok(ParentToChild::Assignment {
+            onward_write: true, onward_edit: false, onward_process: false, ..
+        })));
+        for field in ["onward_edit", "onward_process"] {
+            let mut frame: serde_json::Value = serde_json::from_str(legacy)?;
+            frame[field] = serde_json::Value::Null;
+            assert!(decode_line::<ParentToChild>(&frame.to_string()).is_err());
+        }
+        let absent = r#"{"type":"assignment","digest":"image","path":["root","lead"]}"#;
+        assert!(decode_line::<ParentToChild>(absent).is_err());
         roundtrip(ParentToChild::Message {
             text: "hurry up".to_owned(),
         })?;
@@ -686,12 +720,12 @@ mod tests {
 
     #[test]
     fn verify_protocol_rejects_mismatch() {
-        let result = verify_protocol("harwness.agent-child/v2");
+        let result = verify_protocol("harwness.agent-child/v1");
         assert_eq!(
             result,
             Err(ProtocolError::VersionMismatch {
                 expected: PROTOCOL_VERSION.to_owned(),
-                got: "harwness.agent-child/v2".to_owned(),
+                got: "harwness.agent-child/v1".to_owned(),
             })
         );
     }
