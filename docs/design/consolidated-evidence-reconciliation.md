@@ -206,3 +206,63 @@ revocation during load or inference, stale replacement, actual shutdown
 and the ordinary non-isolated advisory path. A factory and synthetic
 test fixture are not proof of any of these live states. No new
 implementation, compile, inference or device verification was performed.
+
+## Dream context is not a committed learning record
+
+The runtime Dream path is real, rather than a declaration-only candidate.
+`harw-runtime/src/dream_run.rs:138-305,721-784` bounds transcript
+enumeration, verifies the project route, excludes purpose-marked internal
+and personal sessions, redacts recognizable secrets, and checks current
+source admission around reflection. The Dream publication path also
+requires the exact fenced job completion (see
+`harw-ops/src/dream_run/publication.rs`). These are distinct from source
+authorization for later learning.
+
+The recent-context collector builds `ConversationHistory` from item
+records and renders `to_model_messages()`; it does not select settled
+turns against a committed terminal receipt or preserve source item
+eligibility per rendered message. The existing
+`dream_context_uses_durable_conversation_and_excludes_dream_transcripts`
+test explicitly expects a lone ordinary user item to be included. This
+is appropriate for reflecting on an open thread, not proof of an
+executed outcome or a training label. Separate provisional context from
+verified attempts, corrections and committed outcomes. A report's
+terminal job receipt proves publication of that report, not the truth
+or learning eligibility of each source statement.
+
+There is also a projection distinction to keep at this boundary:
+`harw-core/src/history.rs:619-645,696-710` withholds the current scoped
+workspace snapshot format in the generic projection; legacy immutable
+file-context revalidation occurs in the live session path
+`for_model` (see `harw-core/src/attachments.rs:159-189`). Dream does
+not use that live session path. Require a dedicated purpose-bound
+reflection projection that excludes attachment bodies by default,
+including legacy representations, rather than treating generic message
+rendering or string redaction as an authorization decision.
+
+Training is a separate pipeline. `harw-core/src/training_capture.rs`
+defines opt-in metadata-only consent with tenant/workspace/session,
+dataset, recipient and revision bindings; `trajectory.rs:70-139`
+requires a separately trusted store for actual executor and assessment
+receipts. `harw-ops/src/workbench/app_effect.rs:139-220` and
+`app_effect/training_stage.rs` define reviewed encrypted staging and
+fresh local projection. Exact searches found `TrainingReview::begin`,
+`TrainingStageVault::create`, mounting the event tap, and the sole
+`TrajectoryStore` implementation in test contexts, not a production
+consent/custody owner in this source snapshot. Opaque dataset/recipient
+commitments do not alone establish lawful source purpose or a right to
+join a shared model's experience.
+
+**Integration gate:** retain open-thread reflection when authorized, but
+make the source class and revision explicit. Test synthetic open versus
+completed versus cancelled attempts, protected and legacy attachment
+representations, source rights revoked after selection, personal and
+foreign-project exclusion, and ordinary in-scope text. No raw
+conversation, attachment or provisional claim should become shared
+training material through the Dream report. Bind any future training
+producer to a real independent source-rights, receipt, consent and
+recipient owner with closed-turn evidence, purpose-specific release and
+durable deduplication. No model-only grant, no automatic export and no
+training from an accepted Dream suggestion by default. This is a
+static source/acceptance observation; no actual disclosure, model run,
+training, compile or test execution was established.
