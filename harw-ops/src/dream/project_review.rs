@@ -102,7 +102,9 @@ impl ProjectReviewHost {
 
     fn read(&self, ctx: &OpContext, work: &WorkId) -> Option<(ContentDigest, Summary)> {
         let scope = self.scope(ctx)?;
-        let (source, summary) = learning_source(ctx, work)?;
+        let verified = learning_source(ctx, work)?;
+        let source = verified.commitment()?;
+        let summary = verified.into_summary();
         if self.scope(ctx)? != scope || summary.revision.is_none() || summary.checks.is_empty()
             || summary.checks.len() > 512 || summary.unknown == summary.checks.len()
         {

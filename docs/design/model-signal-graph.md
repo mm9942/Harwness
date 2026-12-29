@@ -329,6 +329,37 @@ still rechecks the live lease and current authority through worker cleanup.
 Added a synthetic actual checked-program join fixture and strengthened
 existing provenance and offered-payload fixtures; authored, not run.
 
+## Work evidence source on the real local review boundary
+The existing `harw-ops::work_driver::observations::learning_source` is used
+by the actual authenticated local TUI Dream project-review host. It checks
+the isolated project part, launch/grant, source Goal/Plan/task pins, exact
+driver journal and independent retained verifier process completion, then
+rechecks the current scope and journal. It does not authorize model transfer.
+The local source now constructs a per-observation deterministic expectation
+projection only after that retained completion check, separating the subject
+identity/revision (original obligation), claim identity/revision (approved
+expected exit), durable observation identity/revision, retained completion
+provenance, actual exit, truncation and Met/Violated. A rerecorded journal
+row is not new process evidence. A subsequent Goal or Plan revision cannot
+silently relabel the event's subject revision. The retained process receipt
+revalidates the normal exit and completion; it does not reconstruct missing
+stdout or authenticate raw output bytes from a hash. No command, raw
+output, process identifier, bearer token, or causal guess is projected.
+
+The existing local human one-use approval now binds the per-observation
+projection commitment as well as the verified journal and summary. The
+visible result remains the original aggregate only; the prior promise of
+no model forwarding or knowledge write is unchanged. This is a connected
+source-side evidence boundary, not a new inference grant or trained model.
+A later separately authorized EvidenceWorkReview/Memory/Dream junction must
+use these exact source pins, distinguish original claim author from the
+actual verifier and verify live processing purpose and transfer owner.
+Numeric exit comparison is deterministic, so no neural call is needed for
+that decision. Extended the existing synthetic stored-event regression to
+cover distinct claim/observation revisions, same process provenance across
+copies and duplicate-attempt refusal. The seeded journal still cannot satisfy
+the independent retained-process check. Authored, not executed.
+
 ## Purpose-specific advisory products
 The two admitted native advice mechanisms now have a separate
 `model_pack::advisory_pack` V1 IR and package checker. Memory, Dream, and

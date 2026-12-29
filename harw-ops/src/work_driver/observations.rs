@@ -563,10 +563,76 @@ fn local_tasks(binding: ContentDigest, tenant: &TenantId, source: &Source, plan:
     pins.iter().any(Option::is_some).then_some(pins)
 }
 
+/// A bounded literal claim-versus-observation projection. The expected
+/// value comes from the independently pinned original Goal/Plan obligation;
+/// the normal exit comes from an independently checked retained completion.
+/// No model is needed for this deterministic comparison. This carries no
+/// command/output, identifiers, private learning authority, or current effect.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+struct ExpectationProjection {
+    subject:ContentDigest,
+    subject_revision:ContentDigest,
+    claim_record:ContentDigest,
+    claim_revision:ContentDigest,
+    observation_record:ContentDigest,
+    observation_revision:ContentDigest,
+    retained_completion:ContentDigest,
+    expected_exit:i32,
+    actual_exit:i32,
+    output_truncated:bool,
+    result:ExpectationVerdict,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="snake_case")]
+enum ExpectationVerdict { Met,Violated }
+
+/// Only constructs a projection from an already structurally checked event.
+/// The caller below must also re-read the real retained process receipt;
+/// this helper and the journal alone cannot authenticate a verifier.
+fn expectation_projection(event:&Event,entry:&DriverObservation)->Option<ExpectationProjection> {
+    let subject=ContentDigest::of(&serde_json::to_vec(&("harw.driver.expectation.subject/v1",
+        event.goal.as_ref().map(|g|&g.id),event.plan.as_ref().map(|p|&p.plan_id),
+        &event.obligation.kind,&event.obligation.task,event.obligation.criterion,
+        event.obligation.step)).ok()?);
+    let subject_revision=ContentDigest::of(&serde_json::to_vec(&("harw.driver.expectation.subject-revision/v1",
+        subject,&event.goal,&event.plan,&event.obligation)).ok()?);
+    let claim_record=ContentDigest::of(&serde_json::to_vec(&("harw.driver.expectation.claim-record/v1",subject)).ok()?);
+    let claim_revision=ContentDigest::of(&serde_json::to_vec(&("harw.driver.expectation.claim-revision/v1",
+        claim_record,subject_revision,event.obligation.expected)).ok()?);
+    let observation_revision=ContentDigest::of(&serde_json::to_vec(&("harw.driver.expectation.observation-revision/v1",
+        entry.digest,entry.revision,entry.attempt,entry.epoch,entry.lease,event.completion)).ok()?);
+    if entry.digest.as_bytes()==&[0;32] || event.completion.as_bytes()==&[0;32] { return None; }
+    Some(ExpectationProjection {
+        subject,subject_revision,claim_record,claim_revision,
+        observation_record:entry.digest,observation_revision,retained_completion:event.completion,
+        expected_exit:event.obligation.expected,actual_exit:event.actual,
+        output_truncated:event.truncated,
+        result:if event.actual==event.obligation.expected { ExpectationVerdict::Met } else { ExpectationVerdict::Violated },
+    })
+}
+
+/// Private local-review result. Only learning_source can construct it after
+/// the actual retained command checks and live local scope readback.
+/// No raw rows are made available through the slash command or to a model.
+pub(crate) struct VerifiedLocalLearning {
+    source:ContentDigest,
+    summary:Summary,
+    observations:Vec<ExpectationProjection>,
+}
+impl VerifiedLocalLearning {
+    /// Bind the independently checked per-observation projection into the
+    /// existing one-use review, rather than only the aggregate counts.
+    pub(crate) fn commitment(&self)->Option<ContentDigest> {
+        Some(ContentDigest::of(&serde_json::to_vec(&("harw.dream.local-evidence-projection/v1",
+            self.source,&self.observations)).ok()?))
+    }
+    pub(crate) fn into_summary(self)->Summary { self.summary }
+}
+
 // Command expectation history only, without transferring any witness bytes.
 // The authoritative origin is the local admission and the verified journal,
 // never a caller-provided summary, event, task id or command.
-pub(crate) fn learning_source(ctx: &OpContext, work: &WorkId) -> Option<(ContentDigest, Summary)> {
+pub(crate) fn learning_source(ctx: &OpContext, work: &WorkId) -> Option<VerifiedLocalLearning> {
     let scope = ctx.service::<LocalReviewScope>()?;
     let jobs = ctx.service::<Arc<JobStore>>()?;
     let load = || {
@@ -589,6 +655,7 @@ pub(crate) fn learning_source(ctx: &OpContext, work: &WorkId) -> Option<(Content
     // A summary or even a correctly shaped stored event cannot replace
     // the independent process owner's exact retained result.
     let project = crate::project_memory::resolve_learnable(ctx).ok()??;
+    let mut observations=Vec::with_capacity(entries.len());
     for entry in &entries {
         let event: Event = serde_json::from_slice(&entry.payload).ok()?;
         let obligation = &event.obligation;
@@ -602,13 +669,17 @@ pub(crate) fn learning_source(ctx: &OpContext, work: &WorkId) -> Option<(Content
                 &event.job, &event.attempt, event.actual, event.completion,
             )
         { return None; }
+        // retained_command_matches revalidates the normal exit/completion,
+        // not absent raw stdout bytes. Never label event.evidence as a
+        // separately authenticated content witness or infer its cause.
+        observations.push(expectation_projection(&event,entry)?);
     }
     let now = goals.current().ok()?;
     if goal.revision != now.revision || load()? != row
         || local_binding(ctx, jobs, &row, &now, start)?.0 != reader
         || jobs.driver_observations(&row).ok()? != entries
     { return None; }
-    Some((digest, summary))
+    Some(VerifiedLocalLearning { source:digest,summary,observations })
 }
 
 fn project_local(entries: &[DriverObservation], source: &Source, plan: &Plan, start: &GoalPin,
@@ -804,6 +875,35 @@ mod tests {
                 assert_eq!(local.is_some(), exit.is_some());
                 if let Some(item) = entries.first() {
                     let event: Event = serde_json::from_slice(&item.payload).map_err(ctx("entry"))?;
+                    // Synthetic journal fixtures exercise projection identity
+                    // only. They are NOT independently verified local evidence.
+                    let projection=expectation_projection(&event,item)
+                        .ok_or(TestError::Missing("expectation projection"))?;
+                    assert_eq!(projection.expected_exit,event.obligation.expected);
+                    assert_eq!(projection.actual_exit,event.actual);
+                    assert_eq!(projection.retained_completion,event.completion);
+                    assert_eq!(projection.result,if event.actual==event.obligation.expected {
+                        ExpectationVerdict::Met } else { ExpectationVerdict::Violated });
+                    let mut rerecorded=(*item).clone();
+                    rerecorded.digest=ContentDigest::of(b"synthetic new journal record");
+                    rerecorded.revision+=1;
+                    let other=expectation_projection(&event,&rerecorded)
+                        .ok_or(TestError::Missing("new record projection"))?;
+                    assert_eq!(other.subject,projection.subject);
+                    assert_eq!(other.subject_revision,projection.subject_revision);
+                    assert_eq!(other.claim_revision,projection.claim_revision);
+                    assert_ne!(other.observation_record,projection.observation_record);
+                    assert_ne!(other.observation_revision,projection.observation_revision);
+                    // Re-versioning a journal row does not make the process
+                    // independent; the same verifier completion remains.
+                    assert_eq!(other.retained_completion,projection.retained_completion);
+                    assert!(project_local(&[(*item).clone(),rerecorded],&source,&plan,start,reader,&live).is_none());
+                    let mut later:Event=serde_json::from_slice(&item.payload).map_err(ctx("entry"))?;
+                    if let Some(goal)=later.goal.as_mut() { goal.revision+=1; }
+                    let changed=expectation_projection(&later,item)
+                        .ok_or(TestError::Missing("changed subject revision"))?;
+                    assert_eq!(changed.subject,projection.subject);
+                    assert_ne!(changed.subject_revision,projection.subject_revision);
                     assert!(!harw_plan_bridge::verify_exec::retained_command_matches(
                         home.path(), home.path(), "first", &event.job, &event.attempt,
                         event.actual, event.completion,
