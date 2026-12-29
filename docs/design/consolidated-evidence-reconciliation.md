@@ -78,3 +78,41 @@ the mounted frontend resolver, native release and work-host binding,
 and scoped WorkDriver continuation. Use the existing typed paths rather
 than adding a parallel authority layer. Source candidates do not grant
 permissions or justify enabling learning on customer data.
+
+## Scoped assignment: observed consumer / producer split
+
+The checked source contains a closed owner-declaration path in
+`harw-runtime/src/task_selection/declaration.rs` (`declare`, `prepare`,
+`assigned`). It can reject absent declarations, stale Ready snapshots,
+wrong participants and wrong audiences. The direct repository call-site
+scan found `declare` and `prepare` invoked by the scoped tests, not by an
+authenticated product caller. `task_selection::observe` is defined at
+`harw-runtime/src/task_selection.rs:436`; it requires a declaration,
+current grant, scope evidence, assembly and actual leader and worker sessions.
+
+There is already a live-shaped *consumer* path: `verify_plan_dispatch`
+(`harw-cli/src/job_worker.rs:4865`) calls `scoped::verify_worker_claim`;
+the latter validates plan/job/attempt/lease continuity and explicitly does
+not infer worker identity or tool permission from an assignment. The
+legacy worker refuses a goal-bound plan without an authenticated Goal view.
+This is not a substitute for the selected-branch authorization receipt.
+
+The hosted TUI also has a sensitive distinction: `receive_agents`
+(`harw-tui/src/app/hosted/agents.rs:566`) delegates to
+`receive_scoped_agents(ticket, answer, None, None)`. The source call-site
+scan found no other caller of `receive_scoped_agents`. A linked
+`AssignedDisplay` requires both an issued selection and a fresh receipt,
+with the exact attachment, ticket, graph revision, role, job and lease
+checked in `harw-tui/src/app/hosted/agents/assignment.rs`.
+
+Consequently the legacy hosted graph can show independent agent/job rows
+but this adapter cannot establish the verified assignment link from that
+path. Do not repair the display by guessing a receipt from role names,
+the worker ID, or an earlier graph. The appropriate implementation owner
+must first persist the exact approved declaration, bind a current selected
+branch to its actual admission and live executor, and expose an authorized
+fresh observation to the projection. Keep missing/revoked/expired evidence
+explicitly unknown or refused; no implicit grant widening. Test reattachment,
+reused worker sessions, changed attempt/epoch, revoked grants and Ready-plan
+revision drift at the agreed later execution gate. This is a static seam
+finding, not a finding of successful unauthorized execution.
