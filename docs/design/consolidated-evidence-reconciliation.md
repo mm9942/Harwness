@@ -289,3 +289,24 @@ approval remains distinct. The earlier 809-row hash check is historical
 at its named source anchor, not a fresh receipt for this changed tree.
 Reconcile the source candidate with later unavailable work before
 product acceptance.
+
+## Sparse FFN diagnostic: separate source-only correction
+
+The historical `experiments/harw-moe-micro/upcycle.py:72-89` diagnostic
+includes the gold answer suffix in its evaluated sequence. The historic
+receipt remains unchanged. A new optional offline prompt-only/free-generation
+evaluator and pure scoring tests now reside beside it. Exact verified
+local snapshots and independently selected layer/corpus/manifest pins
+are required; no network, training, weight upload, tool invocation or
+authorization. The two comparison arms share the same literal prompt
+and use the gold class only in scoring. Count nonpadding prompt routes,
+last-prompt route, and actual exact generated result independently.
+
+Three pure Python tests passed locally after the RED assertions,
+including exclusion of gold/padding suffix routes and strict completion
+shape. The evaluator was syntax-parsed; no model, layer, inference or
+Rust test was executed. Public same-family samples including the reused
+historic diagnostic cannot serve as blind held-out product evidence.
+The historical source/receipt hashes remain tied to their original
+revision. No private research, model weights, user traces, or user data
+were transferred.
