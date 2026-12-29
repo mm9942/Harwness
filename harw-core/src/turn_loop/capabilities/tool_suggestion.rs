@@ -12,7 +12,7 @@ const MAX_OFFERS: usize = 64;
 const MAX_NAME_BYTES: usize = 256;
 const MAX_HELP_BYTES: usize = 2048;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Offer {
     pub name: String,
     /// Exact already-visible provider help, not a permission or instruction.
@@ -113,6 +113,11 @@ impl SuggestionRound {
 
     pub fn catalog_revision(&self) -> ContentDigest { self.catalog_revision }
     pub fn offers(&self) -> &[Offer] { &self.offers }
+    /// Exact model-facing bounded payload pin. Host metadata and wire schema
+    /// authority are deliberately excluded; the live catalog revision is separate.
+    pub fn offers_digest(&self) -> CoreResult<ContentDigest> {
+        serde_json::to_vec(&self.offers).map(|bytes|ContentDigest::of(&bytes)).map_err(|_|stale())
+    }
 
     /// Retake the actual session projection, including current budget and
     /// permissions. A catalog or visit change invalidates even an abstention.

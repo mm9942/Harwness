@@ -3,7 +3,7 @@
 use harw_agent_artifact::ArtifactDigest;
 use harw_agent_compiler::model_pack::{LinkError,
     advisory_pack::{AdviceBuild,CheckedAdvice,Purpose,assemble_advice},
-    signal_graph::{BoundProfile,Installed},signal_planes::PlaneGraph};
+    signal_graph::{BoundProfile,Installed,StrandKind},signal_planes::{Plane,PlaneGraph,JunctionCandidate,JunctionKind}};
 use harw_core::turn_loop::capabilities::tool_suggestion::Choice;
 use harw_native_model::{Engine,Error,PackagePin,VerifiedPackage};
 use harw_native_model_bridge::{tool_selection,
@@ -85,6 +85,67 @@ impl<E:Engine> LinkedAdvice<E> {
     }
 }
 
+/// Actual checked junction candidates from one independently selected live
+/// PlaneProgram. A matching candidate is still not an authorization receipt.
+/// The caller's owner check must verify actual source and transfer admission,
+/// the round/epoch mapping, all scopes, the lease and resource budget.
+pub struct ToolWorkJunctions<'a> {
+    pub program:ArtifactDigest,
+    pub system:&'a JunctionCandidate,
+    pub information:&'a JunctionCandidate,
+    pub system_scope:ArtifactDigest,
+    pub information_scope:ArtifactDigest,
+    pub cognitive_scope:ArtifactDigest,
+    pub cognitive_epoch:u64,
+    pub round_number:u32,
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct ToolWorkPins {
+    catalog:ArtifactDigest,offers:ArtifactDigest,item:ArtifactDigest,
+    source:ArtifactDigest,intent:ArtifactDigest,round_number:u32,
+}
+impl ToolWorkPins {
+    fn from_work(work:&harw_core::turn_loop::capabilities::tool_suggestion::port::Work)
+        ->Result<Self,tool_selection::Refusal> {
+        let offers=work.round().offers_digest().map_err(|_|tool_selection::Refusal::Stale)?;
+        Ok(Self {
+            catalog:ArtifactDigest::from_bytes(*work.round().catalog_revision().as_bytes()),
+            offers:ArtifactDigest::from_bytes(*offers.as_bytes()),
+            item:ArtifactDigest::of(work.source_item().as_str().as_bytes()),
+            source:ArtifactDigest::from_bytes(*work.source_digest().as_bytes()),
+            intent:ArtifactDigest::of(work.intent().as_bytes()),round_number:work.round_number(),
+        })
+    }
+}
+impl ToolWorkJunctions<'_> {
+    fn verify(&self,owner:AdviceOwnerPin,installed:Installed,pins:ToolWorkPins)->bool {
+        if self.program.as_bytes()==&[0;32] || self.round_number!=pins.round_number
+            || self.cognitive_scope.as_bytes()==&[0;32] { return false; }
+        for candidate in [self.system,self.information] {
+            let plane=candidate.destination_plane();
+            if candidate.program()!=self.program || plane.plane!=Plane::Cognition
+                || plane.owner!=owner.owner || plane.partition!=owner.partition
+                || candidate.destination_installed()!=installed
+                || candidate.projection().destination.strand!=StrandKind::ToolSelection
+                || candidate.projection().destination.schema!=installed.input_schema
+                || candidate.projection().scope!=self.cognitive_scope
+                || candidate.projection().epoch!=self.cognitive_epoch {
+                return false;
+            }
+        }
+        let sys=self.system.source();
+        let info=self.information.source();
+        self.system.junction().kind==JunctionKind::SystemObservation
+            && sys.endpoint.plane==Plane::InternalSystem && sys.origin==Plane::InternalSystem
+            && sys.scope==self.system_scope && sys.record==pins.catalog
+            && self.system.projection().payload==pins.offers
+            && self.information.junction().kind==JunctionKind::InformationProjection
+            && info.endpoint.plane==Plane::InternalInformation
+            && matches!(info.origin,Plane::ExternalInformation|Plane::InternalInformation)
+            && info.scope==self.information_scope && info.record==pins.item && info.payload==pins.source
+            && self.information.projection().payload==pins.intent
+    }
+}
 impl<E:Engine<Request=tool_selection::Request,Response=Choice>> LinkedAdvice<E> {
     /// Called by the admitted owner on its separate local worker, never the
     /// interactive turn loop. The Work ticket remains owned through cold
@@ -92,24 +153,26 @@ impl<E:Engine<Request=tool_selection::Request,Response=Choice>> LinkedAdvice<E> 
     /// not release its slot. Cooperative/native computation may still drain.
     /// No ToolCall, effect grant, lease or user-context access is introduced.
     pub fn run_tool_work(&self,work:harw_core::turn_loop::capabilities::tool_suggestion::port::Work,
-        actual:AdviceOwnerPin,
-        mut current:impl FnMut(&AdviceOwnerPin,&harw_core::turn_loop::capabilities::tool_suggestion::port::Work)->bool,
+        actual:AdviceOwnerPin,junctions:&ToolWorkJunctions<'_>,
+        mut current:impl FnMut(&AdviceOwnerPin,&ToolWorkJunctions<'_>,&harw_core::turn_loop::capabilities::tool_suggestion::port::Work)->bool,
     )->Result<harw_core::turn_loop::capabilities::tool_suggestion::port::Completed,tool_selection::Refusal> {
         use tool_selection::Refusal;
         let binding=self.owner_pin();
+        let pins=ToolWorkPins::from_work(&work)?;
         if self.purpose()!=Purpose::ToolSelection || actual!=binding || !work.is_live()
-            || !current(&binding,&work) { return Err(Refusal::Denied); }
+            || !junctions.verify(binding,self.installed(),pins)
+            || !current(&binding,junctions,&work) { return Err(Refusal::Denied); }
         let model=harw_native_model::NativeModel::default();
         model.start(self.pin,self.factory.interface,self.weights(),work.round().catalog_revision(),self.factory.construct)
             .map_err(Refusal::Model)?;
-        let result=tool_selection::infer_work(&model,self.pin,&work,||current(&binding,&work));
+        let result=tool_selection::infer_work(&model,self.pin,&work,||current(&binding,junctions,&work));
         let stopped=model.stop().map_err(Refusal::Model);
         // This is the sole model instance. The worker does not acknowledge
         // cleanup until after dropping it, even on an inference error.
         drop(model);
         stopped?;
         let choice=result?;
-        if !current(&binding,&work) { return Err(Refusal::Stale); }
+        if !junctions.verify(binding,self.installed(),pins) || !current(&binding,junctions,&work) { return Err(Refusal::Stale); }
         work.complete(choice).ok_or(Refusal::Stale)
     }
 }
@@ -168,4 +231,69 @@ mod tests {
         assert_eq!(mismatch.link_evidence(build,&ir,&pack).err(),Some(LinkError::Interface));
         Ok(())
     }
+    #[test]
+    fn tool_worker_requires_both_exact_junctions_from_same_checked_program()->Result<(),Box<dyn std::error::Error>> {
+        use harw_agent_compiler::model_pack::{signal_graph::{GraphSchema,SignalGraph,Strand,Binding,
+            Processing,Activation,Budget,BudgetPolicy,Timing},signal_planes::{PlaneProgram,ProgramSchema,
+            InstalledPlane,InstalledJunction,Junction,Endpoint,ObservationPin,ProjectionPin}};
+        let pin=|text:&str|ArtifactDigest::of(text.as_bytes());
+        let purpose=Purpose::ToolSelection;
+        let (build,ir,pack)=documents(purpose)?;
+        let factory=AdviceFactory::<NeverTool> { interface:tool_selection::INTERFACE,
+            implementation:ArtifactDigest::of(SOURCE),construct:|_|panic!("no load") };
+        let linked=factory.link_tool_selection(build,&ir,&pack)?;
+        let cognitive=linked.plane_graph();
+        let other=|plane:Plane,kind:StrandKind,label:&str|->Result<(PlaneGraph,Installed),Box<dyn std::error::Error>> {
+            let strand=Strand { kind,requirement:Requirement::Required,activation:Activation::OnDemand,
+                budget:BudgetPolicy::Fixed(Budget { max_events_per_cycle:1,max_millis_per_event:10 }),
+                input_schema:pin(&format!("{label} input")),output_schema:pin(&format!("{label} output")),
+                binding:Some(Binding { processing:Processing::Deterministic,implementation:pin(label) }),inputs:vec![] };
+            let installed=Installed { kind,input_schema:strand.input_schema,output_schema:strand.output_schema,
+                port_schema:strand.port_digest()?,binding:strand.binding.ok_or("fixture")? };
+            Ok((PlaneGraph { plane,partition:pin(&format!("{label} partition")),
+                graph:SignalGraph { schema:GraphSchema::V1,owner:pin(&format!("{label} owner")),strands:vec![strand] } },installed))
+        };
+        let (system,si)=other(Plane::InternalSystem,StrandKind::ToolDiscovery,"system")?;
+        let (information,ii)=other(Plane::InternalInformation,StrandKind::Intent,"information")?;
+        let junction=|source:&PlaneGraph,kind:JunctionKind| Junction {
+            kind,timing:Timing::SameCycle,from:Endpoint { plane:source.plane,
+                strand:source.graph.strands[0].kind,schema:source.graph.strands[0].output_schema },
+            to:Endpoint { plane:Plane::Cognition,strand:StrandKind::ToolSelection,
+                schema:linked.installed().input_schema },
+            owner:pin("junction owner"),implementation:pin("transform"),policy:pin("policy"),
+            budget:Budget { max_events_per_cycle:1,max_millis_per_event:10 },
+        };
+        let sj=junction(&system,JunctionKind::SystemObservation);
+        let ij=junction(&information,JunctionKind::InformationProjection);
+        let p=PlaneProgram { schema:ProgramSchema::V1,product:pin("product"),planes:vec![system,information,cognitive],
+            junctions:vec![sj,ij] };
+        let installed=[si,ii,linked.installed()];
+        let planes=p.planes.iter().enumerate().map(|(index,plane)| Ok(InstalledPlane {
+            plane:plane.plane,partition:plane.partition,owner:plane.graph.owner,
+            graph:plane.graph.digest()?,inventory:&installed[index..index+1],
+        })).collect::<Result<Vec<_>,harw_agent_compiler::model_pack::signal_graph::GraphError>>()?;
+        let checked=p.check(p.product,p.digest()?,&planes,&[InstalledJunction { binding:sj },InstalledJunction { binding:ij }])?;
+        let pins=ToolWorkPins { catalog:pin("catalog"),offers:pin("offered help"),item:pin("item"),
+            source:pin("source text"),intent:pin("projected intent"),round_number:3 };
+        let sys=ObservationPin { origin:Plane::InternalSystem,scope:pin("system scope"),record:pins.catalog,
+            provenance:pin("system provenance"),payload:pin("system bytes"),epoch:8,endpoint:sj.from };
+        let info=ObservationPin { origin:Plane::ExternalInformation,scope:pin("info scope"),record:pins.item,
+            provenance:pin("external provenance"),payload:pins.source,epoch:8,endpoint:ij.from };
+        let sp=ProjectionPin { source:sys,destination:sj.to,scope:pin("cognition scope"),payload:pins.offers,epoch:8 };
+        let ip=ProjectionPin { source:info,destination:ij.to,scope:sp.scope,payload:pins.intent,epoch:8 };
+        let sc=checked.correlate(sj,sys,sp)?;
+        let ic=checked.correlate(ij,info,ip)?;
+        let proofs=ToolWorkJunctions { program:checked.digest(),system:&sc,information:&ic,system_scope:sys.scope,
+            information_scope:info.scope,cognitive_scope:sp.scope,cognitive_epoch:8,round_number:3 };
+        assert!(proofs.verify(linked.owner_pin(),linked.installed(),pins));
+        assert!(!proofs.verify(linked.owner_pin(),linked.installed(),ToolWorkPins { intent:pin("other intent"),..pins }));
+        assert!(!proofs.verify(linked.owner_pin(),linked.installed(),ToolWorkPins { catalog:pin("other catalog"),..pins }));
+        assert!(!(ToolWorkJunctions { program:pin("other program"),..proofs }).verify(linked.owner_pin(),linked.installed(),pins));
+        let imported_sys=ObservationPin { origin:Plane::ExternalInformation,..sys };
+        let wrong=checked.correlate(sj,imported_sys,ProjectionPin { source:imported_sys,..sp })?;
+        let wrong=ToolWorkJunctions { system:&wrong,..proofs };
+        assert!(!wrong.verify(linked.owner_pin(),linked.installed(),pins));
+        Ok(())
+    }
+
 }

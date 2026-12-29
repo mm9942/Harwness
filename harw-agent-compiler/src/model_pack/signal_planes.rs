@@ -90,12 +90,17 @@ impl std::error::Error for ProgramError {}
 /// are obligations of their real owners.
 pub struct CheckedProgram {
     digest:ArtifactDigest,order:Vec<(Plane,StrandKind)>,junctions:Vec<Junction>,
+    planes:BTreeMap<Plane,PlaneIdentity>,inventory:BTreeMap<(Plane,StrandKind),Installed>,
 }
 impl CheckedProgram {
     pub fn digest(&self)->ArtifactDigest { self.digest }
     pub fn order(&self)->&[(Plane,StrandKind)] { &self.order }
     pub fn junctions(&self)->&[Junction] { &self.junctions }
 }
+/// Exact checked composition identity of one plane. No mutable state or grant.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct PlaneIdentity { pub plane:Plane,pub partition:ArtifactDigest,pub owner:ArtifactDigest,pub graph:ArtifactDigest }
+
 /// Exact source observation as resolved by the real live owner. Carry
 /// original provenance across compartment crossings, even when persisted
 /// internally; the current endpoint describes where the record is now.
@@ -110,11 +115,18 @@ pub struct ProjectionPin {
     pub payload:ArtifactDigest,pub epoch:u64,
 }
 /// Correlation only; no authorization, owner receipt or payload transport.
-pub struct JunctionCandidate { junction:Junction,projection:ProjectionPin }
+pub struct JunctionCandidate {
+    junction:Junction,projection:ProjectionPin,program:ArtifactDigest,
+    source_plane:PlaneIdentity,destination_plane:PlaneIdentity,destination_installed:Installed,
+}
 impl JunctionCandidate {
     pub fn source(&self)->ObservationPin { self.projection.source }
     pub fn projection(&self)->ProjectionPin { self.projection }
     pub fn junction(&self)->Junction { self.junction }
+    pub fn program(&self)->ArtifactDigest { self.program }
+    pub fn source_plane(&self)->PlaneIdentity { self.source_plane }
+    pub fn destination_plane(&self)->PlaneIdentity { self.destination_plane }
+    pub fn destination_installed(&self)->Installed { self.destination_installed }
 }
 impl CheckedProgram {
     /// Match actual source/projection pins against one independently selected
@@ -134,7 +146,10 @@ impl CheckedProgram {
                 .iter().any(|p|!nonzero(*p)) {
             return Err(ProgramError::Projection);
         }
-        Ok(JunctionCandidate { junction,projection })
+        let source_plane=*self.planes.get(&junction.from.plane).ok_or(ProgramError::Partition)?;
+        let destination_plane=*self.planes.get(&junction.to.plane).ok_or(ProgramError::Partition)?;
+        let destination_installed=*self.inventory.get(&(junction.to.plane,junction.to.strand)).ok_or(ProgramError::Endpoint)?;
+        Ok(JunctionCandidate { junction,projection,program:self.digest,source_plane,destination_plane,destination_installed })
     }
 }
 fn nonzero(pin:ArtifactDigest)->bool { pin.as_bytes()!=&[0;32] }
@@ -161,6 +176,8 @@ impl PlaneProgram {
         let mut checked=BTreeMap::<Plane,CheckedGraph>::new();
         let mut partitions=BTreeSet::new();
         let mut owners=BTreeSet::new();
+        let mut identities=BTreeMap::new();
+        let mut inventory=BTreeMap::new();
         for p in &self.planes {
             let actual=installed.get(&p.plane).ok_or(ProgramError::Partition)?;
             if planes.insert(p.plane,p).is_some() || !nonzero(p.partition)
@@ -169,6 +186,8 @@ impl PlaneProgram {
                 return Err(ProgramError::Partition);
             }
             let graph=p.graph.check(actual.owner,actual.graph,actual.inventory).map_err(ProgramError::Graph)?;
+            identities.insert(p.plane,PlaneIdentity { plane:p.plane,partition:p.partition,owner:actual.owner,graph:actual.graph });
+            for i in actual.inventory { inventory.insert((p.plane,i.kind),*i); }
             checked.insert(p.plane,graph);
         }
         if planes.is_empty() || planes.len()!=installed.len() { return Err(ProgramError::Partition); }
@@ -199,7 +218,7 @@ impl PlaneProgram {
         // projections and proposals are explicitly next-cycle edges; the
         // independently checked local graphs provide order within each plane.
         let order=checked.iter().flat_map(|(plane,graph)|graph.order().iter().map(move |kind|(*plane,*kind))).collect();
-        Ok(CheckedProgram { digest:expected,order,junctions:self.junctions.clone() })
+        Ok(CheckedProgram { digest:expected,order,junctions:self.junctions.clone(),planes:identities,inventory })
     }
 }
 

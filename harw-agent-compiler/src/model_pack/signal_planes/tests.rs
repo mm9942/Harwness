@@ -105,6 +105,10 @@ fn junction_preserves_external_origin_and_next_cycle_boundary()->Result<(),Progr
         payload:pin("reviewed projection"),epoch:4 };
     let candidate=checked.correlate(j,source,projected)?;
     assert_eq!(candidate.source().origin,Plane::ExternalInformation);
+    assert_eq!(candidate.program(),checked.digest());
+    assert_eq!(candidate.destination_plane().partition,p.planes[1].partition);
+    assert_eq!(candidate.destination_plane().owner,p.planes[1].graph.owner);
+    assert_eq!(candidate.destination_installed().kind,StrandKind::Aggregation);
     let relabelled=ProjectionPin { source:ObservationPin { origin:Plane::InternalSystem,..source },..projected };
     assert_eq!(checked.correlate(j,source,relabelled).err(),Some(ProgramError::Projection));
     let feedback=p.junctions[3];

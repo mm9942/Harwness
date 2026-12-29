@@ -296,12 +296,38 @@ out-of-date or invalid ordinal is refused. The completed result still has
 to resolve against the exact same live round and actual final tool catalog;
 it is an advisory candidate and is never executed by this path. This
 implements a real core trigger and typed worker entry, not automatic
-installation of a production host, actual two-junction source admission,
-or a claim that cancellation can interrupt a noncooperative native engine.
+installation of a production host, or a claim that cancellation can
+interrupt a noncooperative native engine. The worker now also requires two
+exact checked junction correlation candidates; actual owners still verify
+live source admission, not merely the topology.
 The ordinary foreground path can continue without an auxiliary worker.
 Three authored core fixtures cover narrowed final request, exact source,
 late cleanup reservation, and actual normal provider dispatch without an
 auxiliary receiver; none has been executed.
+
+### ToolSelection: checked two-junction join before loading
+A cognitive tool-selection worker consumes **two** different junction
+correlations, both from the same independently selected PlaneProgram:
+`SystemObservation` from the exact live catalog revision and projected
+bounded offered-help bytes, and `InformationProjection` from the exact
+user-message item/content pin and approved literal intent. Neither is
+substituted by the other. The checked program retains its actual plane
+identity and compiled endpoint inventory in each candidate. The worker
+requires the actual selected cognitive owner, partition, installed strand
+and schema, program digest, destination scope and epoch on both candidates.
+The source scopes remain separately bound; the live owner must verify the
+round/epoch mapping, access and source provenance. The operational source
+must be originally InternalSystem; a benchmark imported from outside
+cannot acquire that provenance by being stored in a system record.
+The information source must retain its external or internal informational
+origin, even when stored in the internal information plane. Payload hashes
+must match the precise actual mailbox input; a candidate from another
+program, catalog, source or projection cannot start the engine.
+These are deterministic correlation checks, not signature validation,
+source admission, an installed host or proof of isolation. The real owner
+still rechecks the live lease and current authority through worker cleanup.
+Added a synthetic actual checked-program join fixture and strengthened
+existing provenance and offered-payload fixtures; authored, not run.
 
 ## Purpose-specific advisory products
 The two admitted native advice mechanisms now have a separate

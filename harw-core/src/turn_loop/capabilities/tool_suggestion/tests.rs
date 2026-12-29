@@ -127,6 +127,7 @@ fn actual_request_and_live_source_are_required_for_nonblocking_suggestion() -> T
     let work=receiver.try_recv().map_err(|e|TestError::Unexpected(e.to_string()))?;
     assert_eq!(work.intent(),"approved literal intent");
     assert_eq!(work.round().offers()[0].name,"fs.read");
+    assert_eq!(work.round().offers_digest()?,ContentDigest::of(&serde_json::to_vec(work.round().offers())?));
     assert_eq!(port.try_offer_at(&session,&tools,2,&token,now),OfferStatus::Busy);
     let finished=work.complete_at(Choice::Select(0),now).ok_or(TestError::Missing("finished"))?;
     assert_eq!(finished.resolve_at(&session,&tools,1,now)?.map(|c|c.name().to_owned()),Some("fs.read".to_owned()));
