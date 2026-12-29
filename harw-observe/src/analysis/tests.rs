@@ -4,8 +4,8 @@ const GAUGE: MetricKey = MetricKey { name: "latency", kind: MetricKind::Gauge, u
     labels: &[], cardinality: crate::Cardinality::Single };
 const COUNTER: MetricKey = MetricKey { name: "events", kind: MetricKind::Counter, unit: Unit::Count,
     labels: &[], cardinality: crate::Cardinality::Single };
-fn series() -> SeriesPin { SeriesPin { scope: [1;32], cohort: [2;32], method: [3;32] } }
-fn window(start: u64, expected: u32) -> Window {
+fn series() -> SeriesPin<InternalSystem> { SeriesPin { scope: [1;32], cohort: [2;32], method: [3;32], origin:SourceOrigin::SystemObservation, provenance:[4;32], plane:std::marker::PhantomData } }
+fn window(start: u64, expected: u32) -> Window<InternalSystem> {
     Window { series: series(), start, end: start+10, expected }
 }
 fn gauge(tick: u64, value: f64) -> Sample { Sample { tick, value: Some(MetricValue::Gauge(value)) } }
@@ -88,4 +88,16 @@ fn same_attempt_replayed_in_later_window_is_not_a_comparison() -> Result<(),Erro
     let b=summarize_work(window(10,1),CostUnit::Tokens,&[attempt(11,1,Outcome::Succeeded,Some(10))])?;
     assert_eq!(compare_work(&a,&b),WorkTrend { success_rate:Trend::NotComparable,cost_per_success:Trend::NotComparable });
     Ok(())
+}
+
+#[test]
+fn external_evidence_cannot_be_admitted_as_internal_system_observation() {
+    let source=[4;32];
+    assert!(SeriesPin::<ExternalInformation>::new([1;32],[2;32],[3;32],SourceOrigin::ExternalEvidence,source).is_ok());
+    let imported=SeriesPin::<InternalInformation>::new([1;32],[2;32],[3;32],SourceOrigin::ExternalEvidence,source);
+    assert_eq!(imported.ok().map(|p|p.origin()),Some(SourceOrigin::ExternalEvidence));
+    assert!(SeriesPin::<InternalSystem>::new([1;32],[2;32],[3;32],SourceOrigin::ExternalEvidence,source).is_err());
+    // Remote system telemetry is still system evidence when its source owner
+    // verifies it; physical location does not define the information plane.
+    assert!(SeriesPin::<InternalSystem>::new([1;32],[2;32],[3;32],SourceOrigin::SystemObservation,source).is_ok());
 }

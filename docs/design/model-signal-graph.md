@@ -199,6 +199,75 @@ Optional absent, forbidden and unsupported components are not declared installed
 There are no automatic cross-strand edges in the existing V1 manifests. A
 specific future profile must explicitly declare and verify them.
 
+## Distinct processing planes and communication junctions
+An external subject-matter observation is not the same thing as internal
+operation telemetry, even if the bytes are eventually stored by the same
+software. Neither is automatically a cognitive judgment. The
+`signal_planes::PlaneProgram` V1 declaration separates four independently
+checked graphs, using 66 semantic strand families within each as needed:
+- **ExternalInformation:** acquisition and external data processing; external
+  evidence stays externally sourced after internal persistence.
+- **InternalInformation:** admitted subject knowledge, project/document
+  information and explicit provenance-retaining projections.
+- **InternalSystem:** live host, job, model, tool, resource, authority and
+  execution observations. A remote host is still system evidence when its
+  actual owner verifies it; physical location is not semantic origin.
+- **Cognition:** admitted reasoning observations and proposals, not the
+  authority that executes them.
+
+Each plane has a separate logical partition, owner, exact graph digest and
+compiled inventory. Shared arithmetic or a shared implementation binary may
+be selected, but no implicit sharing of mutable state, data, model context,
+or authority follows. The existing per-plane SignalGraph V1 checks remain
+unchanged; its edges stay local to that plane. The compiler program refuses
+duplicate partitions/owners, undeclared endpoints, uninstalled strands and
+mismatched graph or junction pins. A separate controller must instantiate
+isolated state and actual live owners; manifest checks are not isolation proof.
+
+| Junction (separately selected) | Direction | Output category |
+|---|---|---|
+| ExternalAdmission | ExternalInformation → InternalInformation | admitted information, original provenance retained |
+| InformationProjection | InternalInformation → Cognition | bounded purpose-approved cognitive observation |
+| SystemObservation | InternalSystem → Cognition | bounded verified operational observation |
+| KnowledgeProposal | Cognition → InternalInformation | proposed update, requires actual review |
+| ActionProposal | Cognition → InternalSystem | proposal for actual authority/dispatch owner |
+| OutboundProjection | InternalInformation → ExternalInformation | approved projection, distinct from inbound admission |
+| SystemExportProjection | InternalSystem → ExternalInformation | separately approved export, existing security/export gate remains |
+
+A junction has explicit source and destination plane/strand/schema,
+independently selected implementation, policy, transfer owner and bounded
+budget. The allowed same-cycle directions form a DAG; return proposals and
+exports are next-cycle edges, not recursive calls. Other routes, including
+external input directly into the execution plane, are not implicitly valid.
+`CheckedProgram::correlate` validates an exact source and destination
+projection against a verified selected junction, preserves source origin,
+record/provenance pins, scoped payload references, and checks epoch transition.
+It produces a correlation candidate, not an actual transfer, export grant,
+authenticated receipt or dispatch. Actual owners must verify both endpoints,
+payloads, admission, live lease, policy and release, and retain provenance
+through the projection. No new transport, memory store or authorization path
+exists in this source-only stage.
+
+The numerical reducer is now plane-typed: `SeriesPin<P>`,
+`Window<P>`, `Aggregate<P>` and `WorkAggregate<P>` reject implicit cross-plane
+comparison in Rust. SourceOrigin and provenance pins survive even inside the
+internal information plane. ExternalEvidence is not accepted by the
+InternalSystem constructor. Physical source location does not authorize or
+classify the source; an actual owner independently verifies origin and pins.
+No automatic cross-plane conversion or relabeling API is provided.
+
+**Acceptance at the actual transfer/interpretation owner (not arithmetic):**
+routine 81/90 and complex 1/10 in a complete first window; routine 9/10
+and complex 9/90 in the next. Preserve pooled drop 82%→18%, unchanged
+cohort-specific rates 90%/10%, and changed composition separately. Do not
+derive a regression of either cohort from the pooled change alone. A stored
+external benchmark with the same metric label must retain origin and never
+enter the operating attempt denominator; an explicitly permitted benchmark
+comparison is a different operation. Preserve actual counts and provenance
+at the external admission, internal information, and cognitive junctions.
+The actual owner test must exercise those real paths when implemented, not
+just re-run the arithmetic. No model or training is required for this fixture.
+
 ## Vertical execution contract
 Pinned source reviewed at ac6173e5959f1a8aa62a4c91be5c5c41064a4e24:
 `harw-agent-dsl/src/executable.rs` computes a real AgentIR snapshot, tool
@@ -303,3 +372,8 @@ bindings. Existing V1 graph data remains valid; no old strand is renamed.
 Analytical source fixtures: seven tests written (missing/zero, cohort mismatch,
 exact counter/reset, invalid samples, unequal efficiency, unknown/duplicate
 attempts, replayed attempt across windows); no Rust execution or model run.
+
+Plane/junction source: five new compiler/communication fixtures, one analytics
+origin fixture and one compile-fail doctest are authored, not executed. The
+previous numeric fixtures use the internal system type. No model invocation,
+actual transfer, live owner, export or state isolation is established.

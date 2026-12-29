@@ -13,6 +13,7 @@ mod hosted;
 pub mod relations;
 pub mod relation_pack;
 pub mod signal_graph;
+pub mod signal_planes;
 pub mod memory_context_pack;
 pub use hosted::{
     HostedProduct, MAX_MODEL_HOST_BYTES, MAX_MODEL_IR_BYTES, MAX_MODEL_PACK_BYTES,

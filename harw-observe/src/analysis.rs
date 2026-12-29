@@ -12,17 +12,76 @@ const MAX_SAMPLES: u32 = 65_536;
 /// Equality is a necessary comparison fence, not authority or proof of
 /// independence. The caller must enforce source access and provenance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SeriesPin { pub scope: [u8;32], pub cohort: [u8;32], pub method: [u8;32] }
+pub struct SeriesPin<P: Plane> {
+    scope:[u8;32],cohort:[u8;32],method:[u8;32],
+    origin:SourceOrigin,provenance:[u8;32],plane:std::marker::PhantomData<P>,
+}
+
+/// Semantic origin survives storage or transport. An external benchmark
+/// retained in internal knowledge does not become an operating attempt.
+/// Physical machine location is independent of origin.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum SourceOrigin { SystemObservation,ExternalEvidence,InternalKnowledge,CognitiveProposal,ExportedProjection }
+
+mod sealed { pub trait Sealed {} }
+/// Closed purpose partitions. The arithmetic is shared but the data types
+/// do not implicitly convert or compare across these partitions.
+pub trait Plane:sealed::Sealed+Copy+Eq+std::fmt::Debug {
+    fn accepts(origin:SourceOrigin)->bool;
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct InternalSystem;
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ExternalInformation;
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct InternalInformation;
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct Cognition;
+impl sealed::Sealed for InternalSystem {}
+impl sealed::Sealed for ExternalInformation {}
+impl sealed::Sealed for InternalInformation {}
+impl sealed::Sealed for Cognition {}
+impl Plane for InternalSystem {
+    fn accepts(origin:SourceOrigin)->bool { origin==SourceOrigin::SystemObservation }
+}
+impl Plane for ExternalInformation {
+    fn accepts(origin:SourceOrigin)->bool {
+        matches!(origin,SourceOrigin::ExternalEvidence|SourceOrigin::ExportedProjection)
+    }
+}
+impl Plane for InternalInformation {
+    fn accepts(origin:SourceOrigin)->bool {
+        matches!(origin,SourceOrigin::ExternalEvidence|SourceOrigin::InternalKnowledge)
+    }
+}
+impl Plane for Cognition {
+    fn accepts(_origin:SourceOrigin)->bool { true }
+}
+impl<P:Plane> SeriesPin<P> {
+    /// Called only by the actual source/admission owner with verified
+    /// provenance. Type checks do not authenticate labels or confer access.
+    pub fn new(scope:[u8;32],cohort:[u8;32],method:[u8;32],origin:SourceOrigin,
+        provenance:[u8;32])->Result<Self,Error> {
+        if !P::accepts(origin) || [scope,cohort,method,provenance].contains(&[0;32]) {
+            return Err(Error::Origin);
+        }
+        Ok(Self { scope,cohort,method,origin,provenance,plane:std::marker::PhantomData })
+    }
+    pub fn origin(&self)->SourceOrigin { self.origin }
+    fn valid(self)->bool {
+        P::accepts(self.origin) && ![self.scope,self.cohort,self.method,self.provenance].contains(&[0;32])
+    }
+}
 
 /// Half-open measurement window in the pinned method's declared time base.
 /// Expected cardinality must come from the source, not a model prediction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Window { pub series: SeriesPin, pub start: u64, pub end: u64, pub expected: u32 }
-impl Window {
+pub struct Window<P:Plane> { pub series: SeriesPin<P>, pub start: u64, pub end: u64, pub expected: u32 }
+impl<P:Plane> Window<P> {
     fn valid(self, len: usize) -> bool {
         self.start < self.end && self.expected > 0 && self.expected <= MAX_SAMPLES
             && len <= self.expected as usize
-            && [self.series.scope,self.series.cohort,self.series.method].iter().all(|p| *p != [0;32])
+            && self.series.valid()
     }
     fn contains(self, tick: u64) -> bool { self.start <= tick && tick < self.end }
     fn before(self, next: Self) -> bool { self.series == next.series && self.end <= next.start }
@@ -39,7 +98,7 @@ impl Coverage {
     fn complete(self)->bool { self.expected == self.known }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error { Window, Order, Kind, NonFinite, Duplicate }
+pub enum Error { Window, Order, Kind, NonFinite, Duplicate, Origin }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Measure {
@@ -50,14 +109,14 @@ pub enum Measure {
     Counter { delta:Option<u64>, elapsed_ticks:Option<u64>, regression:bool },
 }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Aggregate { key:MetricKey, window:Window, coverage:Coverage, measure:Measure }
-impl Aggregate {
+pub struct Aggregate<P:Plane> { key:MetricKey, window:Window<P>, coverage:Coverage, measure:Measure }
+impl<P:Plane> Aggregate<P> {
     pub fn key(&self)->MetricKey { self.key }
-    pub fn window(&self)->Window { self.window }
+    pub fn window(&self)->Window<P> { self.window }
     pub fn coverage(&self)->Coverage { self.coverage }
     pub fn measure(&self)->Measure { self.measure }
 }
-pub fn summarize(key:MetricKey, window:Window, samples:&[Sample])->Result<Aggregate,Error> {
+pub fn summarize<P:Plane>(key:MetricKey, window:Window<P>, samples:&[Sample])->Result<Aggregate<P>,Error> {
     if !window.valid(samples.len()) { return Err(Error::Window); }
     let mut previous_tick = None;
     let mut first_counter: Option<(u64,u64)> = None;
@@ -115,7 +174,16 @@ fn direction(order:std::cmp::Ordering)->Trend {
     match order { std::cmp::Ordering::Less=>Trend::Decreased,
         std::cmp::Ordering::Equal=>Trend::Unchanged,std::cmp::Ordering::Greater=>Trend::Increased }
 }
-pub fn compare(before:&Aggregate,after:&Aggregate)->Trend {
+/// Separate planes are enforced by the Rust type system. The same kind of
+/// metric or the same source label does not make different planes comparable.
+///
+/// ```compile_fail
+/// use harw_observe::analysis::{Aggregate,InternalSystem,ExternalInformation,compare};
+/// fn wrong(a:&Aggregate<InternalSystem>,b:&Aggregate<ExternalInformation>) {
+///     let _=compare(a,b);
+/// }
+/// ```
+pub fn compare<P:Plane>(before:&Aggregate<P>,after:&Aggregate<P>)->Trend {
     if before.key!=after.key || !before.window.before(after.window) { return Trend::NotComparable; }
     if !before.coverage.complete() || !after.coverage.complete()
         || before.coverage.known<2 || after.coverage.known<2 { return Trend::Insufficient; }
@@ -140,11 +208,11 @@ pub struct Attempt { pub tick:u64,pub record:[u8;32],pub outcome:Outcome,pub cos
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct Ratio { pub numerator:u128,pub denominator:u32 }
 #[derive(Clone,Eq,PartialEq)]
-pub struct WorkAggregate {
-    window:Window,unit:CostUnit,present:u32,succeeded:u32,failed:u32,cancelled:u32,
+pub struct WorkAggregate<P:Plane> {
+    window:Window<P>,unit:CostUnit,present:u32,succeeded:u32,failed:u32,cancelled:u32,
     unknown:u32,cost_known:u32,cost_sum:u128,records:BTreeSet<[u8;32]>,
 }
-impl WorkAggregate {
+impl<P:Plane> WorkAggregate<P> {
     pub fn succeeded(&self)->u32 { self.succeeded }
     pub fn failed(&self)->u32 { self.failed }
     pub fn cancelled(&self)->u32 { self.cancelled }
@@ -163,7 +231,7 @@ impl WorkAggregate {
             .then_some(Ratio { numerator:self.cost_sum,denominator:self.succeeded })
     }
 }
-pub fn summarize_work(window:Window,unit:CostUnit,attempts:&[Attempt])->Result<WorkAggregate,Error> {
+pub fn summarize_work<P:Plane>(window:Window<P>,unit:CostUnit,attempts:&[Attempt])->Result<WorkAggregate<P>,Error> {
     if !window.valid(attempts.len()) { return Err(Error::Window); }
     let mut result=WorkAggregate { window,unit,present:0,succeeded:0,failed:0,cancelled:0,
         unknown:0,cost_known:0,cost_sum:0,records:BTreeSet::new() };
@@ -190,7 +258,7 @@ fn compare_ratio(a:Option<Ratio>,b:Option<Ratio>)->Trend {
         _=>Trend::Insufficient,
     }
 }
-pub fn compare_work(before:&WorkAggregate,after:&WorkAggregate)->WorkTrend {
+pub fn compare_work<P:Plane>(before:&WorkAggregate<P>,after:&WorkAggregate<P>)->WorkTrend {
     if !before.window.before(after.window) || !before.records.is_disjoint(&after.records) {
         return WorkTrend { success_rate:Trend::NotComparable,cost_per_success:Trend::NotComparable };
     }
