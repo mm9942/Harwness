@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 mod hosted;
 pub mod relations;
 pub mod relation_pack;
+pub mod signal_graph;
 pub use hosted::{
     HostedProduct, MAX_MODEL_HOST_BYTES, MAX_MODEL_IR_BYTES, MAX_MODEL_PACK_BYTES,
     MAX_MODEL_WEIGHTS_BYTES, assemble_hosted_product,

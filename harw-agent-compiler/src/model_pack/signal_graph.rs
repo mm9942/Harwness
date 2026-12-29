@@ -1,0 +1,257 @@
+//! Versioned declaration of model-internal signal pathways, separate from the
+//! original model pack and direct-context ABIs. A checked graph proves the
+//! declared topology and the selected compiled bindings only. It never grants
+//! access, starts a worker, interprets a signal, or proves live execution.
+use super::{ArtifactDigest, Requirement, canonical_json};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GraphSchema {
+    #[serde(rename = "harwness.signal-graph/v1")]
+    V1,
+}
+
+/// Semantic identity is independent of tensor width, representation, host and
+/// whether the selected implementation uses any neural computation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StrandKind {
+    SignalRecognition, Intent, EntityResolution, Temporal, Explorer, Relevance,
+    EvidenceRelation, Causality, Dependency, Contradiction, Recall, Consolidation,
+    Generalization, GoalProgress, PlanAdaptation, WorkState, ToolSelection,
+    Resource, Delegation, OutcomeReview, ErrorLearning, Escalation, Anomaly,
+    InformationFlow, SelfEvaluation, DensityBoiling,
+}
+
+impl StrandKind {
+    pub const ALL: [Self; 26] = [
+        Self::SignalRecognition, Self::Intent, Self::EntityResolution,
+        Self::Temporal, Self::Explorer, Self::Relevance, Self::EvidenceRelation,
+        Self::Causality, Self::Dependency, Self::Contradiction, Self::Recall,
+        Self::Consolidation, Self::Generalization, Self::GoalProgress,
+        Self::PlanAdaptation, Self::WorkState, Self::ToolSelection, Self::Resource,
+        Self::Delegation, Self::OutcomeReview, Self::ErrorLearning, Self::Escalation,
+        Self::Anomaly, Self::InformationFlow, Self::SelfEvaluation, Self::DensityBoiling,
+    ];
+
+    /// Baseline activation for a product definition, not an instruction to run.
+    /// No user turn needs to repeat these defaults. The product compiler may
+    /// override them in a reviewed profile; the runtime must enforce budgets.
+    #[must_use]
+    pub const fn default_activation(self) -> Activation {
+        match self {
+            Self::Consolidation | Self::Generalization | Self::SelfEvaluation
+            | Self::DensityBoiling => Activation::IdleWindow,
+            Self::Explorer | Self::Recall | Self::ToolSelection => Activation::OnDemand,
+            _ => Activation::OnSignal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Activation { OnSignal, OnDemand, IdleWindow }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Processing { Deterministic, Neural, Hybrid }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Timing { SameCycle, NextCycle }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budget {
+    pub max_events_per_cycle: u32,
+    pub max_millis_per_event: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    pub processing: Processing,
+    /// Exact reviewed implementation/package pin, not a moving model name.
+    pub implementation: ArtifactDigest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Port {
+    pub from: StrandKind,
+    /// Exact semantic wire contract of the producer that the receiver accepts.
+    pub schema: ArtifactDigest,
+    pub timing: Timing,
+    pub requirement: Requirement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Strand {
+    pub kind: StrandKind,
+    pub requirement: Requirement,
+    pub activation: Activation,
+    pub budget: Budget,
+    pub input_schema: ArtifactDigest,
+    pub output_schema: ArtifactDigest,
+    pub binding: Option<Binding>,
+    pub inputs: Vec<Port>,
+}
+
+impl Strand {
+    /// Product-author defaults, materialized as part of the reviewed graph.
+    /// The caller sets actual schema and implementation pins, never fabricated
+    /// placeholders for yet-unimplemented providers.
+    #[must_use]
+    pub fn product_default(kind: StrandKind, requirement: Requirement, budget: Budget,
+        input_schema: ArtifactDigest, output_schema: ArtifactDigest, binding: Option<Binding>) -> Self {
+        Self { kind, requirement, activation: kind.default_activation(), budget,
+            input_schema, output_schema, binding, inputs: Vec::new() }
+    }
+
+    /// The consumer's accepted producer contracts are independently pinned
+    /// by its compiled inventory, not merely asserted by the graph.
+    pub fn port_digest(&self) -> Result<ArtifactDigest, GraphError> {
+        let v = serde_json::to_value(&self.inputs).map_err(|_| GraphError::Declaration)?;
+        Ok(ArtifactDigest::of(&canonical_json(&v)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalGraph {
+    pub schema: GraphSchema,
+    pub owner: ArtifactDigest,
+    pub strands: Vec<Strand>,
+}
+
+/// Trusted build inventory, not deserializable candidate metadata. Actual
+/// linked factories, authenticated packages and live admission still belong
+/// to their respective owners; do not reconstruct this from an untrusted IR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Installed {
+    pub kind: StrandKind,
+    pub input_schema: ArtifactDigest,
+    pub output_schema: ArtifactDigest,
+    pub port_schema: ArtifactDigest,
+    pub binding: Binding,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphError {
+    Pin, Declaration, Duplicate, Binding, Missing(StrandKind), Forbidden(StrandKind),
+    PortSchema, Cycle,
+}
+
+impl std::fmt::Display for GraphError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "incompatible signal graph ({self:?})")
+    }
+}
+impl std::error::Error for GraphError {}
+
+/// Non-wire, passive topology observation; explicitly not an activation.
+pub struct CheckedGraph {
+    digest: ArtifactDigest,
+    order: Vec<StrandKind>,
+}
+impl CheckedGraph {
+    #[must_use]
+    pub fn digest(&self) -> ArtifactDigest { self.digest }
+    #[must_use]
+    pub fn order(&self) -> &[StrandKind] { &self.order }
+}
+
+fn nonzero(pin: ArtifactDigest) -> bool { pin.as_bytes() != &[0; 32] }
+
+impl SignalGraph {
+    /// Immutable product profile; per-turn declarations are not required.
+    #[must_use]
+    pub fn product_profile(owner: ArtifactDigest, mut strands: Vec<Strand>) -> Self {
+        strands.sort_by_key(|s| s.kind);
+        Self { schema: GraphSchema::V1, owner, strands }
+    }
+
+    pub fn digest(&self) -> Result<ArtifactDigest, GraphError> {
+        let v = serde_json::to_value(self).map_err(|_| GraphError::Declaration)?;
+        Ok(ArtifactDigest::of(&canonical_json(&v)))
+    }
+
+    /// Check an independently reviewed profile and compiled inventory.
+    /// Required absence is refused, optional uninstalled edges remain absent,
+    /// and explicit forbidden providers can never be selected. A NextCycle
+    /// edge is not a same-cycle dependency; its epoch and bounded delivery
+    /// must be checked by the future runtime owner.
+    pub fn check(&self, expected_owner: ArtifactDigest, expected_graph: ArtifactDigest,
+                 installed: &[Installed]) -> Result<CheckedGraph, GraphError> {
+        if !nonzero(expected_owner) || self.owner != expected_owner
+            || !nonzero(expected_graph) || self.digest()? != expected_graph {
+            return Err(GraphError::Pin);
+        }
+        let mut nodes = BTreeMap::new();
+        for n in &self.strands {
+            if nodes.insert(n.kind, n).is_some() { return Err(GraphError::Duplicate); }
+            if !nonzero(n.input_schema) || !nonzero(n.output_schema)
+                || n.budget.max_events_per_cycle == 0 || n.budget.max_millis_per_event == 0
+                || n.binding.is_some_and(|b| !nonzero(b.implementation)) {
+                return Err(GraphError::Declaration);
+            }
+            if n.requirement == Requirement::Forbidden && (n.binding.is_some() || !n.inputs.is_empty()) {
+                return Err(GraphError::Forbidden(n.kind));
+            }
+        }
+        let mut actual = BTreeMap::new();
+        for i in installed {
+            if actual.insert(i.kind, i).is_some() { return Err(GraphError::Duplicate); }
+            if !nodes.contains_key(&i.kind) { return Err(GraphError::Binding); }
+        }
+        let mut active = BTreeSet::new();
+        for (&kind, n) in &nodes {
+            let port_digest = n.port_digest()?;
+            match (n.requirement, n.binding, actual.get(&kind)) {
+                (Requirement::Forbidden, _, Some(_)) => return Err(GraphError::Forbidden(kind)),
+                (Requirement::Required, None, _) | (Requirement::Required, _, None) =>
+                    return Err(GraphError::Missing(kind)),
+                (Requirement::Optional | Requirement::Forbidden, None, None) => {},
+                (Requirement::Optional, Some(_), None) => return Err(GraphError::Missing(kind)),
+                (Requirement::Required | Requirement::Optional, Some(b), Some(i))
+                    if b == i.binding && n.input_schema == i.input_schema
+                        && n.output_schema == i.output_schema
+                        && port_digest == i.port_schema => { active.insert(kind); },
+                _ => return Err(GraphError::Binding),
+            }
+        }
+        let mut incoming = BTreeMap::<StrandKind, BTreeSet<StrandKind>>::new();
+        for (&kind, n) in &nodes {
+            let mut ports = BTreeSet::new();
+            for p in &n.inputs {
+                if !ports.insert((p.from, p.timing)) { return Err(GraphError::Duplicate); }
+                if p.requirement == Requirement::Forbidden { return Err(GraphError::Declaration); }
+                let source = nodes.get(&p.from).ok_or(GraphError::Missing(p.from))?;
+                if !nonzero(p.schema) || p.schema != source.output_schema { return Err(GraphError::PortSchema); }
+                if source.requirement == Requirement::Forbidden { return Err(GraphError::Forbidden(p.from)); }
+                if active.contains(&kind) {
+                    if !active.contains(&p.from) && p.requirement == Requirement::Required {
+                        return Err(GraphError::Missing(p.from));
+                    }
+                    if active.contains(&p.from) && p.timing == Timing::SameCycle {
+                        incoming.entry(kind).or_default().insert(p.from);
+                    }
+                }
+            }
+        }
+        // A small fixed catalog: deterministic topological ordering without
+        // depending on wire declaration order or starting any component.
+        let mut remaining = active;
+        let mut order = Vec::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            let ready = remaining.iter().copied().find(|k|
+                incoming.get(k).is_none_or(|deps| deps.is_disjoint(&remaining)))
+                .ok_or(GraphError::Cycle)?;
+            remaining.remove(&ready);
+            order.push(ready);
+        }
+        Ok(CheckedGraph { digest: expected_graph, order })
+    }
+}
