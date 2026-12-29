@@ -21,7 +21,10 @@ may be deterministic, neural or hybrid.
 | Temporal | timestamps, revision, interval | order and freshness relation | job lifecycle, plan revisions |
 | Explorer | bounded search question and project graph | source candidates, not invented facts | harw-explorer relations |
 | Relevance | goal and admitted candidate evidence | ranking/selection candidate | harw-context selector, Lens |
-| EvidenceRelation | literal claim and evidence | support, contradiction, insufficient, abstain | native bridge verification/evidence_relation |
+| EvidenceRelation | literal claim and evidence | support, contradiction, insufficient, abstain | common semantic family |
+| EvidenceMemoryReview | separately admitted memory claim/evidence | advisory relation or abstain | native EvidenceRelation MemoryReview |
+| EvidenceDreamReview | separately admitted Dream claim/evidence | advisory relation or abstain | native EvidenceRelation DreamReview |
+| EvidenceWorkReview | separately admitted work claim/evidence | advisory relation or abstain | native EvidenceRelation WorkReview |
 | Causality | event sequence, counterevidence, alternatives | causal hypothesis with uncertainty | cycle observations, Diary |
 | Dependency | typed dependency records and requirements | prerequisite, affected entity, blocked relation | explorer, plan |
 | Contradiction | two admitted claims plus revisions | conflict candidate and conditions | memory contradiction index |
@@ -44,8 +47,9 @@ may be deterministic, neural or hybrid.
 | MemoryContextReview | role-specific admitted fact metadata and optional current counts | context review advice or abstain | native memory_features |
 | DreamContextReview | separately admitted Dream feature metadata and optional counts | context review advice or abstain, not consolidation | native memory_features |
 
-There are 66 semantic families: 26 initial families, two separate context
-reviews, 24 further system and informational paths and 14 analytical paths. The 26 FeatureRow
+There are 69 semantic families: 26 initial families, two separate context
+reviews, 24 further system and informational paths, 14 analytical paths and
+three independently selectable evidence-review purposes. The 26 FeatureRow
 slots are unrelated to the number or identity of graph strands.
 
 ### Execution and information paths
@@ -138,7 +142,7 @@ actual production owner or model ABI is added by this deterministic slice.
 and diagnostic kind (missing observation, contradiction, temporal mismatch,
 ambiguity, unexpected transition, distribution shift, resource deviation,
 invalid binding, inconsistent outcome or unknown). Matching the reference
-is a correlation check, not an authenticated finding. Any of the 66 strands
+is a correlation check, not an authenticated finding. Any of the 69 strands
 may report a diagnostic candidate without implicitly starting AnomalyAssessment
 or DoD. Consumers verify the original observation and distinguish a semantic
 inconsistency from a statistical deviation or an actual security incident.
@@ -185,8 +189,8 @@ goal completion.
 | DirectContextV1 | Relevance | Checked RelationIR/layout/pack; offline preflight reports profile; typed RelationFactory retains it. No model constructed or production capture established |
 | Memory/Dream FeatureRow layouts | MemoryContextReview / DreamContextReview | Distinct checked product and exact native layout conversion; local preflight and typed factory with explicit owner-bound one-shot review. No automatic production scheduler/host or Dream consolidation |
 | Admitted numeric windows and work-attempt windows | Aggregation / TrendDetection / OutcomeRate / EfficiencyAssessment / CoverageAssessment / BaselineComparison | Pure harw-observe analysis; no model package, installed owner or data fetching |
-| AgentIR-bound live registered catalog | ToolSelection | Core suggestion snapshot/revalidation; optional local native typed review; no compiled pack, owner invocation or execution |
-| EvidenceRelation Memory/Dream/Work | EvidenceRelation | Purpose-specific bridge only; source owner and product declaration not yet wired |
+| AgentIR-bound live registered catalog | ToolSelection | Core suggestion snapshot/revalidation; separate checked advisory pack and static typed factory link in Cognition; no production owner invocation or execution |
+| EvidenceRelation Memory/Dream/Work | EvidenceMemoryReview / EvidenceDreamReview / EvidenceWorkReview | Separate typed purpose-specific bridge and checked advisory pack/factory link; actual owner still absent |
 
 The shared BoundProfile builder only accepts actual already checked component
 inventory from a product owner. Each V1 component's exact combined ABI is
@@ -204,7 +208,7 @@ An external subject-matter observation is not the same thing as internal
 operation telemetry, even if the bytes are eventually stored by the same
 software. Neither is automatically a cognitive judgment. The
 `signal_planes::PlaneProgram` V1 declaration separates four independently
-checked graphs, using 66 semantic strand families within each as needed:
+checked graphs, using 69 semantic strand families within each as needed:
 - **ExternalInformation:** acquisition and external data processing; external
   evidence stays externally sourced after internal persistence.
 - **InternalInformation:** admitted subject knowledge, project/document
@@ -267,6 +271,34 @@ comparison is a different operation. Preserve actual counts and provenance
 at the external admission, internal information, and cognitive junctions.
 The actual owner test must exercise those real paths when implemented, not
 just re-run the arithmetic. No model or training is required for this fixture.
+
+## Purpose-specific advisory products
+The two admitted native advice mechanisms now have a separate
+`model_pack::advisory_pack` V1 IR and package checker. Memory, Dream, and
+Work evidence review have distinct strand identities, not duplicate entries
+of a single EvidenceRelation kind in the same graph. Their existing native
+interface bytes are preserved; their source/weights/target/product/release
+pins are checked independently. The reviewed default placement is Memory
+and Dream in InternalInformation, Work in InternalSystem, ToolSelection in
+Cognition. External evidence can be admitted to InternalInformation with
+original provenance; it cannot masquerade as an internal-system observation.
+Different partitions or purposes cannot use the same release by changing a
+label. The checked output exposes the actual `Installed` inventory and
+`PlaneGraph` for composition by the existing PlaneProgram checker. An
+inherited budget explicitly refers to the corresponding owner; it does not
+enforce inference resources by itself.
+
+The independent CLI feature `native-advisory` links the actual native
+evidence and tool-selection request/response types to the checked package
+through two distinct typed factory methods. Link checks the exact bridge
+interface and implementation hash, and yields package/plane/partition/release
+pins, not a loaded engine. The reviewed constructor remains an artifact
+for a future runtime owner: no actual owner, source capture, scheduler, model
+weights, provider call, transfer or execution is created by the link. Later
+owners must perform the existing admission/cleanup/revocation tests before
+activating any default, including cross-plane source and provenance gates.
+Two compiler fixtures and one typed-link fixture authored, not run; existing
+catalog test extended to 69. No Rust build or model inference.
 
 ## Vertical execution contract
 Pinned source reviewed at ac6173e5959f1a8aa62a4c91be5c5c41064a4e24:
@@ -341,8 +373,8 @@ Actual execution is separate:
    prove the zero-observation and ordinary-success paths separately.
    Bind EvidenceRelation and actual production owners next. Prove
    cold start and ordinary Goal/Plan flow without any per-turn declarations.
-4. Register the separate ToolSelection product and bind the actual live model
-   owner; then wire the above deterministic effect and informational producers.
+4. Bind the actual live model owner to the separately checked ToolSelection
+   and evidence-review products; then wire the above deterministic effect and informational producers.
    Add per-strand test fixtures, conditional activation, same/next-cycle
    execution owners, failure/abstention masks, and prove no rights are added.
    Measure independently before merging/splitting computational backends.

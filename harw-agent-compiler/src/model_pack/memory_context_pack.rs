@@ -87,11 +87,11 @@ impl MemoryContextIr {
 impl MemoryContextPack {
     pub fn digest(&self) -> Result<ArtifactDigest, LinkError> { digest(self, LinkError::Manifest) }
 }
-fn digest<T: Serialize>(value: &T, err: LinkError) -> Result<ArtifactDigest, LinkError> {
+pub(super) fn digest<T: Serialize>(value: &T, err: LinkError) -> Result<ArtifactDigest, LinkError> {
     let v = serde_json::to_value(value).map_err(|_| err)?;
     Ok(ArtifactDigest::of(&canonical_json(&v)))
 }
-fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Option<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Option<T> {
     let typed = serde_json::from_slice::<T>(bytes).ok()?;
     let shape = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
     (shape.is_object() && shape == serde_json::to_value(&typed).ok()?).then_some(typed)

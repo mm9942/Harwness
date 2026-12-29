@@ -1,0 +1,122 @@
+//! Independently reviewed native advisory packs. The engine's two literal
+//! evidence fields or bounded tool-selection request are distinct interfaces.
+//! Product/plane/partition pins are not source admission or execution rights.
+use super::{ArtifactDigest,DefinitionId,LinkError,Requirement,Storage,Version,Weights,
+    MAX_MODEL_HOST_BYTES,MAX_MODEL_IR_BYTES,MAX_MODEL_PACK_BYTES,MAX_MODEL_WEIGHTS_BYTES,
+    check_product_inputs,memory_context_pack::{decode,digest},
+    signal_graph::{BoundProfile,HostBudgetKind,Installed,Processing,ProductStrand,StrandKind},
+    signal_planes::{Plane,PlaneGraph}};
+use serde::{Deserialize,Serialize};
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="kebab-case")]
+pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection }
+impl Purpose {
+    /// Pin exactly the existing typed bridge interface; not a new codec.
+    pub const fn interface(self)->&'static [u8] {
+        match self {
+            Self::EvidenceMemory=>b"harw/native/evidence-relation/memory/v1",
+            Self::EvidenceDream=>b"harw/native/evidence-relation/dream/v1",
+            Self::EvidenceWork=>b"harw/native/evidence-relation/work/v1",
+            Self::ToolSelection=>b"harw/native/tool-selection/advice/v1",
+        }
+    }
+    pub const fn plane(self)->Plane {
+        match self {
+            Self::EvidenceMemory|Self::EvidenceDream=>Plane::InternalInformation,
+            Self::EvidenceWork=>Plane::InternalSystem,
+            Self::ToolSelection=>Plane::Cognition,
+        }
+    }
+    fn strand(self)->(StrandKind,HostBudgetKind,&'static [u8]) {
+        match self {
+            Self::EvidenceMemory=>(StrandKind::EvidenceMemoryReview,HostBudgetKind::EvidenceMemoryReviewV1,b"harwness.signal-graph/evidence-memory"),
+            Self::EvidenceDream=>(StrandKind::EvidenceDreamReview,HostBudgetKind::EvidenceDreamReviewV1,b"harwness.signal-graph/evidence-dream"),
+            Self::EvidenceWork=>(StrandKind::EvidenceWorkReview,HostBudgetKind::EvidenceWorkReviewV1,b"harwness.signal-graph/evidence-work"),
+            Self::ToolSelection=>(StrandKind::ToolSelection,HostBudgetKind::ToolSelectionReviewV1,b"harwness.signal-graph/tool-selection"),
+        }
+    }
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+pub enum IrSchema {
+    #[serde(rename="harwness.advisory-ir/v1")]
+    V1,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+pub enum PackSchema {
+    #[serde(rename="harwness.advisory-pack/v1")]
+    V1,
+}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdviceIr {
+    pub schema:IrSchema,pub owner:ArtifactDigest,pub partition:ArtifactDigest,
+    pub plane:Plane,pub purpose:Purpose,pub pack:ArtifactDigest,pub review:Requirement,
+}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvicePack {
+    pub schema:PackSchema,pub purpose:Purpose,pub product:DefinitionId,pub version:Version,
+    pub target:String,pub interface:ArtifactDigest,pub implementation:ArtifactDigest,pub weights:Weights,
+}
+impl AdviceIr { pub fn digest(&self)->Result<ArtifactDigest,LinkError> { digest(self,LinkError::Contract) } }
+impl AdvicePack { pub fn digest(&self)->Result<ArtifactDigest,LinkError> { digest(self,LinkError::Manifest) } }
+
+/// The compile/release owner independently selects these fields. Plane and
+/// partition are not inferred from a model name or from identical weights.
+pub struct AdviceBuild<'a> {
+    pub purpose:Purpose,pub plane:Plane,pub owner:ArtifactDigest,pub partition:ArtifactDigest,
+    pub release:ArtifactDigest,pub target:&'a str,pub implementation:&'a [u8],pub weights:&'a [u8],pub storage:Storage,
+}
+pub struct CheckedAdvice<'a> {
+    contract:AdviceIr,release:ArtifactDigest,pack:AdvicePack,weights:&'a [u8],
+    installed:Installed,signal_profile:BoundProfile,
+}
+impl<'a> CheckedAdvice<'a> {
+    pub fn purpose(&self)->Purpose { self.contract.purpose }
+    pub fn plane(&self)->Plane { self.contract.plane }
+    pub fn owner(&self)->ArtifactDigest { self.contract.owner }
+    pub fn partition(&self)->ArtifactDigest { self.contract.partition }
+    pub fn release(&self)->ArtifactDigest { self.release }
+    pub fn pack(&self)->&AdvicePack { &self.pack }
+    pub fn weights(&self)->&'a [u8] { self.weights }
+    pub fn signal_profile(&self)->&BoundProfile { &self.signal_profile }
+    /// Compiler inventory obtained from the checked exact package; it does
+    /// not install a runtime or authenticate a caller.
+    pub fn installed(&self)->Installed { self.installed }
+    pub fn plane_graph(&self)->PlaneGraph {
+        PlaneGraph { plane:self.plane(),partition:self.partition(),graph:self.signal_profile.graph().clone() }
+    }
+}
+
+pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Result<CheckedAdvice<'a>,LinkError> {
+    if ir.len()>MAX_MODEL_IR_BYTES { return Err(LinkError::Contract); }
+    if manifest.len()>MAX_MODEL_PACK_BYTES { return Err(LinkError::Manifest); }
+    let contract:AdviceIr=decode(ir).ok_or(LinkError::Contract)?;
+    if contract.digest()?!=build.release || contract.owner!=build.owner || contract.partition!=build.partition
+        || build.owner.as_bytes()==&[0;32] || build.partition.as_bytes()==&[0;32]
+        || contract.plane!=build.plane || contract.purpose!=build.purpose
+        || build.purpose.plane()!=build.plane || contract.review==Requirement::Forbidden {
+        return Err(LinkError::Contract);
+    }
+    let pack:AdvicePack=decode(manifest).ok_or(LinkError::Manifest)?;
+    if pack.digest()?!=contract.pack { return Err(LinkError::Manifest); }
+    if pack.purpose!=build.purpose || pack.interface!=ArtifactDigest::of(build.purpose.interface()) {
+        return Err(LinkError::Interface);
+    }
+    if build.implementation.is_empty() || build.implementation.len()>MAX_MODEL_HOST_BYTES
+        || std::str::from_utf8(build.implementation).is_err()
+        || build.implementation.iter().all(u8::is_ascii_whitespace)
+        || build.implementation.contains(&0) || pack.implementation!=ArtifactDigest::of(build.implementation) {
+        return Err(LinkError::Implementation);
+    }
+    if build.weights.len()>MAX_MODEL_WEIGHTS_BYTES { return Err(LinkError::Weights); }
+    check_product_inputs(&pack.product,&pack.version,&pack.target,build.target,
+        Some(pack.weights),Some((build.storage,build.weights)))?;
+    let (kind,budget,domain)=build.purpose.strand();
+    let installed=Installed::single_abi(kind,domain,build.purpose.interface(),pack.digest()?,Processing::Unspecified);
+    let signal_profile=BoundProfile::from_product(build.owner,&[ProductStrand {
+        installed,requirement:contract.review,budget_owner:budget,
+    }]).map_err(|_|LinkError::Contract)?;
+    Ok(CheckedAdvice { contract,release:build.release,pack,weights:build.weights,installed,signal_profile })
+}

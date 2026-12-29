@@ -32,10 +32,11 @@ pub enum StrandKind {
     EfficiencyAssessment, RegressionDetection, ResonanceAssessment, CoverageAssessment,
     CrossSourceCorrelation, UncertaintyAssessment, DataQuality, BaselineComparison,
     ChangePointDetection,
+    EvidenceMemoryReview, EvidenceDreamReview, EvidenceWorkReview,
 }
 
 impl StrandKind {
-    pub const ALL: [Self; 66] = [
+    pub const ALL: [Self; 69] = [
         Self::SignalRecognition, Self::Intent, Self::EntityResolution,
         Self::Temporal, Self::Explorer, Self::Relevance, Self::EvidenceRelation,
         Self::Causality, Self::Dependency, Self::Contradiction, Self::Recall,
@@ -82,6 +83,7 @@ impl StrandKind {
         Self::DataQuality,
         Self::BaselineComparison,
         Self::ChangePointDetection,
+        Self::EvidenceMemoryReview, Self::EvidenceDreamReview, Self::EvidenceWorkReview,
     ];
 
     /// Baseline activation for a product definition, not an instruction to run.
@@ -98,7 +100,8 @@ impl StrandKind {
             | Self::HypothesisFormation | Self::HypothesisComparison | Self::NextAction
             | Self::InformationSynthesis | Self::CounterexampleSearch
             | Self::CrossSourceCorrelation | Self::BaselineComparison
-            | Self::ResonanceAssessment => Activation::OnDemand,
+            | Self::ResonanceAssessment | Self::EvidenceMemoryReview | Self::EvidenceDreamReview
+            | Self::EvidenceWorkReview => Activation::OnDemand,
             _ => Activation::OnSignal,
         }
     }
@@ -175,6 +178,7 @@ pub struct HostBudget { pub inherit: HostBudgetKind }
 pub enum HostBudgetKind {
     HostedWorkV1, LiveClaimWorkV1, RecallReviewV1, SessionContextReviewV1, DirectContextReviewV1,
     MemoryContextReviewV1, DreamContextReviewV1,
+    EvidenceMemoryReviewV1, EvidenceDreamReviewV1, EvidenceWorkReviewV1, ToolSelectionReviewV1,
 }
 impl BudgetPolicy {
     fn valid(self, kind: StrandKind, activation: Activation) -> bool {
@@ -189,6 +193,10 @@ impl BudgetPolicy {
                         kind == StrandKind::Relevance,
                     HostBudgetKind::MemoryContextReviewV1 => kind == StrandKind::MemoryContextReview,
                     HostBudgetKind::DreamContextReviewV1 => kind == StrandKind::DreamContextReview,
+                    HostBudgetKind::EvidenceMemoryReviewV1 => kind == StrandKind::EvidenceMemoryReview,
+                    HostBudgetKind::EvidenceDreamReviewV1 => kind == StrandKind::EvidenceDreamReview,
+                    HostBudgetKind::EvidenceWorkReviewV1 => kind == StrandKind::EvidenceWorkReview,
+                    HostBudgetKind::ToolSelectionReviewV1 => kind == StrandKind::ToolSelection,
                 },
         }
     }

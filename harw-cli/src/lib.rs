@@ -192,6 +192,8 @@ mod worker_cancellation;
 pub use embedded_uia::{HomeChoice, run_with_embedded_uia};
 #[cfg(feature = "native-memory-context")]
 pub mod native_memory_context;
+#[cfg(feature = "native-advisory")]
+pub mod native_advisory;
 #[cfg(feature = "native-work-advice")]
 pub mod native_work_claim;
 #[cfg(feature = "native-work-advice")]
