@@ -4591,6 +4591,12 @@ async fn drive_turn(
                     if control.cancel_token().reason().is_some() {
                         return Ok::<_, CoreError>(Err(crate::model::ModelError::Cancelled));
                     }
+                    // The optional native advisor sees only the exact final
+                    // callable catalog and separately admitted literal intent.
+                    // Enqueue without waiting; primary model dispatch proceeds.
+                    if !personal_compose {
+                        control.try_offer_tool_suggestion(session, &request.tools, round.saturating_add(1));
+                    }
                     tracing::info!(
                         size_bytes = estimated_bytes,
                         estimated_tokens,

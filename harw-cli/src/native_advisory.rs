@@ -72,6 +72,48 @@ impl<E:Engine> LinkedAdvice<E> {
     pub fn weights(&self)->&'static [u8] { self.checked.weights() }
 }
 
+/// Independently selected local execution owner binding. This is correlated
+/// by the actual owner with its live lease, source purpose and budget.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct AdviceOwnerPin {
+    pub owner:ArtifactDigest,pub partition:ArtifactDigest,pub release:ArtifactDigest,pub profile:ArtifactDigest,
+}
+impl<E:Engine> LinkedAdvice<E> {
+    pub fn owner_pin(&self)->AdviceOwnerPin {
+        AdviceOwnerPin { owner:self.owner(),partition:self.partition(),release:self.release(),
+            profile:self.signal_profile().checked().digest() }
+    }
+}
+
+impl<E:Engine<Request=tool_selection::Request,Response=Choice>> LinkedAdvice<E> {
+    /// Called by the admitted owner on its separate local worker, never the
+    /// interactive turn loop. The Work ticket remains owned through cold
+    /// load, inference and actual engine destruction. A deadline alone does
+    /// not release its slot. Cooperative/native computation may still drain.
+    /// No ToolCall, effect grant, lease or user-context access is introduced.
+    pub fn run_tool_work(&self,work:harw_core::turn_loop::capabilities::tool_suggestion::port::Work,
+        actual:AdviceOwnerPin,
+        mut current:impl FnMut(&AdviceOwnerPin,&harw_core::turn_loop::capabilities::tool_suggestion::port::Work)->bool,
+    )->Result<harw_core::turn_loop::capabilities::tool_suggestion::port::Completed,tool_selection::Refusal> {
+        use tool_selection::Refusal;
+        let binding=self.owner_pin();
+        if self.purpose()!=Purpose::ToolSelection || actual!=binding || !work.is_live()
+            || !current(&binding,&work) { return Err(Refusal::Denied); }
+        let model=harw_native_model::NativeModel::default();
+        model.start(self.pin,self.factory.interface,self.weights(),work.round().catalog_revision(),self.factory.construct)
+            .map_err(Refusal::Model)?;
+        let result=tool_selection::infer_work(&model,self.pin,&work,||current(&binding,&work));
+        let stopped=model.stop().map_err(Refusal::Model);
+        // This is the sole model instance. The worker does not acknowledge
+        // cleanup until after dropping it, even on an inference error.
+        drop(model);
+        stopped?;
+        let choice=result?;
+        if !current(&binding,&work) { return Err(Refusal::Stale); }
+        work.complete(choice).ok_or(Refusal::Stale)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -272,6 +272,37 @@ at the external admission, internal information, and cognitive junctions.
 The actual owner test must exercise those real paths when implemented, not
 just re-run the arithmetic. No model or training is required for this fixture.
 
+## Actual final-round tool-suggestion trigger
+The normal core model-dispatch path now offers optional advisory work only
+after the last request revision check and immediately before the foreground
+provider call. Personal compose, an absent port, denied/empty/stale catalog,
+changed final provider wire descriptor, exhausted tool budget or cancelled
+turn produces no accepted mailbox work. A separately purpose-approved bounded
+literal intent must match the actual latest user text digest and item/turn;
+no full conversation, raw context, or arbitrary new tools are copied.
+The core TurnControl owns an optional per-turn SuggestionPort with a one-slot
+bounded Tokio mailbox, explicit admission count and deadline. It uses
+`try_send`, never awaits the auxiliary model or changes foreground tool
+authority. The work ticket is the actual reservation and is consumed only
+after the local worker releases its engine. Cancel/expiry suppresses late
+advice, but does not free the slot until the ticket is actually released.
+The source owner must attach the port once under the selected product and
+retain the actual work ticket/lease across blocking execution.
+The new typed local `LinkedAdvice::run_tool_work` consumes that mailbox work,
+requires the exact reviewed owner/partition/release/profile and a current
+owner check, loads the selected native bridge, checks currentness before/after
+inference and stops/drops the engine before acknowledging the ticket. An
+out-of-date or invalid ordinal is refused. The completed result still has
+to resolve against the exact same live round and actual final tool catalog;
+it is an advisory candidate and is never executed by this path. This
+implements a real core trigger and typed worker entry, not automatic
+installation of a production host, actual two-junction source admission,
+or a claim that cancellation can interrupt a noncooperative native engine.
+The ordinary foreground path can continue without an auxiliary worker.
+Three authored core fixtures cover narrowed final request, exact source,
+late cleanup reservation, and actual normal provider dispatch without an
+auxiliary receiver; none has been executed.
+
 ## Purpose-specific advisory products
 The two admitted native advice mechanisms now have a separate
 `model_pack::advisory_pack` V1 IR and package checker. Memory, Dream, and

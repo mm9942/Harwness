@@ -23,7 +23,7 @@ impl ToolProvider for Provider {
     }
 }
 
-fn fixture() -> TestResult<AgentSession> {
+fn fixture_idle() -> TestResult<AgentSession> {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = path.parent().ok_or(TestError::Missing("workspace root"))?;
     let tenant = TenantId::from_str("test-tenant");
@@ -46,7 +46,7 @@ forbidden = ["host.sudo_exec"]
         parameters: JsonSchema::default(), strict: false,
     })).collect()));
     let (tx, _) = tokio::sync::mpsc::unbounded_channel();
-    let mut session = AgentSession::new(AgentRole::Assistant, None,
+    let session = AgentSession::new(AgentRole::Assistant, None,
         ExtensionRegistryBuilder::default().tool_provider(provider).build(), tx)
         .with_activation(SessionActivation::new(ToolProfile::Full))
         .with_executable_agent_ir(&ir)
@@ -58,6 +58,11 @@ forbidden = ["host.sudo_exec"]
         .with_tool_permission_check(|name, _| if name == "fs.write" {
             Gate::Excluded
         } else { Gate::CheckAtDispatch });
+    Ok(session)
+}
+
+fn fixture() -> TestResult<AgentSession> {
+    let mut session=fixture_idle()?;
     session.try_start_turn().map_err(|e| TestError::Unexpected(format!("{e:?}")))?;
     session.set_active_turn_control(TurnControl::new().with_limits(TurnLimits {
         max_tool_calls: 2, ..TurnLimits::unlimited()
@@ -102,5 +107,80 @@ fn suggestions_do_not_activate_deferred_or_unverified_catalogs() -> TestResult {
     assert_eq!(round.offers().iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), vec!["tool.describe", "tool.discover"]);
     let session = fixture()?.with_tool_permission_check(|_, _| Gate::Unknown);
     assert!(SuggestionRound::capture(&session)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn actual_request_and_live_source_are_required_for_nonblocking_suggestion() -> TestResult {
+    use super::port::{OfferStatus,SuggestionPort};
+    use std::time::{Duration,Instant};
+    let mut session=fixture()?;
+    session.history_mut().push_user_text("read the report");
+    let (tools,_,_)=crate::turn_loop::discovery::prepare_model_catalog(&session)?;
+    let (port,mut receiver)=SuggestionPort::new(session.id().clone(),
+        ContentDigest::of(b"read the report"),"approved literal intent".to_owned(),
+        Duration::from_secs(2),2).ok_or(TestError::Missing("port"))?;
+    let token=session.active_turn_control().ok_or(TestError::Missing("control"))?.cancel_token().clone();
+    let now=Instant::now();
+    assert_eq!(port.try_offer_at(&session,&[],1,&token,now),OfferStatus::NotEligible);
+    assert_eq!(port.try_offer_at(&session,&tools,1,&token,now),OfferStatus::Enqueued);
+    let work=receiver.try_recv().map_err(|e|TestError::Unexpected(e.to_string()))?;
+    assert_eq!(work.intent(),"approved literal intent");
+    assert_eq!(work.round().offers()[0].name,"fs.read");
+    assert_eq!(port.try_offer_at(&session,&tools,2,&token,now),OfferStatus::Busy);
+    let finished=work.complete_at(Choice::Select(0),now).ok_or(TestError::Missing("finished"))?;
+    assert_eq!(finished.resolve_at(&session,&tools,1,now)?.map(|c|c.name().to_owned()),Some("fs.read".to_owned()));
+    session.history_mut().push_user_text("new instruction");
+    assert!(finished.resolve_at(&session,&tools,1,now).is_err());
+    Ok(())
+}
+
+#[test]
+fn expired_offer_retains_reservation_until_real_owner_drops_ticket() -> TestResult {
+    use super::port::{OfferStatus,SuggestionPort};
+    use std::time::{Duration,Instant};
+    let mut session=fixture()?;
+    session.history_mut().push_user_text("read the report");
+    let (tools,_,_)=crate::turn_loop::discovery::prepare_model_catalog(&session)?;
+    let (port,mut receiver)=SuggestionPort::new(session.id().clone(),
+        ContentDigest::of(b"read the report"),"approved intent".to_owned(),
+        Duration::from_secs(1),2).ok_or(TestError::Missing("port"))?;
+    let token=session.active_turn_control().ok_or(TestError::Missing("control"))?.cancel_token().clone();
+    let now=Instant::now();
+    let later=now.checked_add(Duration::from_secs(2)).ok_or(TestError::Missing("time"))?;
+    assert_eq!(port.try_offer_at(&session,&tools,1,&token,now),OfferStatus::Enqueued);
+    let work=receiver.try_recv().map_err(|e|TestError::Unexpected(e.to_string()))?;
+    assert!(!work.live_at(later));
+    assert_eq!(port.try_offer_at(&session,&tools,2,&token,later),OfferStatus::Busy);
+    assert!(work.complete_at(Choice::Select(0),later).is_none());
+    assert_eq!(port.try_offer_at(&session,&tools,2,&token,later),OfferStatus::Enqueued);
+    drop(receiver.try_recv().map_err(|e|TestError::Unexpected(e.to_string()))?);
+    assert_eq!(port.try_offer_at(&session,&tools,3,&token,later),OfferStatus::Budget);
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_model_dispatch_enqueues_advice_without_waiting_for_worker() -> TestResult {
+    use super::port::SuggestionPort;
+    use crate::{state_store::InMemoryStateStore,testing::RecordingModelProvider,
+        turn_loop::{run_turn,TurnInput,TurnOutcome}};
+    use std::time::Duration;
+    let mut session=fixture_idle()?;
+    let (port,mut receiver)=SuggestionPort::new(session.id().clone(),
+        ContentDigest::of(b"read the report"),"approved literal intent".to_owned(),
+        Duration::from_secs(2),1).ok_or(TestError::Missing("port"))?;
+    let control=TurnControl::new().with_tool_suggestion_port(Arc::new(port));
+    let provider=RecordingModelProvider::with_response("foreground complete");
+    let store=InMemoryStateStore::new();
+    let result=run_turn(&mut session,&provider,&store,TurnInput::user("read the report").with_control(control)).await?;
+    assert!(matches!(result,TurnOutcome::Completed));
+    let work=receiver.try_recv().map_err(|e|TestError::Unexpected(e.to_string()))?;
+    assert_eq!(work.intent(),"approved literal intent");
+    let recorded=provider.recorded();
+    let request=recorded.iter().find(|r|r.tools.iter().any(|t|t.name()=="fs.read"))
+        .ok_or(TestError::Missing("foreground request"))?;
+    if let Some(done)=work.complete(Choice::Select(0)) {
+        assert!(done.resolve(&session,&request.tools,1).is_err());
+    }
     Ok(())
 }

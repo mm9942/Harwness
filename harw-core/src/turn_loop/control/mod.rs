@@ -218,6 +218,7 @@ pub struct TurnControl {
     history_replaced: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) work_turn: Option<Arc<super::work_turn::WorkTurn>>,
     work_audit: Option<harw_tools::executor::WorkAudit>,
+    tool_suggestion_port: Option<Arc<super::capabilities::tool_suggestion::port::SuggestionPort>>,
     rewind_media: Option<Arc<RewindMediaCheck>>,
     rewrite_replacement_id: Option<harw_types::ItemId>,
     // Only the trusted hosted driver sets source provenance; not model metadata.
@@ -321,11 +322,27 @@ impl TurnControl {
             history_replaced: None,
             work_turn: None,
             work_audit: None,
+            tool_suggestion_port: None,
             rewind_media: None,
             rewrite_replacement_id: None,
             title_seed_human: None,
             title_seed_pending: false,
             dod_taint: crate::dod_taint::DodTaint::new(),
+        }
+    }
+
+    /// Install a bounded, independently admitted local advisory owner for
+    /// this turn. Clones retain the same one-slot mailbox and budget.
+    #[must_use]
+    pub fn with_tool_suggestion_port(mut self,port:Arc<super::capabilities::tool_suggestion::port::SuggestionPort>)->Self {
+        self.tool_suggestion_port=Some(port);
+        self
+    }
+
+    pub(super) fn try_offer_tool_suggestion(&self,session:&AgentSession,tools:&[ToolSpec],round_number:u32) {
+        if let Some(port)=self.tool_suggestion_port.as_ref() {
+            let status=port.try_offer(session,tools,round_number,self.cancel_token());
+            tracing::debug!(?status,"turn_loop.tool_suggestion_offer");
         }
     }
 

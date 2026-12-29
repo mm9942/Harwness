@@ -52,3 +52,32 @@ where E: Engine<Request = Request, Response = Choice>,
     }
     Ok(candidate)
 }
+
+/// Local worker-side inference on the actual bounded core mailbox ticket.
+/// No live session is moved to the worker. The independently admitted worker
+/// owner must verify the live lease and exact literal source. Its result is
+/// only an ordinal; the actual current session rechecks it via Completed.
+pub fn infer_work<E>(
+    model:&NativeModel<E>,package:PackagePin,
+    work:&harw_core::turn_loop::capabilities::tool_suggestion::port::Work,
+    mut current:impl FnMut()->bool,
+)->Result<Choice,Refusal>
+where E:Engine<Request=Request,Response=Choice>,
+{
+    if package.interface!=ContentDigest::of(INTERFACE) { return Err(Refusal::InterfaceMismatch); }
+    if !work.is_live() || !current() { return Err(Refusal::Denied); }
+    let intent=work.intent();
+    if intent.trim().is_empty() || intent.len()>MAX_INTENT_BYTES { return Err(Refusal::InvalidInput); }
+    let scope=work.round().catalog_revision();
+    let advice=model.infer_pinned(scope,package,Request {
+        intent:intent.to_owned(),offers:work.round().offers().to_vec(),
+    }).map_err(Refusal::Model)?;
+    if !work.is_live() || !current() { return Err(Refusal::Stale); }
+    if matches!(advice,Choice::Select(index) if usize::from(index)>=work.round().offers().len()) {
+        return Err(Refusal::InvalidAdvice);
+    }
+    if model.ready_package(scope).map_err(Refusal::Model)?!=package {
+        return Err(Refusal::Model(ModelError::PackageMismatch));
+    }
+    Ok(advice)
+}

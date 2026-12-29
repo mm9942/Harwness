@@ -6,6 +6,8 @@ use crate::turn_loop::{DELEGATE_WAVE_TOOL_NAME, discovery};
 use harw_tools::{ToolSpec, discovery::{Binding, Gate}};
 use harw_types::ContentDigest;
 
+pub mod port;
+
 const MAX_OFFERS: usize = 64;
 const MAX_NAME_BYTES: usize = 256;
 const MAX_HELP_BYTES: usize = 2048;
@@ -30,6 +32,7 @@ pub struct SuggestionRound {
     remaining_calls: u32,
     offers: Vec<Offer>,
     capabilities: Vec<ToolCapability>,
+    wire_digests: Vec<ContentDigest>,
 }
 
 /// A recommendation only, not a ToolCall or ToolCallPermit; the actual
@@ -68,6 +71,7 @@ impl SuggestionRound {
         let current = tool_capabilities(session)?;
         let mut offers = Vec::new();
         let mut capabilities = Vec::new();
+        let mut wire_digests = Vec::new();
         for spec in specs {
             if projection.as_ref().is_some_and(|p| !p.allows_current(session, &spec)) { continue; }
             let Some(cap) = current.iter().find(|cap| cap.name.as_str() == spec.name()) else { continue };
@@ -75,18 +79,36 @@ impl SuggestionRound {
                 || crate::session::tool_binding(session.registry(), spec.name()) != Binding::Bound
                 || session.invocation_gate(&cap.canonical_name) != Gate::CheckAtDispatch
             { continue; }
+            let wire = serde_json::to_vec(&spec).map_err(|_| stale())?;
             let ToolSpec::Function(function) = spec;
             if function.name.as_str().len() > MAX_NAME_BYTES
                 || function.description.len() > MAX_HELP_BYTES || offers.len() == MAX_OFFERS
             { return Ok(None); }
             offers.push(Offer { name: function.name.as_str().to_owned(), description: function.description });
             capabilities.push(cap.clone());
+            wire_digests.push(ContentDigest::of(&wire));
         }
         if live_remaining(session) != Some(remaining_calls)
             || super::registered_tool_revision(session)? != catalog_revision
         { return Err(stale()); }
         if offers.is_empty() { return Ok(None); }
-        Ok(Some(Self { catalog_revision, remaining_calls, offers, capabilities }))
+        Ok(Some(Self { catalog_revision, remaining_calls, offers, capabilities, wire_digests }))
+    }
+
+    /// Verify that every suggestion is on the exact final provider request.
+    /// Additional generated handoffs are not considered; a narrower or changed
+    /// registered descriptor refuses this request rather than revealing it.
+    pub fn capture_for_request(session: &AgentSession, tools: &[ToolSpec]) -> CoreResult<Option<Self>> {
+        let Some(round)=Self::capture(session)? else { return Ok(None) };
+        for (offer,pin) in round.offers.iter().zip(&round.wire_digests) {
+            let mut matching=tools.iter().filter(|s|s.name()==offer.name.as_str());
+            let Some(spec)=matching.next() else { return Ok(None) };
+            if matching.next().is_some() || serde_json::to_vec(spec)
+                .ok().map(|bytes|ContentDigest::of(&bytes))!=Some(*pin) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(round))
     }
 
     pub fn catalog_revision(&self) -> ContentDigest { self.catalog_revision }
