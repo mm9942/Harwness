@@ -95,6 +95,7 @@
 //! als Typ ([`DispatchMetrics`], [`SensorMetrics`], [`WardenMetrics`]),
 //! emittiert nur deren Null-Serien und kann nur deren Serien melden.
 
+pub mod analysis;
 pub mod dod_metrics;
 pub mod error;
 pub mod field;

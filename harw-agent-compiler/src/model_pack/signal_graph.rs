@@ -28,10 +28,14 @@ pub enum StrandKind {
     ModelRouting, InformationPriority, InformationGap, HypothesisFormation, HypothesisComparison,
     ConsistencyReview, AnomalyAssessment, NextAction, InformationSynthesis, EvidenceQuality,
     CounterexampleSearch,
+    Aggregation, DistributionAnalysis, TrendDetection, TendencyAssessment, OutcomeRate,
+    EfficiencyAssessment, RegressionDetection, ResonanceAssessment, CoverageAssessment,
+    CrossSourceCorrelation, UncertaintyAssessment, DataQuality, BaselineComparison,
+    ChangePointDetection,
 }
 
 impl StrandKind {
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 66] = [
         Self::SignalRecognition, Self::Intent, Self::EntityResolution,
         Self::Temporal, Self::Explorer, Self::Relevance, Self::EvidenceRelation,
         Self::Causality, Self::Dependency, Self::Contradiction, Self::Recall,
@@ -64,6 +68,20 @@ impl StrandKind {
         Self::InformationSynthesis,
         Self::EvidenceQuality,
         Self::CounterexampleSearch,
+        Self::Aggregation,
+        Self::DistributionAnalysis,
+        Self::TrendDetection,
+        Self::TendencyAssessment,
+        Self::OutcomeRate,
+        Self::EfficiencyAssessment,
+        Self::RegressionDetection,
+        Self::ResonanceAssessment,
+        Self::CoverageAssessment,
+        Self::CrossSourceCorrelation,
+        Self::UncertaintyAssessment,
+        Self::DataQuality,
+        Self::BaselineComparison,
+        Self::ChangePointDetection,
     ];
 
     /// Baseline activation for a product definition, not an instruction to run.
@@ -78,7 +96,9 @@ impl StrandKind {
             | Self::DreamContextReview | Self::ToolDiscovery | Self::ToolSchemaBinding
             | Self::ToolArgumentPlanning | Self::WorkbenchContext | Self::ModelRouting
             | Self::HypothesisFormation | Self::HypothesisComparison | Self::NextAction
-            | Self::InformationSynthesis | Self::CounterexampleSearch => Activation::OnDemand,
+            | Self::InformationSynthesis | Self::CounterexampleSearch
+            | Self::CrossSourceCorrelation | Self::BaselineComparison
+            | Self::ResonanceAssessment => Activation::OnDemand,
             _ => Activation::OnSignal,
         }
     }

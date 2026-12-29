@@ -44,8 +44,8 @@ may be deterministic, neural or hybrid.
 | MemoryContextReview | role-specific admitted fact metadata and optional current counts | context review advice or abstain | native memory_features |
 | DreamContextReview | separately admitted Dream feature metadata and optional counts | context review advice or abstain, not consolidation | native memory_features |
 
-There are 52 semantic families: 26 initial families, two separate context
-reviews and 24 further system and informational paths. The 26 FeatureRow
+There are 66 semantic families: 26 initial families, two separate context
+reviews, 24 further system and informational paths and 14 analytical paths. The 26 FeatureRow
 slots are unrelated to the number or identity of graph strands.
 
 ### Execution and information paths
@@ -81,12 +81,64 @@ permission engine may be created in the model.
 | EvidenceQuality | source provenance, freshness and limitations; evidence assessment | actual source owner and verifier |
 | CounterexampleSearch | claim, dependencies and alternatives; counterexample candidate | admitted retrieval or reasoning |
 
+### Analytical pathways across internal and external data
+These semantic families are distinct from source retrieval and from each
+other. A successful process can steadily become less efficient; a statistical
+tendency can indicate a new question without proving causation or failure.
+The compiler catalog declares the pathways, not a trained expert or an
+automatic cross-user analytics service.
+
+| Strand | Own processing requirement and output |
+|---|---|
+| Aggregation | admitted observations with exact scope/cohort/method; bounded window summary plus coverage |
+| DistributionAnalysis | comparable samples and observation shape; distribution/tail statistics, not just mean |
+| TrendDetection | independently comparable ordered windows; descriptive direction or unknown |
+| TendencyAssessment | multiple windows and uncertainty; persistent tendency hypothesis, not a single delta |
+| OutcomeRate | independently observed terminal outcomes; numerator, denominator, unknown and cancellation |
+| EfficiencyAssessment | verified outcome and measured resources including unsuccessful work; cost per successful effect |
+| RegressionDetection | matched baseline and current behavior; regression candidate with changed dimensions |
+| ResonanceAssessment | observed feedback, repeated oscillation or reinforcing/attenuating response; hypothesis and competing explanations |
+| CoverageAssessment | expected versus observed inputs and outputs; missing coverage, no invented zero |
+| CrossSourceCorrelation | independently admitted related series; aligned relationship hypothesis, not causation |
+| UncertaintyAssessment | missingness, measurement quality and alternatives; explicit uncertainty, not a blended score |
+| DataQuality | source validation and sampling method; duplicate, missing, inconsistent, unrepresentable or stale observation |
+| BaselineComparison | exact comparison cohort/method, non-overlapping intervals; difference and limits |
+| ChangePointDetection | ordered observations and retained context; candidate change in regime and reviewed boundary |
+
+`harw-observe::analysis` is the first deterministic analytical input layer.
+It reuses the actual `MetricKey`, `MetricKind`, `MetricValue` and unit
+contracts, without modifying their existing wire shapes or telemetry routing.
+Its numeric windows require source-owned scope/cohort/method pins, explicit
+expected cardinality, ordered samples, fixed resource bound, missingness and
+finite values. Counter levels are not added; the increment/rate comparison
+uses exact integers, and missing samples or counter regression invalidate the
+delta. Scalar min/max/mean and sample counts are separate. The direction
+comparison refuses overlapping or different cohorts/methods, incompatible
+metrics and incomplete data. It is not a significance test, causal conclusion,
+anomaly score, or a full distribution analysis.
+
+The work-specific input is a separate typed actual-attempt window:
+success/failure/cancellation/unknown, missing attempts, cost measurement
+coverage and resource unit remain independent. It counts cost of failed and
+cancelled attempts as well as successful ones; zero successes or missing
+cost/outcome makes the cost-per-success unknown. Duplicate attempt identities,
+even across compared windows, are refused. Ratios preserve integer evidence
+and exact comparisons. The scope/cohort/method and record identities are
+host-only correlation fields, not proofs; the source owner must independently
+verify actual receipts, identity, admission, purpose, freshness and sampling.
+No raw telemetry or external record is fetched, exported or shared by this
+module. An external data owner may project admitted data into the same
+arithmetic contract but cannot commingle unrelated tenant/cohort observations
+or bypass the existing export gate. The neural pathways will consume bounded
+reviewed projections, not raw credentials or unrelated private data. No
+actual production owner or model ABI is added by this deterministic slice.
+
 ### Cross-strand diagnostics
 `DiagnosticSignal` identifies the observed strand, exact observation digest
 and diagnostic kind (missing observation, contradiction, temporal mismatch,
 ambiguity, unexpected transition, distribution shift, resource deviation,
 invalid binding, inconsistent outcome or unknown). Matching the reference
-is a correlation check, not an authenticated finding. Any of the 52 strands
+is a correlation check, not an authenticated finding. Any of the 66 strands
 may report a diagnostic candidate without implicitly starting AnomalyAssessment
 or DoD. Consumers verify the original observation and distinguish a semantic
 inconsistency from a statistical deviation or an actual security incident.
@@ -132,6 +184,7 @@ goal completion.
 | SessionContextV1 | Relevance | Checked generic ModelIr/link; distinct ABI endpoint domain |
 | DirectContextV1 | Relevance | Checked RelationIR/layout/pack; offline preflight reports profile; typed RelationFactory retains it. No model constructed or production capture established |
 | Memory/Dream FeatureRow layouts | MemoryContextReview / DreamContextReview | Distinct checked product and exact native layout conversion; local preflight and typed factory with explicit owner-bound one-shot review. No automatic production scheduler/host or Dream consolidation |
+| Admitted numeric windows and work-attempt windows | Aggregation / TrendDetection / OutcomeRate / EfficiencyAssessment / CoverageAssessment / BaselineComparison | Pure harw-observe analysis; no model package, installed owner or data fetching |
 | AgentIR-bound live registered catalog | ToolSelection | Core suggestion snapshot/revalidation; optional local native typed review; no compiled pack, owner invocation or execution |
 | EvidenceRelation Memory/Dream/Work | EvidenceRelation | Purpose-specific bridge only; source owner and product declaration not yet wired |
 
@@ -246,3 +299,7 @@ ToolSelection: three new core fixtures and one graph diagnostic fixture are
 written but not run. The native typed review has no actual model weights,
 production caller or compiled product yet. New catalog entries have no implicit
 bindings. Existing V1 graph data remains valid; no old strand is renamed.
+
+Analytical source fixtures: seven tests written (missing/zero, cohort mismatch,
+exact counter/reset, invalid samples, unequal efficiency, unknown/duplicate
+attempts, replayed attempt across windows); no Rust execution or model run.
