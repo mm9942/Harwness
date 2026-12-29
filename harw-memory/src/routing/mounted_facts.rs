@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -74,19 +74,51 @@ impl NativeClaimDirectory {
         Ok(())
     }
 
-    fn read(&self, relative: &Path) -> io::Result<(File, Vec<u8>)> {
+    fn read(&self, relative: &Path) -> io::Result<(File, Vec<u8>, ClaimFileVersion)> {
         self.check_current()?;
         let record = harw_fsutil::open_beneath(
             self.facts.as_fd(), relative, harw_fsutil::OpenMode::read_only(),
         )?;
-        self.check_record(relative, &record)?;
+        let (bytes, version) = self.read_snapshot(relative, &record)?;
+        Ok((record, bytes, version))
+    }
+
+    fn read_snapshot(&self, relative: &Path, mut record: &File)
+        -> io::Result<(Vec<u8>, ClaimFileVersion)>
+    {
+        self.check_record(relative, record)?;
+        let before = ClaimFileVersion::of(record)?;
+        record.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::new();
-        (&record).take(crate::facts::MAX_RECALL_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        (&mut record).take(crate::facts::MAX_RECALL_BYTES as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > crate::facts::MAX_RECALL_BYTES {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.check_record(relative, &record)?;
-        Ok((record, bytes))
+        self.check_record(relative, record)?;
+        if ClaimFileVersion::of(record)? != before || before.len != bytes.len() as u64 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok((bytes, before))
+    }
+}
+
+/// A descriptor may retain its identity while a writer changes its content.
+/// Include change and modification times, and compare the bounded bytes too.
+/// This fences the two observation points, not all future filesystem writes.
+#[derive(PartialEq, Eq)]
+struct ClaimFileVersion {
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+impl ClaimFileVersion {
+    fn of(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            len: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
     }
 }
 
@@ -443,10 +475,15 @@ impl<'store> MountedFactSource<'store> {
         let relative = PathBuf::from(format!("{name}.md"));
         let opened = directory.read(&relative);
         if !current_claim_access(&check) { return Err(NativeClaimRefusal::Denied); }
-        let (descriptor, bytes) = opened.map_err(|_| NativeClaimRefusal::Unreadable)?;
+        let (descriptor, bytes, version) = opened.map_err(|_| NativeClaimRefusal::Unreadable)?;
         // A grant callback can itself cross a scheduling boundary. Recheck
-        // the actual file and the original directory after that callback.
-        directory.check_record(&relative, &descriptor).map_err(|_| NativeClaimRefusal::Unreadable)?;
+        // the original descriptor, directory and bounded content after it.
+        // An in-place write does not create a new inode.
+        let (current_bytes, current_version) = directory.read_snapshot(&relative, &descriptor)
+            .map_err(|_| NativeClaimRefusal::Unreadable)?;
+        if current_bytes != bytes || current_version != version {
+            return Err(NativeClaimRefusal::Stale);
+        }
         let origin = self.store.origin_label().ok_or(NativeClaimRefusal::Unreadable)?;
         let snapshot = FactStore::decode_mounted_native_recall(
             name, &bytes, origin, time::OffsetDateTime::now_utc(),
@@ -813,6 +850,30 @@ mod tests {
         assert_eq!(calls, 2);
         assert!(matches!(stale, Err(NativeClaimRefusal::Unreadable)));
         std::fs::remove_file(&retired_record).map_err(ctx("remove retired record"))?;
+
+        // A writer can keep the same inode while changing the selected bytes.
+        // File identity alone does not prove that the earlier revision is current.
+        let original_bytes = std::fs::read(&record_path).map_err(ctx("original bytes"))?;
+        let original_inode = std::fs::metadata(&record_path).map_err(ctx("inode"))?.ino();
+        let mut calls = 0;
+        let mut write_result = Ok(());
+        let stale = mount.read_native_claim("allowed-note", SOURCE.storage_node, selection, |check| {
+            calls += 1;
+            if calls == 2 {
+                let mut changed = original_bytes.clone();
+                changed[0] ^= 1; // Same length and same inode, different bytes.
+                write_result = std::fs::write(&record_path, &changed);
+            }
+            allowed(check)
+        });
+        write_result.map_err(ctx("in-place write during check"))?;
+        assert_eq!(calls, 2);
+        assert_eq!(std::fs::metadata(&record_path).map_err(ctx("same inode"))?.ino(), original_inode);
+        assert!(matches!(stale, Err(NativeClaimRefusal::Stale)));
+        std::fs::write(&record_path, original_bytes).map_err(ctx("restore record bytes"))?;
+        assert!(mount.read_native_claim("allowed-note", SOURCE.storage_node, selection,
+            allowed).is_ok());
+
         fact.body.push_str(" changed");
         store.write_with_terms(&fact, normal).map_err(ctx("revise"))?;
         assert!(matches!(mount.read_native_claim("allowed-note", SOURCE.storage_node, selection,
