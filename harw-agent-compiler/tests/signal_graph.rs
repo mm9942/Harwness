@@ -33,9 +33,9 @@ fn check(graph: &SignalGraph) -> Result<CheckedGraph, GraphError> {
 }
 
 #[test]
-fn catalog_distinguishes_all_28_families() {
-    assert_eq!(StrandKind::ALL.len(), 28);
-    assert_eq!(StrandKind::ALL.into_iter().collect::<std::collections::BTreeSet<_>>().len(), 28);
+fn catalog_distinguishes_all_52_families() {
+    assert_eq!(StrandKind::ALL.len(), 52);
+    assert_eq!(StrandKind::ALL.into_iter().collect::<std::collections::BTreeSet<_>>().len(), 52);
     assert_eq!(StrandKind::Consolidation.default_activation(), Activation::IdleWindow);
 }
 
@@ -118,4 +118,20 @@ fn hosted_budget_cannot_be_inherited_by_other_strands() {
     let mut g = graph();
     g.strands[0].budget = BudgetPolicy::Inherited(HostBudget { inherit: HostBudgetKind::HostedWorkV1 });
     assert_eq!(check(&g).err(), Some(GraphError::Declaration));
+}
+
+#[test]
+fn diagnostic_origin_is_per_strand_not_an_implicit_dod_activation() {
+    for source in StrandKind::ALL {
+        let signal = DiagnosticSignal {
+            source, observation: pin("observed revision"), kind: DiagnosticKind::Contradiction,
+        };
+        assert!(signal.matches(source, pin("observed revision")));
+        assert!(!signal.matches(source, pin("different revision")));
+        let narrowed = SignalGraph::product_profile(pin("owner"), vec![node(source)]);
+        assert_eq!(narrowed.strands.len(), 1);
+    }
+    assert_eq!(StrandKind::ToolArgumentPlanning.default_activation(), Activation::OnDemand);
+    assert_eq!(StrandKind::JobLifecycle.default_activation(), Activation::OnSignal);
+    assert_eq!(StrandKind::HypothesisComparison.default_activation(), Activation::OnDemand);
 }

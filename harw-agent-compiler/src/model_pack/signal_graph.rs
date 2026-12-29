@@ -22,10 +22,16 @@ pub enum StrandKind {
     Generalization, GoalProgress, PlanAdaptation, WorkState, ToolSelection,
     Resource, Delegation, OutcomeReview, ErrorLearning, Escalation, Anomaly,
     InformationFlow, SelfEvaluation, DensityBoiling, MemoryContextReview, DreamContextReview,
+    ToolDiscovery, ToolSchemaBinding, ToolArgumentPlanning, InvocationEligibility,
+    DelegationEligibility, DelegationGrantReview, ElevationRequestReview, ShellExecutionReview,
+    JobAdmission, JobLifecycle, ExecutionReceipt, WorkbenchContext, WorkbenchEffectReview,
+    ModelRouting, InformationPriority, InformationGap, HypothesisFormation, HypothesisComparison,
+    ConsistencyReview, AnomalyAssessment, NextAction, InformationSynthesis, EvidenceQuality,
+    CounterexampleSearch,
 }
 
 impl StrandKind {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 52] = [
         Self::SignalRecognition, Self::Intent, Self::EntityResolution,
         Self::Temporal, Self::Explorer, Self::Relevance, Self::EvidenceRelation,
         Self::Causality, Self::Dependency, Self::Contradiction, Self::Recall,
@@ -34,6 +40,30 @@ impl StrandKind {
         Self::Delegation, Self::OutcomeReview, Self::ErrorLearning, Self::Escalation,
         Self::Anomaly, Self::InformationFlow, Self::SelfEvaluation, Self::DensityBoiling,
         Self::MemoryContextReview, Self::DreamContextReview,
+        Self::ToolDiscovery,
+        Self::ToolSchemaBinding,
+        Self::ToolArgumentPlanning,
+        Self::InvocationEligibility,
+        Self::DelegationEligibility,
+        Self::DelegationGrantReview,
+        Self::ElevationRequestReview,
+        Self::ShellExecutionReview,
+        Self::JobAdmission,
+        Self::JobLifecycle,
+        Self::ExecutionReceipt,
+        Self::WorkbenchContext,
+        Self::WorkbenchEffectReview,
+        Self::ModelRouting,
+        Self::InformationPriority,
+        Self::InformationGap,
+        Self::HypothesisFormation,
+        Self::HypothesisComparison,
+        Self::ConsistencyReview,
+        Self::AnomalyAssessment,
+        Self::NextAction,
+        Self::InformationSynthesis,
+        Self::EvidenceQuality,
+        Self::CounterexampleSearch,
     ];
 
     /// Baseline activation for a product definition, not an instruction to run.
@@ -45,9 +75,40 @@ impl StrandKind {
             Self::Consolidation | Self::Generalization | Self::SelfEvaluation
             | Self::DensityBoiling => Activation::IdleWindow,
             Self::Explorer | Self::Recall | Self::ToolSelection | Self::MemoryContextReview
-            | Self::DreamContextReview => Activation::OnDemand,
+            | Self::DreamContextReview | Self::ToolDiscovery | Self::ToolSchemaBinding
+            | Self::ToolArgumentPlanning | Self::WorkbenchContext | Self::ModelRouting
+            | Self::HypothesisFormation | Self::HypothesisComparison | Self::NextAction
+            | Self::InformationSynthesis | Self::CounterexampleSearch => Activation::OnDemand,
             _ => Activation::OnSignal,
         }
+    }
+}
+
+/// Cross-cutting diagnostic candidates. A semantic inconsistency is not
+/// necessarily a security finding, and a statistical deviation is not
+/// by itself a contradiction. Any strand may report these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiagnosticKind {
+    MissingObservation, Contradiction, TemporalMismatch, Ambiguity,
+    UnexpectedTransition, DistributionShift, ResourceDeviation,
+    InvalidBinding, InconsistentOutcome, Unknown,
+}
+
+/// Host-correlated observation reference. This describes a diagnostic
+/// candidate, not an authenticated receipt, an alarm or an instruction.
+/// A consumer still verifies the actual originating observation and policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticSignal {
+    pub source: StrandKind,
+    pub observation: ArtifactDigest,
+    pub kind: DiagnosticKind,
+}
+impl DiagnosticSignal {
+    #[must_use]
+    pub fn matches(self, source: StrandKind, observation: ArtifactDigest) -> bool {
+        self.source == source && self.observation == observation && nonzero(observation)
     }
 }
 

@@ -44,9 +44,54 @@ may be deterministic, neural or hybrid.
 | MemoryContextReview | role-specific admitted fact metadata and optional current counts | context review advice or abstain | native memory_features |
 | DreamContextReview | separately admitted Dream feature metadata and optional counts | context review advice or abstain, not consolidation | native memory_features |
 
-There are 26 initial semantic families plus two additional purpose-specific
-context-review strands. The existing FeatureRow has 26 slots: that width is
-unrelated to the number or identity of graph strands.
+There are 52 semantic families: 26 initial families, two separate context
+reviews and 24 further system and informational paths. The 26 FeatureRow
+slots are unrelated to the number or identity of graph strands.
+
+### Execution and information paths
+The following additions are declarations, not installed engines or new
+authorities. Where the source owner already deterministically decides the
+actual operation, the neural path can only suggest or evaluate; no duplicate
+permission engine may be created in the model.
+
+| Strand | Typical admitted input and output | Existing owner or next seam |
+|---|---|---|
+| ToolDiscovery | current catalog, query; offered references or absent | core turn-loop discovery |
+| ToolSchemaBinding | exact provider descriptor and AgentIR pin; bound/stale/missing | registry, compiled tool surface |
+| ToolArgumentPlanning | selected tool and required outcome; proposed typed arguments or abstain | actual dispatcher validates schema and arguments |
+| InvocationEligibility | current selection and known prerequisite; missing prerequisite or candidate | session invocation gate, real guard and meter |
+| DelegationEligibility | goal, current roles and delegable ceiling; suitable target or none | child controller, assigned spawner |
+| DelegationGrantReview | proposed scope and parent ceiling; scope gap or review request | temporary rights book, checked_grant, activate/revoke |
+| ElevationRequestReview | admitted exact request, need and current context; proposal/abstention | host permit/interactive sudo owner, never a secret |
+| ShellExecutionReview | requested operation, execution class, outcome; uncertainty or policy question | shell.exec sandbox and host escalation gate |
+| JobAdmission | typed job proposal, permitted resources; admissibility advice | job runtime coordinator and lease owner |
+| JobLifecycle | observed attempts/start/stop/drain; state and missing transitions | job-core lifecycle, job-runtime coordinator |
+| ExecutionReceipt | typed call/exit/effect evidence; outcome or missing receipt | JobStore and actual call meter/verification |
+| WorkbenchContext | scoped workbench observations; relevant context references | WorkbenchContextProvider and current revision |
+| WorkbenchEffectReview | approved scope and proposed effect; review candidate | harw-ops Workbench effect owner |
+| ModelRouting | admitted provider/host capabilities and cost; bounded model proposal | WorkDriver routing, adapter inventory |
+| InformationPriority | intent, observations and competing information; ranked significance | information analysis, not a tool invocation |
+| InformationGap | required knowledge vs admitted facts; missing question/unknown | Explorer or independent reasoning |
+| HypothesisFormation | observations, relations and uncertainty; candidate explanations | semantic model, no effect |
+| HypothesisComparison | distinct hypotheses and evidence; support/refute/undetermined | EvidenceRelation, independent review |
+| ConsistencyReview | conflicting statements, temporal context; inconsistency candidate | any strand, semantic analysis |
+| AnomalyAssessment | scoped diagnostic and context; class, evidence gap, suspected deviation | any strand; DoD only for admitted host-security evidence |
+| NextAction | current goal, information, state and constraints; suggested next step or stop | WorkDriver or purely informational reasoning |
+| InformationSynthesis | admitted evidence and alternatives; connected findings with provenance | Diary, Dream, research/information output |
+| EvidenceQuality | source provenance, freshness and limitations; evidence assessment | actual source owner and verifier |
+| CounterexampleSearch | claim, dependencies and alternatives; counterexample candidate | admitted retrieval or reasoning |
+
+### Cross-strand diagnostics
+`DiagnosticSignal` identifies the observed strand, exact observation digest
+and diagnostic kind (missing observation, contradiction, temporal mismatch,
+ambiguity, unexpected transition, distribution shift, resource deviation,
+invalid binding, inconsistent outcome or unknown). Matching the reference
+is a correlation check, not an authenticated finding. Any of the 52 strands
+may report a diagnostic candidate without implicitly starting AnomalyAssessment
+or DoD. Consumers verify the original observation and distinguish a semantic
+inconsistency from a statistical deviation or an actual security incident.
+No automatically granted rights, shell commands, or job transitions follow.
+
 
 ## Contract boundaries
 Each strand has independent input/output schema digest, activation condition,
@@ -87,6 +132,7 @@ goal completion.
 | SessionContextV1 | Relevance | Checked generic ModelIr/link; distinct ABI endpoint domain |
 | DirectContextV1 | Relevance | Checked RelationIR/layout/pack; offline preflight reports profile; typed RelationFactory retains it. No model constructed or production capture established |
 | Memory/Dream FeatureRow layouts | MemoryContextReview / DreamContextReview | Distinct checked product and exact native layout conversion; local preflight and typed factory with explicit owner-bound one-shot review. No automatic production scheduler/host or Dream consolidation |
+| AgentIR-bound live registered catalog | ToolSelection | Core suggestion snapshot/revalidation; optional local native typed review; no compiled pack, owner invocation or execution |
 | EvidenceRelation Memory/Dream/Work | EvidenceRelation | Purpose-specific bridge only; source owner and product declaration not yet wired |
 
 The shared BoundProfile builder only accepts actual already checked component
@@ -99,6 +145,45 @@ resource bounds and live source/admission checks remain runtime obligations.
 Optional absent, forbidden and unsupported components are not declared installed.
 There are no automatic cross-strand edges in the existing V1 manifests. A
 specific future profile must explicitly declare and verify them.
+
+## Vertical execution contract
+Pinned source reviewed at ac6173e5959f1a8aa62a4c91be5c5c41064a4e24:
+`harw-agent-dsl/src/executable.rs` computes a real AgentIR snapshot, tool
+surface, authority ceiling and spawn contract. In
+`harw-core/src/turn_loop/discovery.rs`, the catalog binds source/provider
+identity, complete descriptor, AgentIR, invocation gate, current turn and
+exposure epoch. The new `capabilities::tool_suggestion::SuggestionRound`
+reads that live exposed catalog, checks current bound executors/permission
+classification/remaining live tool budget and refuses a stale or denied
+selection. Its output is a typed ordinal resolving only to a candidate;
+it never constructs a ToolCall or charges the budget. The optional
+`harw-native-model-bridge/tool-selection` engine takes only reviewed intent
+and already visible help, no host identity, rights, credentials, or arguments.
+The owner must enforce the actual read/inference lease, deadline and
+per-purpose source before and after the synchronous call. The fixed cap
+refuses oversized inputs instead of silently truncating policy-bearing help.
+A future bounded query/page selector can choose a narrower catalog; users
+do not author these declarations on each turn.
+
+Actual execution is separate:
+- `harw-core/src/child_controller/delegation_rights.rs` checks authorized
+  targets and suitability, specific temporary grant activation and revocation.
+  A right to pass on a tool is not a right to invoke it, and neither grants
+  delegation or sub-orchestrator appointment automatically.
+- `harw-tool-shell/src/sudo.rs` registers the dedicated approved host
+  operation only with its prompt owner; shell execution and elevation remain
+  separate. The model may suggest a review of a permitted operation, but a
+  suggestion cannot become approval or access authentication material.
+- `harw-core/src/tool_call_meter.rs` owns the dispatcher-side reservation
+  and lifetime fence; actual effect admission and JobStore receipt remain
+  downstream of the guard, never encoded by prediction.
+- `harw-job-core/src/lifecycle.rs`, `lease.rs`, `outcome.rs` and the
+  runtime coordinator distinguish admission, actual execution, cancellation,
+  exit and verified outcome.
+- `harw-registry-defaults/src/workbench_tools.rs` has scoped read/context
+  providers and checked revision. `harw-ops/src/workbench/app_effect.rs`
+  is a separate effect review owner. The next steps connect typed observations
+  to reviewed offers, not raw records and not new effect entry points.
 
 ## Integration plan
 1. The compiler-side signal graph types and tests are the first source layer.
@@ -134,7 +219,9 @@ specific future profile must explicitly declare and verify them.
    prove the zero-observation and ordinary-success paths separately.
    Bind EvidenceRelation and actual production owners next. Prove
    cold start and ordinary Goal/Plan flow without any per-turn declarations.
-4. Add per-strand test fixtures, conditional activation, same/next-cycle
+4. Register the separate ToolSelection product and bind the actual live model
+   owner; then wire the above deterministic effect and informational producers.
+   Add per-strand test fixtures, conditional activation, same/next-cycle
    execution owners, failure/abstention masks, and prove no rights are added.
    Measure independently before merging/splitting computational backends.
 5. Increase the graph incrementally; no always-running 26-agent deployment and
@@ -154,3 +241,8 @@ Three more EvidenceRelation regression fixtures cover shared subject revision,
 re-versioned echo/wrong subject/same producer, and changed provenance after
 inference; authored, not executed. No actual model execution, other provider
 installation or training is established.
+
+ToolSelection: three new core fixtures and one graph diagnostic fixture are
+written but not run. The native typed review has no actual model weights,
+production caller or compiled product yet. New catalog entries have no implicit
+bindings. Existing V1 graph data remains valid; no old strand is renamed.

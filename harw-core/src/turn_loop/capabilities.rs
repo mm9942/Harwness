@@ -5,6 +5,8 @@ use harw_tools::{ToolName, ToolSpec};
 use harw_types::ContentDigest;
 use serde::Serialize;
 
+pub mod tool_suggestion;
+
 use crate::error::{CoreError, CoreResult};
 use crate::mode::InteractionMode;
 use crate::session::AgentSession;

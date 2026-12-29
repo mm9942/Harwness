@@ -133,3 +133,7 @@ pub mod work_state;
 /// Linux prerequisites and native engine lifecycle on an isolated job worker.
 #[cfg(feature = "os-lifecycle")]
 pub mod os_lifecycle;
+
+/// Live AgentIR-bound advisory catalog selection, never a tool dispatcher.
+#[cfg(feature = "tool-selection")]
+pub mod tool_selection;
