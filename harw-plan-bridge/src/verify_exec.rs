@@ -515,6 +515,13 @@ fn completion_binding<I>(
     )).ok()?))
 }
 
+/// Operational disposition of an independently reread normal verifier exit.
+/// This is distinct from whether the declared verification expectation was
+/// met. A normal exit of 7 can be `Failed` here and pass an expected-7 step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetainedProcessDisposition { Succeeded, Failed }
+
 /// Recheck one retained verifier result without constructing a coordinator,
 /// reading command output, starting a job or touching the workspace.
 /// The caller has already checked the journal, owner, project and task.
@@ -523,10 +530,21 @@ pub fn retained_command_matches(
     home: &Path, workspace: &Path, raw: &str, job: &harw_types::WorkId,
     attempt: &harw_job_runtime::AttemptId, code: i32, expected: ContentDigest,
 ) -> bool {
+    retained_command_disposition(home, workspace, raw, job, attempt, code, expected).is_some()
+}
+
+/// Return the actual terminal attempt disposition only after the same exact
+/// store, input, completion, normal-exit and sidecar checks. Missing or
+/// unverifiable receipts have no disposition; they are not failed criteria.
+#[must_use]
+pub fn retained_command_disposition(
+    home: &Path, workspace: &Path, raw: &str, job: &harw_types::WorkId,
+    attempt: &harw_job_runtime::AttemptId, code: i32, expected: ContentDigest,
+) -> Option<RetainedProcessDisposition> {
     use harw_job_runtime::coordinator::{ATTEMPTS_SIDECAR, AttemptRecord, attempt_id_for};
     use harw_job_runtime::{CoordinatorConfig, RunnerId, StoredJob};
     use harw_job_store::RecordStore;
-    let read = || -> Option<()> {
+    let read = || -> Option<RetainedProcessDisposition> {
         if attempt_id_for(job, 1).ok()?.ne(attempt) { return None; }
         let store = RecordStore::<StoredJob>::open_existing_ambient(
             &home.join("jobs").join("verify").join("records"),
@@ -540,9 +558,13 @@ pub fn retained_command_matches(
             || store.load(job.as_str()).ok()? != stored
             || store.read_sidecar(ATTEMPTS_SIDECAR, attempt.as_str()).ok()?? != bytes
         { return None; }
-        Some(())
+        match record.state {
+            LifecycleState::Succeeded => Some(RetainedProcessDisposition::Succeeded),
+            LifecycleState::Failed => Some(RetainedProcessDisposition::Failed),
+            _ => None,
+        }
     };
-    read().is_some()
+    read()
 }
 
 fn retained_exit<I>(
@@ -2855,8 +2877,10 @@ mod tests {
             .sandbox_requirement(SandboxRequirement::Required)
             .build().map_err(ctx("spec"))?;
         let envelope = JobSpecEnvelope::new(spec).map_err(ctx("envelope"))?;
-        for code in [0, 7] {
+        for (expected, code) in [(0, 0), (0, 7), (7, 7)] {
             let mut live = sample_result()?;
+            // Every declaration has its own process identity/fixture receipt.
+            live.job_id = harw_types::WorkId::new();
             live.attempt_id = attempt_id_for(&live.job_id, 1).map_err(ctx("attempt"))?;
             let mut rec = AttemptRecord::<()>::claimed(
                 live.job_id.clone(), live.attempt_id.clone(), owner.clone(), 1, at,
@@ -2897,9 +2921,11 @@ mod tests {
                 checked_command_run(&config, &request, &envelope, row, rec, live.clone())
             };
             let runner = FakeRunner::with(vec![check(&row, &rec, &live)]);
-            let run = run_completed(&executor(runner, dir.path()), &[command("check", 0)])?;
+            let run = run_completed(&executor(runner, dir.path()), &[command("check", expected)])?;
             let mut report = run.steps[0].clone();
-            assert_eq!(report.outcome.is_passed(), code == 0);
+            assert_eq!(report.outcome.is_passed(), code == expected);
+            let expected_disposition = if code == 0 { RetainedProcessDisposition::Succeeded }
+                else { RetainedProcessDisposition::Failed };
             let terminal = report.verified_command_terminal().ok_or(TestError::Missing("terminal"))?;
             assert_eq!(terminal.job, live.job_id);
             assert_eq!(terminal.attempt, live.attempt_id);
@@ -2912,14 +2938,19 @@ mod tests {
             records.create(&row).map_err(ctx("completed job"))?;
             let retained = || retained_command_matches(home.path(), dir.path(), "check",
                 &terminal.job, &terminal.attempt, code, digest);
+            let disposition = || retained_command_disposition(home.path(), dir.path(), "check",
+                &terminal.job, &terminal.attempt, code, digest);
             assert!(!retained());
+            assert_eq!(disposition(), None);
             records.write_sidecar(harw_job_runtime::coordinator::ATTEMPTS_SIDECAR,
                 terminal.attempt.as_str(), &rec.to_bytes().map_err(ctx("encode attempt"))?)
                 .map_err(ctx("write attempt"))?;
             assert!(retained());
+            assert_eq!(disposition(), Some(expected_disposition));
             records.write_sidecar(harw_job_runtime::coordinator::ATTEMPTS_SIDECAR,
                 terminal.attempt.as_str(), b"{}").map_err(ctx("corrupt attempt"))?;
             assert!(!retained());
+            assert_eq!(disposition(), None);
             assert!(retained_exit(&config, "check", &row, &rec, code, digest));
             assert!(!retained_exit(&config, "other", &row, &rec, code, digest));
             assert!(!retained_exit(&config, "check", &row, &rec, code, ContentDigest::of(b"synthetic")));
@@ -2952,7 +2983,7 @@ mod tests {
                 false
             }));
             let VerifyRunOutcome::Completed(stopped) = block_on(prefix.run_observed(
-                &[command("check", 0), command("remaining", 0)], now(), Some(refuse.as_ref()),
+                &[command("check", expected), command("remaining", 0)], now(), Some(refuse.as_ref()),
             ))? else { return Err(TestError::Missing("prefix")) };
             assert_eq!(prefix.runner().seen()?.len(), 1);
             assert_eq!(stopped.skipped, 1);

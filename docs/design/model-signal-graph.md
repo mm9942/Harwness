@@ -497,6 +497,22 @@ Actual execution is separate:
 5. Increase the graph incrementally; no always-running 26-agent deployment and
    no implicit training or confidential cross-user learning.
 
+### Operational process status is not a criterion verdict
+
+The retained verifier owner now returns the actual terminal process disposition
+from the same reread, fenced job and attempt sidecar, rather than only a bool.
+The original live Work and local Dream read paths carry it independently from
+the expected exit, actual exit and deterministic Met/Violated verdict. For an
+independently declared expected 7, normal exit 7 is operationally Failed but the
+expectation is Met; expected 0 versus normal exit 7 is Violated. Missing or
+corrupt attempt sidecars yield no verified projection. The old boolean reader
+remains a compatibility wrapper. Projection commitments use a new version
+because their shape has changed, not a revision of historical receipts.
+The lower-layer fixture now has three independently created declarations and
+process fixture identities, plus missing/corrupt receipt cases; it remains a
+fake-runner/store fixture, not a run through the originating HostedTurnOwner.
+The actual end-to-end owner-positive test and Rust execution remain pending.
+
 ### Mounted project claim, separate from metadata and proof
 
 A MemoryReview claim is now read from the existing `MountedFactSource` as an

@@ -4,7 +4,7 @@ use super::*;
 use harw_job_runtime::AttemptId;
 use harw_plan::Goal;
 use harw_plan_bridge::native_work_state::{HistoricalCheck, project_command_history};
-use harw_plan_bridge::verify_exec::NativeExpectation;
+use harw_plan_bridge::verify_exec::{NativeExpectation, RetainedProcessDisposition};
 use harw_plan_bridge::verify_exec::{StepReport, VerifyOutcome, native_command_step_digest};
 use harw_session_store::job_store::DriverObservation;
 
@@ -594,6 +594,7 @@ pub struct ExpectationProjection {
     expected_exit:i32,
     actual_exit:i32,
     output_truncated:bool,
+    process_disposition:RetainedProcessDisposition,
     result:ExpectationVerdict,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
@@ -610,6 +611,7 @@ impl ExpectationProjection {
     pub fn retained_completion(&self)->ContentDigest { self.retained_completion }
     pub fn expected_exit(&self)->i32 { self.expected_exit }
     pub fn actual_exit(&self)->i32 { self.actual_exit }
+    pub fn process_disposition(&self)->RetainedProcessDisposition { self.process_disposition }
     pub fn result(&self)->&ExpectationVerdict { &self.result }
     pub fn output_truncated(&self)->bool { self.output_truncated }
 }
@@ -617,7 +619,9 @@ impl ExpectationProjection {
 /// Only constructs a projection from an already structurally checked event.
 /// The caller below must also re-read the real retained process receipt;
 /// this helper and the journal alone cannot authenticate a verifier.
-fn expectation_projection(event:&Event,entry:&DriverObservation)->Option<ExpectationProjection> {
+fn expectation_projection(event:&Event,entry:&DriverObservation,
+    process_disposition:RetainedProcessDisposition)->Option<ExpectationProjection> {
+    if (event.actual==0)!=(process_disposition==RetainedProcessDisposition::Succeeded) { return None; }
     let subject=ContentDigest::of(&serde_json::to_vec(&("harw.driver.expectation.subject/v1",
         event.goal.as_ref().map(|g|&g.id),event.plan.as_ref().map(|p|&p.plan_id),
         &event.obligation.kind,&event.obligation.task,event.obligation.criterion,
@@ -634,7 +638,7 @@ fn expectation_projection(event:&Event,entry:&DriverObservation)->Option<Expecta
         subject,subject_revision,claim_record,claim_revision,
         observation_record:entry.digest,observation_revision,retained_completion:event.completion,
         expected_exit:event.obligation.expected,actual_exit:event.actual,
-        output_truncated:event.truncated,
+        output_truncated:event.truncated,process_disposition,
         result:if event.actual==event.obligation.expected { ExpectationVerdict::Met } else { ExpectationVerdict::Violated },
     })
 }
@@ -651,7 +655,7 @@ impl VerifiedLocalLearning {
     /// Bind the independently checked per-observation projection into the
     /// existing one-use review, rather than only the aggregate counts.
     pub(crate) fn commitment(&self)->Option<ContentDigest> {
-        Some(ContentDigest::of(&serde_json::to_vec(&("harw.dream.local-evidence-projection/v1",
+        Some(ContentDigest::of(&serde_json::to_vec(&("harw.dream.local-evidence-projection/v2",
             self.source,&self.observations)).ok()?))
     }
     pub(crate) fn into_summary(self)->Summary { self.summary }
@@ -710,10 +714,10 @@ fn retained_projections(entries:&[DriverObservation],goal:&Goal,home:&std::path:
         let step=steps.get(obligation.step)?;
         let VerificationStep::Command { cmd,expect_exit }=step else { return None };
         if *expect_exit!=obligation.expected || native_command_step_digest(step)?!=obligation.command
-            || !harw_plan_bridge::verify_exec::retained_command_matches(
-                home,workspace,cmd,&event.job,&event.attempt,event.actual,event.completion)
         { return None; }
-        observations.push(expectation_projection(&event,entry)?);
+        let disposition=harw_plan_bridge::verify_exec::retained_command_disposition(
+            home,workspace,cmd,&event.job,&event.attempt,event.actual,event.completion)?;
+        observations.push(expectation_projection(&event,entry,disposition)?);
     }
     Some(observations)
 }
@@ -741,7 +745,7 @@ pub fn claimed_retained_expectations(jobs:&JobStore,row:&StoredJob,token:&LeaseT
     let observations=retained_projections(&before.entries,goal,jobs.root().parent()?,
         workspace.canonical_root(),true)?;
     if claimed_projection(jobs,row,token,goal,plan)?!=before { return None; }
-    let digest=ContentDigest::of(&serde_json::to_vec(&("harw.driver.retained-expectations/v1",
+    let digest=ContentDigest::of(&serde_json::to_vec(&("harw.driver.retained-expectations/v2",
         before.digest,&observations)).ok()?);
     Some(RetainedWorkProjection { digest,observations })
 }
@@ -812,9 +816,10 @@ mod tests {
     // simulated running command. The process owner tests terminal production.
     #[test]
     fn successor_keeps_only_committed_expectations_without_a_worker_summary() -> TestResult {
-        for (wrapped, exit) in [
-            (false, None), (false, Some(7)), (false, Some(0)),
-            (true, None), (true, Some(7)), (true, Some(0)),
+        for (wrapped, expected, exit) in [
+            (false, 0, None), (false, 0, Some(7)), (false, 0, Some(0)),
+            (true, 0, None), (true, 0, Some(7)), (true, 0, Some(0)),
+            (false, 7, Some(7)),
         ] {
             let home = tempfile::tempdir().map_err(ctx("home"))?;
             let dir = home.path().join("plans");
@@ -826,7 +831,7 @@ mod tests {
             let mut node = harw_plan::testing::base_node("first-node");
             node.acceptance_criteria.push(Criterion {
                 description: "first".into(),
-                verification: vec![VerificationStep::Command { cmd: "first".into(), expect_exit: 0 }],
+                verification: vec![VerificationStep::Command { cmd: "first".into(), expect_exit: expected }],
             });
             plans.apply(PlanAction::AddNode { node }, "test").map_err(ctx("node"))?;
             plans.apply(PlanAction::BindGoal { goal_id: "original".into() }, "test")
@@ -840,7 +845,7 @@ mod tests {
                 updated_at: time::OffsetDateTime::UNIX_EPOCH, tenant: Some(tenant.clone()),
                 acceptance_criteria: ["first", "remaining"].into_iter().map(|name| Criterion {
                     description: name.into(),
-                    verification: vec![VerificationStep::Command { cmd: name.into(), expect_exit: 0 }],
+                    verification: vec![VerificationStep::Command { cmd: name.into(), expect_exit: if name == "first" { expected } else { 0 } }],
                 }).collect(),
             };
             let source = Source::capture(Some(&goal), Some(&plan)).ok_or(TestError::Missing("pin"))?;
@@ -944,7 +949,7 @@ mod tests {
                 let (checks, _) = claimed.ok_or(TestError::Missing("current history"))?;
                 let first = match exit {
                     None => HistoricalCheck::Unknown,
-                    Some(0) => HistoricalCheck::Met,
+                    Some(code) if code==expected => HistoricalCheck::Met,
                     Some(_) => HistoricalCheck::Violated,
                 };
                 assert_eq!(checks, [first, HistoricalCheck::Unknown]);
@@ -959,8 +964,11 @@ mod tests {
                     let event: Event = serde_json::from_slice(&item.payload).map_err(ctx("entry"))?;
                     // Synthetic journal fixtures exercise projection identity
                     // only. They are NOT independently verified local evidence.
-                    let projection=expectation_projection(&event,item)
+                    let process=if event.actual==0 { RetainedProcessDisposition::Succeeded }
+                        else { RetainedProcessDisposition::Failed };
+                    let projection=expectation_projection(&event,item,process)
                         .ok_or(TestError::Missing("expectation projection"))?;
+                    assert_eq!(projection.process_disposition(),process);
                     assert_eq!(projection.expected_exit,event.obligation.expected);
                     assert_eq!(projection.actual_exit,event.actual);
                     assert_eq!(projection.retained_completion,event.completion);
@@ -969,7 +977,7 @@ mod tests {
                     let mut rerecorded=(*item).clone();
                     rerecorded.digest=ContentDigest::of(b"synthetic new journal record");
                     rerecorded.revision+=1;
-                    let other=expectation_projection(&event,&rerecorded)
+                    let other=expectation_projection(&event,&rerecorded,process)
                         .ok_or(TestError::Missing("new record projection"))?;
                     assert_eq!(other.subject,projection.subject);
                     assert_eq!(other.subject_revision,projection.subject_revision);
@@ -982,7 +990,7 @@ mod tests {
                     assert!(project_local(&[(*item).clone(),rerecorded],&source,&plan,start,reader,&live).is_none());
                     let mut later:Event=serde_json::from_slice(&item.payload).map_err(ctx("entry"))?;
                     if let Some(goal)=later.goal.as_mut() { goal.revision+=1; }
-                    let changed=expectation_projection(&later,item)
+                    let changed=expectation_projection(&later,item,process)
                         .ok_or(TestError::Missing("changed subject revision"))?;
                     assert_eq!(changed.subject,projection.subject);
                     assert_ne!(changed.subject_revision,projection.subject_revision);
@@ -1016,7 +1024,7 @@ mod tests {
             assert_eq!(view.revision, Some(plan.revision.next().value()));
             let counts = (view.met, view.violated, view.unknown);
             match exit {
-                Some(7) => {
+                Some(code) if code!=expected => {
                     assert_eq!(counts, (0, 1, 1));
                     assert_eq!(view.checks, [HistoricalCheck::Violated, HistoricalCheck::Unknown]);
                     assert_eq!(view.first_failure, Some((1, claim.token.epoch, 0, 0)));
