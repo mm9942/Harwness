@@ -2618,24 +2618,6 @@ impl RuntimeAssemblyBuilder {
                 detail: format!("could not discover the project home below the cwd: {error}"),
             }
         })?;
-        // Kontext-Ledger (`[memory] context_ledger`, Standard aus): best-effort
-        // öffnen; ein Fehlschlag schaltet ihn nur für diesen Lauf ab.
-        let context_ledger: Option<Arc<dyn harw_context_ledger::LedgerSink>> =
-            if !isolated_context && config.harness.memory.context_ledger {
-                match harw_context_ledger::FileLedger::open(
-                    &spec.home.join("context-ledger"),
-                    harw_context_ledger::DEFAULT_MAX_BYTES,
-                ) {
-                    Ok(ledger) => Some(Arc::new(ledger)),
-                    Err(error) => {
-                        tracing::warn!(error = %error, "runtime.context_ledger.open_failed");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
         // Addendum F+G: Wächter-Schwellen und Rollen-Reasoning-Gewichtung
         // dieses Laufs — wie der Pitfall-Berater (Schritt 4b) einmalig
         // aufgelöst, damit [`Self::new_root_session`] sie unverändert
@@ -3093,6 +3075,36 @@ impl RuntimeAssemblyBuilder {
         };
         #[cfg(not(target_os = "linux"))]
         let local_project_fact_source = None;
+
+        // Only now is the actual project-memory boundary known. A private
+        // project must never append its context labels to the profile-wide
+        // file ledger. If explicitly enabled, the eligible local root owns
+        // an ephemeral observation sink instead. Other isolated entries
+        // have no such sink and do not fall back to the profile ledger.
+        let local_context_ledger = if !isolated_context && isolated_project
+            && local_project_fact_source.is_some() && config.harness.memory.context_ledger
+        {
+            Some(Arc::new(harw_context_ledger::EphemeralRootLedger::new(root_session_id.as_str())))
+        } else {
+            None
+        };
+        let context_ledger: Option<Arc<dyn harw_context_ledger::LedgerSink>> =
+            if let Some(ledger) = &local_context_ledger {
+                Some(ledger.clone())
+            } else if !isolated_context && !isolated_project && config.harness.memory.context_ledger {
+                match harw_context_ledger::FileLedger::open(
+                    &spec.home.join("context-ledger"),
+                    harw_context_ledger::DEFAULT_MAX_BYTES,
+                ) {
+                    Ok(ledger) => Some(Arc::new(ledger)),
+                    Err(error) => {
+                        tracing::warn!(error = %error, "runtime.context_ledger.open_failed");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
         let pitfall_advisor: Option<Arc<dyn PitfallAdvisor>> = project_facts.clone().map(|store| {
             Arc::new(crate::guard_wiring::MemoryPitfallAdvisor::new(store))
                 as Arc<dyn PitfallAdvisor>
@@ -5273,6 +5285,7 @@ impl RuntimeAssemblyBuilder {
             memory_capture,
             feedback_tracker,
             context_ledger,
+            local_context_ledger,
             diary_recorder,
             guard_policy,
             role_effort_weights,
@@ -9606,6 +9619,8 @@ pub struct RuntimeAssembly {
     /// Kontext-Ledger der Wurzelsitzung (`[memory] context_ledger`), `None`
     /// wenn abgeschaltet oder nicht öffenbar. Nur Labels und Größen.
     context_ledger: Option<Arc<dyn harw_context_ledger::LedgerSink>>,
+    // The exact in-process sink owned solely by this isolated local root.
+    local_context_ledger: Option<Arc<harw_context_ledger::EphemeralRootLedger>>,
     /// Automatische Diary-Einträge der Wurzelsitzung (Plan D3), `None` ohne
     /// `KnowledgeStore`. Steht zusätzlich in [`Self::lifecycle_hooks`]
     /// (Sitzungsende); [`Self::new_root_session`] kettet daraus die
@@ -9769,6 +9784,35 @@ impl RuntimeAssembly {
     #[must_use]
     pub fn local_project_fact_source_revision(&self) -> Option<ContentDigest> {
         self.local_project_fact_source.as_ref()?.current_revision()
+    }
+
+    /// Opaque observation revision for the exact issued local root and
+    /// running turn, using the original root-owned ephemeral sink.
+    /// No label, fact bytes, general recall, model/processor grant, or
+    /// evidence truth is implied. A separate purpose owner must still
+    /// authorize selection and reserve resources before any processing.
+    #[must_use]
+    pub fn local_project_fact_turn_revision(
+        &self, session: &AgentSession, handle: &harw_core::TurnHandle,
+    ) -> Option<ContentDigest> {
+        self.local_context_ledger.as_ref()?;
+        if session.id() != &self.root_session_id || session.parent_session_id().is_some()
+            || !Arc::ptr_eq(self.context_ledger.as_ref()?, session.context_ledger()?)
+        {
+            return None;
+        }
+        let source = self.local_project_fact_source_revision()?;
+        let (activity, sequence) = session.native_context_snapshot(handle)?;
+        let bytes = serde_json::to_vec(&("harw.memory.local-root-turn-observation/v1",
+            source, session.id(), &handle.turn_id, sequence.get(),
+            activity.offered_records, activity.omitted_records, activity.used_records,
+        )).ok()?;
+        if self.local_project_fact_source_revision()? != source
+            || session.native_context_snapshot(handle)? != (activity, sequence)
+        {
+            return None;
+        }
+        Some(ContentDigest::of(&bytes))
     }
 
     /// Name des Projekts, in dessen Leserbereich die Wurzelsitzung lernt.
@@ -10853,6 +10897,9 @@ impl RuntimeAssembly {
         if id == &self.root_session_id {
             if let Some(source) = &self.local_project_fact_source {
                 source.close();
+            }
+            if let Some(ledger) = &self.local_context_ledger {
+                ledger.close();
             }
             if let Some(reader) = &self.local_reader {
                 reader.revoke();
@@ -17021,6 +17068,10 @@ requires = ["fs.read"]"#,
         let isolated = world.folder("garden")?;
         world.isolate(&isolated, Reads::default())?;
         let ordinary = world.folder("ordinary")?;
+        let config_path = world.home.join("profiles/default/config.toml");
+        let mut config_text = std::fs::read_to_string(&config_path).map_err(ctx("profile config"))?;
+        config_text.push_str("\n[memory]\ncontext_ledger = true\n");
+        std::fs::write(&config_path, config_text).map_err(ctx("enable activity"))?;
         let uid = rustix::process::getuid().as_raw();
         let local = |id: u32| Principal::trusted_ingress(
             PrincipalKind::Human, format!("uid:{id}"), IngressSurface::Tui, PermissionTier::Operator,
@@ -17050,7 +17101,28 @@ requires = ["fs.read"]"#,
             assembly.new_root_session(assembly.root_session_id().clone(), events, turn_events, None)
         };
         assert!(assembly.local_project_fact_source_revision().is_none());
-        let _root = open_root(&assembly)?;
+        let mut root = open_root(&assembly)?;
+        assert!(!world.home.join("context-ledger").exists());
+        let ledger = root.session.context_ledger().cloned()
+            .ok_or(TestError::Missing("isolated activity ledger"))?;
+        let turn = root.session.try_start_turn().map_err(ctx("live root turn"))?;
+        assert!(assembly.local_project_fact_turn_revision(&root.session, &turn).is_none());
+        ledger.record(&[harw_context_ledger::LedgerEntry::new(
+            root.session.id().as_str(), turn.turn_id.as_str(),
+            harw_context_ledger::LedgerKind::Offered, "isolated name",
+        )]);
+        let turn_revision = assembly.local_project_fact_turn_revision(&root.session, &turn)
+            .ok_or(TestError::Missing("live isolated turn observation"))?;
+        assert!(!world.home.join("context-ledger").exists());
+        ledger.record(&[harw_context_ledger::LedgerEntry::new(
+            root.session.id().as_str(), turn.turn_id.as_str(),
+            harw_context_ledger::LedgerKind::Used, "isolated name",
+        )]);
+        assert_ne!(assembly.local_project_fact_turn_revision(&root.session, &turn), Some(turn_revision));
+        let foreign = harw_core::TurnHandle {
+            session_id: SessionId::new(), turn_id: turn.turn_id.clone(),
+        };
+        assert!(assembly.local_project_fact_turn_revision(&root.session, &foreign).is_none());
         let source = assembly.local_project_fact_source_revision()
             .ok_or(TestError::Missing("local isolated fact source"))?;
         assert_eq!(assembly.local_project_fact_source_revision(), Some(source));
@@ -17074,7 +17146,11 @@ requires = ["fs.read"]"#,
         assert!(other.services().service_map(ServiceSurface::Slash)
             .get::<Arc<ProjectReviewHost>>().is_some_and(|second| !Arc::ptr_eq(host, second)));
         let wrong_user = build(&isolated, local(uid.wrapping_add(1)), true)?;
+        assert!(wrong_user.context_ledger.is_none());
+        assert!(!world.home.join("context-ledger").exists());
         let ordinary_root = build(&ordinary, local(uid), true)?;
+        assert!(ordinary_root.context_ledger.is_some());
+        assert!(world.home.join("context-ledger").is_dir());
         assert!(wrong_user.local_project_fact_source_revision().is_none());
         assert!(ordinary_root.local_project_fact_source_revision().is_none());
         let no_jobs = build(&isolated, local(uid), false)?;
@@ -17099,6 +17175,8 @@ requires = ["fs.read"]"#,
         assert_eq!(assembly.local_project_fact_source_revision(), Some(before_close));
         assembly.close_session(assembly.root_session_id());
         assert!(assembly.local_project_fact_source_revision().is_none());
+        assert!(assembly.local_project_fact_turn_revision(&root.session, &turn).is_none());
+        assert!(ledger.observed_turn_snapshot(root.session.id().as_str(), turn.turn_id.as_str()).is_none());
         // A new assembly of the same durable session is a new source admission
         // generation, never a continuation of the previous live owner.
         let mut builder = builder_at(EntryKind::Tui, &world.home, &isolated);
