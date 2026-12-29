@@ -1,7 +1,11 @@
 //! Shared preflight for the explicitly selected embedded WorkState product.
 //! These limits apply to this build path only. They are chosen from the
 //! compiler's artifact bounds, not imposed on arbitrary model contracts.
-use super::{ArtifactDigest, LinkError, ModelIr, ModelPack};
+use super::{ArtifactDigest, LinkError, ModelIr, ModelPack, WORK_INTERFACE_V1, canonical_json};
+use super::signal_graph::{
+    Activation, Binding, BudgetPolicy, CheckedGraph, GraphError, HostBudget,
+    HostBudgetKind, Installed, Processing, SignalGraph, Strand, StrandKind,
+};
 
 /// Maximum bytes read from model-ir.json in this embedded build.
 pub const MAX_MODEL_IR_BYTES: usize = harw_agent_artifact::MAX_HEADER_LEN;
@@ -67,6 +71,62 @@ impl<'a> HostedProduct<'a> {
     #[must_use]
     pub fn pack_bytes(&self) -> &'a [u8] {
         self.pack_bytes
+    }
+
+    /// Domain-separated endpoint identities derived from the exact existing
+    /// combined WorkStateV1 ABI. These are graph declarations, not two new
+    /// codecs. The only possible installed strand of this hosted product is
+    /// the already checked WorkState edge, never the other catalog names.
+    fn work_graph_inventory(&self) -> Result<Installed, GraphError> {
+        let endpoint = |domain: &[u8]| {
+            let mut bytes = domain.to_vec();
+            bytes.extend_from_slice(WORK_INTERFACE_V1);
+            ArtifactDigest::of(&bytes)
+        };
+        Ok(Installed {
+            kind: StrandKind::WorkState,
+            input_schema: endpoint(b"harwness.signal-graph/work-state/ingress/v1\0"),
+            output_schema: endpoint(b"harwness.signal-graph/work-state/egress/v1\0"),
+            port_schema: ArtifactDigest::of(b"[]"),
+            binding: Binding {
+                // Host guard + weighted engine is a hybrid contract, not
+                // proof of what computation the supplied engine performs.
+                processing: Processing::Hybrid,
+                implementation: self.pack.digest().map_err(|_| GraphError::Binding)?,
+            },
+        })
+    }
+
+    /// Build-selected standard graph. No per-user or per-turn declaration.
+    /// The existing hosted admission and budget still own execution.
+    pub fn default_signal_graph(&self) -> Result<SignalGraph, GraphError> {
+        let installed = self.work_graph_inventory()?;
+        let mut strand = Strand::product_default(
+            installed.kind, self.ir.work_advice,
+            BudgetPolicy::Inherited(HostBudget { inherit: HostBudgetKind::HostedWorkV1 }),
+            installed.input_schema, installed.output_schema, Some(installed.binding),
+        );
+        strand.activation = Activation::OnDemand;
+        Ok(SignalGraph::product_profile(self.owner(), vec![strand]))
+    }
+
+    /// Canonical immutable bytes of the compiler-owned default.
+    pub fn default_signal_graph_bytes(&self) -> Result<Vec<u8>, GraphError> {
+        let value = serde_json::to_value(self.default_signal_graph()?)
+            .map_err(|_| GraphError::Declaration)?;
+        Ok(canonical_json(&value))
+    }
+
+    /// The runtime independently reconstructs the exact graph from the
+    /// already checked release, rejects any substituted profile (even if
+    /// repinned), and validates its passive graph binding before callbacks.
+    pub fn check_default_signal_graph(&self, pin: ArtifactDigest, bytes: &[u8])
+        -> Result<CheckedGraph, GraphError> {
+        let graph = self.default_signal_graph()?;
+        if bytes != self.default_signal_graph_bytes()?.as_slice() {
+            return Err(GraphError::Pin);
+        }
+        graph.check(self.owner(), pin, &[self.work_graph_inventory()?])
     }
 
     /// Exact implementation bytes bound by the reviewed descriptor.

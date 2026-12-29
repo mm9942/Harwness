@@ -673,7 +673,7 @@ mod turn {
     #[test]
     fn compiled_host_cannot_ignore_restarted_control() -> ResultOf<()> {
         use harw_cli::native_work_claim::{
-            CompiledWorkInput, EmbeddedWorkRound, run_compiled_work_product,
+            CompiledWorkInput, EmbeddedWorkRound, run_compiled_work_product_with_signal_graph,
         };
         use harw_session_driver::{CoreDriverConfig, CoreTurnDriver};
         // Keep the process-global named home private to this entry invocation.
@@ -704,11 +704,14 @@ mod turn {
             children: vec![],
         }).build()?;
         let (ir, pack) = release_for(artifact.digest(), WorkGuard::HostedTurnV1);
-        let input = CompiledWorkInput {
-            release: ir.digest()?,
+        let release = ir.digest()?;
+        let ir_bytes: &'static [u8] = serde_json::to_vec(&ir)?.leak();
+        let pack_bytes: &'static [u8] = serde_json::to_vec(&pack)?.leak();
+        let make_input = || CompiledWorkInput {
+            release,
             target: "fixture-target",
-            ir: serde_json::to_vec(&ir)?.leak(),
-            pack: serde_json::to_vec(&pack)?.leak(),
+            ir: ir_bytes,
+            pack: pack_bytes,
             source: b"fixture implementation",
             weights: b"synthetic constant",
             factory: |_| panic!("a restarted driver has no authority to load"),
@@ -732,8 +735,20 @@ mod turn {
                 std::process::ExitCode::SUCCESS
             },
         };
-        let code = run_compiled_work_product(
-            artifact.to_bytes().leak(), HomeChoice::Named("work-round-fixture"), input,
+        let input = make_input();
+        let assembled = harw_agent_compiler::model_pack::assemble_hosted_product(
+            input.release, artifact.digest(), input.target, input.ir, input.pack, input.source, input.weights,
+        )?;
+        let graph: &'static [u8] = assembled.default_signal_graph_bytes()?.leak();
+        let pin = ArtifactDigest::of(graph);
+        let artifact_bytes: &'static [u8] = artifact.to_bytes().leak();
+        let refused = run_compiled_work_product_with_signal_graph(
+            artifact_bytes, HomeChoice::Named("work-round-fixture"), make_input(), pin, b"{}",
+        );
+        assert_eq!(refused, std::process::ExitCode::from(2));
+        assert!(!REACHED.load(Ordering::Acquire));
+        let code = run_compiled_work_product_with_signal_graph(
+            artifact_bytes, HomeChoice::Named("work-round-fixture"), input, pin, graph,
         );
         assert!(REACHED.load(Ordering::Acquire));
         assert_eq!(code, std::process::ExitCode::from(2));

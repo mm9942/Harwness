@@ -68,6 +68,34 @@ pub struct Budget {
     pub max_millis_per_event: u32,
 }
 
+/// A legacy fixed budget keeps its original named-field wire shape. A
+/// hosted Work strand instead inherits its actual admitted WorkDriver budget
+/// (the existing owner enforces that budget); no invented wall-clock limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BudgetPolicy {
+    Fixed(Budget),
+    Inherited(HostBudget),
+}
+impl From<Budget> for BudgetPolicy {
+    fn from(value: Budget) -> Self { Self::Fixed(value) }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostBudget { pub inherit: HostBudgetKind }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostBudgetKind { HostedWorkV1 }
+impl BudgetPolicy {
+    fn valid(self, kind: StrandKind, activation: Activation) -> bool {
+        match self {
+            Self::Fixed(b) => b.max_events_per_cycle > 0 && b.max_millis_per_event > 0,
+            Self::Inherited(HostBudget { inherit: HostBudgetKind::HostedWorkV1 }) =>
+                kind == StrandKind::WorkState && activation == Activation::OnDemand,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
@@ -92,7 +120,7 @@ pub struct Strand {
     pub kind: StrandKind,
     pub requirement: Requirement,
     pub activation: Activation,
-    pub budget: Budget,
+    pub budget: BudgetPolicy,
     pub input_schema: ArtifactDigest,
     pub output_schema: ArtifactDigest,
     pub binding: Option<Binding>,
@@ -104,7 +132,7 @@ impl Strand {
     /// The caller sets actual schema and implementation pins, never fabricated
     /// placeholders for yet-unimplemented providers.
     #[must_use]
-    pub fn product_default(kind: StrandKind, requirement: Requirement, budget: Budget,
+    pub fn product_default(kind: StrandKind, requirement: Requirement, budget: BudgetPolicy,
         input_schema: ArtifactDigest, output_schema: ArtifactDigest, binding: Option<Binding>) -> Self {
         Self { kind, requirement, activation: kind.default_activation(), budget,
             input_schema, output_schema, binding, inputs: Vec::new() }
@@ -193,7 +221,7 @@ impl SignalGraph {
         for n in &self.strands {
             if nodes.insert(n.kind, n).is_some() { return Err(GraphError::Duplicate); }
             if !nonzero(n.input_schema) || !nonzero(n.output_schema)
-                || n.budget.max_events_per_cycle == 0 || n.budget.max_millis_per_event == 0
+                || !n.budget.valid(n.kind, n.activation)
                 || n.binding.is_some_and(|b| !nonzero(b.implementation)) {
                 return Err(GraphError::Declaration);
             }

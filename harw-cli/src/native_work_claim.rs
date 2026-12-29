@@ -8,7 +8,7 @@ pub mod turn;
 
 pub use crate::native_work_model_entry::{
     CompiledWorkInput, EmbeddedWorkRound, LinkedWorkProduct, WORK_INTERFACE_V1, WorkBuild,
-    WorkHost, WorkRoundResult, run_compiled_work_product,
+    WorkHost, WorkRoundResult, run_compiled_work_product, run_compiled_work_product_with_signal_graph,
 };
 pub use harw_agent_compiler::model_pack::Availability;
 pub use harw_native_model_bridge::registry::PackId;

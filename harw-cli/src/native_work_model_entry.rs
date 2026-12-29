@@ -218,6 +218,29 @@ pub fn run_compiled_work_product(
     home: HomeChoice,
     input: CompiledWorkInput,
 ) -> ExitCode {
+    run_compiled_work(artifact, home, input, None)
+}
+
+/// Entry emitted by the new native compiler. The graph is embedded and
+/// independently checked against the actual Work product before the host
+/// callback. Legacy callers retain the original entry and its meaning.
+#[must_use]
+pub fn run_compiled_work_product_with_signal_graph(
+    artifact: &'static [u8],
+    home: HomeChoice,
+    input: CompiledWorkInput,
+    graph_pin: ArtifactDigest,
+    graph: &'static [u8],
+) -> ExitCode {
+    run_compiled_work(artifact, home, input, Some((graph_pin, graph)))
+}
+
+fn run_compiled_work(
+    artifact: &'static [u8],
+    home: HomeChoice,
+    input: CompiledWorkInput,
+    graph: Option<(ArtifactDigest, &'static [u8])>,
+) -> ExitCode {
     use harw_runtime::deployment::{admit_local_embedded_transport, selected_deployed_transport};
     let denied = ExitCode::from(2);
     let Ok(embedded) = crate::embedded_uia::verify_embedded(artifact) else {
@@ -240,6 +263,11 @@ pub fn run_compiled_work_product(
     ) else {
         return denied;
     };
+    if let Some((pin, bytes)) = graph {
+        if assembled.check_default_signal_graph(pin, bytes).is_err() {
+            return denied;
+        }
+    }
     let HomeChoice::Named(name) = home else { return denied };
     if name.trim().is_empty() || harw_home::paths::sanitize_home_name(name) != name {
         return denied;

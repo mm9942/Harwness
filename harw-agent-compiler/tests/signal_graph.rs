@@ -7,7 +7,7 @@ fn node(kind: StrandKind) -> Strand {
     Strand {
         kind, requirement: Requirement::Required,
         activation: kind.default_activation(),
-        budget: Budget { max_events_per_cycle: 2, max_millis_per_event: 10 },
+        budget: Budget { max_events_per_cycle: 2, max_millis_per_event: 10 }.into(),
         input_schema: pin("local ingress"),
         output_schema: pin(&format!("{kind:?} output")),
         binding: Some(Binding { processing: Processing::Hybrid, implementation: pin("implementation") }),
@@ -111,4 +111,11 @@ fn product_defaults_are_materialized_once_not_per_turn() -> Result<(), GraphErro
     let g = SignalGraph::product_profile(pin("owner"), vec![s]);
     assert_eq!(check(&g)?.order(), &[StrandKind::EvidenceRelation]);
     Ok(())
+}
+
+#[test]
+fn hosted_budget_cannot_be_inherited_by_other_strands() {
+    let mut g = graph();
+    g.strands[0].budget = BudgetPolicy::Inherited(HostBudget { inherit: HostBudgetKind::HostedWorkV1 });
+    assert_eq!(check(&g).err(), Some(GraphError::Declaration));
 }

@@ -1,5 +1,5 @@
 # Model-internal signal graph: declaration phase
-Status: source candidate; compiler library module and authored synthetic tests, not a linked or running model. Baseline PR #243 af0b683968ffc68dfafad4573f09bf5c861eaea5.
+Status: source candidate with native hosted WorkState product generation and entry wired in source; no native compilation or model run. Baseline PR #243 7487a747755db5b5a2cd7569e4b4b87100950c90.
 
 Harw's unit is a semantic signal pathway, not necessarily a model, process, agent,
 thread or fixed-size tensor. A model product declares its standard graph once
@@ -71,10 +71,16 @@ goal completion.
 ## Integration plan
 1. The compiler-side signal graph types and tests are the first source layer.
    Existing ModelIR and RelationIR V1 semantics remain unchanged.
-2. Select a standard graph as part of a reviewed model release; connect its
-   digest to actual native artifact/link manifests and registry owners. Compile
-   explicit real component bindings; never generate fictitious weights or
-   interfaces for the remaining catalog.
+2. For the existing reviewed hosted WorkStateV1 product, generate one actual
+   graph strand from the checked pack. Its distinct endpoint IDs are derived
+   from the exact combined V1 interface, not new codecs; its binding pins
+   the complete verified pack and its budget explicitly inherits the existing
+   live WorkDriver admission. The compiler includes canonical graph bytes and
+   digest in the generated crate, preflight report, and build cache identity;
+   the new runtime entry independently reconstructs and checks the graph
+   before invoking the existing registry/host path. Legacy ABI remains.
+   The other 25 catalog names are not declared installed. This is source
+   wiring, not a general graph scheduler, and does not prove a built model.
 3. Bind first EvidenceRelation and existing WorkState/recall seams with separate
    versioned schemas, verified scope and current exact producer evidence. Prove
    cold start and ordinary Goal/Plan flow without any per-turn declarations.
@@ -86,6 +92,9 @@ goal completion.
 
 Verification: authored Rust integration tests for catalog, topology, pin mismatches,
 absent/required/forbidden declarations, feedback and product defaults. Not executed:
-the authoring environment has no Rust/Cargo toolchain. The module is exported
-by the compiler library, but is not yet selected by the native backend and
-does not by itself establish actual model execution.
+the authoring environment has no Rust/Cargo toolchain. Added an inherited
+budget regression, extended the existing generator and hosted-entry fixtures
+for the exact generated default and altered graph rejection before host
+callback. The source path is wired for the existing hosted Work product
+only. No actual model execution, other provider installation or training
+is established.

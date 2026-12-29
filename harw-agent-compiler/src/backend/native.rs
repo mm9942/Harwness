@@ -155,6 +155,7 @@ pub(crate) struct WorkProductReport {
     pub(crate) target: String,
     model_ir: crate::model_pack::ModelIr,
     model_pack: crate::model_pack::ModelPack,
+    signal_graph: ArtifactDigest,
     weight_bytes: usize,
     host_bytes: usize,
     built: bool,
@@ -242,6 +243,7 @@ struct NativeWorkProduct {
     pack: Vec<u8>,
     host: Vec<u8>,
     weights: Vec<u8>,
+    signal_graph: Vec<u8>,
     report: WorkProductReport,
 }
 
@@ -288,18 +290,24 @@ impl NativeWorkProduct {
         let weights = product_file(&root, "weights.bin", MAX_MODEL_WEIGHTS_BYTES)?;
         let assembled = assemble_hosted_product(release, owner, target, &ir, &pack, &host, &weights)
             .map_err(|error| CompileError::Other(error.to_string()))?;
+        let signal_graph = assembled.default_signal_graph_bytes()
+            .map_err(|error| CompileError::Other(error.to_string()))?;
+        let graph_pin = ArtifactDigest::of(&signal_graph);
+        assembled.check_default_signal_graph(graph_pin, &signal_graph)
+            .map_err(|error| CompileError::Other(error.to_string()))?;
         let report = WorkProductReport {
             release: assembled.release(), owner: assembled.owner(), target: assembled.target().to_owned(),
             model_ir: *assembled.ir(), model_pack: assembled.pack().clone(),
+            signal_graph: graph_pin,
             weight_bytes: weights.len(), host_bytes: host.len(), built: false, activated: false,
         };
-        Ok(Self { release, target: target.to_owned(), ir, pack, host, weights, report })
+        Ok(Self { release, target: target.to_owned(), ir, pack, host, weights, signal_graph, report })
     }
 
     fn build_identity(&self, home_name: &str) -> String {
         // The release binds typed manifests and provider bytes. Also isolate
         // different raw manifest encodings and named homes in Cargo's outputs.
-        format!("{}/work/{}/{}/{}/{}", self.report.owner, self.release,
+        format!("{}/work/{}/{}/{}/{}/{}", self.report.owner, self.release, self.report.signal_graph,
             ArtifactDigest::of(self.ir.as_slice()), ArtifactDigest::of(self.pack.as_slice()),
             ArtifactDigest::of(home_name.as_bytes()))
     }
@@ -316,7 +324,9 @@ impl NativeWorkProduct {
             availability: work_host::availability,
             host: work_host::run,
         }},
-"#, self.release.as_bytes(), self.target)
+        harw_agent_artifact::ArtifactDigest::from_bytes({:?}),
+        include_bytes!("../signal-graph.json"),
+"#, self.release.as_bytes(), self.target, self.report.signal_graph.as_bytes())
     }
 }
 
@@ -358,6 +368,7 @@ fn native_crate_with_checks(
             ("model-ir.json".into(), product.ir.clone()),
             ("model-pack.json".into(), product.pack.clone()),
             ("weights.bin".into(), product.weights.clone()),
+            ("signal-graph.json".into(), product.signal_graph.clone()),
         ]);
     }
     generated
@@ -512,7 +523,7 @@ fn harw_main_rs(spec: &NativeSpec, checks: IrChecks, work: Option<&NativeWorkPro
             const _: fn(harw_native_model::VerifiedPackage<'static>) -> Result<harw_cli::ErasedWorkEngine, harw_native_model::Error> = work_host::factory;\n\
             const _: fn(harw_native_model_bridge::registry::PackId) -> harw_cli::native_work_claim::Availability = work_host::availability;\n\
             const _: harw_cli::native_work_claim::WorkHost = work_host::run;\n";
-        (module, "native_work_claim::run_compiled_work_product", product.entry())
+        (module, "native_work_claim::run_compiled_work_product_with_signal_graph", product.entry())
     } else {
         ("", "run_with_embedded_uia", String::new())
     };
@@ -1130,6 +1141,25 @@ mod tests {
         assert_eq!(product.report.owner, owner);
         assert_eq!(product.report.release, release);
         assert_eq!(product.report.model_pack, pack);
+        assert!(product.build_identity("one").contains(&product.report.signal_graph.to_hex()));
+        let graph: crate::model_pack::signal_graph::SignalGraph = serde_json::from_slice(&product.signal_graph)?;
+        use crate::model_pack::signal_graph::{Activation, BudgetPolicy, HostBudget, HostBudgetKind, StrandKind};
+        assert_eq!(graph.strands.len(), 1);
+        assert_eq!(graph.strands[0].kind, StrandKind::WorkState);
+        assert_eq!(graph.strands[0].activation, Activation::OnDemand);
+        assert_eq!(graph.strands[0].budget, BudgetPolicy::Inherited(HostBudget { inherit: HostBudgetKind::HostedWorkV1 }));
+        assert_ne!(graph.strands[0].input_schema, graph.strands[0].output_schema);
+        let ir_bytes = serde_json::to_vec(&ir)?;
+        let pack_bytes = serde_json::to_vec(&pack)?;
+        let assembled = crate::model_pack::assemble_hosted_product(release, owner, target,
+            &ir_bytes, &pack_bytes, source, weights)?;
+        assert!(assembled.check_default_signal_graph(product.report.signal_graph, &product.signal_graph).is_ok());
+        assert!(assembled.check_default_signal_graph(owner, &product.signal_graph).is_err());
+        assert!(assembled.check_default_signal_graph(product.report.signal_graph, b"{}").is_err());
+        let mut wrong = graph;
+        wrong.strands[0].activation = Activation::OnSignal;
+        assert!(assembled.check_default_signal_graph(wrong.digest()?,
+            &harw_agent_artifact::canonical_json(&serde_json::to_value(&wrong)?)).is_err());
         assert!(!product.report.built && !product.report.activated);
         assert_ne!(product.build_identity("one"), product.build_identity("two"));
         // No tools are present in this isolated compiler environment.
@@ -1176,7 +1206,8 @@ mod tests {
         );
         let generated = native_crate_with_checks(&spec, IrChecks::default(), Some(&product));
         let main = generated.text("src/main.rs").unwrap_or_default();
-        for required in ["mod work_host;", "native_work_claim::run_compiled_work_product(",
+        for required in ["mod work_host;", "native_work_claim::run_compiled_work_product_with_signal_graph(",
+            "include_bytes!(\"../signal-graph.json\")",
             "const _: fn(harw_native_model::VerifiedPackage<'static>)",
             "harw_cli::native_work_claim::Availability = work_host::availability;",
             "const _: harw_cli::native_work_claim::WorkHost = work_host::run;",
@@ -1187,6 +1218,7 @@ mod tests {
         }
         assert!(!main.contains("run_with_embedded_uia("));
         assert!(generated.text("build.rs").unwrap_or_default().contains(target));
+        assert_eq!(generated.text("signal-graph.json").as_deref().map(str::as_bytes), Some(product.signal_graph.as_slice()));
         assert!(generated.text("Cargo.toml").unwrap_or_default().contains("native-work-advice"));
         assert!(generated.text("Cargo.toml").unwrap_or_default().contains("os-lifecycle"));
         assert!(NativeWorkProduct::read(dir.path(), owner, owner, target).is_err());
