@@ -1,6 +1,8 @@
 //! The optional statically linked WorkDriver verification adapter. Neither a
 //! model prediction nor a reused fact grants truth: the host must bind the
 //! exact lesson revision to an independently admitted test expectation.
+pub mod evidence_relation;
+
 use harw_digest::ContentDigest;
 use harw_memory::routing::mounted_facts::{NativeFactRevalidation, NativeRecallMetadata};
 use harw_plan_bridge::verify_exec::{NativeCommandObservation, NativeExpectation, StepReport};

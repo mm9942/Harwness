@@ -231,3 +231,21 @@ fn ready_package_tracks_verified_scope_across_inference_and_reload() {
     assert_eq!(model.ready_package(other), Ok(next));
     assert_eq!(model.ready_package(owner), Err(Error::ScopeMismatch));
 }
+
+#[test]
+fn pinned_inference_rejects_replaced_package_before_engine_sees_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let s = scope("same owner");
+    let m = NativeModel::<Echo>::default();
+    let replacement = PackagePin {
+        weights: ContentDigest::of(b"replacement"),
+        interface: pin().interface,
+    };
+    m.start(replacement, ABI, b"replacement", s, |_| Ok(Echo(calls.clone())))
+        .unwrap();
+    assert_eq!(m.infer_pinned(s, pin(), 3), Err(Error::PackageMismatch));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(m.status(), Status::Ready);
+    assert_eq!(m.infer_pinned(s, replacement, 3), Ok(4));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

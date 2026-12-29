@@ -180,6 +180,26 @@ impl<E: Engine> NativeModel<E> {
         guard.install(scope, pin, engine)
     }
     pub fn infer(&self, scope: ContentDigest, request: E::Request) -> Result<E::Response, Error> {
+        self.infer_checked(scope, None, request)
+    }
+
+    /// Check the exact package under the same slot lock that claims the
+    /// engine. A separate ready_package() read cannot fence a replacement.
+    pub fn infer_pinned(
+        &self,
+        scope: ContentDigest,
+        expected: PackagePin,
+        request: E::Request,
+    ) -> Result<E::Response, Error> {
+        self.infer_checked(scope, Some(expected), request)
+    }
+
+    fn infer_checked(
+        &self,
+        scope: ContentDigest,
+        expected: Option<PackagePin>,
+        request: E::Request,
+    ) -> Result<E::Response, Error> {
         // Declare the phase before the engine: on unwind Rust drops the
         // engine first, so no restart can overlap its destructor.
         let guard = Phase {
@@ -192,6 +212,9 @@ impl<E: Engine> NativeModel<E> {
             match &*slot {
                 Slot::Ready { scope: bound, .. } if *bound != scope => {
                     return Err(Error::ScopeMismatch);
+                }
+                Slot::Ready { pin, .. } if expected.is_some_and(|p| p != *pin) => {
+                    return Err(Error::PackageMismatch);
                 }
                 Slot::Ready { .. } => {}
                 Slot::Stopped => return Err(Error::NotRunning),
