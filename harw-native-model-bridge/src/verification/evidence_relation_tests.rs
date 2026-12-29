@@ -157,3 +157,49 @@ fn changed_source_origin_after_inference_invalidates_advice() {
     assert!(matches!(result, Err(Refusal::Stale)));
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn memory_claim_adapter_binds_actual_record_and_refuses_other_purposes() {
+    use harw_memory::{Fact, FactScope, FactStore, FactType};
+    use harw_memory::facts::{FactTerms, Sensitivity};
+    use harw_memory::project_part::{OriginLabel, ProjectId};
+    use harw_memory::routing::{MemorySpaceRef, MemoryStorageScope};
+    use harw_memory::routing::mounted_facts::{CurrentFactAccess, MountedFactSource, NativeClaimSelection};
+    let root = tempfile::tempdir().unwrap();
+    let store = FactStore::open(root.path(), FactScope::Project).unwrap()
+        .with_origin(OriginLabel::Project(ProjectId::parse(&"a".repeat(32)).unwrap()));
+    store.write_with_terms(&Fact {
+        name: "claim".into(), description: "claim metadata".into(),
+        fact_type: FactType::Decision, scope: FactScope::Project,
+        created: time::OffsetDateTime::UNIX_EPOCH, updated: time::OffsetDateTime::UNIX_EPOCH,
+        confidence: 1.0, sources: vec![], tags: vec![], body: CLAIM.into(),
+    }, FactTerms { sensitivity: Sensitivity::Normal, valid_until: None }).unwrap();
+    let source = MemorySpaceRef { scope: MemoryStorageScope::LegacyFacts(FactScope::Project),
+        owner: "owner", space: "project", storage_node: "node" };
+    let mount = MountedFactSource::from_verified_mount(source, &store).unwrap();
+    let mut b = binding(Purpose::MemoryReview);
+    b.claim.revision = mount.read_native_metadata("claim", "node", |_, _|
+        Some(CurrentFactAccess { processor: None })).unwrap().unwrap().revision;
+    // Set up the trusted-owner fixture separately from the adapter. The
+    // real mount returns the logical record identity, not its producer or
+    // independent evidence. These latter pins remain fixtures in this test.
+    b.claim.record = mount.read_native_claim("claim", "node", NativeClaimSelection {
+        revision: b.claim.revision, start: 0, end: CLAIM.len(), content: b.claim_content,
+    }, |check| check.source == source && check.name == "claim").unwrap().record();
+    let allowed = |binding: &Binding, check: &harw_memory::routing::mounted_facts::NativeClaimCheck<'_>|
+        *binding == b && check.source == source && check.record == b.claim.record;
+    let result = read_mounted_memory_claim(&mount, "claim", "node", 0..CLAIM.len(), b, allowed).unwrap();
+    assert_eq!(result.literal(), CLAIM);
+    for purpose in [Purpose::DreamReview, Purpose::WorkReview] {
+        assert!(matches!(read_mounted_memory_claim(&mount, "claim", "node", 0..CLAIM.len(),
+            Binding { purpose, ..b }, |_, _| panic!("wrong purpose must not read")), Err(Refusal::Denied)));
+    }
+    let echo = Binding { evidence: RecordPin { record: b.claim.record, ..b.evidence }, ..b };
+    assert!(matches!(read_mounted_memory_claim(&mount, "claim", "node", 0..CLAIM.len(),
+        echo, |_, _| panic!("same record is not independent")), Err(Refusal::Denied)));
+    let different = Binding { claim: RecordPin { record: ContentDigest::of(b"unrelated"), ..b.claim }, ..b };
+    assert!(matches!(read_mounted_memory_claim(&mount, "claim", "node", 0..CLAIM.len(),
+        different, |_, _| panic!("wrong record must not read")), Err(Refusal::Denied)));
+    assert!(matches!(read_mounted_memory_claim(&mount, "claim", "node", 0..CLAIM.len(), b,
+        |_, _| false), Err(Refusal::Denied)));
+}

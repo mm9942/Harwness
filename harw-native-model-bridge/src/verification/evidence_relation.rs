@@ -73,6 +73,43 @@ pub struct LivePair {
     pub evidence: String,
 }
 
+/// Re-read the claim side of a MemoryReview binding through the actual
+/// mounted project-fact source. The runtime owner must independently resolve
+/// section, record provenance, subject, admission, live lease and selected
+/// product, and authorize precisely this junction. This helper never reads
+/// another fact as evidence and does not synthesize a `RecordPin` or permit.
+/// Call again at the actual model handoff and result readback, not from a
+/// captured `String` or a metadata grant. Dream and Work remain separate.
+pub fn read_mounted_memory_claim(
+    mount: &harw_memory::routing::mounted_facts::MountedFactSource<'_>,
+    name: &str,
+    node: &str,
+    range: std::ops::Range<usize>,
+    expected: Binding,
+    mut current_claim_access: impl FnMut(&Binding,
+        &harw_memory::routing::mounted_facts::NativeClaimCheck<'_>) -> bool,
+) -> Result<harw_memory::routing::mounted_facts::NativeClaimLiteral, Refusal> {
+    use harw_memory::routing::mounted_facts::{NativeClaimSelection, NativeClaimRefusal};
+    if expected.purpose != Purpose::MemoryReview || !valid_binding(expected) {
+        return Err(Refusal::Denied);
+    }
+    let claim = mount.read_native_claim(name, node, NativeClaimSelection {
+        revision: expected.claim.revision, start: range.start, end: range.end,
+        content: expected.claim_content,
+    }, |check| check.record == expected.claim.record && current_claim_access(&expected, check))
+        .map_err(|refusal| match refusal {
+            NativeClaimRefusal::Unreadable | NativeClaimRefusal::Denied => Refusal::Denied,
+            NativeClaimRefusal::Stale => Refusal::Stale,
+            NativeClaimRefusal::InvalidSelection => Refusal::InvalidObservation,
+        })?;
+    if claim.record() != expected.claim.record || claim.revision() != expected.claim.revision
+        || claim.content() != expected.claim_content
+    {
+        return Err(Refusal::Stale);
+    }
+    Ok(claim)
+}
+
 /// Engine-facing fields are deliberately separate from host metadata. No
 /// grants, identities, digest tokens or tool handles cross this boundary.
 pub struct Observation {
@@ -124,6 +161,20 @@ impl ReviewCandidate {
     }
 }
 
+fn valid_binding(expected: Binding) -> bool {
+    let claim = expected.claim;
+    let evidence = expected.evidence;
+    ![expected.owner_scope, expected.admission,
+        expected.subject.identity, expected.subject.revision,
+        claim.record, claim.revision, claim.producer, claim.origin,
+        evidence.record, evidence.revision, evidence.producer, evidence.origin,
+        expected.claim_content, expected.evidence_content]
+        .iter().any(|digest| digest.as_bytes() == &[0; 32])
+        && claim.record != evidence.record
+        && claim.producer != evidence.producer
+        && claim.origin != evidence.origin
+}
+
 fn observe(pair: LivePair, expected: Binding) -> Result<Observation, Refusal> {
     if pair.binding != expected || pair.evidence_subject != expected.subject {
         return Err(Refusal::Stale);
@@ -159,20 +210,7 @@ where E: Engine<Request = Observation, Response = RelationAdvice>,
     if package.interface != ContentDigest::of(interface(expected.purpose)) {
         return Err(Refusal::InterfaceMismatch);
     }
-    let claim = expected.claim;
-    let evidence = expected.evidence;
-    if [expected.owner_scope, expected.admission,
-        expected.subject.identity, expected.subject.revision,
-        claim.record, claim.revision, claim.producer, claim.origin,
-        evidence.record, evidence.revision, evidence.producer, evidence.origin,
-        expected.claim_content, expected.evidence_content]
-        .iter().any(|digest| digest.as_bytes() == &[0; 32])
-        || claim.record == evidence.record
-        || claim.producer == evidence.producer
-        || claim.origin == evidence.origin
-    {
-        return Err(Refusal::Denied);
-    }
+    if !valid_binding(expected) { return Err(Refusal::Denied); }
     let input = observe(current().ok_or(Refusal::Denied)?, expected)?;
     let advice = model.infer_pinned(expected.owner_scope, package, input).map_err(Refusal::Model)?;
     // Even an abstention is tied to this exact current observation.

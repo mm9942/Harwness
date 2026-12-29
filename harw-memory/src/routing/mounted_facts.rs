@@ -46,6 +46,52 @@ pub struct NativeRecallMetadata {
     pub confidence: f32,
 }
 
+/// A separately authorized literal claim for local MemoryReview only. The
+/// byte range refers to the decoded fact body, not the Markdown file. The
+/// expected digest covers exactly those bytes without normalization.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct NativeClaimSelection {
+    pub revision: harw_types::ContentDigest,
+    pub start: usize,
+    pub end: usize,
+    pub content: harw_types::ContentDigest,
+}
+
+/// The exact scope/selector/selection that the live owner must authorize
+/// for the MemoryReview literal-claim purpose. A metadata or generic recall
+/// grant does not establish this separate permission.
+pub struct NativeClaimCheck<'a> {
+    pub source: MemorySpaceRef<'a>,
+    pub name: &'a str,
+    pub record: harw_types::ContentDigest,
+    pub selection: NativeClaimSelection,
+}
+
+/// A read-only local claim, not a subject identity, independent evidence,
+/// truth assertion, model-dispatch grant or learning receipt. No Debug or
+/// serialization of literal text. The consumer must re-read on dispatch.
+pub struct NativeClaimLiteral {
+    record: harw_types::ContentDigest,
+    selection: NativeClaimSelection,
+    literal: String,
+}
+impl NativeClaimLiteral {
+    pub fn record(&self) -> harw_types::ContentDigest { self.record }
+    pub fn revision(&self) -> harw_types::ContentDigest { self.selection.revision }
+    pub fn content(&self) -> harw_types::ContentDigest { self.selection.content }
+    pub fn literal(&self) -> &str { &self.literal }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeClaimRefusal {
+    Unreadable,
+    Denied,
+    Stale,
+    InvalidSelection,
+}
+
+const MAX_NATIVE_CLAIM_BYTES: usize = 1024;
+
 /// Outcome of an independent trusted runtime recheck of this exact fact
 /// revision. Model confidence and repeated usage are not evidence. The
 /// verifier must resolve the actual result and its content digest rather than
@@ -236,6 +282,57 @@ impl<'store> MountedFactSource<'store> {
                 updated: s.fact().updated,
                 confidence: s.fact().confidence,
             }))
+    }
+
+    /// Read one explicitly selected literal from the very same bounded,
+    /// canonically decoded own-project bytes as its full record revision.
+    /// Only the trusted, current local MemoryReview owner may authorize the
+    /// exact selector, revision, literal digest and byte range. No generic
+    /// `CurrentFactAccess` callback or remote processing route is accepted.
+    /// This intentionally never attaches producer/provenance or a subject
+    /// identity; these must come from separate trusted ownership records.
+    pub fn read_native_claim(
+        &self,
+        name: &str,
+        execution_node: &str,
+        selection: NativeClaimSelection,
+        mut current_claim_access: impl FnMut(&NativeClaimCheck<'_>) -> bool,
+    ) -> Result<NativeClaimLiteral, NativeClaimRefusal> {
+        if self.source.scope != MemoryStorageScope::LegacyFacts(crate::FactScope::Project)
+            || execution_node != self.source.storage_node
+            || validate_memory_processing(self.source, execution_node,
+                MemoryProcessingMode::LocalOnly, ProcessorDestination::InProcess, None).is_err()
+        {
+            return Err(NativeClaimRefusal::Denied);
+        }
+        if !FactStore::is_valid_name(name)
+            || selection.revision.as_bytes() == &[0; 32]
+            || selection.content.as_bytes() == &[0; 32]
+            || !selection.end.checked_sub(selection.start)
+                .is_some_and(|len| (1..=MAX_NATIVE_CLAIM_BYTES).contains(&len))
+        {
+            return Err(NativeClaimRefusal::InvalidSelection);
+        }
+        // A storage-node move cannot create a new logical fact record. Node
+        // residency remains part of the live authorization, not record ID.
+        let identity = serde_json::to_vec(&("harw.memory.project-fact-record/v1",
+            self.source.owner, self.source.space, name))
+            .map_err(|_| NativeClaimRefusal::Unreadable)?;
+        let record = harw_types::ContentDigest::of(&identity);
+        let check = NativeClaimCheck { source: self.source, name, record, selection };
+        if !current_claim_access(&check) { return Err(NativeClaimRefusal::Denied); }
+        let snapshot = self.store.read_mounted_native_recall(name);
+        if !current_claim_access(&check) { return Err(NativeClaimRefusal::Denied); }
+        let snapshot = snapshot.map_err(|_| NativeClaimRefusal::Unreadable)?
+            .ok_or(NativeClaimRefusal::Unreadable)?;
+        if snapshot.digest() != selection.revision { return Err(NativeClaimRefusal::Stale); }
+        let literal = snapshot.fact().body.get(selection.start..selection.end)
+            .filter(|text| !text.trim().is_empty())
+            .ok_or(NativeClaimRefusal::InvalidSelection)?;
+        if harw_types::ContentDigest::of(literal.as_bytes()) != selection.content {
+            return Err(NativeClaimRefusal::Stale);
+        }
+        Ok(NativeClaimLiteral { record, selection, literal: literal.to_owned() })
     }
 
     /// A native advisor may propose a previously observed fact revision, but
@@ -494,6 +591,75 @@ mod tests {
                 .map_err(ctx("hidden"))?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn native_literal_claim_matches_exact_current_record_not_generic_recall() -> TestResult {
+        use crate::facts::{FactTerms, Sensitivity};
+        use harw_types::ContentDigest;
+        let root = tempfile::tempdir().map_err(ctx("store"))?;
+        let origin = crate::project_part::OriginLabel::Project(
+            crate::project_part::ProjectId::parse(&"a".repeat(32)).map_err(ctx("id"))?,
+        );
+        let store = FactStore::open(root.path(), FactScope::Project)
+            .map_err(ctx("open"))?.with_origin(origin);
+        let mut fact = Fact {
+            name: "allowed-note".into(), description: "not the claim".into(),
+            fact_type: FactType::Decision, scope: FactScope::Project,
+            created: OffsetDateTime::UNIX_EPOCH, updated: OffsetDateTime::UNIX_EPOCH,
+            confidence: 0.75, sources: vec![], tags: vec![],
+            body: "ä claim; not released".into(),
+        };
+        let normal = FactTerms { sensitivity: Sensitivity::Normal, valid_until: None };
+        store.write_with_terms(&fact, normal).map_err(ctx("write"))?;
+        let mount = MountedFactSource::from_verified_mount(SOURCE, &store).map_err(ctx("mount"))?;
+        let revision = mount.read_native_metadata("allowed-note", SOURCE.storage_node, |_, _|
+            Some(CurrentFactAccess { processor: None })).map_err(ctx("metadata"))?
+            .ok_or(TestError::Missing("metadata"))?.revision;
+        let literal = "ä claim";
+        let selection = NativeClaimSelection { revision, start: 0, end: literal.len(),
+            content: ContentDigest::of(literal.as_bytes()) };
+        let allowed = |check: &NativeClaimCheck<'_>| check.source == SOURCE
+            && check.name == "allowed-note" && check.selection == selection;
+        let result = mount.read_native_claim("allowed-note", SOURCE.storage_node, selection, allowed)
+            .map_err(|_| TestError::Missing("claim"))?;
+        assert_eq!(result.literal(), literal);
+        assert_eq!(result.revision(), revision);
+        assert_eq!(result.content(), selection.content);
+        assert_ne!(result.record(), revision);
+        // Do not mistake unrelated scopes/records or two copies for evidence.
+        let moved = MemorySpaceRef { storage_node: "node-b", ..SOURCE };
+        let remount = MountedFactSource::from_verified_mount(moved, &store).map_err(ctx("remount"))?;
+        let moved_result = remount.read_native_claim("allowed-note", moved.storage_node, selection,
+            |check| check.source == moved && check.selection == selection)
+            .map_err(|_| TestError::Missing("moved claim"))?;
+        assert_eq!(moved_result.record(), result.record());
+        assert!(matches!(mount.read_native_claim("allowed-note", "foreign", selection,
+            |_| panic!("foreign node must not read")), Err(NativeClaimRefusal::Denied)));
+        assert!(matches!(mount.read_native_claim("allowed-note", SOURCE.storage_node, selection,
+            |_| false), Err(NativeClaimRefusal::Denied)));
+        let mut calls = 0;
+        assert!(matches!(mount.read_native_claim("allowed-note", SOURCE.storage_node, selection,
+            |check| { calls += 1; calls == 1 && allowed(check) }), Err(NativeClaimRefusal::Denied)));
+        assert_eq!(calls, 2);
+        let split = NativeClaimSelection { start: 1, ..selection };
+        assert!(matches!(mount.read_native_claim("allowed-note", SOURCE.storage_node, split,
+            |_| true), Err(NativeClaimRefusal::InvalidSelection)));
+        let wrong = NativeClaimSelection { content: ContentDigest::of(b"wrong"), ..selection };
+        assert!(matches!(mount.read_native_claim("allowed-note", SOURCE.storage_node, wrong,
+            |_| true), Err(NativeClaimRefusal::Stale)));
+        let oversized = NativeClaimSelection { end: 1025, ..selection };
+        assert!(matches!(mount.read_native_claim("allowed-note", SOURCE.storage_node, oversized,
+            |_| panic!("oversized must not read")), Err(NativeClaimRefusal::InvalidSelection)));
+        fact.body.push_str(" changed");
+        store.write_with_terms(&fact, normal).map_err(ctx("revise"))?;
+        assert!(matches!(mount.read_native_claim("allowed-note", SOURCE.storage_node, selection,
+            allowed), Err(NativeClaimRefusal::Stale)));
+        store.write_with_terms(&fact, FactTerms { sensitivity: Sensitivity::Sensitive,
+            valid_until: None }).map_err(ctx("sensitive"))?;
+        assert!(matches!(mount.read_native_claim("allowed-note", SOURCE.storage_node, selection,
+            allowed), Err(NativeClaimRefusal::Unreadable)));
         Ok(())
     }
 

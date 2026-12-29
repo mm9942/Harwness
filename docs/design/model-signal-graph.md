@@ -497,6 +497,23 @@ Actual execution is separate:
 5. Increase the graph incrementally; no always-running 26-agent deployment and
    no implicit training or confidential cross-user learning.
 
+### Mounted project claim, separate from metadata and proof
+
+A MemoryReview claim is now read from the existing `MountedFactSource` as an
+explicit local literal selection. The same canonical, normal-sensitivity,
+own-project, bounded record supplies the full revision and selected body bytes.
+The current owner check receives exact source, selector, logical record, revision,
+range and literal digest, before and after the read. A storage-node move does not
+change logical record identity. No remote destination, sensitive/expired record,
+metadata-only grant, invalid UTF-8 byte range, or stale selection is accepted.
+The bridge pins this source to the existing MemoryReview `Binding`; it refuses
+Dream/Work purpose. No source hash supplies subject identity, producer, provenance
+root, independent evidence or authority. The model owner still needs separate
+live product/lease/junction approval and an independently admitted evidence source;
+it must re-read this claim before invocation and result readback. The existing
+recall and Dream APIs are unchanged. Two source/adapter regression fixtures are
+authored, not executed; no production dispatch or inference was performed.
+
 Verification: authored Rust integration tests for catalog, topology, pin mismatches,
 absent/required/forbidden declarations, feedback and product defaults. Not executed:
 the authoring environment has no Rust/Cargo toolchain. Added an inherited
