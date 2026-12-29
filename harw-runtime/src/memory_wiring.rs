@@ -683,9 +683,14 @@ pub(crate) struct LocalProjectFactSource {
     context: Arc<ResolvedHomeContext>,
     sessions_root: PathBuf,
     session: SessionId,
+    generation: harw_types::ItemId,
+    phase: std::sync::atomic::AtomicU8,
     mount: harw_memory::routing::mounted_facts::LocalFactMountCustody,
 }
 impl LocalProjectFactSource {
+    const PREPARED: u8 = 0;
+    const LIVE: u8 = 1;
+    const CLOSED: u8 = 2;
     #[cfg(target_os = "linux")]
     pub(crate) fn pin(
         context: Arc<ResolvedHomeContext>,
@@ -698,14 +703,43 @@ impl LocalProjectFactSource {
         let mount = harw_memory::routing::mounted_facts::LocalFactMountCustody::pin(
             store, &context.project_home.memories_dir(), &origin,
         )?;
-        let source = Self { context, sessions_root, session, mount };
-        source.current_revision()?;
+        let source = Self {
+            context, sessions_root, session, mount,
+            generation: harw_types::ItemId::new(),
+            phase: std::sync::atomic::AtomicU8::new(Self::PREPARED),
+        };
+        source.checked_revision()?;
         Some(source)
     }
 
-    /// Local source revision only. Recheck before any separate admission;
-    /// this is neither evidence truth nor a model-dispatch authorization.
+    /// The actual root was successfully issued. Closing wins even if it
+    /// races this activation. A failed or closed assembly cannot reopen it.
+    pub(crate) fn activate(&self) {
+        use std::sync::atomic::Ordering;
+        if self.checked_revision().is_some() {
+            let _ = self.phase.compare_exchange(
+                Self::PREPARED, Self::LIVE, Ordering::AcqRel, Ordering::Acquire,
+            );
+        }
+    }
+
+    /// Seal before calling potentially blocking lifecycle hooks.
+    pub(crate) fn close(&self) {
+        self.phase.store(Self::CLOSED, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Local source revision only, while this actual root remains issued.
+    /// No evidence truth or model-dispatch authorization is returned.
     pub(crate) fn current_revision(&self) -> Option<harw_types::ContentDigest> {
+        use std::sync::atomic::Ordering;
+        if self.phase.load(Ordering::Acquire) != Self::LIVE {
+            return None;
+        }
+        let revision = self.checked_revision()?;
+        (self.phase.load(Ordering::Acquire) == Self::LIVE).then_some(revision)
+    }
+
+    fn checked_revision(&self) -> Option<harw_types::ContentDigest> {
         use harw_memory::{PartId, PartState, ProjectPartStore};
         let memory = &self.context.memory;
         memory.recheck_pinned_policy().ok()?;
@@ -732,8 +766,11 @@ impl LocalProjectFactSource {
         {
             return None;
         }
-        let bytes = serde_json::to_vec(&("harw.memory.local-source-custody/v1",
-            &self.session, project.as_str(), memory.project_root(),
+        // A durable session can be reopened in a new assembly. The live
+        // owner generation is distinct from record identity and cannot be
+        // reconstructed from the old session, policy or directory.
+        let bytes = serde_json::to_vec(&("harw.memory.local-source-custody/v2",
+            &self.generation, &self.session, project.as_str(), memory.project_root(),
             memory.policy_revision()?, part.as_str(), record.revision(), &self.sessions_root,
         )).ok()?;
         if parts.load(&id).ok()?? != record

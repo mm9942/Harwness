@@ -10807,6 +10807,9 @@ impl RuntimeAssembly {
         // `SessionConfigured` an alle Beobachter (TUI übernimmt das Modell
         // für den Export).
         session.announce_configured();
+        if let Some(source) = &self.local_project_fact_source {
+            source.activate();
+        }
 
         Ok(RootSession {
             session,
@@ -10847,8 +10850,13 @@ impl RuntimeAssembly {
     /// Ruft **jeden** Haken, auch wenn ein früherer lange braucht; ein Haken
     /// kann nichts verhindern und nichts überspringen.
     pub fn close_session(&self, id: &SessionId) {
-        if id == &self.root_session_id && let Some(reader) = &self.local_reader {
-            reader.revoke();
+        if id == &self.root_session_id {
+            if let Some(source) = &self.local_project_fact_source {
+                source.close();
+            }
+            if let Some(reader) = &self.local_reader {
+                reader.revoke();
+            }
         }
         for hook in &self.lifecycle_hooks {
             hook.on_session_closed(id);
@@ -17036,6 +17044,13 @@ requires = ["fs.read"]"#,
             return Ok(());
         }
         let host = host.ok_or(TestError::Missing("isolated local review host"))?;
+        let open_root = |assembly: &RuntimeAssembly| {
+            let (events, _rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+            let (turn_events, _rx_turn) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+            assembly.new_root_session(assembly.root_session_id().clone(), events, turn_events, None)
+        };
+        assert!(assembly.local_project_fact_source_revision().is_none());
+        let _root = open_root(&assembly)?;
         let source = assembly.local_project_fact_source_revision()
             .ok_or(TestError::Missing("local isolated fact source"))?;
         assert_eq!(assembly.local_project_fact_source_revision(), Some(source));
@@ -17063,7 +17078,10 @@ requires = ["fs.read"]"#,
         assert!(wrong_user.local_project_fact_source_revision().is_none());
         assert!(ordinary_root.local_project_fact_source_revision().is_none());
         let no_jobs = build(&isolated, local(uid), false)?;
-        // Source custody is separate from the Work/Dream admission.
+        // Source custody is separate from the Work/Dream admission, but
+        // does require successful issue of this particular root.
+        assert!(no_jobs.local_project_fact_source_revision().is_none());
+        let _no_jobs_root = open_root(&no_jobs)?;
         assert!(no_jobs.local_project_fact_source_revision().is_some());
         // The real store attached at assembly is pinned: swapping the directory
         // does not turn a replacement into the source of the older runtime.
@@ -17074,7 +17092,26 @@ requires = ["fs.read"]"#,
         assert!(assembly.local_project_fact_source_revision().is_none());
         std::fs::remove_dir(&facts).map_err(ctx("remove replacement facts"))?;
         std::fs::rename(&retired, &facts).map_err(ctx("restore facts"))?;
-        assert!(assembly.local_project_fact_source_revision().is_some());
+        let before_close = assembly.local_project_fact_source_revision()
+            .ok_or(TestError::Missing("restored original mount"))?;
+        // Closing another session does not close the root's source.
+        assembly.close_session(&SessionId::new());
+        assert_eq!(assembly.local_project_fact_source_revision(), Some(before_close));
+        assembly.close_session(assembly.root_session_id());
+        assert!(assembly.local_project_fact_source_revision().is_none());
+        // A new assembly of the same durable session is a new source admission
+        // generation, never a continuation of the previous live owner.
+        let mut builder = builder_at(EntryKind::Tui, &world.home, &isolated);
+        builder.spec.principal = local(uid);
+        let reopened = builder.root_session_id(assembly.root_session_id().clone()).build()?;
+        assert!(reopened.local_project_fact_source_revision().is_none());
+        let _reopened_root = open_root(&reopened)?;
+        let after_reopen = reopened.local_project_fact_source_revision()
+            .ok_or(TestError::Missing("new live source"))?;
+        assert_ne!(before_close, after_reopen);
+        assert!(assembly.local_project_fact_source_revision().is_none());
+        reopened.close_session(reopened.root_session_id());
+        assert!(reopened.local_project_fact_source_revision().is_none());
         for denied in [wrong_user, no_jobs, ordinary_root] {
             assert!(denied.services().service_map(ServiceSurface::Slash)
                 .get::<Arc<ProjectReviewHost>>().is_none());
