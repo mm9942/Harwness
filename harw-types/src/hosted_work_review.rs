@@ -16,7 +16,7 @@ pub enum ReviewPurpose {
     EncodePlanHistoryV1,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostedReview {
     pub purpose: ReviewPurpose,

@@ -125,6 +125,38 @@ pub mod personal;
 pub mod task_control;
 pub use approved_work::ApprovedWork;
 
+/// Explicit host-only enqueue capability. It does not publish the generic
+/// child ledger; status, cancellation, reads and all other job operations
+/// still require their own ordinary services. No wire constructor or store
+/// accessor is available. The runtime must mount this on the chosen root's
+/// model-tool surface only; the actual Core review independently gates use.
+pub struct HostedWorkEnqueueStore {
+    jobs: Arc<JobStore>,
+    session: harw_types::SessionId,
+    sandbox: harw_authority::SandboxSpec,
+    principal: Principal,
+}
+
+impl HostedWorkEnqueueStore {
+    #[must_use]
+    pub fn new(jobs: Arc<JobStore>, session: harw_types::SessionId,
+        sandbox: harw_authority::SandboxSpec, principal: Principal) -> Option<Self> {
+        use harw_types::{IngressSurface, PermissionTier};
+        if principal.kind() != PrincipalKind::Human || principal.id().trim().is_empty()
+            || principal.tier() < PermissionTier::Operator
+            || !matches!(principal.surface(), IngressSurface::Gateway | IngressSurface::Tui)
+        { return None; }
+        Some(Self { jobs, session, sandbox, principal })
+    }
+
+    fn matches(&self, ctx: &OpContext, principal: &Principal) -> bool {
+        ctx.session_id() == &self.session && ctx.sandbox() == &self.sandbox
+            && ctx.tenant() == Some(self.sandbox.workspace().tenant())
+            && principal == &self.principal
+    }
+}
+
+
 /// `JobKind::Custom` discriminator of a WorkDriver job. Must equal
 /// `harw_runtime::job_ledger::WORK_DRIVER_JOB_KIND` (see module docs).
 pub const WORK_DRIVER_JOB_KIND: &str = "work_driver";
@@ -467,7 +499,7 @@ fn decode_review<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Hosted
 }
 
 /// Arguments of `work_driver.enqueue`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkDriverEnqueueArgs {
     /// Omission requests no journal continuation. Explicit null is invalid.
@@ -1601,9 +1633,38 @@ async fn work_driver_enqueue(
 
     let spec = narrow_spec(&caller.spec, &args.overrides.clone().unwrap_or_default())?;
 
-    let jobs = ctx
-        .service::<Arc<JobStore>>()
-        .ok_or_else(|| OpError::NotAvailable("durable job store is not configured".to_owned()))?;
+    let ordinary = ctx.service::<Arc<JobStore>>();
+    let hosted = ctx.service::<Arc<HostedWorkEnqueueStore>>();
+    let unavailable = || OpError::NotAvailable("hosted WorkDriver admission is unavailable".into());
+    match (ordinary, hosted) {
+        (Some(jobs), None) => enqueue_with_store(ctx,args,caller,jobs,spec,None),
+        (None, Some(hosted)) => {
+            let principal = crate::plan::require_principal(ctx)?;
+            if !hosted.matches(ctx, principal) || args.hosted_review.is_none()
+                || args.plan_target.is_some() || args.reviewed_plan_digest.is_some()
+                || args.goal_id.is_none() || args.expected_goal_revision.is_none()
+                || args.plan_id.is_none() || args.frozen_scope.as_ref()
+                    .is_none_or(|scope| scope.scope_summary.trim().is_empty())
+            { return Err(unavailable()); }
+            // Compare the entire typed request as decoded from the original
+            // approved ToolCall, including all optional narrowing overrides.
+            let expected = args.clone();
+            harw_core::turn_loop::work_turn::with_hosted_enqueue_review(
+                ctx.session_id(),ctx.turn_id(),ctx.sandbox(),principal,
+                |original| serde_json::from_value::<WorkDriverEnqueueArgs>(original.clone())
+                    .is_ok_and(|decoded| decoded == expected),
+                |gate| enqueue_with_store(ctx,args,caller,&hosted.jobs,spec,Some(gate)),
+            ).ok_or_else(unavailable)?
+        }
+        (Some(_), Some(_)) => Err(unavailable()), // no fallback on ambiguous mount
+        (None,None) => Err(OpError::NotAvailable("durable job store is not configured".to_owned())),
+    }
+}
+
+fn enqueue_with_store(ctx:&OpContext, args:WorkDriverEnqueueArgs, caller:&WorkDriverCaller,
+    jobs:&Arc<JobStore>, spec:WorkDriverSpec,
+    hosted:Option<&harw_core::turn_loop::work_turn::HostedEnqueueReview<'_>>)
+    -> Result<OpOutput,OpError> {
     let config = harw_operations::require_service!(ctx.plan_config(), "Goal-Store");
     config.require_enabled().map_err(|error| {
         OpError::NotAvailable(format!(
@@ -1860,20 +1921,38 @@ async fn work_driver_enqueue(
         }
     }
     let work_id = record.job.id.clone();
-    let admitted = admit_driver_job(ctx, jobs, record, Some(&goal))?;
+    let admitted = if let Some(gate) = hosted {
+        // The small hosted lane is direct Goal work only. Do not silently
+        // strip a launch, personal execution, collection or Memory release.
+        let unavailable = || OpError::NotAvailable("hosted WorkDriver admission is unavailable".into());
+        if input.prerequisites.is_some() || REQUIRED_LAUNCH.try_with(|_| true).unwrap_or(false)
+            || ctx.service::<Arc<WorkDriverLaunchScope>>().is_some()
+        { return Err(unavailable()); }
+        if let Some(home) = ctx.service::<Arc<harw_home::ResolvedHomeContext>>()
+            && released_sources_of(home, ctx.session_id().as_str()).map_err(|_| unavailable())?.is_some()
+        { return Err(unavailable()); }
+        if !gate.still_current() { return Err(unavailable()); }
+        // The earlier exact Goal/Plan readbacks remain separate source
+        // contracts; do not claim a cross-store atomic transaction here.
+        jobs.admit_direct_work_driver_checked(&record, || gate.take_publication())
+            .map_err(|_| unavailable())?;
+        record
+    } else { admit_driver_job(ctx, jobs, record, Some(&goal))? };
     harw_core::turn_loop::work_turn::observe_enqueue(
         ctx.session_id(),
         ctx.turn_id(),
         ctx.sandbox(),
         principal,
-        |arguments| ApprovedWork::capture(ctx, arguments, admitted, &input, goal.revision),
+        |arguments| ApprovedWork::capture(ctx, arguments, admitted, &input, goal.revision, Arc::clone(jobs)),
     );
 
     Ok(OpOutput {
         text: format!(
             "WorkDriver job {work_id} admitted for goal `{goal_id}` (max {} rounds, {} parallel \
-             workers). Observe it with work_driver.status.",
-            input.spec.max_iterations, input.spec.max_parallel_workers
+             workers). {}",
+            input.spec.max_iterations, input.spec.max_parallel_workers,
+            if hosted.is_some() { "The host owns lifecycle observation." }
+            else { "Observe it with work_driver.status." }
         ),
         data: Some(serde_json::json!({
             "job_id": work_id.as_str(),

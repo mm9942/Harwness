@@ -144,3 +144,14 @@ and the final publication spend is separate from the single-use native
 advice spend. Withdrawal and failure cannot refund the attempt. The
 actual Core fixture uses the real approval store; the executor is still
 synthetic. No generic JobStore is exposed or new host activated here.
+
+The `workdriver-resume-actual` fixture now also mounts only the typed
+`HostedWorkEnqueueStore`, rather than the generic `Arc<JobStore>`, in the
+actual registered operation's isolated fixture context. The same Core
+review and checked one-shot publication produce the Ready job only with an
+attested exact current Goal/Plan. Unattested, stale, wrong root-session or
+ambiguous mounts do not publish; the generic fixture preserves its prior
+behavior. The separate capability has no general status/stop/reader
+service. This is not a production GatewayCoreFactory installation, a
+worker claim or a native model run. The independent Goal/Plan readbacks do
+not provide a cross-store atomic transaction.

@@ -22,6 +22,7 @@ impl ApprovedWork {
         admitted: StoredJob,
         input: &WorkDriverJobInput,
         goal_revision: u64,
+        jobs: Arc<JobStore>,
     ) -> Option<Self> {
         let args: WorkDriverEnqueueArgs = serde_json::from_value(arguments.clone()).ok()?;
         let caller = ctx.service::<Arc<WorkDriverCaller>>()?;
@@ -42,7 +43,6 @@ impl ApprovedWork {
         {
             return None;
         }
-        let jobs = ctx.service::<Arc<JobStore>>()?.clone();
         // observe_enqueue verifies the hosted human response both before
         // and after capture. A discarded capture drops the only strong
         // observer. No command, lease or new right is issued by this watch.

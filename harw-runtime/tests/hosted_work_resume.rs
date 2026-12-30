@@ -28,7 +28,7 @@ use harw_operations::{
     context::{OpContext, ServiceMap},
     registry::OperationRegistry,
 };
-use harw_ops::work_driver::{ApprovedWork, WorkDriverCaller, WorkDriverJobInput};
+use harw_ops::work_driver::{ApprovedWork, HostedWorkEnqueueStore, WorkDriverCaller, WorkDriverJobInput};
 use harw_plan::{
     FileGoalStore, FilePlanStore, Goal, GoalAction, GoalId, GoalStatus, GoalStore, PlanAction,
     PlanApproval, PlanId, PlanStore, PlanToolConfig,
@@ -108,9 +108,15 @@ async fn actual_workdriver_enqueue_reaches_original_durable_resume_visitor()
 {
     // An approved, exact enqueue creates a real Ready row. An ordinary
     // resolved response without the extra human witness may admit the job
-    // but cannot export optional hosted review data. A stale approved Goal
-    // revision cannot admit the job at all.
-    for (attested, stale_goal) in [(true, false), (false, false), (true, true)] {
+    // but cannot export optional hosted review data. The separate narrow
+    // mount refuses unattested, stale, wrong-session and ambiguous mounts
+    // before publication. A stale approved Goal cannot admit either route.
+    for (attested, stale_goal, narrow, wrong_binding, ambiguous) in [
+        (true, false, false, false, false), (false, false, false, false, false),
+        (true, true, false, false, false), (true, false, true, false, false),
+        (false, false, true, false, false), (true, true, true, false, false),
+        (true, false, true, true, false), (true, false, true, false, true),
+    ] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         std::fs::create_dir(root.join("workspace"))?;
@@ -166,6 +172,7 @@ async fn actual_workdriver_enqueue_reaches_original_durable_resume_visitor()
         assert!(harw_ops::register_work_driver_tools(&mut operations, &config) > 0);
         let operation = operations.find_by_name(ENQUEUE)
             .ok_or("registered enqueue")?.clone();
+        let bound_session = Arc::new(OnceLock::new());
         let provider = Arc::new(ModelToolProvider::new([operation], {
             let jobs = jobs.clone();
             let goals = goals.clone();
@@ -173,9 +180,18 @@ async fn actual_workdriver_enqueue_reaches_original_durable_resume_visitor()
             let tenant = tenant.clone();
             let principal = principal.clone();
             let config = config.clone();
+            let bound_session = bound_session.clone();
+            let sandbox = sandbox.clone();
             move |ctx| {
                 let mut services = ServiceMap::new();
-                services.insert(jobs.clone());
+                if narrow {
+                    let sid: &harw_types::SessionId = bound_session.get().expect("bound original session");
+                    let hosted = HostedWorkEnqueueStore::new(jobs.clone(), sid.clone(), sandbox.clone(), principal.clone())
+                        .expect("authorized fixture binding");
+                    services.insert(Arc::new(hosted));
+                    assert!(services.get::<Arc<JobStore>>().is_none());
+                    if ambiguous { services.insert(jobs.clone()); }
+                } else { services.insert(jobs.clone()); }
                 services.insert(goals.clone());
                 services.insert(plans.clone());
                 services.insert(config.clone());
@@ -228,6 +244,8 @@ async fn actual_workdriver_enqueue_reaches_original_durable_resume_visitor()
             })
             .with_context_ledger(Some(ledger));
         let sid = session.id().clone();
+        bound_session.set(if wrong_binding { harw_types::SessionId::new() } else { sid.clone() })
+            .map_err(|_| "original session")?;
         let state = TranscriptStateStore::new(TranscriptStore::new(root),
             |_| ThreadRef::from_str("fixture-thread"));
         let approvals = Arc::new(ApprovalStore::new(root));
@@ -342,9 +360,10 @@ async fn actual_workdriver_enqueue_reaches_original_durable_resume_visitor()
         let outcome = resume_after_resolved_approval(&mut session, &model, &state,
             &approvals, actor, ApprovalResolution::Approve).await?;
         assert!(matches!(outcome, TurnOutcome::Completed));
-        assert_eq!(visits.load(Ordering::Acquire), usize::from(attested && !stale_goal));
+        let admitted = !stale_goal && (!narrow || attested) && !wrong_binding && !ambiguous;
+        assert_eq!(visits.load(Ordering::Acquire), usize::from(attested && admitted));
         let rows = jobs.list(&JobListQuery::default())?.jobs;
-        assert_eq!(rows.len(), usize::from(!stale_goal));
+        assert_eq!(rows.len(), usize::from(admitted));
         if let Some(row) = rows.first() {
             assert_eq!(row.job.state, JobState::Ready);
             assert_eq!(row.revision, 0);
@@ -354,7 +373,7 @@ async fn actual_workdriver_enqueue_reaches_original_durable_resume_visitor()
             TurnItem::ToolResult(item) if item.call_id == call_id => Some(&item.result),
             _ => None,
         }).ok_or("actual tool result")?;
-        assert_eq!(result.is_success(), !stale_goal);
+        assert_eq!(result.is_success(), admitted);
         assert!(work.observation::<ApprovedWork>(&session, &handle).is_none());
         assert!(work.operator_review().is_none());
     }
