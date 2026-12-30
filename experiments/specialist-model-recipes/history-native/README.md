@@ -513,3 +513,30 @@ workspace root and no project-memory part, released source, plan-only or
 test-generic Goal source. It does not initialize a missing pin, create a
 store, or grant model access. The actual job-owned policy/coverage call
 site and physical issued claim are still separate acceptance work.
+
+`store-bound-command-policy` exercises the distinct
+`StoreBoundCommandReview` and final `RecheckedStoreBoundCommandReview`.
+The original issued job, retained verifier, concrete persistent Goal
+and Plan store owners and original liveness predicate are retained
+through readback. The exact direct row supplies Goal/Plan IDs, tenant,
+Plan revision and admitted baseline; the worker's deterministic Goal
+revision pin supplies the expected current revision. Both actual
+histories are read before and after command coverage, using the very
+same spent policy-owned source budget. Active confirmed Plan catalog
+metadata is required; the distinct host-only descriptor commits both
+history source commitments and the command coverage digest. No raw
+Goal/Plan content is in it. The fixture uses an actual committed Goal,
+confirmed persistent Plan, seeded terminal verifier receipts and an
+actual locally resolved policy; it checks successful same-owner
+readback, Goal revision advancement, and Plan approval withdrawal
+without revision advancement. These are conservative multiple-source
+readbacks, not an atomic transaction across independent stores.
+
+The CLI Gate has a narrow optional bridge using its retained concrete
+store pair, original issued claim and already established goal revision
+pin. It denies a personal/foreign/unsupported source and checks the
+original cancellation and revision predicate throughout. It does not
+call the old unbounded current gate inside the budget window. The
+worker's physical claim still needs to reach this bridge, and product
+reservation, authenticated approval and actual native inference remain
+separate. No automatic model selection or activation is added.

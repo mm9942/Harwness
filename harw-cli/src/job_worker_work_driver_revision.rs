@@ -246,6 +246,38 @@ pub(super) struct Verifier<'a> {
 use harw_ops::work_driver::observations::{Source, claimed_history, effective_driver};
 
 impl Gate {
+    /// Optional host boundary for the separately approved direct job-owned
+    /// model lane. It uses only the actual worker's retained stores and the
+    /// revision pin established by the ordinary deterministic gate. No
+    /// generic source, in-turn grant or fabricated Goal/Plan is accepted.
+    /// A caller must still supply the original physical issued worker and
+    /// separate live policy reservation; this is not model activation.
+    #[cfg(unix)]
+    pub(super) fn prepare_job_owned_command_review<'a,'v:'a>(
+        &'a self,
+        reservation:&mut harw_session_store::job_store::job_owned_policy::BoundedJobOwnedPolicyReservation<'_>,
+        issued:&'a harw_session_store::job_store::IssuedWorkerClaim,
+        sandbox:&'a harw_authority::SandboxSpec,
+        verifier:&'a harw_plan_bridge::verify_exec::RetainedVerifierSource<'v>,
+    )->Result<harw_ops::work_driver::observations::StoreBoundCommandReview<'a,'v,impl FnMut()->bool+'a>,
+        harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal>{
+        use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal as E;
+        if self.personal{return Err(E::InvalidSource);}
+        let parent=self.goals.parent.as_ref().ok_or(E::InvalidSource)?;
+        let claim=issued.claim_for(&parent.jobs).ok_or(E::ForeignOwner)?;
+        if claim.token!=parent.token || claim.scope!=parent.scope{return Err(E::ForeignOwner);}
+        let (goals,plans,revision)=self.goals.physical_review_stores(sandbox.workspace().canonical_root())
+            .ok_or(E::InvalidSource)?;
+        // Do not call Gate.current() here: it would perform unbounded IO
+        // inside the optional policy's read window. This predicate checks
+        // only already established local control, while the actual stores
+        // and original job owner are validated by the bounded source path.
+        let live=move || !*parent.control.cancellation().borrow()
+            && parent.goal_revision.lock().ok().is_some_and(|pin|*pin==Some(revision));
+        harw_ops::work_driver::observations::prepare_store_bound_command_review(
+            reservation,&parent.jobs,issued,goals,plans,revision,sandbox,verifier,live)
+    }
+
     // This read also runs under the final job lock. Only read the current
     // snapshots here. Never renew a lease or enter progress publication.
     fn observation_source(&self) -> Result<Source, String> {

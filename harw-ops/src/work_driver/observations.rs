@@ -1027,6 +1027,149 @@ impl BoundedCommandReview {
     }
 }
 
+/// The exact current Goal/Plan objects are read through the original
+/// persistent owners, not supplied by an inference caller. Only their
+/// source commitments and the numerical command coverage leave this window.
+#[cfg(unix)]
+struct StoreBoundCommandCoverage {
+    command:BoundedCommandCoverage,
+    source:harw_types::job_owned_review::JobOwnedReviewSource,
+    read_bytes:u64,
+}
+#[cfg(unix)]
+struct StoreCommandOwners<'a,'v:'a> {
+    jobs:&'a JobStore,
+    issued:&'a harw_session_store::job_store::IssuedWorkerClaim,
+    goals:&'a harw_plan::FileGoalStore,
+    plans:&'a harw_plan::FilePlanStore,
+    goal_revision:u64,
+    sandbox:&'a harw_authority::SandboxSpec,
+    verifier:&'a harw_plan_bridge::verify_exec::RetainedVerifierSource<'v>,
+}
+#[cfg(unix)]
+impl StoreCommandOwners<'_,'_> {
+    fn observe(&self,row:&StoredJob,max_records:usize,
+        budget:&harw_job_store::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Option<StoreBoundCommandCoverage> {
+        use harw_plan::{GoalStore,PlanStore,GoalId,PlanId,RevisionId};
+        use harw_plan::goal_history_density::{GoalCurrentSelection,GoalHistoryLimits};
+        use harw_plan::plan_history_density::{PlanCurrentSelection,PlanHistoryLimits};
+        let start=budget.used_bytes();
+        let result=(||{
+            let claim=self.issued.claim_for(self.jobs)?;
+            let home=self.jobs.root().parent()?;
+            if self.goal_revision==0 || !claim_shape_live(row,&claim.token)
+                || !matches!(&row.job.kind,JobKind::Custom(name) if name==WORK_DRIVER_JOB_KIND)
+                || !self.sandbox.permissions().contains(Permission::ReadWorkspace)
+                || row.scope.tenant()!=self.sandbox.workspace().tenant()
+                || row.scope.workspace()!=self.sandbox.workspace().workspace()
+                || !self.verifier.matches_scope(home,self.sandbox.workspace().canonical_root())
+            {return None;}
+            let input=WorkDriverJobInput::from_job(row).ok()?;
+            if input.schema_version!=WORK_DRIVER_INPUT_SCHEMA_VERSION || input.prerequisites.is_some()
+                || input.tenant.as_ref()!=Some(row.scope.tenant()) || input.admitted_plan.is_none()
+                || !matches!(row.scope.submitter(),ApprovalActor::Operator{id} if id==&input.requested_by)
+            {return None;}
+            let goal_id=GoalId::new(input.goal_id.as_str());
+            let plan_id=PlanId::parse(input.plan_id.as_deref()?).ok()?;
+            let tenant=Some(row.scope.tenant());
+            let gs=GoalCurrentSelection{id:&goal_id,tenant,revision:self.goal_revision};
+            let ps=PlanCurrentSelection{id:&plan_id,tenant,revision:RevisionId::new(input.plan_revision?)};
+            let gl=GoalHistoryLimits{max_events:512,max_entries:2048,max_bytes:16*1024*1024};
+            let pl=PlanHistoryLimits{max_events:512,max_entries:2048,max_bytes:16*1024*1024};
+            let mut gate=||live() && self.issued.claim_for(self.jobs).is_some()
+                && claim_shape_live(row,&claim.token)
+                && self.verifier.matches_scope(home,self.sandbox.workspace().canonical_root());
+            budget.check(&mut gate).ok()?;
+            let goal=self.goals.observe_current_with_budget(gs,gl,budget,&mut gate).ok()?;
+            let plan=self.plans.observe_current_with_budget(ps,pl,budget,&mut gate).ok()?;
+            if plan.meta().archived || plan.meta().approval!=PlanApproval::Confirmed{return None;}
+            let command=bounded_claimed_command_coverage(self.jobs,self.issued,row,goal.goal(),plan.plan(),
+                self.sandbox,self.verifier,max_records,budget,&mut gate)?;
+            // Read the same owners again inside this exact budget window.
+            // A mere equal target commitment (evidence-only revisions allowed)
+            // is NOT sufficient to accept a changed history or catalog source.
+            let goal_again=self.goals.observe_current_with_budget(gs,gl,budget,&mut gate).ok()?;
+            let plan_again=self.plans.observe_current_with_budget(ps,pl,budget,&mut gate).ok()?;
+            let g=goal.observation().source_commitment();
+            let p=plan.observation().source_commitment();
+            if g!=goal_again.observation().source_commitment() || p!=plan_again.observation().source_commitment()
+                || plan.meta()!=plan_again.meta(){return None;}
+            let mut source=command.coverage().job_source()?.clone();
+            // The new descriptor has a different domain from caller-supplied
+            // object coverage. It commits both verified store histories as
+            // well as the actual command coverage; raw text stays host-side.
+            source.coverage_digest=ContentDigest::of_domain_stream("harw.driver.store-bound-command-coverage/v1",|writer|
+                serde_json::to_writer(writer,&(source.coverage_digest,g,p))).ok()?;
+            if !source.valid(){return None;}
+            budget.check(&mut gate).ok()?;
+            Some(StoreBoundCommandCoverage{command,source,read_bytes:budget.used_bytes().checked_sub(start)?})
+        })();
+        if result.is_none(){budget.retire();}
+        result
+    }
+}
+
+/// A distinct host-only selected source. Holds the exact concrete owners,
+/// verifier, issued claim and original liveness predicate through readback.
+/// Neither this nor the previous descriptive review grants model execution.
+#[cfg(unix)]
+pub struct StoreBoundCommandReview<'a,'v:'a,F> {
+    owners:StoreCommandOwners<'a,'v>,
+    live:F,
+    initial:StoreBoundCommandCoverage,
+    review:harw_types::job_owned_review::JobOwnedReview,
+    stamp:harw_session_store::job_store::job_owned_policy::BoundedPolicyStamp,
+}
+#[cfg(unix)]
+pub fn prepare_store_bound_command_review<'a,'v:'a,F:FnMut()->bool>(
+    reservation:&mut harw_session_store::job_store::job_owned_policy::BoundedJobOwnedPolicyReservation<'_>,
+    jobs:&'a JobStore,issued:&'a harw_session_store::job_store::IssuedWorkerClaim,
+    goals:&'a harw_plan::FileGoalStore,plans:&'a harw_plan::FilePlanStore,goal_revision:u64,
+    sandbox:&'a harw_authority::SandboxSpec,
+    verifier:&'a harw_plan_bridge::verify_exec::RetainedVerifierSource<'v>,mut live:F,
+)->Result<StoreBoundCommandReview<'a,'v,F>,harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal>{
+    use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal as E;
+    let owners=StoreCommandOwners{jobs,issued,goals,plans,goal_revision,sandbox,verifier};
+    let initial=reservation.observe_with_live(jobs,issued,&mut live,|row,max,budget,gate|
+        owners.observe(row,max,budget,gate))?;
+    let review=reservation.select_source_with_live(jobs,&initial.source,&mut live)?;
+    let stamp=reservation.selected_stamp().ok_or(E::Revoked)?;
+    Ok(StoreBoundCommandReview{owners,live,initial,review,stamp})
+}
+/// Only a same-owner, same-allocation post-cleanup source recheck can
+/// construct this type. It still conveys no authority for domain effects.
+#[cfg(unix)]
+pub struct RecheckedStoreBoundCommandReview {
+    coverage:StoreBoundCommandCoverage,
+    review:harw_types::job_owned_review::JobOwnedReview,
+    total_source_bytes:u64,
+}
+#[cfg(unix)]
+impl RecheckedStoreBoundCommandReview{
+    pub fn coverage(&self)->&BoundedCommandCoverage{&self.coverage.command}
+    pub fn review(&self)->&harw_types::job_owned_review::JobOwnedReview{&self.review}
+    pub fn total_source_bytes(&self)->u64{self.total_source_bytes}
+}
+#[cfg(unix)]
+impl<F:FnMut()->bool> StoreBoundCommandReview<'_,'_,F>{
+    pub fn coverage(&self)->&BoundedCommandCoverage{&self.initial.command}
+    pub fn source_read_bytes(&self)->u64{self.initial.read_bytes}
+    pub fn review(&self)->&harw_types::job_owned_review::JobOwnedReview{&self.review}
+    pub fn finish(mut self,
+        reservation:&mut harw_session_store::job_store::job_owned_policy::BoundedJobOwnedPolicyReservation<'_>,
+    )->Result<RecheckedStoreBoundCommandReview,harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal>{
+        use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal as E;
+        if !reservation.owns_stamp(&self.stamp){return Err(E::InvalidSource);}
+        let owners=&self.owners;
+        let fresh=reservation.observe_with_live(owners.jobs,owners.issued,&mut self.live,|row,max,budget,gate|
+            owners.observe(row,max,budget,gate))?;
+        reservation.recheck_selected_with_live(owners.jobs,&self.review,&fresh.source,&mut self.live)?;
+        Ok(RecheckedStoreBoundCommandReview{coverage:fresh,review:self.review,
+            total_source_bytes:reservation.used_source_bytes()})
+    }
+}
+
 fn assemble_command_coverage(jobs:&JobStore,row:&StoredJob,token:&LeaseToken,goal:&Goal,plan:&Plan,
     source:&Source,before:&ClaimedProjection,
     kinds:&[harw_plan_bridge::native_work_state::command_evidence::CommandObligationKind],
@@ -1207,9 +1350,32 @@ mod tests {
             (true, 0, None), (true, 0, Some(7)), (true, 0, Some(0)),
             (false, 7, Some(7)),
         ] {
+            successor_scenario(wrapped,expected,exit,StoreReviewMode::Legacy)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_bound_command_policy_rechecks_exact_physical_sources()->TestResult {
+        successor_scenario(false,0,Some(0),StoreReviewMode::Current)?;
+        successor_scenario(false,7,Some(7),StoreReviewMode::GoalAdvance)?;
+        successor_scenario(false,0,Some(7),StoreReviewMode::WithdrawPlan)?;
+        Ok(())
+    }
+
+    #[derive(Clone,Copy,PartialEq,Eq)]
+    enum StoreReviewMode {Legacy,Current,GoalAdvance,WithdrawPlan}
+
+    fn successor_scenario(wrapped:bool,expected:i32,exit:Option<i32>,mode:StoreReviewMode)->TestResult {
+        let store_policy=mode!=StoreReviewMode::Legacy;
+        {
             let home = tempfile::tempdir().map_err(ctx("home"))?;
             let dir = home.path().join("plans");
-            let plans = FilePlanStore::new(&dir).map_err(ctx("plans"))?;
+            let plans=if store_policy{
+                let mut config=harw_plan::PlanToolConfig::enabled_defaults();config.persist=true;
+                FilePlanStore::with_config(&dir,config)
+            }else{FilePlanStore::new(&dir)}.map_err(ctx("plans"))?;
             let id = PlanId::new("source-plan");
             let tenant = TenantId::from_str("tenant");
             plans.create_for_tenant(id.clone(), "original".into(), Some(tenant.clone()), "test")
@@ -1222,6 +1388,7 @@ mod tests {
             plans.apply(PlanAction::AddNode { node }, "test").map_err(ctx("node"))?;
             plans.apply(PlanAction::BindGoal { goal_id: "original".into() }, "test")
                 .map_err(ctx("bind goal"))?;
+            if store_policy {plans.set_approval(&id,PlanApproval::Confirmed,"human:fixture").map_err(ctx("confirm"))?;}
             let plan = plans.current().map_err(ctx("snapshot"))?;
             let mut goal = Goal {
                 id: GoalId::new("original"), revision: 3, statement: "original".into(),
@@ -1234,6 +1401,17 @@ mod tests {
                     verification: vec![VerificationStep::Command { cmd: name.into(), expect_exit: if name == "first" { expected } else { 0 } }],
                 }).collect(),
             };
+            #[cfg(unix)]
+            let persistent_goals=if store_policy {
+                use harw_plan::{GoalAction,GoalStore,FileGoalStore};
+                let store=FileGoalStore::new(&home.path().join("goals")).map_err(ctx("goals"))?;
+                store.apply(GoalAction::Set{goal:goal.clone()},"human:fixture").map_err(ctx("set"))?;
+                store.apply(GoalAction::Inspect,"human:fixture").map_err(ctx("inspect 2"))?;
+                store.apply(GoalAction::Inspect,"human:fixture").map_err(ctx("inspect 3"))?;
+                goal=store.current().map_err(ctx("persisted goal"))?;
+                assert_eq!(goal.revision,3);
+                Some(store)
+            }else{None};
             let source = Source::capture(Some(&goal), Some(&plan)).ok_or(TestError::Missing("pin"))?;
             let input = WorkDriverJobInput {
                 schema_version: WORK_DRIVER_INPUT_SCHEMA_VERSION,
@@ -1476,6 +1654,33 @@ mod tests {
                         }).map_err(ctx("approved policy"))?;
                         {
                             let mut reservation=approved.reserve_bounded(&jobs,10_000).map_err(ctx("bounded policy"))?;
+                            if let Some(goals)=persistent_goals.as_ref(){
+                                use harw_plan::{GoalAction,GoalStore};
+                                let review=prepare_store_bound_command_review(&mut reservation,&jobs,&issued,goals,&plans,
+                                    goal.revision,&sandbox,&verifier,||true).map_err(ctx("store-bound policy"))?;
+                                assert_ne!(review.review().source.coverage_digest,subject.coverage_digest);
+                                assert_eq!(review.review().source.target_commitment,subject.target_commitment);
+                                assert_eq!(review.coverage().coverage().digest(),verified.coverage().digest());
+                                assert!(review.source_read_bytes()>verified.read_bytes());
+                                if matches!(mode,StoreReviewMode::GoalAdvance|StoreReviewMode::WithdrawPlan) {
+                                    if mode==StoreReviewMode::GoalAdvance {
+                                        goals.apply(GoalAction::Inspect,"human:fixture").map_err(ctx("advance goal"))?;
+                                    }else{
+                                        plans.set_approval(&plan.id,PlanApproval::Proposed,"human:fixture").map_err(ctx("withdraw plan"))?;
+                                        assert_eq!(plans.revision(),plan.revision);
+                                    }
+                                    assert!(review.finish(&mut reservation).is_err());
+                                    assert!(!reservation.live());
+                                    if mode==StoreReviewMode::WithdrawPlan {plans.set_approval(&plan.id,PlanApproval::Confirmed,"human:fixture").map_err(ctx("restore fixture"))?;}
+                                }else{
+                                    let first=review.source_read_bytes();
+                                    let expected=review.review().source.clone();
+                                    let finished=review.finish(&mut reservation).map_err(ctx("store-bound readback"))?;
+                                    assert_eq!(finished.review().source,expected);
+                                    assert!(finished.total_source_bytes()>2*first);
+                                    assert!(!reservation.live());
+                                }
+                            }else{
                             let review=prepare_bounded_command_review(&mut reservation,&jobs,&issued,&goal,&plan,
                                 &sandbox,&verifier,||true).map_err(ctx("typed selected coverage"))?;
                             assert_eq!(&review.review().source,subject);
@@ -1489,6 +1694,7 @@ mod tests {
                             assert_eq!(finished.total_source_bytes(),reservation.used_source_bytes());
                             assert!(reservation.used_source_bytes()>2*verified.read_bytes());
                             assert!(!reservation.live());
+                            }
                         }
                         assert_eq!(approved.remaining(),(0,0));
                         // A damaged receipt is a refused source window,

@@ -94,6 +94,11 @@ LANES = {
         "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt",
         "harw-types/src/job_owned_review.rs",
     ),
+    "store-bound-command-policy": (
+        "harw-ops", None,
+        "work_driver::observations::tests::store_bound_command_policy_rechecks_exact_physical_sources",
+        "harw-ops/src/work_driver/observations.rs",
+    ),
     "physical-worker-plan-owner": (
         "harw-cli", None,
         "tests::persistent_worker_plan_owner_is_not_reopened_or_inferred",

@@ -154,6 +154,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_store_bound_command_review_uses_exact_policy_fixture(self):
+        self.assertEqual(command_for("store-bound-command-policy", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-ops", "--lib",
+            "work_driver::observations::tests::store_bound_command_policy_rechecks_exact_physical_sources",
+            "--", "--exact",
+        ])
+
     def test_worker_actual_composition_retains_concrete_plan_owner(self):
         self.assertEqual(command_for("physical-worker-plan-owner", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
