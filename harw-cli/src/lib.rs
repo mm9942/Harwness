@@ -2267,7 +2267,7 @@ pub fn serve_mcp_with_owners(
     // oder ohne baubaren Runner greift der bisherige Fallback-Verifier.
     let verify_runner = runtime_root
         .as_ref()
-        .and_then(|root| verify_sandbox::build(&root.home, &root.cwd));
+        .and_then(|root| verify_sandbox::build_for_worker(&root.home,&root.cwd,&store));
     // Kanban-Karten (Plan D2) liegen im Wissensspeicher des Profils, dessen
     // Job-Speicher dieser Dienst bedient (`<storage_root>/knowledge`). Ohne
     // HARW-Home bleiben `kanban_card`-Jobs unberührt.

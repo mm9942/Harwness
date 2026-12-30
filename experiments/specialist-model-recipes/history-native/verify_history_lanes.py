@@ -94,6 +94,11 @@ LANES = {
         "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt",
         "harw-types/src/job_owned_review.rs",
     ),
+    "profile-verifier-root": (
+        "harw-cli", None,
+        "verify_sandbox::tests::profile_verifier_storage_requires_exact_owned_profile_ledger",
+        "harw-cli/src/verify_sandbox.rs",
+    ),
     "physical-review-dispatch": (
         "harw-cli", None,
         "job_worker::profile::custody_tests::ordinary_profile_dispatch_supplies_revocable_review_witness",

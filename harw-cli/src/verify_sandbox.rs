@@ -114,7 +114,7 @@ impl VerifyRunner for SandboxVerifier {
 /// sandbox backend is available or setup fails.
 #[cfg(target_os = "linux")]
 pub(crate) fn build(home: &Path, cwd: &Path) -> Option<SandboxVerifier> {
-    match try_build(home, cwd) {
+    match try_build(home, cwd,home) {
         Ok(verifier) => Some(verifier),
         Err(reason) => {
             tracing::warn!(
@@ -137,15 +137,69 @@ pub(crate) fn build(home: &Path, cwd: &Path) -> Option<SandboxVerifier> {
     None
 }
 
+/// The ordinary profile worker has its own ledger, while configuration
+/// still comes from HARW_HOME. Never treat a home-global legacy receipt as
+/// a profile receipt. An explicit unrelated legacy store is left unchanged;
+/// a matching but unsafe profile path is refused without fallback.
 #[cfg(target_os = "linux")]
-fn try_build(home: &Path, cwd: &Path) -> Result<SandboxVerifier, String> {
+fn profile_verify_storage_home(home:&Path,jobs:&harw_session_store::JobStore)
+    ->Result<Option<PathBuf>,String>{
+    let profile=harw_home::profile_dir(home,&harw_home::active_profile_name(home))
+        .map_err(|error|error.to_string())?;
+    if jobs.root()!=profile.join("jobs"){
+        if jobs.root().parent().and_then(Path::parent)==Some(home.join("profiles").as_path()){
+            return Err("verifier belongs to another profile".into());
+        }
+        return Ok(None);
+    }
+    if !profile.is_absolute(){return Err("profile verifier root is not absolute".into());}
+    for path in [profile.as_path(),jobs.root()]{
+        // During new verifier construction require the actual regular
+        // physical directory, never a path alias. The retained reader
+        // subsequently checks the exact opened coordinator descriptor.
+        if std::fs::canonicalize(path).ok().as_deref()!=Some(path){
+            return Err("profile verifier storage identity unavailable".into());
+        }
+        let dir=std::fs::File::from(harw_fsutil::open_dir_nofollow(path)
+            .map_err(|_|"profile verifier directory unavailable".to_owned())?);
+        harw_fsutil::ensure_owned_directory(&dir)
+            .map_err(|_|"profile verifier directory not privately writable".to_owned())?;
+    }
+    Ok(Some(profile))
+}
+
+/// Compose the normal service's verifier with the actual profile ledger.
+/// The configuration home is unchanged. No global legacy receipt migration
+/// or fallback into the global verifier store for a matching profile.
+#[cfg(target_os = "linux")]
+pub(crate) fn build_for_worker(home:&Path,cwd:&Path,jobs:&harw_session_store::JobStore)->Option<SandboxVerifier>{
+    match profile_verify_storage_home(home,jobs){
+        Ok(None)=>build(home,cwd),
+        Ok(Some(profile))=>{
+            if !cwd.is_absolute(){return None;}
+            let workspace=std::fs::canonicalize(cwd).ok()?;
+            match try_build(home,&workspace,&profile){
+                Ok(verifier)=>Some(verifier),
+                Err(reason)=>{tracing::warn!(reason=%reason,"profile sandboxed verify unavailable");None}
+            }
+        }
+        Err(reason)=>{tracing::warn!(reason=%reason,"profile sandboxed verify source refused");None}
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn build_for_worker(home:&Path,cwd:&Path,_jobs:&harw_session_store::JobStore)->Option<SandboxVerifier>{
+    build(home,cwd)
+}
+
+#[cfg(target_os = "linux")]
+fn try_build(home: &Path, cwd: &Path,storage_home:&Path) -> Result<SandboxVerifier, String> {
     if !cwd.is_absolute() {
         return Err(format!(
             "working directory {} is not absolute",
             cwd.display()
         ));
     }
-    let base = home.join("jobs").join("verify");
+    let base = storage_home.join("jobs").join("verify");
     let request = backend_request(std::env::var(BACKEND_ENV).ok().as_deref())
         .map_err(|error| format!("{BACKEND_ENV}: {error}"))?;
     let jobs = jobs_config(home);
@@ -196,7 +250,7 @@ fn try_build(home: &Path, cwd: &Path) -> Result<SandboxVerifier, String> {
     }
     Ok(SandboxVerifier {
         inner: Arc::new(runner),
-        home:home.to_path_buf(),
+        home:storage_home.to_path_buf(),
     })
 }
 
@@ -365,6 +419,28 @@ mod tests {
                 "relative cwd must not yield a verifier".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn profile_verifier_storage_requires_exact_owned_profile_ledger()->TestResult{
+        let home=tempfile::tempdir().map_err(ctx("home"))?;
+        let root=harw_home::profile_dir(home.path(),&harw_home::active_profile_name(home.path()))
+            .map_err(ctx("profile"))?;
+        let profile=harw_session_store::JobStore::new(&root);
+        std::fs::create_dir_all(profile.root()).map_err(ctx("jobs"))?;
+        assert_eq!(profile_verify_storage_home(home.path(),&profile).map_err(ctx("profile root"))?,Some(root.clone()));
+        let global=harw_session_store::JobStore::new(home.path());
+        assert_eq!(profile_verify_storage_home(home.path(),&global).map_err(ctx("legacy root"))?,None);
+        let other_name=if harw_home::active_profile_name(home.path())=="other"{"different"}else{"other"};
+        let other=harw_session_store::JobStore::new(&home.path().join("profiles").join(other_name));
+        assert!(profile_verify_storage_home(home.path(),&other).is_err());
+        // A path alias is not silently accepted as the active profile.
+        let original=root.join("jobs-old");
+        std::fs::rename(profile.root(),&original).map_err(ctx("move jobs"))?;
+        std::os::unix::fs::symlink(&original,profile.root()).map_err(ctx("alias jobs"))?;
+        assert!(profile_verify_storage_home(home.path(),&profile).is_err());
         Ok(())
     }
 

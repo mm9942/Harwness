@@ -565,3 +565,16 @@ separately approved source request uses that exact issuer. This does
 not register an approval handler, attach the actual verifier owner to
 a model, reserve a product pool, or run inference. No legacy turn
 approval is borrowed.
+
+`profile-verifier-root` covers the real ordinary worker configuration
+seam: HARW_HOME still supplies trusted backend configuration, but the
+normal serve worker's actual active profile JobStore supplies its
+verifier ledger root. This is the same `<profile>/jobs/verify/records`
+required by retained profile evidence. Matching unsafe or missing
+profile paths are refused, not redirected into the global legacy
+verifier. An explicitly unrelated legacy store keeps the prior
+construction. The fixture checks the exact current profile directory,
+the global legacy root, and a symlink substitution. It does not start
+a sandbox/backend, create a process receipt, migrate old global
+receipts or activate a model. Detached and isolated-part construction
+are unchanged in this step.

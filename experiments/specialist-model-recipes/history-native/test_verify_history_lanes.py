@@ -154,6 +154,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_profile_verifier_uses_actual_ledger_storage(self):
+        self.assertEqual(command_for("profile-verifier-root", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "verify_sandbox::tests::profile_verifier_storage_requires_exact_owned_profile_ledger",
+            "--", "--exact",
+        ])
+
     def test_ordinary_profile_dispatch_uses_actual_renewed_claim(self):
         self.assertEqual(command_for("physical-review-dispatch", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
