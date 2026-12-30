@@ -17265,6 +17265,178 @@ requires = ["fs.read"]"#,
         Ok(())
     }
 
+    /// Actual selected response from an issued isolated TUI root, using
+    /// the real Workbench and Memory providers and a metered Core turn.
+    /// The fixture reviewer is only a deterministic barrier before a real
+    /// read-only tool invocation; it never manufactures a response ticket.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_density_owners_observe_one_real_accepted_round() -> TestResult {
+        use harw_core::{ModelFuture,ModelProvider,ModelRequest,ModelResponse,TurnInput};
+        use harw_core::model::StopReason;
+        use harw_core::turn_loop::{TurnControl,TurnOutcome};
+        use harw_extension_api::ApprovalDecision;
+        use harw_knowledge::{AgentId,workbench::{self,WorkbenchScope}};
+        use harw_tools::ToolCall;
+        use harw_types::{IngressSurface,PermissionTier,PrincipalKind,ToolCallId};
+        use std::{sync::atomic::{AtomicUsize,Ordering},time::Duration};
+
+        const MARKER:&str="synthetic-density-fixture-pin";
+        const TOOL:&str="workbench.show";
+        struct Script { rounds:AtomicUsize,selected:bool }
+        impl ModelProvider for Script {
+            fn respond<'a>(&'a self,request:ModelRequest)->ModelFuture<'a> {
+                Box::pin(async move {
+                    if self.rounds.fetch_add(1,Ordering::SeqCst)!=0 {
+                        return Ok(ModelResponse::text("fixture finished"));
+                    }
+                    assert!(request.tools.iter().any(|tool|tool.name()==TOOL));
+                    let found=request.context.iter().any(|fragment|fragment.content.contains(MARKER))
+                        || request.data_block.as_deref().is_some_and(|body|body.contains(MARKER));
+                    assert_eq!(found,self.selected,"real Workbench context selection");
+                    Ok(ModelResponse { tool_calls:vec![ToolCall {id:ToolCallId::new(),
+                        name:ToolName::new(TOOL),arguments:serde_json::json!({"scope":"session"})}],
+                        stop:StopReason::ToolUse,..ModelResponse::default() })
+                })
+            }
+        }
+        struct FixtureReview { barrier:Arc<tokio::sync::Barrier>,calls:AtomicUsize }
+        impl ApprovalHandler for FixtureReview {
+            fn review<'a>(&'a self,call:&'a ToolCall)->ExtFuture<'a,ApprovalDecision> {
+                Box::pin(async move {
+                    if call.name.as_str()!=TOOL { return ApprovalDecision::Deny("unexpected fixture tool".into()); }
+                    if self.calls.fetch_add(1,Ordering::SeqCst)==0 { self.barrier.wait().await; }
+                    ApprovalDecision::Allow
+                })
+            }
+        }
+
+        // Real source selection, mutation after selection, revocation,
+        // and absent/omitted Workbench while Memory retains its own gate.
+        #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+        enum Case { Accepted,Changed,Revoked,Omitted }
+        if rustix::process::getuid()!=rustix::process::geteuid() { return Ok(()); }
+        for case in [Case::Accepted,Case::Changed,Case::Revoked,Case::Omitted] {
+            let world=World::new()?;
+            write_fixture_uia(&world.home)?;
+            let folder=world.folder("density-fixture")?;
+            world.isolate(&folder,Reads::default())?;
+            let config=world.home.join("profiles/default/config.toml");
+            let mut cfg=std::fs::read_to_string(&config)?;
+            cfg.push_str("\n[memory]\nenabled = true\ncontext_ledger = true\n");
+            std::fs::write(&config,cfg)?;
+            let barrier=Arc::new(tokio::sync::Barrier::new(2));
+            let reviewer=Arc::new(FixtureReview {barrier:Arc::clone(&barrier),calls:AtomicUsize::new(0)});
+            let (events,_)=tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+            let (turn_events,_)=tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+            let profile=Arc::new(JobStore::new(&world.profile_dir()));
+            let mut builder=builder_at(EntryKind::Tui,&world.home,&folder);
+            builder.spec.principal=Principal::trusted_ingress(PrincipalKind::Human,
+                format!("uid:{}",rustix::process::getuid().as_raw()),IngressSurface::Tui,PermissionTier::Operator);
+            let assembly=builder.stores(job_stores(&profile)).session_events(events.clone())
+                .root_session_id(SessionId::new()).build()?;
+            let responder:Arc<dyn ApprovalHandler>=reviewer.clone();
+            let mut root=assembly.new_root_session(assembly.root_session_id().clone(),events,turn_events,Some(responder))?;
+            root.session.set_progressive_tool_metadata(false);
+            let store=assembly.services().knowledge_store().ok_or(TestError::Missing("real Workbench store"))?;
+            let scope=WorkbenchScope::Session(assembly.root_session_id().as_str().to_owned());
+            let operator=AgentId::new("operator");
+            let model_author=AgentId::new(format!("model@{}",assembly.root_session_id().as_str()));
+            if case!=Case::Omitted {
+                workbench::pin(store,&scope,&operator,"/synthetic/density.rs",MARKER,jiff::Timestamp::now())
+                    .map_err(ctx("fixture Workbench pin"))?;
+                workbench::add_hypothesis(store,&scope,&model_author,"synthetic hypothesis",jiff::Timestamp::now())
+                    .map_err(ctx("fixture Workbench hypothesis"))?;
+            }
+
+            // Seed one real normal, own-project preference through its
+            // existing store; the actual response observer selects it.
+            let origin=crate::project_memory::fact_label(&crate::project_memory::write_origin(assembly.home_context()))
+                .ok_or(TestError::Missing("real local fact origin"))?;
+            let facts=harw_memory::FactStore::open_existing(&assembly.home_context().project_home.memories_dir(),
+                harw_memory::FactScope::Project).map_err(ctx("fixture Memory store"))?.with_origin(origin);
+            let fact=memory_fact("quartz-policy","Quartz is preferred",harw_memory::FactType::Preference,
+                harw_memory::FactScope::Project,0.9);
+            facts.write_with_terms(&fact,harw_memory::facts::FactTerms {
+                sensitivity:harw_memory::facts::Sensitivity::Normal,valid_until:None,
+            }).map_err(ctx("fixture Memory fact"))?;
+
+            let memory_product=LocalMemoryProductPin {owner:ContentDigest::of(b"memory-owner"),
+                release:ContentDigest::of(b"memory-product"),partition:ContentDigest::of(b"memory-partition")};
+            let wb_product=LocalWorkbenchProductPin {owner:ContentDigest::of(b"workbench-owner"),
+                release:ContentDigest::of(b"workbench-product"),partition:ContentDigest::of(b"workbench-partition")};
+            assembly.install_local_memory_feature_policy(LocalMemoryFeaturePolicy {
+                scope:assembly.local_memory_feature_policy_scope().ok_or(TestError::Missing("Memory scope"))?,
+                product:memory_product,allow_revision_feedback:false,allow_turn_context:true,slots:1,max_millis:5000,
+            }).map_err(|why|TestError::Unexpected(format!("Memory policy: {why:?}")))?;
+            let limits=LocalWorkbenchDensityLimits {slots:1,max_millis:5000,max_rows:8,max_bytes_per_file:65536};
+            assembly.install_local_workbench_density_policy(LocalWorkbenchDensityPolicy {
+                scope:assembly.local_workbench_density_policy_scope().ok_or(TestError::Missing("Workbench scope"))?,
+                product:wb_product,manifest_author:operator.clone(),hypotheses_author:model_author,
+                allow_complete_projection:true,limits,
+            }).map_err(|why|TestError::Unexpected(format!("Workbench policy: {why:?}")))?;
+            let (memory,mut receiver)=assembly.open_local_memory_response_port(memory_product,1)
+                .map_err(|why|TestError::Unexpected(format!("Memory port: {why:?}")))?;
+            let core=memory.turn_port();
+            let wb=assembly.bind_local_workbench_response_port(wb_product,&core)
+                .map_err(|why|TestError::Unexpected(format!("Workbench shared port: {why:?}")))?;
+            let ledger=root.session.context_ledger().cloned().ok_or(TestError::Missing("real context ledger"))?;
+            let control=TurnControl::new().with_accepted_context_port(Arc::clone(&core));
+            let model=Script {rounds:AtomicUsize::new(0),selected:case!=Case::Omitted};
+
+            let owner=async {
+                let work=receiver.recv().await.ok_or(TestError::Missing("actual accepted ticket"))?;
+                assert!(core.owns(&work) && work.is_live());
+                assert!(work.snapshot_for(&ledger).is_some());
+                let selected=assembly.select_accepted_local_memory_features(&memory,&work)
+                    .ok_or(TestError::Missing("original Memory response selection"))?;
+                let row=selected.iter().find(|row|row.selection().name=="quartz-policy")
+                    .ok_or(TestError::Missing("real selected project preference"))?;
+                let mem=assembly.reserve_accepted_local_memory_features(&memory,&work,row.selection(),1,5000)
+                    .map_err(|why|TestError::Unexpected(format!("Memory reservation: {why:?}")))?;
+                assert!(mem.current());
+                match case {
+                    Case::Omitted=>assert!(matches!(assembly.reserve_accepted_local_workbench(&wb,&work,limits),
+                        Err(LocalWorkbenchDensityRefusal::Stale))),
+                    _=>{
+                        let mut reservation=assembly.reserve_accepted_local_workbench(&wb,&work,limits)
+                            .map_err(|why|TestError::Unexpected(format!("Workbench reservation: {why:?}")))?;
+                        assert_eq!(reservation.features().presence(),&[true,true]);
+                        assert_eq!(reservation.features().pins(),1);
+                        assert_eq!(reservation.features().annotated_pins(),1);
+                        assert_eq!(reservation.features().timed_pins(),1);
+                        assert_eq!(reservation.features().hypothesis_states(),&[1,0,0]);
+                        let lease=reservation.take_compute().ok_or(TestError::Missing("Workbench physical compute lease"))?;
+                        assert!(reservation.accepts(&lease));
+                        if case==Case::Changed {
+                            workbench::pin(store,&scope,&operator,"/synthetic/change.rs","changed",jiff::Timestamp::now())
+                                .map_err(ctx("competing Workbench change"))?;
+                        } else if case==Case::Revoked { assembly.revoke_local_workbench_density_policy(); }
+                        let result=reservation.finish(lease);
+                        assert_eq!(result,if case==Case::Accepted {Ok(())} else {Err(LocalWorkbenchDensityRefusal::Stale)});
+                    }
+                }
+                // Independent source/pool: changing or revoking Workbench
+                // is not permission to revoke or substitute Memory.
+                assert!(mem.current());
+                drop(mem);
+                barrier.wait().await;
+                Ok::<_,TestError>(work)
+            };
+            let (outcome,held)=tokio::time::timeout(Duration::from_secs(8),async {
+                tokio::join!(harw_core::run_turn(&mut root.session,&model,assembly.state_store().as_ref(),
+                    TurnInput::user("Explain quartz in the dependency").with_control(control)),owner)
+            }).await.map_err(ctx("actual foreground and local density observers"))?;
+            assert!(matches!(outcome.map_err(ctx("fixture turn"))?,TurnOutcome::Completed));
+            let held=held?;
+            assert!(!held.is_live());
+            assert!(receiver.try_recv().is_err());
+            assert!(reviewer.calls.load(Ordering::SeqCst)>=1);
+            assert!(!world.home.join("context-ledger").exists());
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn isolated_tui_review_host_is_session_scoped_and_only_on_slash() -> TestResult {
