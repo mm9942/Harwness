@@ -48,3 +48,24 @@ The turn-arbitration and core-resume fixtures include the live-borrow
 retirement boundary. None of these receipts asserts that the detached
 WorkDriver has an in-process live originating UIA turn. The wrapper does
 not compile until explicitly invoked and never uploads logs or starts training.
+
+## Public claim-type compiler boundary
+
+The CLI library sets `doctest = false`. Its documented `compile_fail`
+example is not executable evidence. This separate opt-in probe instead
+compiles the same public caller twice with `native-work-advice` enabled:
+
+```sh
+python3 experiments/specialist-model-recipes/history-native/verify_claim_type_boundary.py \
+  --checkout . --expect-head <verified-full-commit> \
+  --receipt /tmp/harw-hosted-claim-type-receipt.json
+```
+
+It uses the same pinned clean-checkout preflight as the runtime lanes.
+Both Cargo invocations are offline, target one example and do not run it.
+A fresh positive artifact is required with `&IssuedWorkerClaim`; changing
+only the argument type to `&JobClaim` must produce E0308 at the exact
+public call, naming the expected and found types. Dependency errors,
+missing features, an unrelated compiler diagnostic and cached artifacts
+are not proof. A successful compiler receipt is not a runtime test, claim,
+host activation or inference result.

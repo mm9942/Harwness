@@ -22,6 +22,13 @@ doctest = false
 name = "harw"
 path = "src/main.rs"
 
+# Explicit compile-only API probe; ordinary builds without the native work
+# feature skip it. The negative cfg is only supplied to this example target.
+[[example]]
+name = "hosted_claim_type_probe"
+path = "examples/hosted_claim_type_probe.rs"
+required-features = ["native-work-advice"]
+
 [features]
 onion-child-info-broker = ["onion-internal-probe", "harw-node-listener/onion-child-info-broker"]
 onion-internal-probe = ["onion", "harw-node-listener/onion-internal-probe", "harw-session-remote/endpoint-credentials"]

@@ -124,39 +124,40 @@ class HarnessEvidence:
 def capture(command: list[str], cwd: Path, env: dict | None = None) -> str:
     return subprocess.check_output(command, cwd=cwd, env=env, text=True, stderr=subprocess.PIPE).strip()
 
-def run_one(args: argparse.Namespace) -> dict:
-    receipt = {"schema": "harwness.history-test-receipt/v2", "lane": args.lane,
-               "exact_test": LANES[args.lane][2],
-               "expected_head": args.expect_head, "command": command_for(args.lane, args.offline),
-               "outcome": "not_verified", "executed_tests": 0}
-    if not re.fullmatch("[0-9a-f]{40}", args.expect_head):
-        return receipt | {"blocker": "expect_head_must_be_full_lowercase_commit_sha"}
-    root = Path(args.checkout).resolve()
+def prepare_environment(checkout: str, expected_head: str, fixture: str,
+                        receipt: dict, lane: str | None = None) -> tuple[Path, dict] | None:
+    def blocked(reason: str) -> None:
+        receipt["blocker"] = reason
+        return None
+
+    if not re.fullmatch("[0-9a-f]{40}", expected_head):
+        return blocked("expect_head_must_be_full_lowercase_commit_sha")
+    root = Path(checkout).resolve()
     try:
         # Exact checkout and clean tracked and non-ignored untracked material.
         head = capture(["git", "rev-parse", "HEAD"], root)
         receipt["head"] = head
-        if head != args.expect_head:
-            return receipt | {"blocker": "head_changed"}
+        if head != expected_head:
+            return blocked("head_changed")
         if capture(["git", "status", "--porcelain", "--untracked-files=normal"], root):
-            return receipt | {"blocker": "checkout_not_clean"}
-        capture(["git", "cat-file", "-e", f"HEAD:{LANES[args.lane][3]}"], root)
+            return blocked("checkout_not_clean")
+        capture(["git", "cat-file", "-e", f"HEAD:{fixture}"], root)
     except (OSError, subprocess.SubprocessError):
-        return receipt | {"blocker": "checkout_or_fixture_unavailable"}
-    if sys.platform != "linux" and args.lane == "job-owner":
-        return receipt | {"blocker": "linux_runner_required"}
-    if sys.platform not in ("linux", "darwin") and args.lane in (
+        return blocked("checkout_or_fixture_unavailable")
+    if sys.platform != "linux" and lane == "job-owner":
+        return blocked("linux_runner_required")
+    if sys.platform not in ("linux", "darwin") and lane in (
             "goal-source-cpu", "plan-source-cpu", "plan-source-cancel", "goal-plan-link", "approved-work-source"):
-        return receipt | {"blocker": "linux_or_macos_runner_required"}
+        return blocked("linux_or_macos_runner_required")
     if shutil.which("cargo") is None or shutil.which("rustc") is None:
-        return receipt | {"blocker": "rust_toolchain_unavailable"}
+        return blocked("rust_toolchain_unavailable")
     # Resolve the repository's exact pin before invoking any rustup-proxied
     # Cargo/rustc command. toolchain list is inventory, not installation.
     env = os.environ | {"CARGO_TERM_COLOR": "never"}
     try:
         channel = tomllib.loads((root / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
         if not isinstance(channel, str) or not re.fullmatch(r"\d+\.\d+\.\d+", channel):
-            return receipt | {"blocker": "exact_toolchain_pin_required"}
+            return blocked("exact_toolchain_pin_required")
         receipt["pinned_toolchain"] = channel
         if shutil.which("rustup"):
             installed = capture(["rustup", "toolchain", "list"], root)
@@ -165,16 +166,41 @@ def run_one(args: argparse.Namespace) -> dict:
             explicit = env.get("RUSTUP_TOOLCHAIN")
             chosen = explicit if explicit in candidates else candidates[0] if len(candidates) == 1 else None
             if chosen is None:
-                return receipt | {"blocker": "pinned_toolchain_missing_or_ambiguous"}
+                return blocked("pinned_toolchain_missing_or_ambiguous")
             env["RUSTUP_TOOLCHAIN"] = chosen
             receipt["active_toolchain"] = chosen
         receipt["cargo"] = capture(["cargo", "--version"], root, env)
         receipt["rustc"] = capture(["rustc", "--version"], root, env)
         if receipt["rustc"].split()[1] != channel:
-            return receipt | {"blocker": "rustc_version_does_not_match_pin"}
+            return blocked("rustc_version_does_not_match_pin")
         receipt.setdefault("active_toolchain", receipt["rustc"])
     except (OSError, subprocess.SubprocessError, IndexError, KeyError, ValueError):
-        return receipt | {"blocker": "toolchain_version_unavailable"}
+        return blocked("toolchain_version_unavailable")
+
+    return root, env
+
+def checkout_unchanged(root: Path, head: str, receipt: dict) -> bool:
+    try:
+        if capture(["git", "rev-parse", "HEAD"], root) != head or capture(
+                ["git", "status", "--porcelain", "--untracked-files=normal"], root):
+            receipt.update(outcome="not_verified", blocker="checkout_changed_during_test")
+            return False
+    except (OSError, subprocess.SubprocessError):
+        receipt.update(outcome="not_verified", blocker="final_checkout_check_unavailable")
+        return False
+    return True
+
+def run_one(args: argparse.Namespace) -> dict:
+    receipt = {"schema": "harwness.history-test-receipt/v2", "lane": args.lane,
+               "exact_test": LANES[args.lane][2],
+               "expected_head": args.expect_head, "command": command_for(args.lane, args.offline),
+               "outcome": "not_verified", "executed_tests": 0}
+    prepared = prepare_environment(args.checkout, args.expect_head, LANES[args.lane][3],
+                                   receipt, args.lane)
+    if prepared is None:
+        return receipt
+    root, env = prepared
+    head = receipt["head"]
 
     evidence = HarnessEvidence(LANES[args.lane][2])
     start = time.monotonic()
@@ -194,13 +220,7 @@ def run_one(args: argparse.Namespace) -> dict:
                 "executed_tests": sum(result in ("ok", "FAILED") for result in evidence.named),
                 "observed_harness_count": evidence.running, "named_results": evidence.named,
                 "harness_summaries": evidence.summaries, "outcome": evidence.verdict(code)}
-    # Refuse a receipt if the checked source moved during the run.
-    try:
-        if capture(["git", "rev-parse", "HEAD"], root) != head or capture(
-                ["git", "status", "--porcelain", "--untracked-files=normal"], root):
-            receipt |= {"outcome": "not_verified", "blocker": "checkout_changed_during_test"}
-    except (OSError, subprocess.SubprocessError):
-        receipt |= {"outcome": "not_verified", "blocker": "final_checkout_check_unavailable"}
+    checkout_unchanged(root, head, receipt)
     return receipt
 
 def main() -> int:
