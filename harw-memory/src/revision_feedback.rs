@@ -362,16 +362,29 @@ fn probe_name(dir: &NativeClaimDirectory, store: &FactStore, name: &str) -> Sour
 /// changed read window. Unknown names remain explicitly unavailable. This
 /// is not an atomic guarantee beyond the final observation.
 pub fn observe(store: &FactStore) -> io::Result<RevisionObservationSnapshot> {
-    let dir = NativeClaimDirectory::open(store)?;
+    let dir=NativeClaimDirectory::open(store)?;
+    observe_mounted(&dir,store,MAX_ROWS,false,||true)
+}
+
+/// Trusted local aggregate consumer: cap the represented cohort before
+/// opening any fact, retain the original directory pin and reauthorize at
+/// every file-read boundary. No silent prefix or widened scope.
+pub(crate) fn observe_mounted(dir:&NativeClaimDirectory,store:&FactStore,max_rows:usize,
+    strict_unavailable_readback:bool,mut current:impl FnMut()->bool)->io::Result<RevisionObservationSnapshot> {
+    if max_rows==0 || max_rows>MAX_ROWS { return Err(io::ErrorKind::InvalidInput.into()); }
+    if !current() { return Err(denied()); }
     let custody = dir.observation_custody()?;
-    let raw = read_file(&dir)?;
+    let raw = read_file(dir)?;
     let file_revision = raw.as_ref().map(|bytes| ContentDigest::of(bytes));
     let rows = decode(raw.as_deref(), store.scope())?.rows;
+    if rows.len()>max_rows { return Err(io::ErrorKind::InvalidInput.into()); }
+    if !current() { return Err(denied()); }
     let mut states = BTreeMap::new();
     let mut coverage = RevisionCoverage { historical_rows: rows.len(), ..Default::default() };
     let mut records = Vec::new();
     for row in rows {
-        let state = states.entry(row.name.clone()).or_insert_with(|| probe_name(&dir, store, &row.name));
+        if !current() { return Err(denied()); }
+        let state = states.entry(row.name.clone()).or_insert_with(|| probe_name(dir, store, &row.name));
         match state {
             SourceState::Present { recall: Some((revision, fact_type)), .. } if *revision == row.revision => {
                 coverage.current_rows += 1;
@@ -389,12 +402,16 @@ pub fn observe(store: &FactStore) -> io::Result<RevisionObservationSnapshot> {
             && !current_names.contains(name.as_str())).count();
     drop(current_names);
     for (name, state) in states {
-        if state != SourceState::Unavailable && probe_name(&dir, store, &name) != state {
+        if !current() { return Err(denied()); }
+        if (strict_unavailable_readback || state != SourceState::Unavailable)
+            && probe_name(dir, store, &name) != state {
             return Err(io::ErrorKind::Interrupted.into());
         }
     }
-    if read_file(&dir)? != raw { return Err(io::ErrorKind::Interrupted.into()); }
+    if !current() { return Err(denied()); }
+    if read_file(dir)? != raw { return Err(io::ErrorKind::Interrupted.into()); }
     if dir.observation_custody()? != custody { return Err(io::ErrorKind::Interrupted.into()); }
+    if !current() { return Err(denied()); }
     records.sort_by(|a, b| a.feedback.name.cmp(&b.feedback.name)
         .then_with(|| a.feedback.revision.cmp(&b.feedback.revision)));
     Ok(RevisionObservationSnapshot { scope: store.scope(), custody, file_revision, coverage, records })

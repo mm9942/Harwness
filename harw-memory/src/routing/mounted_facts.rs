@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use crate::{FactStore, MemoryError};
 
 mod local_features;
+mod dream_feedback_features;
+pub use dream_feedback_features::{DreamFeedbackFeatures,DreamFeedbackObservation,DreamFeedbackRefusal,DREAM_FEEDBACK_MAX_ROWS};
 pub use local_features::{LocalMemoryFactSelection,LocalMemoryFactObservation,LocalMemoryFeatureInput};
 
 use super::{
