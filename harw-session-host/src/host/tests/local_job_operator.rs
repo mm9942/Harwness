@@ -21,9 +21,21 @@ async fn local_job_operator_requires_hello_caps_and_live_transport() -> TestResu
     assert!(first.current_identity().is_none());
     let visit = operator.local_job_operator_visit()?;
     assert!(visit.current_identity().is_some());
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    visit.with_local_decision_fence(&f.host, |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+    })?;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(visit.with_local_decision_fence(&foreign_host.host, |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+    }).is_err());
     live.store(false, Ordering::Release);
     assert!(visit.current_identity().is_none());
     assert!(operator.local_job_operator_visit().is_err());
+    assert!(visit.with_local_decision_fence(&f.host, |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+    }).is_err());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
     live.store(true, Ordering::Release);
     assert!(visit.current_identity().is_none());
 

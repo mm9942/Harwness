@@ -83,8 +83,49 @@ impl LocalJobOperatorVisit {
         (!self.retired.load(Ordering::Acquire)).then_some(&self.identity)
     }
 
+    /// Deliver only a move-only job-policy decision at the local host
+    /// fence. The trusted mount supplies only a fast lifecycle predicate;
+    /// all job/source reads must have completed before entering it.
+    pub fn commit_job_policy_decision(
+        &self, expected: &SessionHost,
+        prepared: harw_session_store::job_store::job_owned_policy::broker::PreparedJobPolicyDecision,
+        mount_live: impl FnOnce() -> bool,
+    ) -> Result<(), harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal> {
+        use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal as E;
+        self.with_local_decision_fence(expected, |principal| {
+            if !mount_live() { return Err(E::Revoked); }
+            prepared.commit(principal)
+        }).map_err(|_| E::Revoked)?
+    }
+
+    /// Short trusted in-process decision fence. The callback must be a
+    /// nonblocking in-memory delivery, never job-store I/O or model work.
+    /// The host's human revocation/drain and durable epoch gates stay held
+    /// through the final delivery. No wire input can supply this callback.
+    pub(super) fn with_local_decision_fence<T>(
+        &self, expected: &SessionHost, deliver: impl FnOnce(&harw_types::Principal) -> T,
+    ) -> Result<T, HostError> {
+        if !self.host.ptr_eq(&Arc::downgrade(&expected.inner))
+            || self.retired.load(Ordering::Acquire) {
+            return Err(HostError::Revoked);
+        }
+        let host = self.host.upgrade().ok_or(HostError::Revoked)?;
+        let _decision = host.human_decision.try_lock().map_err(|_| HostError::Revoked)?;
+        host.with_approval_epoch(|| {
+            if self.retired.load(Ordering::Acquire) || !self.check_transport(&host) {
+                self.retired.store(true, Ordering::Release);
+                return Err(HostError::Revoked);
+            }
+            Ok(deliver(&self.identity.principal))
+        })
+    }
+
     fn check_current(&self) -> bool {
         let Some(host) = self.host.upgrade() else { return false; };
+        host.with_approval_epoch(|| Ok(self.check_transport(&host))).unwrap_or(false)
+    }
+
+    fn check_transport(&self, host: &HostInner) -> bool {
         let Some(connection) = self.connection.upgrade() else { return false; };
         if connection.load(Ordering::Acquire) || host.is_draining()
             || host.is_revoked(&self.identity)
@@ -99,8 +140,7 @@ impl LocalJobOperatorVisit {
                     && entry.identity.tenant == self.identity.tenant
                     && local_operator(&entry.identity)
                     && entry.granted.is_some_and(|caps| caps.observe && caps.approve)));
-        if !current || host.with_approval_epoch(|| Ok(())).is_err()
-            || connection.load(Ordering::Acquire) || host.is_draining()
+        if !current || connection.load(Ordering::Acquire) || host.is_draining()
             || host.is_revoked(&self.identity)
             || self.admitted.as_ref().is_some_and(|a| a.upgrade().is_none_or(|live| !live()))
             || self.closed.as_ref().is_some_and(|c| c.has_changed().is_err() || *c.borrow())

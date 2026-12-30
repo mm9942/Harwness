@@ -22,6 +22,23 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_job_policy_decision_fence_is_distinct_from_read_mount(self):
+        self.assertEqual(command_for("mounted-job-policy-response", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "job_worker::job_policy_owner::tests::mounted_job_policy_response_reaches_only_original_ticket",
+            "--", "--exact",
+        ])
+        self.assertEqual(command_for("job-policy-decision-fence", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",
+            "job_store::job_owned_policy::broker::tests::real_pending_policy_broker_is_scoped_one_shot_and_nonblocking",
+            "--", "--exact",
+        ])
+        self.assertEqual(command_for("local-job-decision-fence", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-session-host", "--lib",
+            "host::tests::local_job_operator::local_job_operator_requires_hello_caps_and_live_transport",
+            "--", "--exact",
+        ])
+
     def test_exact_feature_and_lib_target(self):
         self.assertEqual(command_for("job-owner", False), [
             "cargo", "test", "--locked", "-p", "harw-cli", "--lib",

@@ -649,3 +649,14 @@ inbox is read-only and uses the separate authenticated host visit. Normal
 WorkerBindings remains absent; project parts clear the owner. This is an
 opt-in in-process composition point only: no session daemon transport,
 operator answer handler, product nomination or actual model activation yet.
+
+### Two-phase local job policy decision
+The exact scoped response removes its pending entry once and checks the
+original job outside the host decision lock. The prepared result holds a
+bounded broker slot, no approval travels to the worker before commit.
+The mounted operator adapter then checks physical owner currentness and
+the host's exact local visit under human revocation/drain + durable epoch.
+Only final in-memory try_send occurs inside that fence; no job mutation
+lock or row I/O. If the visit or owner has retired, drop closes the ticket.
+The worker still has to recheck original physical scope and lease on use.
+This is the same-process ingress only, no wire/TUI route or model activation.

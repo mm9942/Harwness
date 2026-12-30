@@ -7,6 +7,7 @@
 //! Tokio reactor, and never while holding a job mutation lock.
 use super::*;
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Mutex,TryLockError,mpsc::{self,Receiver,SyncSender,TryRecvError}};
 
 /// Only the exact scoped operator can see this host review view. It holds
@@ -27,6 +28,7 @@ struct Entry {
 struct BrokerInner {
     store:Weak<JobStore>,
     max_pending:usize,
+    in_flight:AtomicUsize,
     entries:Mutex<BTreeMap<String,Entry>>,
 }
 impl BrokerInner{
@@ -50,7 +52,7 @@ pub struct JobOwnedPolicyBroker {
 impl JobOwnedPolicyBroker {
     pub fn new(jobs:&Arc<JobStore>,max_pending:usize)->Option<Self>{
         (1..=32).contains(&max_pending).then(||Self{inner:Arc::new(BrokerInner{
-            store:Arc::downgrade(jobs),max_pending,entries:Mutex::new(BTreeMap::new()),
+            store:Arc::downgrade(jobs),max_pending,in_flight:AtomicUsize::new(0),entries:Mutex::new(BTreeMap::new()),
         })})
     }
 
@@ -61,7 +63,7 @@ impl JobOwnedPolicyBroker {
         pending.binding.check(&jobs)?;
         let mut entries=self.inner.entries.lock().map_err(|_|E::Revoked)?;
         BrokerInner::prune(&mut entries);
-        if entries.len()>=self.inner.max_pending{return Err(E::Exhausted);}
+        if entries.len().saturating_add(self.inner.in_flight.load(Ordering::Acquire))>=self.inner.max_pending{return Err(E::Exhausted);}
         if entries.values().any(|e|e.pending.binding.policy.work==pending.binding.policy.work){
             return Err(E::AlreadyPrepared);
         }
@@ -106,9 +108,9 @@ impl JobOwnedPolicyBroker {
     /// Trusted ingress provides the actual authenticated local TUI
     /// Principal. A wrong actor/scope/request cannot consume another
     /// operator's pending object. Only ApprovedOnce or explicit rejection
-    /// can remove the exact reviewed request. No approved owner goes back
+    /// can remove the exact reviewed request. Preparing is not delivery. No approved owner goes back
     /// to the decision surface: only the original worker ticket receives it.
-    pub fn respond(&self,response:JobOwnedPolicyResponse<'_>)->R<()>{
+    pub fn prepare_response(&self,response:JobOwnedPolicyResponse<'_>)->R<PreparedJobPolicyDecision>{
         if !authenticated_local_tui(response.principal){return Err(E::Denied);}
         let jobs=self.inner.store.upgrade().ok_or(E::Revoked)?;
         let entry={
@@ -123,12 +125,18 @@ impl JobOwnedPolicyBroker {
             if !matches!(response.decision,ReviewDecision::ApprovedOnce|ReviewDecision::Rejected){
                 return Err(E::Denied);
             }
-            entries.remove(key).ok_or(E::Denied)?
+            let entry=entries.remove(key).ok_or(E::Denied)?;
+            self.inner.in_flight.fetch_add(1,Ordering::AcqRel);
+            entry
         };
+        let slot=DecisionSlot(Arc::downgrade(&self.inner));
         // Recheck the live original owner outside the broker mutex. The
         // removal is one-way, including when a worker drops its receiver
         // concurrently or a lease changes while an operator answers.
         if entry.cancelled.load(Ordering::Acquire){return Err(E::Revoked);}
+        let principal=(*response.principal).clone();
+        let owner_live=entry.pending.binding.owner_live.clone();
+        let expiry=entry.pending.binding.policy.expires_at;
         let rejected=response.decision==ReviewDecision::Rejected;
         let result=if rejected {
             entry.pending.binding.check(&jobs).and(Err(E::Denied))
@@ -139,8 +147,55 @@ impl JobOwnedPolicyBroker {
             Err(error)=>Err(*error),
         };
         if entry.cancelled.load(Ordering::Acquire){return Err(E::Revoked);}
-        entry.deliver.try_send(result).map_err(|_|E::Revoked)?;
-        status
+        Ok(PreparedJobPolicyDecision{slot,principal,owner_live,expiry,
+            cancelled:entry.cancelled, deliver:entry.deliver, result:Some(result),status})
+    }
+
+    #[cfg(test)]
+    fn respond(&self,response:JobOwnedPolicyResponse<'_>)->R<()>{
+        let principal=response.principal;
+        self.prepare_response(response)?.commit(principal)
+    }
+}
+
+/// A reserved slot stays charged while a prepared response waits at the
+/// independent host decision fence. No unbounded set of in-flight notices.
+struct DecisionSlot(Weak<BrokerInner>);
+impl Drop for DecisionSlot{
+    fn drop(&mut self){
+        if let Some(broker)=self.0.upgrade(){broker.in_flight.fetch_sub(1,Ordering::AcqRel);}
+    }
+}
+
+/// The exact response was checked against the original job row, but has not
+/// been delivered or committed as a human decision yet. Move-only, not
+/// serializable; dropping it refuses the ticket via channel closure. Only
+/// trusted composition may commit within its authenticated decision fence.
+#[must_use]
+pub struct PreparedJobPolicyDecision{
+    slot:DecisionSlot,
+    principal:Principal,
+    owner_live:Weak<AtomicBool>,
+    expiry:Timestamp,
+    cancelled:Arc<AtomicBool>,
+    deliver:SyncSender<R<ApprovedJobOwnedPolicy>>,
+    result:Option<R<ApprovedJobOwnedPolicy>>,
+    status:R<()>,
+}
+impl PreparedJobPolicyDecision{
+    /// Final delivery does no job-store I/O. The original owner is checked
+    /// again by the worker at each reservation; this is not a lease renewal.
+    pub fn commit(mut self,principal:&Principal)->R<()>{
+        if &self.principal!=principal{return Err(E::Denied);}
+        let _broker=self.slot.0.upgrade().ok_or(E::Revoked)?;
+        if self.cancelled.load(Ordering::Acquire)
+            || self.owner_live.upgrade().is_none_or(|live|!live.load(Ordering::Acquire)){
+            return Err(E::Revoked);
+        }
+        if Timestamp::now()>=self.expiry{return Err(E::Expired);}
+        let result=self.result.take().ok_or(E::AlreadySelected)?;
+        self.deliver.try_send(result).map_err(|_|E::Revoked)?;
+        self.status
     }
 }
 
@@ -202,7 +257,7 @@ mod tests{
         let workspace=WorkspaceId::from_str("workspace");
         let foreign=WorkspaceId::from_str("foreign");
         let digest=ContentDigest::of(b"synthetic release");
-        for case in ["approved","rejected","retired","ticket-drop","broker-drop","foreign-broker"]{
+        for case in ["approved","rejected","retired","ticket-drop","broker-drop","foreign-broker","prepared-drop","prepared-retired","prepared-approved"]{
             let temp=tempfile::tempdir()?;
             let jobs=Arc::new(JobStore::new(temp.path()));
             let now=Timestamp::now();
@@ -274,6 +329,29 @@ mod tests{
                 "rejected"=>{
                     respond(&human,&workspace,ReviewDecision::Rejected,notice.digest)?;
                     assert!(matches!(ticket.try_take(),Err(E::Denied)));
+                }
+                "prepared-drop"|"prepared-retired"|"prepared-approved"=>{
+                    let prepared=broker.prepare_response(JobOwnedPolicyResponse{
+                        request:&notice.request,digest:notice.digest,decision:ReviewDecision::ApprovedOnce,
+                        principal:&human,tenant:&tenant,workspace:&workspace,
+                    })?;
+                    assert!(ticket.try_take()?.is_none());
+                    assert!(broker.pending_for(&human,&tenant,&workspace)?.is_empty());
+                    assert_eq!(broker.inner.in_flight.load(Ordering::Acquire),1);
+                    match case {
+                        "prepared-drop"=>{drop(prepared);assert!(matches!(ticket.try_take(),Err(E::Revoked)));}
+                        "prepared-retired"=>{
+                            issued.retire_worker_source();
+                            assert!(matches!(prepared.commit(&human),Err(E::Revoked)));
+                            assert!(matches!(ticket.try_take(),Err(E::Revoked)));
+                        }
+                        "prepared-approved"=>{
+                            prepared.commit(&human)?;
+                            assert_eq!(ticket.try_take()?.ok_or("prepared")?.remaining(),(2,1500));
+                        }
+                        _=>unreachable!(),
+                    }
+                    assert_eq!(broker.inner.in_flight.load(Ordering::Acquire),0);
                 }
                 "retired"=>{
                     issued.retire_worker_source();

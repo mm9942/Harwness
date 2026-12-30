@@ -94,6 +94,21 @@ LANES = {
         "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt",
         "harw-types/src/job_owned_review.rs",
     ),
+    "mounted-job-policy-response": (
+        "harw-cli", None,
+        "job_worker::job_policy_owner::tests::mounted_job_policy_response_reaches_only_original_ticket",
+        "harw-cli/src/job_worker/job_policy_owner.rs",
+    ),
+    "job-policy-decision-fence": (
+        "harw-session-store", None,
+        "job_store::job_owned_policy::broker::tests::real_pending_policy_broker_is_scoped_one_shot_and_nonblocking",
+        "harw-session-store/src/job_store/job_owned_policy/broker.rs",
+    ),
+    "local-job-decision-fence": (
+        "harw-session-host", None,
+        "host::tests::local_job_operator::local_job_operator_requires_hello_caps_and_live_transport",
+        "harw-session-host/src/host/tests/local_job_operator.rs",
+    ),
     "job-policy-worker-mount": (
         "harw-cli", None,
         "job_worker::job_policy_owner::tests::mount_requires_exact_active_profile_and_worker_lifetime",
