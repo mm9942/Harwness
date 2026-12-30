@@ -38,6 +38,7 @@ native-advisory = ["dep:harw-native-model", "dep:harw-native-model-bridge", "har
 native-command-evidence = ["native-advisory", "harw-native-model-bridge/work-state"]
 native-local-memory-features = ["native-advisory", "harw-native-model-bridge/local-memory-features"]
 native-local-dream-feedback = ["native-advisory", "harw-native-model-bridge/local-dream-feedback"]
+native-local-diary-density = ["native-advisory", "harw-native-model-bridge/local-diary-density"]
 # Linux release/source-install profile. The listener and launcher policies
 # still require explicit provisioning. Other EOP roles are separate builds.
 linux-product = ["onion-terminal", "onion-fleet-process", "eop-client"]

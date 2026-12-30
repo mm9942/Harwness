@@ -24,7 +24,7 @@ fn separate_purposes_pin_their_actual_plane_interface_and_package()->Result<(),B
             weights:Weights { storage:Storage::Embedded,digest:pin(weights) },
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner,partition,plane,purpose,pack:pack.digest()?,
-            review:Requirement::Required,command_budget:None,memory_budget:None,dream_feedback_budget:None };
+            review:Requirement::Required,command_budget:None,memory_budget:None,dream_feedback_budget:None,diary_density_budget:None };
         let release=ir.digest()?;
         let build=|| AdviceBuild { purpose,plane,owner,partition,release,target:"fixture-target",
             implementation:source,weights,storage:Storage::Embedded };
@@ -32,6 +32,11 @@ fn separate_purposes_pin_their_actual_plane_interface_and_package()->Result<(),B
         assert!(serde_json::to_value(&ir)?.get("command_budget").is_none());
         assert!(serde_json::to_value(&ir)?.get("memory_budget").is_none());
         assert!(serde_json::to_value(&ir)?.get("dream_feedback_budget").is_none());
+        assert!(serde_json::to_value(&ir)?.get("diary_density_budget").is_none());
+        let foreign_diary=AdviceIr { diary_density_budget:Some(DiaryDensityBudgetSpec {
+            slots:1,max_millis:100,max_rows:32,max_bytes_per_file:65536 }),..ir.clone() };
+        assert_eq!(assemble_advice(AdviceBuild { release:foreign_diary.digest()?,..build() },
+            &serde_json::to_vec(&foreign_diary)?,&p).err(),Some(LinkError::Contract));
         let forbidden=AdviceIr { command_budget:Some(CommandEvidenceBudgetSpec { slots:1,max_millis:100 }),..ir.clone() };
         assert_eq!(assemble_advice(AdviceBuild { release:forbidden.digest()?,..build() },
             &serde_json::to_vec(&forbidden)?,&p).err(),Some(LinkError::Contract));
@@ -64,7 +69,7 @@ fn purpose_mismatch_is_not_a_valid_install_even_if_reviewed_bytes_match()->Resul
         weights:Weights { storage:Storage::Embedded,digest:pin(b"weights") },
     };
     let ir=AdviceIr { schema:IrSchema::V1,owner:pin(b"owner"),partition:pin(b"partition"),plane,purpose,
-        pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,dream_feedback_budget:None };
+        pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,dream_feedback_budget:None,diary_density_budget:None };
     let build=AdviceBuild { purpose,plane,owner:ir.owner,partition:ir.partition,release:ir.digest()?,
         target:"fixture-target",implementation:b"source",weights:b"weights",storage:Storage::Embedded };
     assert_eq!(assemble_advice(build,&serde_json::to_vec(&ir)?,&serde_json::to_vec(&pack)?).err(),Some(LinkError::Interface));
@@ -93,7 +98,7 @@ fn command_encoder_has_its_own_layout_purpose_and_budget()->Result<(),Box<dyn st
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:pin(b"owner"),partition:pin(b"partition"),
             plane:Plane::InternalSystem,purpose,pack:pack.digest()?,review:Requirement::Required,
-            command_budget:Some(CommandEvidenceBudgetSpec { slots:2,max_millis:350 }),memory_budget:None,dream_feedback_budget:None };
+            command_budget:Some(CommandEvidenceBudgetSpec { slots:2,max_millis:350 }),memory_budget:None,dream_feedback_budget:None,diary_density_budget:None };
         let build=|| AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest().unwrap(),target:"fixture-target",implementation:source,
             weights,storage:Storage::Embedded };
@@ -152,7 +157,7 @@ fn local_memory_encoder_requires_its_own_layout_and_reviewed_budget()->Result<()
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:pin(b"owner"),partition:pin(b"memory partition"),
             plane:Plane::InternalInformation,purpose,pack:pack.digest()?,review:Requirement::Required,
-            command_budget:None,memory_budget:Some(MemoryFeatureBudgetSpec { slots:2,max_millis:350 }),dream_feedback_budget:None };
+            command_budget:None,memory_budget:Some(MemoryFeatureBudgetSpec { slots:2,max_millis:350 }),dream_feedback_budget:None,diary_density_budget:None };
         let build=|| AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest().unwrap(),target:"fixture-target",implementation:source,
             weights,storage:Storage::Embedded };
@@ -219,7 +224,7 @@ fn dream_cohort_encoder_requires_distinct_layout_and_all_resource_ceilings()->Re
         let approved=DreamFeedbackBudgetSpec { slots:2,max_millis:350,max_rows:64 };
         let ir=AdviceIr { schema:IrSchema::V1,owner:pin(b"owner"),partition:pin(b"dream partition"),
             plane:Plane::InternalInformation,purpose,pack:pack.digest()?,review:Requirement::Required,
-            command_budget:None,memory_budget:None,dream_feedback_budget:Some(approved) };
+            command_budget:None,memory_budget:None,dream_feedback_budget:Some(approved),diary_density_budget:None };
         let build=|| AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest().unwrap(),target:"fixture-target",implementation:source,
             weights,storage:Storage::Embedded };
@@ -258,6 +263,79 @@ fn dream_cohort_encoder_requires_distinct_layout_and_all_resource_ceilings()->Re
         null["dream_feedback_budget"]=serde_json::Value::Null;
         assert_eq!(assemble_advice(build(),&serde_json::to_vec(&null)?,&p).err(),Some(LinkError::Contract));
         for other in [Purpose::EvidenceDream,Purpose::LocalMemoryFeatureEncoding] {
+            assert_eq!(assemble_advice(AdviceBuild { purpose:other,..build() },&i,&p).err(),Some(LinkError::Contract));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn diary_density_requires_distinct_layout_and_all_resource_ceilings()->Result<(),Box<dyn std::error::Error>> {
+    use harw_agent_compiler::model_pack::signal_graph::{BudgetPolicy,HostBudget,HostBudgetKind,Processing};
+    let purpose=Purpose::LocalDiaryDensityEncoding;
+    let source=b"synthetic implementation";
+    let mut valid=b"HWDARY01".to_vec();
+    valid.resize(1736,0);
+    let mut nonfinite=valid.clone();
+    nonfinite[8..12].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    let mut excessive=valid.clone();
+    excessive[8..12].copy_from_slice(&10001f32.to_le_bytes());
+    let mut wrong_magic=valid.clone();
+    wrong_magic[..8].copy_from_slice(b"HWMEM001");
+    for (weights,accept) in [(&valid[..],true),(&valid[..1735],false),
+        (&nonfinite[..],false),(&excessive[..],false),(&wrong_magic[..],false)] {
+        let pack=AdvicePack { schema:PackSchema::V1,purpose,
+            product:harw_agent_dsl::ids::DefinitionId::parse("fixture.model.diary-density@1")?,
+            version:serde_json::from_str(r#""1.0.0""#)?,target:"fixture-target".into(),
+            interface:pin(purpose.interface()),implementation:pin(source),
+            weights:Weights { storage:Storage::Embedded,digest:pin(weights) },
+        };
+        let approved=DiaryDensityBudgetSpec { slots:2,max_millis:350,max_rows:64,max_bytes_per_file:65536 };
+        let ir=AdviceIr { schema:IrSchema::V1,owner:pin(b"owner"),partition:pin(b"diary partition"),
+            plane:Plane::InternalInformation,purpose,pack:pack.digest()?,review:Requirement::Required,
+            command_budget:None,memory_budget:None,dream_feedback_budget:None,diary_density_budget:Some(approved) };
+        let build=|| AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
+            release:ir.digest().unwrap(),target:"fixture-target",implementation:source,
+            weights,storage:Storage::Embedded };
+        let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
+        if !accept {
+            assert_eq!(assemble_advice(build(),&i,&p).err(),Some(LinkError::Weights));
+            continue;
+        }
+        let checked=assemble_advice(build(),&i,&p)?;
+        assert_eq!(checked.installed().kind,StrandKind::LocalDiaryDensityEncoding);
+        assert_eq!(checked.installed().binding.processing,Processing::Unspecified);
+        assert_eq!(checked.diary_density_budget(),Some(approved));
+        assert!(checked.command_budget().is_none() && checked.memory_budget().is_none() && checked.dream_feedback_budget().is_none());
+        assert_eq!(checked.signal_profile().graph().strands[0].budget,
+            BudgetPolicy::Inherited(HostBudget { inherit:HostBudgetKind::LocalDiaryDensityEncodingV1 }));
+        for bad in [None,Some(DiaryDensityBudgetSpec { slots:0,..approved }),
+            Some(DiaryDensityBudgetSpec { slots:257,..approved }),
+            Some(DiaryDensityBudgetSpec { max_millis:0,..approved }),
+            Some(DiaryDensityBudgetSpec { max_rows:0,..approved }),
+            Some(DiaryDensityBudgetSpec { max_rows:257,..approved }),
+            Some(DiaryDensityBudgetSpec { max_bytes_per_file:0,..approved }),
+            Some(DiaryDensityBudgetSpec { max_bytes_per_file:1_048_577,..approved })] {
+            let changed=AdviceIr { diary_density_budget:bad,..ir.clone() };
+            assert_eq!(assemble_advice(AdviceBuild { release:changed.digest()?,..build() },
+                &serde_json::to_vec(&changed)?,&p).err(),Some(LinkError::Contract));
+        }
+        for changed in [AdviceIr { diary_density_budget:Some(DiaryDensityBudgetSpec { max_rows:63,..approved }),..ir.clone() },
+            AdviceIr { diary_density_budget:Some(DiaryDensityBudgetSpec { slots:3,..approved }),..ir.clone() },
+            AdviceIr { diary_density_budget:Some(DiaryDensityBudgetSpec { max_millis:351,..approved }),..ir.clone() },
+            AdviceIr { diary_density_budget:Some(DiaryDensityBudgetSpec { max_bytes_per_file:65535,..approved }),..ir.clone() }] {
+            assert_eq!(assemble_advice(build(),&serde_json::to_vec(&changed)?,&p).err(),Some(LinkError::Contract));
+        }
+        for foreign in [AdviceIr { command_budget:Some(CommandEvidenceBudgetSpec { slots:1,max_millis:100 }),..ir.clone() },
+            AdviceIr { memory_budget:Some(MemoryFeatureBudgetSpec { slots:1,max_millis:100 }),..ir.clone() },
+            AdviceIr { dream_feedback_budget:Some(DreamFeedbackBudgetSpec { slots:1,max_millis:100,max_rows:32 }),..ir.clone() }] {
+            assert_eq!(assemble_advice(AdviceBuild { release:foreign.digest()?,..build() },
+                &serde_json::to_vec(&foreign)?,&p).err(),Some(LinkError::Contract));
+        }
+        let mut null=serde_json::to_value(&ir)?;
+        null["diary_density_budget"]=serde_json::Value::Null;
+        assert_eq!(assemble_advice(build(),&serde_json::to_vec(&null)?,&p).err(),Some(LinkError::Contract));
+        for other in [Purpose::EvidenceDream,Purpose::LocalMemoryFeatureEncoding,Purpose::LocalDreamFeedbackEncoding] {
             assert_eq!(assemble_advice(AdviceBuild { purpose:other,..build() },&i,&p).err(),Some(LinkError::Contract));
         }
     }

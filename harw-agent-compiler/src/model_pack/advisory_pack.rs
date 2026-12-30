@@ -10,7 +10,7 @@ use serde::{Deserialize,Serialize};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="kebab-case")]
-pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection,CommandEvidenceEncoding,LocalMemoryFeatureEncoding,LocalDreamFeedbackEncoding }
+pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection,CommandEvidenceEncoding,LocalMemoryFeatureEncoding,LocalDreamFeedbackEncoding,LocalDiaryDensityEncoding }
 impl Purpose {
     /// Pin exactly the existing typed bridge interface; not a new codec.
     pub const fn interface(self)->&'static [u8] {
@@ -22,11 +22,12 @@ impl Purpose {
             Self::CommandEvidenceEncoding=>b"harwness.command-evidence/v1:CommandEvidenceInput->CommandEvidenceEmbeddings;factory/v1:VerifiedPackage->CommandEvidenceCpu",
             Self::LocalMemoryFeatureEncoding=>b"harwness.local-memory-features/v1:LocalMemoryFeatureInput->LocalMemoryEmbeddings;factory/v1:VerifiedPackage->LocalMemoryCpu",
             Self::LocalDreamFeedbackEncoding=>b"harwness.local-dream-feedback/v1:DreamFeedbackFeatures->DreamFeedbackEmbeddings;factory/v1:VerifiedPackage->DreamFeedbackCpu",
+            Self::LocalDiaryDensityEncoding=>b"harwness.local-diary-density/v1:DiaryDensityInput->DiaryDensityEmbeddings;factory/v1:VerifiedPackage->DiaryDensityCpu",
         }
     }
     pub const fn plane(self)->Plane {
         match self {
-            Self::EvidenceMemory|Self::EvidenceDream|Self::LocalMemoryFeatureEncoding|Self::LocalDreamFeedbackEncoding=>Plane::InternalInformation,
+            Self::EvidenceMemory|Self::EvidenceDream|Self::LocalMemoryFeatureEncoding|Self::LocalDreamFeedbackEncoding|Self::LocalDiaryDensityEncoding=>Plane::InternalInformation,
             Self::EvidenceWork|Self::CommandEvidenceEncoding=>Plane::InternalSystem,
             Self::ToolSelection=>Plane::Cognition,
         }
@@ -40,6 +41,7 @@ impl Purpose {
             Self::CommandEvidenceEncoding=>(StrandKind::CommandEvidenceEncoding,HostBudgetKind::CommandEvidenceEncodingV1,b"harwness.signal-graph/command-evidence"),
             Self::LocalMemoryFeatureEncoding=>(StrandKind::LocalMemoryFeatureEncoding,HostBudgetKind::LocalMemoryFeatureEncodingV1,b"harwness.signal-graph/local-memory-features"),
             Self::LocalDreamFeedbackEncoding=>(StrandKind::LocalDreamFeedbackEncoding,HostBudgetKind::LocalDreamFeedbackEncodingV1,b"harwness.signal-graph/local-dream-feedback"),
+            Self::LocalDiaryDensityEncoding=>(StrandKind::LocalDiaryDensityEncoding,HostBudgetKind::LocalDiaryDensityEncodingV1,b"harwness.signal-graph/local-diary-density"),
         }
     }
 }
@@ -98,6 +100,27 @@ impl DreamFeedbackBudgetSpec {
 fn present_dream_feedback_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<DreamFeedbackBudgetSpec>,D::Error> {
     DreamFeedbackBudgetSpec::deserialize(d).map(Some)
 }
+/// Independent reviewed resource ceilings for the exact local Diary day.
+/// This neither grants the Diary role nor admits a Dream job. The byte limit
+/// uses a portable bounded integer in the compiled contract.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiaryDensityBudgetSpec {
+    pub slots:u16,
+    pub max_millis:u32,
+    pub max_rows:u16,
+    pub max_bytes_per_file:u32,
+}
+impl DiaryDensityBudgetSpec {
+    pub fn valid(self)->bool {
+        (1..=256).contains(&self.slots) && self.max_millis!=0
+            && (1..=256).contains(&self.max_rows)
+            && (1..=1_048_576).contains(&self.max_bytes_per_file)
+    }
+}
+fn present_diary_density_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<DiaryDensityBudgetSpec>,D::Error> {
+    DiaryDensityBudgetSpec::deserialize(d).map(Some)
+}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdviceIr {
@@ -110,6 +133,8 @@ pub struct AdviceIr {
     pub memory_budget:Option<MemoryFeatureBudgetSpec>,
     #[serde(default,deserialize_with="present_dream_feedback_budget",skip_serializing_if="Option::is_none")]
     pub dream_feedback_budget:Option<DreamFeedbackBudgetSpec>,
+    #[serde(default,deserialize_with="present_diary_density_budget",skip_serializing_if="Option::is_none")]
+    pub diary_density_budget:Option<DiaryDensityBudgetSpec>,
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -139,6 +164,7 @@ impl<'a> CheckedAdvice<'a> {
     pub fn command_budget(&self)->Option<CommandEvidenceBudgetSpec> { self.contract.command_budget }
     pub fn memory_budget(&self)->Option<MemoryFeatureBudgetSpec> { self.contract.memory_budget }
     pub fn dream_feedback_budget(&self)->Option<DreamFeedbackBudgetSpec> { self.contract.dream_feedback_budget }
+    pub fn diary_density_budget(&self)->Option<DiaryDensityBudgetSpec> { self.contract.diary_density_budget }
     pub fn pack(&self)->&AdvicePack { &self.pack }
     pub fn weights(&self)->&'a [u8] { self.weights }
     pub fn signal_profile(&self)->&BoundProfile { &self.signal_profile }
@@ -162,12 +188,15 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
     }
     if match contract.purpose {
         Purpose::CommandEvidenceEncoding => contract.memory_budget.is_some() || contract.dream_feedback_budget.is_some()
-            || !contract.command_budget.is_some_and(|budget|budget.valid()),
+            || contract.diary_density_budget.is_some() || !contract.command_budget.is_some_and(|budget|budget.valid()),
         Purpose::LocalMemoryFeatureEncoding => contract.command_budget.is_some() || contract.dream_feedback_budget.is_some()
-            || !contract.memory_budget.is_some_and(|budget|budget.valid()),
+            || contract.diary_density_budget.is_some() || !contract.memory_budget.is_some_and(|budget|budget.valid()),
         Purpose::LocalDreamFeedbackEncoding => contract.command_budget.is_some() || contract.memory_budget.is_some()
-            || !contract.dream_feedback_budget.is_some_and(|budget|budget.valid()),
-        _ => contract.command_budget.is_some() || contract.memory_budget.is_some() || contract.dream_feedback_budget.is_some(),
+            || contract.diary_density_budget.is_some() || !contract.dream_feedback_budget.is_some_and(|budget|budget.valid()),
+        Purpose::LocalDiaryDensityEncoding => contract.command_budget.is_some() || contract.memory_budget.is_some()
+            || contract.dream_feedback_budget.is_some() || !contract.diary_density_budget.is_some_and(|budget|budget.valid()),
+        _ => contract.command_budget.is_some() || contract.memory_budget.is_some() || contract.dream_feedback_budget.is_some()
+            || contract.diary_density_budget.is_some(),
     } { return Err(LinkError::Contract); }
     let pack:AdvicePack=decode(manifest).ok_or(LinkError::Manifest)?;
     if pack.digest()?!=contract.pack { return Err(LinkError::Manifest); }
@@ -194,6 +223,9 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
         return Err(LinkError::Weights);
     }
     if build.purpose==Purpose::LocalDreamFeedbackEncoding && !valid_dream_feedback_weights(build.weights) {
+        return Err(LinkError::Weights);
+    }
+    if build.purpose==Purpose::LocalDiaryDensityEncoding && !valid_diary_density_weights(build.weights) {
         return Err(LinkError::Weights);
     }
     let (kind,budget,domain)=build.purpose.strand();
@@ -229,6 +261,16 @@ fn valid_local_memory_weights(weights:&[u8])->bool {
 // Independent package format check; the native factory validates again.
 fn valid_dream_feedback_weights(weights:&[u8])->bool {
     weights.len()==2984 && weights.starts_with(b"HWDREAM1")
+        && weights[8..].chunks_exact(4).all(|chunk| {
+            let Ok(raw)=<[u8;4]>::try_from(chunk) else { return false; };
+            let value=f32::from_le_bytes(raw);
+            value.is_finite() && value.abs()<=10_000.0
+        })
+}
+
+// Independent compiler check; the native factory validates again.
+fn valid_diary_density_weights(weights:&[u8])->bool {
+    weights.len()==1736 && weights.starts_with(b"HWDARY01")
         && weights[8..].chunks_exact(4).all(|chunk| {
             let Ok(raw)=<[u8;4]>::try_from(chunk) else { return false; };
             let value=f32::from_le_bytes(raw);

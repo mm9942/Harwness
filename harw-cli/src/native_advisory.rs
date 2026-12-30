@@ -12,6 +12,8 @@ use harw_native_model_bridge::work_state::command_evidence_cpu::{self,CommandEvi
 use harw_native_model_bridge::local_memory_cpu::{self,LocalMemoryCpu};
 #[cfg(feature="native-local-dream-feedback")]
 use harw_native_model_bridge::dream_feedback_cpu::{self,DreamFeedbackCpu};
+#[cfg(feature="native-local-diary-density")]
+use harw_native_model_bridge::diary_density_cpu::{self,DiaryDensityCpu};
 #[cfg(feature="native-local-dream-feedback")]
 pub mod dream_feedback_owner;
 use harw_native_model_bridge::{tool_selection,
@@ -52,7 +54,7 @@ impl<E:Engine<Request=Observation,Response=RelationAdvice>> AdviceFactory<E> {
             Purpose::EvidenceMemory=>evidence_relation::Purpose::MemoryReview,
             Purpose::EvidenceDream=>evidence_relation::Purpose::DreamReview,
             Purpose::EvidenceWork=>evidence_relation::Purpose::WorkReview,
-            Purpose::ToolSelection|Purpose::CommandEvidenceEncoding|Purpose::LocalMemoryFeatureEncoding|Purpose::LocalDreamFeedbackEncoding=>return Err(LinkError::Interface),
+            Purpose::ToolSelection|Purpose::CommandEvidenceEncoding|Purpose::LocalMemoryFeatureEncoding|Purpose::LocalDreamFeedbackEncoding|Purpose::LocalDiaryDensityEncoding=>return Err(LinkError::Interface),
         };
         self.link_checked(build,ir,manifest,evidence_relation::interface(purpose))
     }
@@ -307,6 +309,20 @@ pub fn link_local_dream_feedback(build:AdviceBuild<'static>,ir:&[u8],manifest:&[
     factory.link_checked(build,ir,manifest,dream_feedback_cpu::DREAM_FEEDBACK_INTERFACE_V1)
 }
 
+/// A distinct verified Diary density package. Linking neither reads a
+/// Diary nor proves source admission or runs local compute.
+#[cfg(feature="native-local-diary-density")]
+pub fn link_local_diary_density(build:AdviceBuild<'static>,ir:&[u8],manifest:&[u8],
+    implementation:ArtifactDigest)->Result<LinkedAdvice<DiaryDensityCpu>,LinkError> {
+    if build.purpose!=Purpose::LocalDiaryDensityEncoding { return Err(LinkError::Interface); }
+    let factory=AdviceFactory {
+        interface:diary_density_cpu::DIARY_DENSITY_INTERFACE_V1,
+        implementation,
+        construct:diary_density_cpu::diary_density_cpu_v1_factory,
+    };
+    factory.link_checked(build,ir,manifest,diary_density_cpu::DIARY_DENSITY_INTERFACE_V1)
+}
+
 impl<E:Engine> LinkedAdvice<E> {
     pub fn purpose(&self)->Purpose { self.checked.purpose() }
     pub fn owner(&self)->ArtifactDigest { self.checked.owner() }
@@ -320,6 +336,9 @@ impl<E:Engine> LinkedAdvice<E> {
     }
     pub fn dream_feedback_budget(&self)->Option<harw_agent_compiler::model_pack::advisory_pack::DreamFeedbackBudgetSpec> {
         self.checked.dream_feedback_budget()
+    }
+    pub fn diary_density_budget(&self)->Option<harw_agent_compiler::model_pack::advisory_pack::DiaryDensityBudgetSpec> {
+        self.checked.diary_density_budget()
     }
     pub fn signal_profile(&self)->&BoundProfile { self.checked.signal_profile() }
     pub fn plane_graph(&self)->PlaneGraph { self.checked.plane_graph() }
@@ -465,7 +484,7 @@ mod tests {
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
-            pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,dream_feedback_budget:None };
+            pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,dream_feedback_budget:None,diary_density_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights:WEIGHTS,storage:Storage::Embedded };
         Ok((build,serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?))
@@ -506,7 +525,7 @@ mod tests {
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
-            pack:pack.digest()?,review:Requirement::Required,command_budget:Some(harw_agent_compiler::model_pack::advisory_pack::CommandEvidenceBudgetSpec { slots:2,max_millis:250 }),memory_budget:None,dream_feedback_budget:None };
+            pack:pack.digest()?,review:Requirement::Required,command_budget:Some(harw_agent_compiler::model_pack::advisory_pack::CommandEvidenceBudgetSpec { slots:2,max_millis:250 }),memory_budget:None,dream_feedback_budget:None,diary_density_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
@@ -537,7 +556,7 @@ mod tests {
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
             pack:pack.digest()?,review:Requirement::Required,command_budget:None,
-            memory_budget:Some(harw_agent_compiler::model_pack::advisory_pack::MemoryFeatureBudgetSpec { slots:2,max_millis:250 }),dream_feedback_budget:None };
+            memory_budget:Some(harw_agent_compiler::model_pack::advisory_pack::MemoryFeatureBudgetSpec { slots:2,max_millis:250 }),dream_feedback_budget:None,diary_density_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
@@ -569,7 +588,7 @@ mod tests {
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
             pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,
             dream_feedback_budget:Some(harw_agent_compiler::model_pack::advisory_pack::DreamFeedbackBudgetSpec {
-                slots:2,max_millis:250,max_rows:64 }) };
+                slots:2,max_millis:250,max_rows:64 }),diary_density_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
