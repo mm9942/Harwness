@@ -54,7 +54,11 @@ nonlinear count transformation, unavailable vs omitted vs zero, large
 counters and malformed inputs. Rust fixtures use the same supplied
 synthetic weights through the existing NativeModel package pin. No trained
 weights, quality evidence, native runtime latency or executed Rust parity
-is asserted. Before installation, a model-purpose compiler contract,
+is asserted. The compiler contract now uses a separate LocalMemoryFeatureEncoding purpose,
+InternalInformation plane, LocalMemoryFeatureEncodingV1 budget owner, reviewed
+explicit memory_budget, and independent package layout validation. The separate
+CLI feature native-local-memory-features links the concrete verified factory;
+linking alone does not grant source or execution authority. Before installation,
 independent live owner admission, actual resource reservation, positive
 current-source inference fixture and downstream evaluation are required.
 

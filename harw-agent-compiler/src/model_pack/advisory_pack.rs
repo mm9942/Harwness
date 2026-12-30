@@ -10,7 +10,7 @@ use serde::{Deserialize,Serialize};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="kebab-case")]
-pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection,CommandEvidenceEncoding }
+pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection,CommandEvidenceEncoding,LocalMemoryFeatureEncoding }
 impl Purpose {
     /// Pin exactly the existing typed bridge interface; not a new codec.
     pub const fn interface(self)->&'static [u8] {
@@ -20,11 +20,12 @@ impl Purpose {
             Self::EvidenceWork=>b"harw/native/evidence-relation/work/v1",
             Self::ToolSelection=>b"harw/native/tool-selection/advice/v1",
             Self::CommandEvidenceEncoding=>b"harwness.command-evidence/v1:CommandEvidenceInput->CommandEvidenceEmbeddings;factory/v1:VerifiedPackage->CommandEvidenceCpu",
+            Self::LocalMemoryFeatureEncoding=>b"harwness.local-memory-features/v1:LocalMemoryFeatureInput->LocalMemoryEmbeddings;factory/v1:VerifiedPackage->LocalMemoryCpu",
         }
     }
     pub const fn plane(self)->Plane {
         match self {
-            Self::EvidenceMemory|Self::EvidenceDream=>Plane::InternalInformation,
+            Self::EvidenceMemory|Self::EvidenceDream|Self::LocalMemoryFeatureEncoding=>Plane::InternalInformation,
             Self::EvidenceWork|Self::CommandEvidenceEncoding=>Plane::InternalSystem,
             Self::ToolSelection=>Plane::Cognition,
         }
@@ -36,6 +37,7 @@ impl Purpose {
             Self::EvidenceWork=>(StrandKind::EvidenceWorkReview,HostBudgetKind::EvidenceWorkReviewV1,b"harwness.signal-graph/evidence-work"),
             Self::ToolSelection=>(StrandKind::ToolSelection,HostBudgetKind::ToolSelectionReviewV1,b"harwness.signal-graph/tool-selection"),
             Self::CommandEvidenceEncoding=>(StrandKind::CommandEvidenceEncoding,HostBudgetKind::CommandEvidenceEncodingV1,b"harwness.signal-graph/command-evidence"),
+            Self::LocalMemoryFeatureEncoding=>(StrandKind::LocalMemoryFeatureEncoding,HostBudgetKind::LocalMemoryFeatureEncodingV1,b"harwness.signal-graph/local-memory-features"),
         }
     }
 }
@@ -63,6 +65,20 @@ impl CommandEvidenceBudgetSpec {
 fn present_command_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<CommandEvidenceBudgetSpec>,D::Error> {
     CommandEvidenceBudgetSpec::deserialize(d).map(Some)
 }
+/// Independent reviewed budget for anonymous local Memory encoding, not
+/// a Memory read grant, evidence-review budget or Dream admission.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryFeatureBudgetSpec {
+    pub slots:u16,
+    pub max_millis:u32,
+}
+impl MemoryFeatureBudgetSpec {
+    pub fn valid(self)->bool { (1..=256).contains(&self.slots) && self.max_millis!=0 }
+}
+fn present_memory_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<MemoryFeatureBudgetSpec>,D::Error> {
+    MemoryFeatureBudgetSpec::deserialize(d).map(Some)
+}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdviceIr {
@@ -71,6 +87,8 @@ pub struct AdviceIr {
     /// Omitted for every original advisory ABI; their canonical bytes are unchanged.
     #[serde(default,deserialize_with="present_command_budget",skip_serializing_if="Option::is_none")]
     pub command_budget:Option<CommandEvidenceBudgetSpec>,
+    #[serde(default,deserialize_with="present_memory_budget",skip_serializing_if="Option::is_none")]
+    pub memory_budget:Option<MemoryFeatureBudgetSpec>,
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +116,7 @@ impl<'a> CheckedAdvice<'a> {
     pub fn partition(&self)->ArtifactDigest { self.contract.partition }
     pub fn release(&self)->ArtifactDigest { self.release }
     pub fn command_budget(&self)->Option<CommandEvidenceBudgetSpec> { self.contract.command_budget }
+    pub fn memory_budget(&self)->Option<MemoryFeatureBudgetSpec> { self.contract.memory_budget }
     pub fn pack(&self)->&AdvicePack { &self.pack }
     pub fn weights(&self)->&'a [u8] { self.weights }
     pub fn signal_profile(&self)->&BoundProfile { &self.signal_profile }
@@ -120,8 +139,9 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
         return Err(LinkError::Contract);
     }
     if match contract.purpose {
-        Purpose::CommandEvidenceEncoding => !contract.command_budget.is_some_and(|budget|budget.valid()),
-        _ => contract.command_budget.is_some(),
+        Purpose::CommandEvidenceEncoding => contract.memory_budget.is_some() || !contract.command_budget.is_some_and(|budget|budget.valid()),
+        Purpose::LocalMemoryFeatureEncoding => contract.command_budget.is_some() || !contract.memory_budget.is_some_and(|budget|budget.valid()),
+        _ => contract.command_budget.is_some() || contract.memory_budget.is_some(),
     } { return Err(LinkError::Contract); }
     let pack:AdvicePack=decode(manifest).ok_or(LinkError::Manifest)?;
     if pack.digest()?!=contract.pack { return Err(LinkError::Manifest); }
@@ -143,6 +163,10 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
         && !valid_command_evidence_weights(build.weights) {
         return Err(LinkError::Weights);
     }
+    if build.purpose==Purpose::LocalMemoryFeatureEncoding
+        && !valid_local_memory_weights(build.weights) {
+        return Err(LinkError::Weights);
+    }
     let (kind,budget,domain)=build.purpose.strand();
     let installed=Installed::single_abi(kind,domain,build.purpose.interface(),pack.digest()?,Processing::Unspecified);
     let signal_profile=BoundProfile::from_product(build.owner,&[ProductStrand {
@@ -155,6 +179,17 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
 // native factory validates the same layout again before constructing itself.
 fn valid_command_evidence_weights(weights:&[u8])->bool {
     weights.len()==1576 && weights.starts_with(b"HWCEV001")
+        && weights[8..].chunks_exact(4).all(|chunk| {
+            let Ok(raw)=<[u8;4]>::try_from(chunk) else { return false; };
+            let value=f32::from_le_bytes(raw);
+            value.is_finite() && value.abs()<=10_000.0
+        })
+}
+
+
+// Independent compiler check; the concrete native factory checks again.
+fn valid_local_memory_weights(weights:&[u8])->bool {
+    weights.len()==1608 && weights.starts_with(b"HWMEM001")
         && weights[8..].chunks_exact(4).all(|chunk| {
             let Ok(raw)=<[u8;4]>::try_from(chunk) else { return false; };
             let value=f32::from_le_bytes(raw);

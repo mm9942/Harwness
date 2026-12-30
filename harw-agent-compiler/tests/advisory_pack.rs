@@ -24,15 +24,19 @@ fn separate_purposes_pin_their_actual_plane_interface_and_package()->Result<(),B
             weights:Weights { storage:Storage::Embedded,digest:pin(weights) },
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner,partition,plane,purpose,pack:pack.digest()?,
-            review:Requirement::Required,command_budget:None };
+            review:Requirement::Required,command_budget:None,memory_budget:None };
         let release=ir.digest()?;
         let build=|| AdviceBuild { purpose,plane,owner,partition,release,target:"fixture-target",
             implementation:source,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
         assert!(serde_json::to_value(&ir)?.get("command_budget").is_none());
+        assert!(serde_json::to_value(&ir)?.get("memory_budget").is_none());
         let forbidden=AdviceIr { command_budget:Some(CommandEvidenceBudgetSpec { slots:1,max_millis:100 }),..ir.clone() };
         assert_eq!(assemble_advice(AdviceBuild { release:forbidden.digest()?,..build() },
             &serde_json::to_vec(&forbidden)?,&p).err(),Some(LinkError::Contract));
+        let foreign=AdviceIr { memory_budget:Some(MemoryFeatureBudgetSpec { slots:1,max_millis:100 }),..ir.clone() };
+        assert_eq!(assemble_advice(AdviceBuild { release:foreign.digest()?,..build() },
+            &serde_json::to_vec(&foreign)?,&p).err(),Some(LinkError::Contract));
         let checked=assemble_advice(build(),&i,&p)?;
         assert_eq!(checked.purpose(),purpose);
         assert_eq!(checked.plane_graph().plane,plane);
@@ -56,7 +60,7 @@ fn purpose_mismatch_is_not_a_valid_install_even_if_reviewed_bytes_match()->Resul
         weights:Weights { storage:Storage::Embedded,digest:pin(b"weights") },
     };
     let ir=AdviceIr { schema:IrSchema::V1,owner:pin(b"owner"),partition:pin(b"partition"),plane,purpose,
-        pack:pack.digest()?,review:Requirement::Required,command_budget:None };
+        pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None };
     let build=AdviceBuild { purpose,plane,owner:ir.owner,partition:ir.partition,release:ir.digest()?,
         target:"fixture-target",implementation:b"source",weights:b"weights",storage:Storage::Embedded };
     assert_eq!(assemble_advice(build,&serde_json::to_vec(&ir)?,&serde_json::to_vec(&pack)?).err(),Some(LinkError::Interface));
@@ -85,7 +89,7 @@ fn command_encoder_has_its_own_layout_purpose_and_budget()->Result<(),Box<dyn st
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:pin(b"owner"),partition:pin(b"partition"),
             plane:Plane::InternalSystem,purpose,pack:pack.digest()?,review:Requirement::Required,
-            command_budget:Some(CommandEvidenceBudgetSpec { slots:2,max_millis:350 }) };
+            command_budget:Some(CommandEvidenceBudgetSpec { slots:2,max_millis:350 }),memory_budget:None };
         let build=|| AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest().unwrap(),target:"fixture-target",implementation:source,
             weights,storage:Storage::Embedded };
@@ -94,6 +98,8 @@ fn command_encoder_has_its_own_layout_purpose_and_budget()->Result<(),Box<dyn st
             let checked=assemble_advice(build(),&i,&p)?;
             assert_eq!(checked.installed().kind,StrandKind::CommandEvidenceEncoding);
             assert_eq!(checked.command_budget(),ir.command_budget);
+            let foreign=AdviceIr { memory_budget:Some(MemoryFeatureBudgetSpec { slots:1,max_millis:100 }),..ir.clone() };
+            assert_eq!(assemble_advice(AdviceBuild { release:foreign.digest()?,..build() },&serde_json::to_vec(&foreign)?,&p).err(),Some(LinkError::Contract));
             // The release binds the concrete ceilings, not just the budget kind.
             for bad in [None,Some(CommandEvidenceBudgetSpec { slots:0,max_millis:350 }),
                 Some(CommandEvidenceBudgetSpec { slots:257,max_millis:350 }),
@@ -115,6 +121,68 @@ fn command_encoder_has_its_own_layout_purpose_and_budget()->Result<(),Box<dyn st
         } else {
             assert_eq!(assemble_advice(build(),&i,&p).err(),Some(LinkError::Weights));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn local_memory_encoder_requires_its_own_layout_and_reviewed_budget()->Result<(),Box<dyn std::error::Error>> {
+    use harw_agent_compiler::model_pack::signal_graph::{BudgetPolicy,HostBudget,HostBudgetKind,Processing};
+    let purpose=Purpose::LocalMemoryFeatureEncoding;
+    let source=b"synthetic implementation";
+    let mut valid=b"HWMEM001".to_vec();
+    valid.resize(1608,0);
+    let mut nonfinite=valid.clone();
+    nonfinite[8..12].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    let mut excessive=valid.clone();
+    excessive[8..12].copy_from_slice(&10001f32.to_le_bytes());
+    let mut wrong_magic=valid.clone();
+    wrong_magic[0]=b'X';
+    for (weights,accept) in [(&valid[..],true),(&valid[..1607],false),
+        (&nonfinite[..],false),(&excessive[..],false),(&wrong_magic[..],false)] {
+        let pack=AdvicePack { schema:PackSchema::V1,purpose,
+            product:harw_agent_dsl::ids::DefinitionId::parse("fixture.model.local-memory@1")?,
+            version:serde_json::from_str(r#""1.0.0""#)?,target:"fixture-target".into(),
+            interface:pin(purpose.interface()),implementation:pin(source),
+            weights:Weights { storage:Storage::Embedded,digest:pin(weights) },
+        };
+        let ir=AdviceIr { schema:IrSchema::V1,owner:pin(b"owner"),partition:pin(b"memory partition"),
+            plane:Plane::InternalInformation,purpose,pack:pack.digest()?,review:Requirement::Required,
+            command_budget:None,memory_budget:Some(MemoryFeatureBudgetSpec { slots:2,max_millis:350 }) };
+        let build=|| AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
+            release:ir.digest().unwrap(),target:"fixture-target",implementation:source,
+            weights,storage:Storage::Embedded };
+        let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
+        if !accept {
+            assert_eq!(assemble_advice(build(),&i,&p).err(),Some(LinkError::Weights));
+            continue;
+        }
+        let checked=assemble_advice(build(),&i,&p)?;
+        assert_eq!(checked.installed().kind,StrandKind::LocalMemoryFeatureEncoding);
+        assert_eq!(checked.installed().binding.processing,Processing::Unspecified);
+        assert_eq!(checked.memory_budget(),ir.memory_budget);
+        assert!(checked.command_budget().is_none());
+        assert_eq!(checked.signal_profile().graph().strands[0].budget,
+            BudgetPolicy::Inherited(HostBudget { inherit:HostBudgetKind::LocalMemoryFeatureEncodingV1 }));
+        for bad in [None,Some(MemoryFeatureBudgetSpec { slots:0,max_millis:350 }),
+            Some(MemoryFeatureBudgetSpec { slots:257,max_millis:350 }),
+            Some(MemoryFeatureBudgetSpec { slots:2,max_millis:0 })] {
+            let changed=AdviceIr { memory_budget:bad,..ir.clone() };
+            assert_eq!(assemble_advice(AdviceBuild { release:changed.digest()?,..build() },
+                &serde_json::to_vec(&changed)?,&p).err(),Some(LinkError::Contract));
+        }
+        let changed=AdviceIr { memory_budget:Some(MemoryFeatureBudgetSpec { slots:3,max_millis:350 }),..ir.clone() };
+        assert_eq!(assemble_advice(build(),&serde_json::to_vec(&changed)?,&p).err(),Some(LinkError::Contract));
+        let foreign=AdviceIr { command_budget:Some(CommandEvidenceBudgetSpec { slots:1,max_millis:350 }),..ir.clone() };
+        assert_eq!(assemble_advice(AdviceBuild { release:foreign.digest()?,..build() },
+            &serde_json::to_vec(&foreign)?,&p).err(),Some(LinkError::Contract));
+        let mut null=serde_json::to_value(&ir)?;
+        null["memory_budget"]=serde_json::Value::Null;
+        assert_eq!(assemble_advice(build(),&serde_json::to_vec(&null)?,&p).err(),Some(LinkError::Contract));
+        assert_eq!(assemble_advice(AdviceBuild { purpose:Purpose::EvidenceMemory,..build() },&i,&p).err(),
+            Some(LinkError::Contract));
+        assert_eq!(assemble_advice(AdviceBuild { plane:Plane::InternalSystem,..build() },&i,&p).err(),
+            Some(LinkError::Contract));
     }
     Ok(())
 }

@@ -32,11 +32,11 @@ pub enum StrandKind {
     EfficiencyAssessment, RegressionDetection, ResonanceAssessment, CoverageAssessment,
     CrossSourceCorrelation, UncertaintyAssessment, DataQuality, BaselineComparison,
     ChangePointDetection,
-    EvidenceMemoryReview, EvidenceDreamReview, EvidenceWorkReview, CommandEvidenceEncoding,
+    EvidenceMemoryReview, EvidenceDreamReview, EvidenceWorkReview, CommandEvidenceEncoding, LocalMemoryFeatureEncoding,
 }
 
 impl StrandKind {
-    pub const ALL: [Self; 70] = [
+    pub const ALL: [Self; 71] = [
         Self::SignalRecognition, Self::Intent, Self::EntityResolution,
         Self::Temporal, Self::Explorer, Self::Relevance, Self::EvidenceRelation,
         Self::Causality, Self::Dependency, Self::Contradiction, Self::Recall,
@@ -84,7 +84,7 @@ impl StrandKind {
         Self::BaselineComparison,
         Self::ChangePointDetection,
         Self::EvidenceMemoryReview, Self::EvidenceDreamReview, Self::EvidenceWorkReview,
-        Self::CommandEvidenceEncoding,
+        Self::CommandEvidenceEncoding, Self::LocalMemoryFeatureEncoding,
     ];
 
     /// Baseline activation for a product definition, not an instruction to run.
@@ -102,7 +102,7 @@ impl StrandKind {
             | Self::InformationSynthesis | Self::CounterexampleSearch
             | Self::CrossSourceCorrelation | Self::BaselineComparison
             | Self::ResonanceAssessment | Self::EvidenceMemoryReview | Self::EvidenceDreamReview
-            | Self::EvidenceWorkReview | Self::CommandEvidenceEncoding => Activation::OnDemand,
+            | Self::EvidenceWorkReview | Self::CommandEvidenceEncoding | Self::LocalMemoryFeatureEncoding => Activation::OnDemand,
             _ => Activation::OnSignal,
         }
     }
@@ -180,7 +180,7 @@ pub enum HostBudgetKind {
     HostedWorkV1, LiveClaimWorkV1, RecallReviewV1, SessionContextReviewV1, DirectContextReviewV1,
     MemoryContextReviewV1, DreamContextReviewV1,
     EvidenceMemoryReviewV1, EvidenceDreamReviewV1, EvidenceWorkReviewV1, ToolSelectionReviewV1,
-    CommandEvidenceEncodingV1,
+    CommandEvidenceEncodingV1, LocalMemoryFeatureEncodingV1,
 }
 impl BudgetPolicy {
     fn valid(self, kind: StrandKind, activation: Activation) -> bool {
@@ -200,6 +200,7 @@ impl BudgetPolicy {
                     HostBudgetKind::EvidenceWorkReviewV1 => kind == StrandKind::EvidenceWorkReview,
                     HostBudgetKind::ToolSelectionReviewV1 => kind == StrandKind::ToolSelection,
                     HostBudgetKind::CommandEvidenceEncodingV1 => kind == StrandKind::CommandEvidenceEncoding,
+                    HostBudgetKind::LocalMemoryFeatureEncodingV1 => kind == StrandKind::LocalMemoryFeatureEncoding,
                 },
         }
     }

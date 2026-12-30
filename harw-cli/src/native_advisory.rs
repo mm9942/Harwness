@@ -8,6 +8,8 @@ use harw_core::turn_loop::capabilities::tool_suggestion::Choice;
 use harw_native_model::{Engine,Error,PackagePin,VerifiedPackage};
 #[cfg(feature="native-command-evidence")]
 use harw_native_model_bridge::work_state::command_evidence_cpu::{self,CommandEvidenceCpu};
+#[cfg(feature="native-local-memory-features")]
+use harw_native_model_bridge::local_memory_cpu::{self,LocalMemoryCpu};
 use harw_native_model_bridge::{tool_selection,
     verification::evidence_relation::{self,Observation,RelationAdvice}};
 
@@ -46,7 +48,7 @@ impl<E:Engine<Request=Observation,Response=RelationAdvice>> AdviceFactory<E> {
             Purpose::EvidenceMemory=>evidence_relation::Purpose::MemoryReview,
             Purpose::EvidenceDream=>evidence_relation::Purpose::DreamReview,
             Purpose::EvidenceWork=>evidence_relation::Purpose::WorkReview,
-            Purpose::ToolSelection|Purpose::CommandEvidenceEncoding=>return Err(LinkError::Interface),
+            Purpose::ToolSelection|Purpose::CommandEvidenceEncoding|Purpose::LocalMemoryFeatureEncoding=>return Err(LinkError::Interface),
         };
         self.link_checked(build,ir,manifest,evidence_relation::interface(purpose))
     }
@@ -72,6 +74,20 @@ pub fn link_command_evidence(build:AdviceBuild<'static>,ir:&[u8],manifest:&[u8],
     factory.link_checked(build,ir,manifest,command_evidence_cpu::COMMAND_EVIDENCE_INTERFACE_V1)
 }
 
+/// The local feature encoder has a unique native ABI and reviewed budget.
+/// Linking does not admit a source, reserve resources or invoke the engine.
+#[cfg(feature="native-local-memory-features")]
+pub fn link_local_memory_features(build:AdviceBuild<'static>,ir:&[u8],manifest:&[u8],
+    implementation:ArtifactDigest)->Result<LinkedAdvice<LocalMemoryCpu>,LinkError> {
+    if build.purpose!=Purpose::LocalMemoryFeatureEncoding { return Err(LinkError::Interface); }
+    let factory=AdviceFactory {
+        interface:local_memory_cpu::LOCAL_MEMORY_INTERFACE_V1,
+        implementation,
+        construct:local_memory_cpu::local_memory_cpu_v1_factory,
+    };
+    factory.link_checked(build,ir,manifest,local_memory_cpu::LOCAL_MEMORY_INTERFACE_V1)
+}
+
 impl<E:Engine> LinkedAdvice<E> {
     pub fn purpose(&self)->Purpose { self.checked.purpose() }
     pub fn owner(&self)->ArtifactDigest { self.checked.owner() }
@@ -79,6 +95,9 @@ impl<E:Engine> LinkedAdvice<E> {
     pub fn release(&self)->ArtifactDigest { self.checked.release() }
     pub fn command_budget(&self)->Option<harw_agent_compiler::model_pack::advisory_pack::CommandEvidenceBudgetSpec> {
         self.checked.command_budget()
+    }
+    pub fn memory_budget(&self)->Option<harw_agent_compiler::model_pack::advisory_pack::MemoryFeatureBudgetSpec> {
+        self.checked.memory_budget()
     }
     pub fn signal_profile(&self)->&BoundProfile { self.checked.signal_profile() }
     pub fn plane_graph(&self)->PlaneGraph { self.checked.plane_graph() }
@@ -224,7 +243,7 @@ mod tests {
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
-            pack:pack.digest()?,review:Requirement::Required,command_budget:None };
+            pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights:WEIGHTS,storage:Storage::Embedded };
         Ok((build,serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?))
@@ -265,7 +284,7 @@ mod tests {
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
-            pack:pack.digest()?,review:Requirement::Required,command_budget:Some(harw_agent_compiler::model_pack::advisory_pack::CommandEvidenceBudgetSpec { slots:2,max_millis:250 }) };
+            pack:pack.digest()?,review:Requirement::Required,command_budget:Some(harw_agent_compiler::model_pack::advisory_pack::CommandEvidenceBudgetSpec { slots:2,max_millis:250 }),memory_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
@@ -277,6 +296,37 @@ mod tests {
         assert_eq!(linked.weights(),weights);
         let (foreign,ir,pack)=documents(Purpose::EvidenceWork)?;
         assert_eq!(link_command_evidence(foreign,&ir,&pack,ArtifactDigest::of(SOURCE)).err(),
+            Some(LinkError::Interface));
+        Ok(())
+    }
+    #[cfg(feature="native-local-memory-features")]
+    #[test]
+    fn local_memory_encoder_links_concrete_factory_without_admission()->Result<(),Box<dyn std::error::Error>> {
+        let purpose=Purpose::LocalMemoryFeatureEncoding;
+        let mut bytes=b"HWMEM001".to_vec();
+        bytes.resize(1608,0);
+        let weights:&'static [u8]=Box::leak(bytes.into_boxed_slice());
+        let pack=AdvicePack { schema:PackSchema::V1,purpose,
+            product:harw_agent_dsl::ids::DefinitionId::parse("fixture.model.local-memory@1")?,
+            version:serde_json::from_str(r#""1.0.0""#)?,target:"fixture-target".into(),
+            interface:ArtifactDigest::of(purpose.interface()),implementation:ArtifactDigest::of(SOURCE),
+            weights:Weights { storage:Storage::Embedded,digest:ArtifactDigest::of(weights) },
+        };
+        let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
+            partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
+            pack:pack.digest()?,review:Requirement::Required,command_budget:None,
+            memory_budget:Some(harw_agent_compiler::model_pack::advisory_pack::MemoryFeatureBudgetSpec { slots:2,max_millis:250 }) };
+        let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
+            release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
+        let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
+        let linked=link_local_memory_features(build,&i,&p,ArtifactDigest::of(SOURCE))?;
+        assert_eq!(linked.memory_budget(),ir.memory_budget);
+        assert_eq!(linked.purpose(),purpose);
+        assert_eq!(linked.installed().kind,StrandKind::LocalMemoryFeatureEncoding);
+        assert_eq!(linked.factory().interface,local_memory_cpu::LOCAL_MEMORY_INTERFACE_V1);
+        assert_eq!(linked.weights(),weights);
+        let (foreign,ir,pack)=documents(Purpose::EvidenceMemory)?;
+        assert_eq!(link_local_memory_features(foreign,&ir,&pack,ArtifactDigest::of(SOURCE)).err(),
             Some(LinkError::Interface));
         Ok(())
     }
