@@ -23,6 +23,10 @@ use crate::native_advisory::{
 use harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCpu;
 
 
+#[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+use crate::native_advisory::{LinkedCommandCognitionJunction,
+    job_owned_cognition::{CommandCognitionPool,CommandCognitionLimits,CommandCognitionAdvisory}};
+
 const CHANGED: &str = "Job policy review owner unavailable or superseded";
 
 /// Trusted composition chooses one of the ordinary local entry scopes, not
@@ -35,6 +39,8 @@ pub struct JobPolicyReviewBootstrap {
     command_product:Option<(Arc<LinkedAdvice<CommandEvidenceCpu>>,CommandPolicyLimits)>,
     #[cfg(feature="native-command-evidence")]
     command_consumer:Option<(usize,Box<dyn FnOnce(CommandPolicyInbox)->Result<(),String>+Send>)>,
+    #[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+    command_cognition:Option<(Arc<CommandCognitionPool>,usize,Box<dyn FnOnce(CommandCognitionInbox)->Result<(),String>+Send>)>,
     attach: Box<dyn FnOnce(JobPolicyReviews) -> Result<(), String> + Send>,
 }
 impl JobPolicyReviewBootstrap {
@@ -47,6 +53,8 @@ impl JobPolicyReviewBootstrap {
             command_product:None,
             #[cfg(feature="native-command-evidence")]
             command_consumer:None,
+            #[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+            command_cognition:None,
         }
     }
 
@@ -78,6 +86,23 @@ impl JobPolicyReviewBootstrap {
         // The channel is allocated only when the exact physical mount is
         // bound. A caller cannot supply or clone another mount's sender.
         self.command_consumer=Some((capacity,Box::new(attach)));
+        Ok(self)
+    }
+
+    /// The second product is independently linked and explicitly wired to
+    /// a different bounded receiving endpoint. The original encoder Arc
+    /// must already be selected, with its own configured consumer. No
+    /// runtime inference, generic sender injection, default or fallback.
+    #[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+    pub fn with_command_cognition(mut self,linked:Arc<LinkedCommandCognitionJunction>,
+        limits:CommandCognitionLimits,capacity:usize,
+        attach:impl FnOnce(CommandCognitionInbox)->Result<(),String>+Send+'static)->Result<Self,String>{
+        let (encoder,_)=self.command_product.as_ref().ok_or(CHANGED)?;
+        if self.command_cognition.is_some() || self.command_consumer.is_none()
+            || !(1..=32).contains(&capacity){return Err(CHANGED.into());}
+        let pool=CommandCognitionPool::new(linked,limits).filter(|pool|pool.matches_encoder(encoder))
+            .ok_or(CHANGED)?;
+        self.command_cognition=Some((pool,capacity,Box::new(attach)));
         Ok(self)
     }
 }
@@ -170,6 +195,55 @@ pub(crate) struct MountedCommandPolicy{
     pub(crate) pool:Arc<CommandPolicyPool>,
     pub(crate) limits:CommandPolicyLimits,
     consumer:Option<tokio::sync::mpsc::Sender<CommandPolicyDelivery>>,
+    #[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+    pub(crate) cognition:Option<MountedCommandCognition>,
+}
+
+/// Separate physical scope-owned cognitive product and output channel.
+/// The callback receives only a move-only inbox; no arbitrary sender can
+/// be mounted or reused across workspaces.
+#[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+pub(crate) struct MountedCommandCognition{
+    pub(crate) pool:Arc<CommandCognitionPool>,
+    consumer:tokio::sync::mpsc::Sender<CommandCognitionDelivery>,
+}
+#[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+pub(super) struct CommandCognitionDelivery{
+    advisory:CommandCognitionAdvisory,
+    current:Box<dyn Fn()->bool+Send+Sync>,
+}
+#[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+impl CommandCognitionDelivery{
+    pub(super) fn new(advisory:CommandCognitionAdvisory,current:impl Fn()->bool+Send+Sync+'static)->Self{
+        Self{advisory,current:Box::new(current)}
+    }
+}
+
+/// A distinct scoped receiver of numeric review scores, never the encoder
+/// inbox, raw command evidence, generic transport or model execution port.
+/// Full currentness is checked before and after the synchronous host visit.
+#[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+pub struct CommandCognitionInbox{
+    owner:Weak<Review>,
+    receiver:tokio::sync::mpsc::Receiver<CommandCognitionDelivery>,
+}
+#[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+impl CommandCognitionInbox{
+    pub fn try_visit(&mut self,visit:impl for<'a> FnOnce(&'a CommandCognitionAdvisory))
+        ->Result<bool,JobOwnedPolicyRefusal>{
+        use tokio::sync::mpsc::error::TryRecvError;
+        let owner=self.owner.upgrade().ok_or(JobOwnedPolicyRefusal::Revoked)?;
+        if !owner.running(){return Err(JobOwnedPolicyRefusal::Revoked);}
+        let delivery=match self.receiver.try_recv(){
+            Ok(delivery)=>delivery,
+            Err(TryRecvError::Empty)=>return Ok(false),
+            Err(TryRecvError::Disconnected)=>return Err(JobOwnedPolicyRefusal::Revoked),
+        };
+        if !(delivery.current)() || !owner.running(){return Err(JobOwnedPolicyRefusal::ClaimChanged);}
+        visit(&delivery.advisory);
+        if !(delivery.current)() || !owner.running(){return Err(JobOwnedPolicyRefusal::ClaimChanged);}
+        Ok(true)
+    }
 }
 
 /// One immutable advisory plus a private weak claim/target fence supplied
@@ -232,6 +306,22 @@ pub(crate) fn fixture_check_inbox(owner:&Review,jobs:&Arc<JobStore>,mut inbox:Co
     assert!(!inbox.try_visit(|_|panic!("empty inbox"))?);
     shutdown.send(true)?;
     assert!(inbox.try_visit(|_|panic!("retired mount")).is_err());
+    Ok(())
+}
+
+#[cfg(all(test,feature="native-command-evidence",feature="native-command-cognition"))]
+pub(crate) fn fixture_check_cognition_mount(owner:&Review,jobs:&Arc<JobStore>,
+    mut encoder:CommandPolicyInbox,mut cognition:CommandCognitionInbox)
+    ->Result<(),Box<dyn std::error::Error>>{
+    assert!(encoder.try_visit(|_|panic!("unstarted encoder")).is_err());
+    assert!(cognition.try_visit(|_|panic!("unstarted cognition")).is_err());
+    let (shutdown,watch)=tokio::sync::watch::channel(false);
+    assert!(owner.start(jobs,watch));
+    assert!(!encoder.try_visit(|_|panic!("empty encoder"))?);
+    assert!(!cognition.try_visit(|_|panic!("empty cognition"))?);
+    shutdown.send(true)?;
+    assert!(cognition.try_visit(|_|panic!("retired cognition")).is_err());
+    assert!(encoder.try_visit(|_|panic!("retired encoder")).is_err());
     Ok(())
 }
 
@@ -305,10 +395,24 @@ pub(crate) fn bind(
         }
         None=>(None,None),
     };
+    #[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+    let (cognition,cognition_inbox)=match bootstrap.command_cognition{
+        Some((pool,capacity,attach))=>{
+            if consumer.is_none() || bootstrap.command_product.as_ref().is_none_or(|(product,_)|!pool.matches_encoder(product)){
+                return Err(CHANGED.into());
+            }
+            let (send,receive)=tokio::sync::mpsc::channel(capacity);
+            (Some(MountedCommandCognition{pool,consumer:send}),Some((receive,attach)))
+        }
+        None=>(None,None),
+    };
     #[cfg(feature="native-command-evidence")]
     let command_product=bootstrap.command_product.map(|(product,limits)|
         CommandPolicyPool::new(&product).filter(|_|limits.valid())
-            .map(|pool|MountedCommandPolicy{pool,limits,consumer}).ok_or(CHANGED)).transpose()?;
+            .map(|pool|MountedCommandPolicy{pool,limits,consumer,
+                #[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+                cognition,
+            }).ok_or(CHANGED)).transpose()?;
     let owner = Arc::new(Review {
         host: bootstrap.host, store, broker, home: home.to_owned(), profile, jobs, workspace_root,
         tenant: spec.workspace().tenant().clone(), workspace: spec.workspace().workspace().clone(),
@@ -322,6 +426,10 @@ pub(crate) fn bind(
     #[cfg(feature="native-command-evidence")]
     if let Some((receiver,attach))=inbox{
         attach(CommandPolicyInbox{owner:Arc::downgrade(&owner),receiver})?;
+    }
+    #[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+    if let Some((receiver,attach))=cognition_inbox{
+        attach(CommandCognitionInbox{owner:Arc::downgrade(&owner),receiver})?;
     }
     Ok(owner)
 }
@@ -356,6 +464,21 @@ impl ReviewClaim {
         let owner=self.owner.upgrade()?;
         if !owner.live_without_io(){return None;}
         owner.command_product()?.consumer.as_ref()?.clone().try_reserve_owned().ok()
+    }
+
+    #[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+    pub(super) fn reserve_cognition_delivery(&self)->Option<tokio::sync::mpsc::OwnedPermit<CommandCognitionDelivery>>{
+        let owner=self.owner.upgrade()?;
+        if !owner.live_without_io(){return None;}
+        owner.command_product()?.cognition.as_ref()?.consumer.clone().try_reserve_owned().ok()
+    }
+
+    #[cfg(all(feature="native-command-evidence",feature="native-command-cognition"))]
+    pub(super) fn cognition_abort_probe(&self)->Arc<dyn Fn()->bool+Send+Sync>{
+        let owner=self.owner.clone();
+        Arc::new(move||owner.upgrade().is_none_or(|owner|!owner.live_without_io()
+            || owner.command_product().and_then(|mounted|mounted.cognition.as_ref())
+                .is_none_or(|mounted|mounted.consumer.is_closed())))
     }
 
     #[cfg(feature="native-command-evidence")]

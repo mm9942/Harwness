@@ -149,6 +149,11 @@ LANES = {
         "job_store::tests::bounded_job_policy_owns_one_source_budget_across_selection_and_readback",
         "harw-session-store/src/job_store.rs",
     ),
+    "command-cognition-mount": (
+        "harw-cli", "native-command-evidence,native-command-cognition",
+        "native_advisory::tests::command_cognition_pool_links_distinct_products_without_dispatch",
+        "harw-cli/src/job_worker/job_policy_owner.rs",
+    ),
     "command-cognition-pool": (
         "harw-cli", "native-command-evidence,native-command-cognition",
         "native_advisory::tests::command_cognition_pool_links_distinct_products_without_dispatch",

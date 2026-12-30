@@ -2114,6 +2114,8 @@ pub use job_worker::job_policy_owner::{JobPolicyReviewBootstrap, JobPolicyReview
 pub use native_advisory::job_owned_command::{CommandPolicyLimits,CommandPolicySignal};
 #[cfg(all(target_os="linux",feature="native-command-evidence"))]
 pub use job_worker::job_policy_owner::CommandPolicyInbox;
+#[cfg(all(target_os="linux",feature="native-command-evidence",feature="native-command-cognition"))]
+pub use job_worker::job_policy_owner::CommandCognitionInbox;
 
 #[cfg(target_os = "linux")]
 type CheckoutBootstrap = Box<

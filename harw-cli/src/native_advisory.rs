@@ -749,7 +749,7 @@ mod tests {
         assert!(CommandCognitionPool::new(linked.clone(),CommandCognitionLimits{slots:2,..limits}).is_none());
         assert!(CommandCognitionPool::new(linked.clone(),CommandCognitionLimits{max_rows:9,..limits}).is_none());
         assert!(CommandCognitionPool::new(linked.clone(),CommandCognitionLimits{max_millis:251,..limits}).is_none());
-        let pool=CommandCognitionPool::new(linked,limits).ok_or("cognition pool")?;
+        let pool=CommandCognitionPool::new(linked.clone(),limits).ok_or("cognition pool")?;
         assert!(pool.matches_encoder(&encoder));
         assert!(!pool.matches_encoder(&foreign_same_product));
         assert_eq!(pool.available_slots(),1);
@@ -758,6 +758,43 @@ mod tests {
         assert_eq!(declaration.max_millis,200);
         assert_eq!(declaration.release.as_bytes(),cognition.release().as_bytes());
         assert_eq!(declaration.program.as_bytes(),program_pin.as_bytes());
+
+        // The actual physical Review allocates separate unique receivers,
+        // never an externally supplied sender or a foreign source Arc.
+        use crate::job_worker::job_policy_owner::{JobPolicyReviewBootstrap,bind,
+            fixture_idle_host,fixture_check_cognition_mount};
+        use job_owned_command::CommandPolicyLimits;
+        use harw_session_store::JobStore;
+        let home=tempfile::tempdir()?;
+        let root=home.path();
+        let host=fixture_idle_host(&root.join("host"))?;
+        let profile=harw_home::profile_dir(root,&harw_home::active_profile_name(root))?;
+        let jobs=Arc::new(JobStore::new(&profile));
+        std::fs::create_dir_all(jobs.root())?;
+        let cwd=root.join("ws");
+        std::fs::create_dir_all(&cwd)?;
+        let cwd=cwd.canonicalize()?;
+        let bootstrap=||JobPolicyReviewBootstrap::new(&host,harw_runtime::EntryKind::Tui,1,|_|Ok(()));
+        let encoder_limits=CommandPolicyLimits{max_calls:1,max_millis_each:100,max_total_millis:100,
+            max_observations:8,max_source_bytes:4096,max_goal_advance:0,max_age_millis:10_000};
+        assert!(bootstrap().with_command_product(encoder.clone(),encoder_limits)?
+            .with_command_cognition(linked.clone(),limits,1,|_|Ok(())).is_err());
+        assert!(bootstrap().with_command_product(foreign_same_product,encoder_limits)?
+            .with_command_consumer(1,|_|Ok(()))?
+            .with_command_cognition(linked.clone(),limits,1,|_|Ok(())).is_err());
+        let captured_encoder=Arc::new(std::sync::Mutex::new(None));
+        let captured_cognition=Arc::new(std::sync::Mutex::new(None));
+        let enc=captured_encoder.clone();let cog=captured_cognition.clone();
+        let configured=bootstrap().with_command_product(encoder.clone(),encoder_limits)?
+            .with_command_consumer(1,move|inbox|{*enc.lock().map_err(|_|"encoder")?=Some(inbox);Ok(())})?
+            .with_command_cognition(linked,limits,1,move|inbox|{*cog.lock().map_err(|_|"cognition")?=Some(inbox);Ok(())})?;
+        let mounted=bind(jobs.clone(),root,&cwd,configured)?;
+        let mounted_pool=&mounted.command_product().ok_or("command mount")?.cognition.as_ref().ok_or("cognition mount")?.pool;
+        assert!(mounted_pool.matches_encoder(&encoder));
+        assert_eq!(mounted_pool.declaration(),Some(declaration));
+        let encoder_inbox=captured_encoder.lock().map_err(|_|"encoder")?.take().ok_or("encoder inbox")?;
+        let cognition_inbox=captured_cognition.lock().map_err(|_|"cognition")?.take().ok_or("cognition inbox")?;
+        fixture_check_cognition_mount(&mounted,&jobs,encoder_inbox,cognition_inbox)?;
         Ok(())
     }
 

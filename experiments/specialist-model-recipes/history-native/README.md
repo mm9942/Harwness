@@ -904,3 +904,16 @@ only. No model runs by default or on an unrelated source/host/scope.
 Real receiver/mount selection and the actual Gate call path remain to be
 wired; the encoder-only owner still refuses combined policies. Rust
 fixture and real native inference have not executed.
+
+### Explicit same-process scoped cognitive mount
+
+The trusted worker bootstrap can now compose an exact second linked pool
+only after selecting the original encoder Arc and its own consumer. The
+physical Review creates a distinct bounded move-only cognitive inbox,
+with independent slot reservation and fast retirement/receiver-close
+probe. The numeric advisory visitor checks original scope currentness
+before and after its visit; neither inbox is a generic wire or source
+grant. Foreign same-product allocation, missing base receiver and
+duplicate mounting are refused. Actual combined-policy publication and
+Gate dispatch stay closed until the exact two-stage invocation path can
+reserve both receive slots and enforce the second-stage custody.
