@@ -14,6 +14,8 @@ use harw_native_model_bridge::local_memory_cpu::{self,LocalMemoryCpu};
 use harw_native_model_bridge::dream_feedback_cpu::{self,DreamFeedbackCpu};
 #[cfg(feature="native-local-diary-density")]
 use harw_native_model_bridge::diary_density_cpu::{self,DiaryDensityCpu};
+#[cfg(all(unix,feature="native-local-diary-density"))]
+pub mod diary_density_owner;
 #[cfg(feature="native-local-dream-feedback")]
 pub mod dream_feedback_owner;
 use harw_native_model_bridge::{tool_selection,
@@ -608,6 +610,110 @@ mod tests {
             Some(LinkError::Interface));
         Ok(())
     }
+    #[cfg(all(unix,feature="native-local-diary-density"))]
+    #[tokio::test]
+    async fn actual_local_diary_job_runs_checked_cpu_and_rejects_changed_source()->Result<(),Box<dyn std::error::Error>> {
+        use crate::runtime_entry::memory_fixture::World;
+        use harw_knowledge::{AgentId,AgentRoleRef,VisibilityScope};
+        use harw_knowledge::diary::{DiaryEntry,DiaryTrigger,append};
+        use harw_ops::dream_run::{DreamLauncher,DreamTrigger};
+        use harw_runtime::dream_run::{RuntimeDreamLauncher,DreamScope,LocalDiaryObserver,
+            LocalDiaryPolicy,DiaryObservationRequirement};
+        use harw_session_store::JobStore;
+        use std::sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}};
+
+        let purpose=Purpose::LocalDiaryDensityEncoding;
+        let mut w=[0.0_f32;432];
+        w[2]=2.;w[51]=3.;w[187]=4.;w[233]=1.;w[241]=1.;w[249]=1.;
+        let mut bytes=b"HWDARY01".to_vec();
+        for coefficient in w { bytes.extend_from_slice(&coefficient.to_le_bytes()); }
+        let weights:&'static [u8]=Box::leak(bytes.into_boxed_slice());
+        let pack=AdvicePack { schema:PackSchema::V1,purpose,
+            product:harw_agent_dsl::ids::DefinitionId::parse("fixture.model.diary-density@1")?,
+            version:serde_json::from_str(r#""1.0.0""#)?,target:"fixture-target".into(),
+            interface:ArtifactDigest::of(purpose.interface()),implementation:ArtifactDigest::of(SOURCE),
+            weights:Weights { storage:Storage::Embedded,digest:ArtifactDigest::of(weights) },
+        };
+        let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"diary-owner"),
+            partition:ArtifactDigest::of(b"diary-partition"),plane:purpose.plane(),purpose,
+            pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,
+            dream_feedback_budget:None,
+            diary_density_budget:Some(harw_agent_compiler::model_pack::advisory_pack::DiaryDensityBudgetSpec {
+                slots:1,max_millis:5000,max_rows:8,max_bytes_per_file:65536 }) };
+        let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
+            release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
+        let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
+        let linked=link_local_diary_density(build,&i,&p,ArtifactDigest::of(SOURCE))?;
+        assert_eq!(linked.diary_density_budget(),ir.diary_density_budget);
+        assert_eq!(linked.installed().kind,StrandKind::LocalDiaryDensityEncoding);
+        assert_eq!(linked.factory().interface,diary_density_cpu::DIARY_DENSITY_INTERFACE_V1);
+        let (foreign,foreign_ir,foreign_pack)=documents(Purpose::EvidenceDream)?;
+        assert_eq!(link_local_diary_density(foreign,&foreign_ir,&foreign_pack,ArtifactDigest::of(SOURCE)).err(),
+            Some(LinkError::Interface));
+
+        let world=World::new()?;
+        let folder=world.isolated("diary-density-native")?;
+        let memory=world.memory(&folder)?;
+        let context=memory.context();
+        harw_runtime::prepare_project_home(context)?;
+        let knowledge=Arc::new(harw_runtime::knowledge_store(context).ok_or("isolated knowledge missing")?);
+        let part=harw_runtime::job_store_root(context).ok_or("isolated job root missing")?;
+        let jobs=Arc::new(JobStore::new(&part));
+        let agent=AgentId::new("source-agent");
+        let reader=AgentRoleRef::new("diary-review");
+        for (time,trigger) in [
+            ("2026-12-29T00:00:00Z",DiaryTrigger::EndOfSession),
+            ("2026-12-29T00:00:20Z",DiaryTrigger::DreamReflection),
+        ] {
+            append(&knowledge,&DiaryEntry {agent_id:agent.clone(),recorded_at:time.parse()?,trigger,
+                visibility:VisibilityScope::ExplicitlyGranted(vec![reader.clone()]),
+                body:"SYNTHETIC_DIARY_INTERNAL_ONLY".into() })?;
+        }
+        let provider=Arc::new(harw_core::EchoModelProvider::new(r#"{"summary":"fixture","suggestions":[]}"#));
+        let launcher=RuntimeDreamLauncher::for_scope(provider,Arc::clone(&knowledge),Some(Arc::clone(&jobs)),
+            world.sessions()?,Arc::new(harw_config::ResolvedConfig::default()),DreamScope::for_context(context));
+        let scope=launcher.local_feedback_scope().ok_or("Diary scope missing")?;
+        let calls=Arc::new(AtomicUsize::new(0));
+        let change=Arc::new(AtomicBool::new(false));
+        let observer=Arc::new(diary_density_owner::NativeDiaryDensityObserver::new(linked,Arc::new({
+            let calls=Arc::clone(&calls); let change=Arc::clone(&change);
+            let store=Arc::clone(&knowledge); let agent=agent.clone(); let reader=reader.clone();
+            move |result| {
+                assert_ne!(result.observation().as_bytes(),&[0;32]);
+                assert!((result.embeddings().fused()[0]-9.*2f64.ln()).abs()<1e-12);
+                calls.fetch_add(1,Ordering::SeqCst);
+                // Simulate a competing trusted writer during consumption;
+                // this is a fixture only, not a durable model action.
+                if change.load(Ordering::Acquire) {
+                    append(&store,&DiaryEntry {agent_id:agent.clone(),
+                        recorded_at:"2026-12-29T00:01:00Z".parse().map_err(|e:jiff::Error|e.to_string())?,
+                        trigger:DiaryTrigger::Manual,visibility:VisibilityScope::ExplicitlyGranted(vec![reader.clone()]),
+                        body:"synthetic concurrent append".into() }).map_err(|e|e.to_string())?;
+                }
+                Ok(())
+            }
+        }))?);
+        assert_eq!(calls.load(Ordering::SeqCst),0);
+        let launcher=launcher.with_local_diary_observer(LocalDiaryPolicy {
+            scope,product:observer.product(),agent,date:"2026-12-29".into(),reader,
+            limits:observer.limits(),requirement:DiaryObservationRequirement::Required,
+        },observer)?;
+        assert!(launcher.launch(DreamTrigger::Schedule).await.is_err());
+        let outcome=launcher.launch(DreamTrigger::Manual).await?;
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        let row=jobs.get(&harw_types::WorkId::from_str(&outcome.work_id))?;
+        assert_eq!(row.job.state,harw_job_runtime::JobState::Completed);
+        assert!(row.input["local_observation"].is_string());
+        assert!(!serde_json::to_string(&row.input)?.contains("SYNTHETIC_DIARY_INTERNAL_ONLY"));
+        change.store(true,Ordering::Release);
+        assert!(launcher.launch(DreamTrigger::Manual).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst),2);
+        launcher.revoke_local_diary_observer();
+        assert!(launcher.launch(DreamTrigger::Manual).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst),2);
+        Ok(())
+    }
+
     #[test]
     fn tool_worker_requires_both_exact_junctions_from_same_checked_program()->Result<(),Box<dyn std::error::Error>> {
         use harw_agent_compiler::model_pack::{signal_graph::{GraphSchema,SignalGraph,Strand,Binding,
