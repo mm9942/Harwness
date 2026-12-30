@@ -59,6 +59,21 @@ LANES = {
         "job_store::tests::checked_direct_driver_admission_refuses_without_publishing_or_reusing_metadata",
         "harw-session-store/src/job_store.rs",
     ),
+    "checked-publication-stage": (
+        "harw-job-store", None,
+        "tests::checked_creation_reports_refusal_visible_unsynced_and_durable_result_loss",
+        "harw-job-store/src/tests.rs",
+    ),
+    "direct-publication-stage": (
+        "harw-session-store", None,
+        "job_store::tests::checked_direct_driver_report_preserves_pre_link_refusal_and_collision",
+        "harw-session-store/src/job_store.rs",
+    ),
+    "hosted-publication-stage": (
+        "harw-ops", None,
+        "work_driver::tests::hosted_enqueue_failure_never_confuses_visible_row_with_durable_result",
+        "harw-ops/src/work_driver.rs",
+    ),
     "profile-permit-custody": (
         "harw-job-runtime", None,
         "lanes::profile::tests::active_profile_permit_binds_exact_original_claim_without_granting_a_lease",

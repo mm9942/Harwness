@@ -112,6 +112,7 @@ use harw_plan_bridge::{
     JudgeVerdict, OpContextPlanExt, VerificationState, WorkDriveLimits, WorkerState,
 };
 use harw_session_store::{CancelRequest, JobListQuery, JobStore, SessionStoreError};
+use harw_session_store::job_store::CheckedCreateStage;
 use harw_types::{ApprovalActor, ContentDigest, Principal, PrincipalKind, TenantId};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -1984,8 +1985,8 @@ fn enqueue_with_store(ctx:&OpContext, args:WorkDriverEnqueueArgs, caller:&WorkDr
         if !gate.still_current() { return Err(unavailable()); }
         // The earlier exact Goal/Plan readbacks remain separate source
         // contracts; do not claim a cross-store atomic transaction here.
-        jobs.admit_direct_work_driver_checked(&record, || gate.take_publication())
-            .map_err(|_| unavailable())?;
+        jobs.admit_direct_work_driver_checked_report(&record, || gate.take_publication())
+            .map_err(|failure| hosted_enqueue_failure(jobs, &record, failure.stage))?;
         record
     } else { admit_driver_job(ctx, jobs, record, Some(&goal))? };
     harw_core::turn_loop::work_turn::observe_enqueue(
@@ -2010,6 +2011,39 @@ fn enqueue_with_store(ctx:&OpContext, args:WorkDriverEnqueueArgs, caller:&WorkDr
             "input": &input,
         })),
     })
+}
+
+// Only the original checked admission attempt can ask about its own request.
+// Never disclose a colliding row's scope/input/state or recreate ApprovedWork.
+// The local readback is a visibility observation, not a crash-durability proof.
+fn hosted_enqueue_failure(
+    jobs: &JobStore, expected: &StoredJob, stage: CheckedCreateStage,
+) -> OpError {
+    let boundary = match stage {
+        CheckedCreateStage::BeforeLink => "no link attempted by this invocation",
+        CheckedCreateStage::PredicateRefused => "final check refused; no link attempted",
+        CheckedCreateStage::LinkOutcomeUnknown => "link outcome unknown",
+        CheckedCreateStage::LinkedNotSynced => "final name linked; directory sync unconfirmed",
+        CheckedCreateStage::Synced => "directory sync succeeded; unlock unconfirmed",
+    };
+    let visible = matches!(stage, CheckedCreateStage::LinkOutcomeUnknown |
+        CheckedCreateStage::LinkedNotSynced | CheckedCreateStage::Synced)
+        && jobs.get(&expected.job.id).is_ok_and(|row| {
+            row.job.id == expected.job.id
+                && row.scope == expected.scope
+                && row.input == expected.input
+                && row.job.kind == expected.job.kind
+                && row.job.budget == expected.job.budget
+                && row.job.retry == expected.job.retry
+                && row.job.created_at == expected.job.created_at
+                && row.submitted_at == expected.submitted_at
+        });
+    let observation = if visible { "; exact request visible (not an additional durability receipt)" }
+        else { "" };
+    OpError::NotAvailable(format!(
+        "Hosted WorkDriver admission for {}: {boundary}{observation}; no successful tool result. Do not resubmit automatically.",
+        expected.job.id,
+    ))
 }
 
 fn admit_plan_only(
@@ -3553,6 +3587,47 @@ mod tests {
         IngressSurface, PermissionTier, PrincipalKind, SessionId, TenantId, TurnId, WorkspaceId,
     };
     use time::OffsetDateTime;
+
+    #[tokio::test]
+    async fn hosted_enqueue_failure_never_confuses_visible_row_with_durable_result() -> TestResult {
+        let fx = fixture(true, GoalStatus::Active)?;
+        let output = run_model(&WorkDriverEnqueueOperation, &fx.ctx,
+            serde_json::json!({"goal_id": GOAL})).await.map_err(ctx("enqueue"))?;
+        let row = fx.jobs.get(&job_id_of(&output)?).map_err(ctx("job"))?;
+        let render = |stage, expected: &StoredJob| {
+            match hosted_enqueue_failure(&fx.jobs, expected, stage) {
+                OpError::NotAvailable(message) => message,
+                _ => String::new(),
+            }
+        };
+        let refused = render(CheckedCreateStage::PredicateRefused, &row);
+        assert!(refused.contains("final check refused; no link attempted"));
+        let uncertain = render(CheckedCreateStage::LinkedNotSynced, &row);
+        assert!(uncertain.contains("directory sync unconfirmed"));
+        assert!(uncertain.contains("exact request visible"));
+        assert!(!uncertain.contains("durably published"));
+        let mut wrong = row.clone();
+        wrong.input["different_override"] = serde_json::json!(true);
+        let different = render(CheckedCreateStage::LinkedNotSynced, &wrong);
+        assert!(!different.contains("exact request visible"));
+        wrong = row.clone();
+        wrong.scope = JobScope::new(
+            TenantId::from_str("another-tenant"),
+            WorkspaceId::from_str("ws"),
+            row.scope.submitter().clone(),
+        );
+        assert!(!render(CheckedCreateStage::LinkedNotSynced, &wrong).contains("exact request visible"));
+        let link_unknown = render(CheckedCreateStage::LinkOutcomeUnknown, &row);
+        assert!(link_unknown.contains("link outcome unknown"));
+        let durable = render(CheckedCreateStage::Synced, &row);
+        assert!(durable.contains("directory sync succeeded"));
+        assert!(durable.contains("no successful tool result"));
+        for message in [refused, uncertain, different, durable] {
+            assert!(message.contains("Do not resubmit automatically"));
+        }
+        assert_eq!(fx.jobs.get(&row.job.id).map_err(ctx("unchanged"))?, row);
+        Ok(())
+    }
 
     #[test]
     fn hosted_history_is_opt_in_exact_and_bounded() -> TestResult {

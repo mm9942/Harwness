@@ -168,6 +168,55 @@ fn create_never_overwrites_an_existing_record() -> TestResult {
 }
 
 #[test]
+fn checked_creation_reports_refusal_visible_unsynced_and_durable_result_loss() -> TestResult {
+    use crate::record_store::CheckedCreateStage;
+    let temp = tempfile::tempdir()?;
+    let store = note_store(temp.path())?;
+    let refused = note("denied", 1);
+    let status = store.create_once_checked_report(&refused, || {
+        Err(StoreError::Io(io::Error::other("authority refused")))
+    });
+    assert!(matches!(status, Err(failure) if failure.stage == CheckedCreateStage::PredicateRefused));
+    assert!(matches!(store.load("denied"), Err(StoreError::NotFound { .. })));
+
+    let uncertain = note("linked", 2);
+    let status = store.create_once_checked_report_with_sync(&uncertain, || Ok::<(), StoreError>(()), |_| {
+        // This is the actual final name, after the actual no-clobber link.
+        assert_eq!(store.load("linked").map_err(io::Error::other)?, uncertain);
+        Err(io::Error::other("fixture: directory sync failed"))
+    });
+    assert!(matches!(status, Err(failure) if failure.stage == CheckedCreateStage::LinkedNotSynced));
+    // Visibility on this process is deliberately NOT a crash-durability receipt.
+    assert_eq!(store.load("linked")?, uncertain);
+    let checked = std::cell::Cell::new(false);
+    let status = store.create_once_checked_report(&uncertain, || {
+        checked.set(true);
+        Ok::<(), StoreError>(())
+    });
+    assert!(matches!(status, Err(failure) if failure.stage == CheckedCreateStage::BeforeLink
+        && matches!(&failure.error, StoreError::AlreadyExists { .. })));
+    assert!(!checked.get());
+
+    let committed = note("durable", 3);
+    store.create_once_checked_report(&committed, || Ok::<(), StoreError>(()))
+        .map_err(|failure| failure.error)?;
+    // Simulate losing the response after the store returned success. The
+    // observer may compare the exact existing request; it must not resubmit.
+    assert_eq!(store.load("durable")?, committed);
+    let different = note("durable", 4);
+    let status = store.create_once_checked_report(&different, || {
+        checked.set(true);
+        Ok::<(), StoreError>(())
+    });
+    assert!(matches!(status, Err(failure) if failure.stage == CheckedCreateStage::BeforeLink
+        && matches!(&failure.error, StoreError::AlreadyExists { .. })));
+    assert_eq!(store.load("durable")?, committed);
+    assert_ne!(store.load("durable")?, different);
+    assert!(!checked.get());
+    Ok(())
+}
+
+#[test]
 fn checked_once_creation_refuses_after_staging_and_keeps_quarantine_fence() -> TestResult {
     let temp = tempfile::tempdir()?;
     let store = note_store(temp.path())?;

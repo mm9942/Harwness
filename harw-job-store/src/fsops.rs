@@ -22,6 +22,7 @@
 //! check-then-open sequence; the race window can only swap in a link that
 //! still resolves beneath the store root, never outside it.
 
+use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +32,7 @@ use cap_std::fs::OpenOptionsExt;
 use cap_std::fs::{Dir, File, OpenOptions};
 
 use crate::error::{StoreError, StoreResult};
+use crate::record_store::CheckedCreateStage;
 
 /// Extension of a durable record file.
 pub(crate) const RECORD_EXTENSION: &str = "json";
@@ -282,18 +284,22 @@ pub(crate) fn create_noclobber_checked<E: From<StoreError>>(
     owner: &str,
     bytes: &[u8],
     before_link: impl FnOnce() -> Result<(), E>,
+    stage: &Cell<CheckedCreateStage>,
+    sync: impl FnOnce(&Dir) -> io::Result<()>,
 ) -> Result<(), E> {
     let temp = write_temp(dir, owner, bytes).map_err(StoreError::Io)?;
     // As with checked replacement, the callback runs after the expensive
     // write/sync and immediately before the atomic publication operation.
     if let Err(refusal) = before_link() {
+        stage.set(CheckedCreateStage::PredicateRefused);
         remove_quietly(dir, &temp);
         return Err(refusal);
     }
+    stage.set(CheckedCreateStage::LinkOutcomeUnknown);
     let linked = dir.hard_link(&temp, dir, name);
     remove_quietly(dir, &temp);
     match linked {
-        Ok(()) => {}
+        Ok(()) => { stage.set(CheckedCreateStage::LinkedNotSynced); }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             return Err(StoreError::AlreadyExists {
                 id: owner.to_owned(),
@@ -307,7 +313,8 @@ pub(crate) fn create_noclobber_checked<E: From<StoreError>>(
         }
         Err(error) => return Err(StoreError::Io(error).into()),
     }
-    sync_dir(dir).map_err(StoreError::Io)?;
+    sync(dir).map_err(StoreError::Io)?;
+    stage.set(CheckedCreateStage::Synced);
     Ok(())
 }
 

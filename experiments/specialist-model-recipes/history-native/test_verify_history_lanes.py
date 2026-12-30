@@ -39,6 +39,17 @@ class ReceiptTest(unittest.TestCase):
             self.assertIn("--offline", command)
             self.assertNotIn("--features", command)
 
+    def test_publication_stage_fixtures_are_distinct(self):
+        for lane, package, name in [
+            ("checked-publication-stage", "harw-job-store", "tests::checked_creation_reports_refusal_visible_unsynced_and_durable_result_loss"),
+            ("direct-publication-stage", "harw-session-store", "job_store::tests::checked_direct_driver_report_preserves_pre_link_refusal_and_collision"),
+            ("hosted-publication-stage", "harw-ops", "work_driver::tests::hosted_enqueue_failure_never_confuses_visible_row_with_durable_result"),
+        ]:
+            self.assertEqual(command_for(lane, True), [
+                "cargo", "test", "--locked", "--offline", "-p", package, "--lib",
+                name, "--", "--exact",
+            ])
+
     def test_profile_custody_is_not_a_raw_claim_or_a_reopened_store(self):
         for lane, package, name in [
             ("profile-permit-custody", "harw-job-runtime", "lanes::profile::tests::active_profile_permit_binds_exact_original_claim_without_granting_a_lease"),

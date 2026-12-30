@@ -189,3 +189,22 @@ charged for recovery. The existing runner still revalidates the live lease.
 These lanes do not prove a running Gateway owns the same scheduler, do not
 make the startup lease renewal a journal observation, and do not install
 or invoke a model.
+
+
+## Checked publication and lost response
+
+`checked-publication-stage` exercises actual staging and no-clobber linking
+with a test-only post-link sync failure. A visible complete row does not
+prove crash durability, and a duplicate ID is not a reason to run the
+predicate again; the fixture also discards a successful response and
+checks the existing request rather than resubmitting. The normal store
+API retains the original error behavior; the new report distinguishes
+pre-link failure, predicate refusal, unconfirmed link, linked-but-sync
+unconfirmed, and synced-but-unlock unconfirmed. `direct-publication-stage`
+checks refusal under the actual JobStore admission and a conflicting ID.
+`hosted-publication-stage` exercises error reporting and exact scope/input
+readback using an actual admitted row, not a live filesystem failure in a
+running Gateway. No failure generates an original WorkTurn observation or
+permission to submit again. A durable result missing from the transcript
+still needs separate host reconciliation; these lanes do not prove that
+Gateway or native model integration is active.

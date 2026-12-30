@@ -33,6 +33,7 @@ mod driver_control;
 mod observed_control;
 mod observations;
 pub use observations::{DriverJournalPin, DriverObservation, DriverStartWatch};
+pub use harw_job_store::{CheckedCreateFailure, CheckedCreateStage};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -700,7 +701,20 @@ impl JobStore {
     /// quarantined record or I/O error (which can follow publication).
     pub fn admit_direct_work_driver_checked(&self, record: &StoredJob,
         commit_ok: impl FnOnce() -> bool) -> SessionStoreResult<()> {
+        self.admit_direct_work_driver_checked_report(record, commit_ok)
+            .map_err(|failure| failure.error)
+    }
+
+    /// The hosted admission path must distinguish a refusal before the link
+    /// from unconfirmed publication and an already-synced record. No failure
+    /// is an original turn observation or permission to submit again.
+    /// # Errors
+    /// Same checks as checked admission, with the actual publication stage.
+    pub fn admit_direct_work_driver_checked_report(&self, record: &StoredJob,
+        commit_ok: impl FnOnce() -> bool)
+        -> Result<(), CheckedCreateFailure<SessionStoreError>> {
         let refused = || SessionStoreError::JobClaimChanged { work_id: record.job.id.clone() };
+        let before_link = |error| CheckedCreateFailure { stage: CheckedCreateStage::BeforeLink, error };
         if !matches!(&record.job.kind, harw_job_core::JobKind::Custom(kind) if kind == "work_driver")
             || record.job.state != JobState::Ready || record.revision != 0
             || record.lease.is_some() || record.lease_epoch != 0 || record.job.attempts != 0
@@ -709,9 +723,9 @@ impl JobStore {
             || !record.input.is_object()
             || ["work_kind", "personal_execution", "admitted_launch_digest", "project_observation_origin"]
                 .iter().any(|key| record.input.get(*key).is_some())
-        { return Err(refused()); }
-        let store = self.store()?;
-        store.create_once_checked(record, || {
+        { return Err(before_link(refused())); }
+        let store = self.store().map_err(before_link)?;
+        store.create_once_checked_report(record, || {
             // Read only from this exact opened store, under the ID lock.
             // Never reopen the job or acquire its lock within the predicate.
             let id = record.job.id.as_str();
@@ -2600,6 +2614,28 @@ mod tests {
             checked.set(true); true
         }), Err(SessionStoreError::JobAlreadyExists { .. })));
         assert!(!checked.get());
+        Ok(())
+    }
+
+    #[test]
+    fn checked_direct_driver_report_preserves_pre_link_refusal_and_collision() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let jobs = JobStore::new(temp.path());
+        let mut row = record("direct-report")?;
+        row.job.kind = JobKind::Custom("work_driver".into());
+        let result = jobs.admit_direct_work_driver_checked_report(&row, || false);
+        assert!(matches!(result, Err(error) if error.stage == CheckedCreateStage::PredicateRefused));
+        assert!(matches!(jobs.get(&row.job.id), Err(SessionStoreError::JobNotFound { .. })));
+        jobs.admit_direct_work_driver_checked_report(&row, || true).map_err(|failure| failure.error)?;
+        let checked = std::cell::Cell::new(false);
+        let result = jobs.admit_direct_work_driver_checked_report(&row, || {
+            checked.set(true);
+            true
+        });
+        assert!(matches!(result, Err(error) if error.stage == CheckedCreateStage::BeforeLink &&
+            matches!(&error.error, SessionStoreError::JobAlreadyExists { .. })));
+        assert!(!checked.get());
+        assert_eq!(jobs.get(&row.job.id)?, row);
         Ok(())
     }
 
