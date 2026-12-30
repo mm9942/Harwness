@@ -79,8 +79,15 @@ response port and bind it to its original mount generation. The local
 worker uses the same physical ledger and exact response/turn/source
 observations through selection, reservation, inference and cleanup, without
 borrowing or reconstructing the AgentSession. The ordinary TUI has no
-default policy, installed package loader or automatic worker dispatch;
-embedded roots remain excluded. A reviewed deployment
+default policy or installed package loader; embedded roots remain
+excluded. The explicit local host can dispatch an owned event to a Tokio
+blocking worker without retaining a session borrow. The worker selects
+at most a separately supplied bounded number of exact candidates; failure
+or cancellation returns no success result. Any deliberate cap omission is
+reported separately from selected and encoded counts. The resulting batch keeps the
+actual ticket until owner-side exact revalidation of all encoded observations
+(or drop) and cannot be resolved after the originating response expires.
+There is no default automatic dispatch or downstream learning/persistence. A reviewed deployment
 configuration and positive current-source native runtime fixture, trained
 weights and downstream evaluation are still required.
 

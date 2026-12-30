@@ -137,6 +137,7 @@ pub struct LocalMemoryResponsePort {
 }
 impl LocalMemoryResponsePort {
     pub fn turn_port(&self)->Arc<AcceptedContextPort> { Arc::clone(&self.core) }
+    pub fn product_pin(&self)->LocalMemoryProductPin { self.gate.policy.product }
 }
 
 /// Explicit configuration from the independently authorized local product
@@ -375,6 +376,15 @@ impl RuntimeAssembly {
             || !port.gate.policy.admits(selected,port.scope) { return None; }
         self.read_local_memory_projection(work.session_id(),work.turn_id(),selected,
             ||self.accepted_memory_turn_snapshot(port,work),|selection|port.gate.live() && current(selection))
+    }
+
+    /// Revalidate an already computed result against its original live
+    /// accepted event and exact source observation. The caller still owns
+    /// the event; this performs no inference, scheduling or persistence.
+    pub fn accepted_local_memory_observation_current(&self,port:&LocalMemoryResponsePort,
+        work:&AcceptedContextWork,selected:&LocalMemoryFeatureSelection<'_>,expected:ContentDigest)->bool {
+        self.read_accepted_local_memory_projection(port,work,selected,|_|work.is_live())
+            .is_some_and(|snapshot|snapshot.revision()==expected) && work.is_live()
     }
 
     /// Reserve actual compute before projection, under the exact product

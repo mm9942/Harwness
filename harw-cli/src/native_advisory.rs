@@ -93,7 +93,7 @@ pub mod local_memory_owner {
     use super::*;
     use harw_core::{AgentSession,TurnHandle,turn_loop::accepted_context::AcceptedContextWork};
     use harw_runtime::assembly::{RuntimeAssembly,LocalMemoryProductPin,LocalMemoryFeaturePolicy,
-        LocalMemoryFeatureSelection,LocalMemoryFeatureRefusal,LocalMemoryResponsePort};
+        LocalMemoryFeatureSelection,LocalMemoryFeatureRefusal,LocalMemoryResponsePort,LocalMemoryDeliveredSelection};
     use harw_memory::routing::mounted_facts::LocalMemoryFeatureInput;
     use harw_types::ContentDigest;
     use local_memory_cpu::LocalMemoryEmbeddings;
@@ -162,6 +162,78 @@ pub mod local_memory_owner {
         let result=run_encoder(product,permit.revision(),permit.features(),abort,||permit.current());
         drop(permit);
         result
+    }
+
+    struct BatchEntry {
+        selected:LocalMemoryDeliveredSelection,
+        encoded:EncodedLocalMemory,
+    }
+
+    /// The worker retains the actual event after inference and through
+    /// owner-side validation of every returned observation. No raw text,
+    /// source selection, or partial/stale batch is exposed to a model.
+    pub struct AcceptedLocalMemoryBatch {
+        assembly:Arc<RuntimeAssembly>,
+        port:Arc<LocalMemoryResponsePort>,
+        work:AcceptedContextWork,
+        entries:Vec<BatchEntry>,
+        selected_count:usize,
+    }
+    pub struct ResolvedLocalMemoryBatch {
+        pub selected_count:usize,
+        pub omitted_by_cap:usize,
+        pub encoded:Vec<EncodedLocalMemory>,
+    }
+    impl AcceptedLocalMemoryBatch {
+        /// Consumes the owned ticket. These anonymous embeddings are local
+        /// observations, not evidence truth or authority to persist/learn.
+        /// Empty is a completed empty accepted selection, distinct from
+        /// an unavailable or stale event. All rows must still match.
+        pub fn resolve(self)->Result<ResolvedLocalMemoryBatch,EncodeRefusal> {
+            let stale=||EncodeRefusal::Admission(LocalMemoryFeatureRefusal::Stale);
+            let current=|| self.work.is_live() && self.assembly
+                .select_accepted_local_memory_features(&self.port,&self.work)
+                .is_some_and(|rows|rows.len()==self.selected_count)
+                && self.entries.iter().all(|entry|
+                    self.assembly.accepted_local_memory_observation_current(&self.port,&self.work,
+                        &entry.selected.selection(),entry.encoded.observation()))
+                && self.work.is_live();
+            if !current() || !current() { return Err(stale()); }
+            // The source is revalidated immediately before releasing the
+            // actual event; consumers must separately admit downstream use.
+            let omitted_by_cap=self.selected_count.saturating_sub(self.entries.len());
+            Ok(ResolvedLocalMemoryBatch { selected_count:self.selected_count,omitted_by_cap,
+                encoded:self.entries.into_iter().map(|entry|entry.encoded).collect() })
+        }
+    }
+
+    /// Explicit local worker dispatch for a genuine event received from
+    /// open_response_port. Ownership, no borrowed session, bounded facts.
+    /// The primary turn is never awaited by this worker. A dropped JoinHandle
+    /// cannot fake native cleanup: the worker holds its actual event and
+    /// compute permits through cooperative cancellation and model destruction.
+    pub fn spawn_accepted_memory_worker(assembly:Arc<RuntimeAssembly>,port:Arc<LocalMemoryResponsePort>,
+        work:AcceptedContextWork,product:Arc<LinkedAdvice<LocalMemoryCpu>>,max_facts:u8)
+        ->Result<tokio::task::JoinHandle<Result<AcceptedLocalMemoryBatch,EncodeRefusal>>,EncodeRefusal> {
+        let denied=||EncodeRefusal::Admission(LocalMemoryFeatureRefusal::Denied);
+        if product.purpose()!=Purpose::LocalMemoryFeatureEncoding || product.memory_budget().is_none()
+            || pin(&product)!=Some(port.product_pin()) || !(1..=32).contains(&max_facts) { return Err(denied()); }
+        let runtime=tokio::runtime::Handle::try_current().map_err(|_|denied())?;
+        Ok(runtime.spawn_blocking(move || {
+            let stale=||EncodeRefusal::Admission(LocalMemoryFeatureRefusal::Stale);
+            let selected=assembly.select_accepted_local_memory_features(&port,&work).ok_or_else(stale)?;
+            let selected_count=selected.len();
+            let mut entries=Vec::with_capacity(selected_count.min(usize::from(max_facts)));
+            for candidate in selected.into_iter().take(usize::from(max_facts)) {
+                if !work.is_live() { return Err(stale()); }
+                let encoded=encode_accepted(&assembly,&port,&work,&product,candidate.selection())?;
+                entries.push(BatchEntry { selected:candidate,encoded });
+            }
+            if !work.is_live() { return Err(stale()); }
+            // No implicit persistence or provider transfer. A host must
+            // receive and resolve the batch; an abandoned result drops it.
+            Ok(AcceptedLocalMemoryBatch { assembly,port,work,entries,selected_count })
+        }))
     }
 
     /// Run only the admitted local CPU encoder against the actual original
