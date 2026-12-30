@@ -541,13 +541,24 @@ fn append_record(path: &Path, record: &DiaryRecord) -> KnowledgeResult<()> {
 
     let mut line = serde_json::to_string(record)?;
     line.push('\n');
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut file = open_diary_append(path)?;
     file.write_all(line.as_bytes())?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Only affects creation of new sidecars; existing files are not silently
+/// chmod'ed. The local density reader separately refuses legacy sidecars
+/// with non-private permissions or unverified descriptor custody.
+fn open_diary_append(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 /// Liest einen Diary-Tag strukturiert.
@@ -821,6 +832,7 @@ pub fn gc(
     now: Timestamp,
     retention_days: i64,
 ) -> KnowledgeResult<DiaryGcReport> {
+    validate_agent_id(agent_id)?;
     let retention_days = retention_days.max(0);
     let cutoff_span = SignedDuration::from_secs(retention_days.saturating_mul(86_400));
     let cutoff = now.checked_sub(cutoff_span)?;
@@ -848,7 +860,9 @@ pub fn gc(
         let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        if stem.len() == DAY_STEM_LEN && stem < cutoff_date.as_str() {
+        if is_day_key(stem) && stem.parse::<jiff::civil::Date>().is_ok()
+            && stem < cutoff_date.as_str()
+        {
             eligible.push((stem.to_owned(), path));
         }
     }
@@ -904,10 +918,7 @@ fn append_raw(path: &Path, lines: &str) -> KnowledgeResult<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut file = open_diary_append(path)?;
     file.write_all(lines.as_bytes())?;
     if !lines.ends_with('\n') {
         file.write_all(b"\n")?;
@@ -932,11 +943,33 @@ fn roll_day_into_month(
 ) -> KnowledgeResult<()> {
     let day_content = std::fs::read_to_string(day_path)?;
     let (day_frontmatter, day_body) = parse_frontmatter(&day_content)?;
+    // A rollup is one artifact with one visibility. It must not re-label
+    // a day belonging to another author or expose an operator-only day
+    // under an earlier grant. Legacy day metadata is checked as elsewhere.
+    if &day_frontmatter.author_agent_id != agent_id
+        || day_frontmatter.extra.get(AGENT_ID_KEY)
+            .is_some_and(|value| value.as_str() != Some(agent_id.as_str()))
+        || day_frontmatter.extra.get(DATE_KEY)
+            .is_some_and(|value| value.as_str() != Some(date))
+    {
+        return Err(invalid_input("diary rollup source owner or date mismatch".into()));
+    }
     let day_entry_count = entry_count(&day_frontmatter).max(1);
 
     let mut rollup = if rollup_path.is_file() {
         let existing = std::fs::read_to_string(rollup_path)?;
         let (frontmatter, body) = parse_frontmatter(&existing)?;
+        if &frontmatter.author_agent_id != agent_id
+            || frontmatter.visibility != day_frontmatter.visibility
+            || frontmatter.extra.get(AGENT_ID_KEY)
+                .is_some_and(|value| value.as_str() != Some(agent_id.as_str()))
+            || frontmatter.extra.get(MONTH_KEY)
+                .is_some_and(|value| value.as_str() != Some(year_month))
+        {
+            // Keep the source day unchanged; never widen or silently
+            // intersect its permissions just to satisfy retention.
+            return Err(invalid_input("diary rollup visibility or owner mismatch".into()));
+        }
         KnowledgeArtifact::new(
             diary_artifact_id(agent_id, &format!("rollup/{year_month}")),
             ArtifactKind::DiaryEntry,
@@ -1545,6 +1578,57 @@ mod tests {
         assert!(day.body.contains("dream-reflection"));
         assert!(day.body.contains("Muster erkannt."));
         std::fs::remove_dir_all(root).map_err(crate::test_support::ctx("remove temporary root"))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn newly_created_diary_pair_has_private_creation_mode() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temporary_root("diary-private-create")?;
+        let store = KnowledgeStore::new(&root);
+        let agent = AgentId::new("source-agent");
+        let at: Timestamp = "2026-01-03T00:00:00Z".parse()?;
+        append(&store, &entry(&agent, at, DiaryTrigger::Manual, "synthetic"))?;
+        for path in [store.diary_path(&agent, &day_key(at)),
+                     store.diary_log_path(&agent, &day_key(at))] {
+            assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o077, 0);
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rollup_must_not_relabel_a_restricted_day() -> TestResult {
+        let root = temporary_root("diary-rollup-different-visibility")?;
+        let store = KnowledgeStore::new(&root);
+        let agent = AgentId::new("source-agent");
+        let first: Timestamp = "2026-01-03T00:00:00Z".parse()?;
+        let second: Timestamp = "2026-01-04T00:00:00Z".parse()?;
+        let now: Timestamp = "2026-12-29T00:00:00Z".parse()?;
+        let mut public = entry(&agent, first, DiaryTrigger::Manual, "allowed fixture");
+        public.visibility = VisibilityScope::ExplicitlyGranted(vec![
+            crate::visibility::AgentRoleRef::new("reviewer"),
+        ]);
+        let mut private = entry(&agent, second, DiaryTrigger::Manual, "operator only fixture");
+        private.visibility = VisibilityScope::OperatorOnly;
+        append(&store, &public)?;
+        append(&store, &private)?;
+        let second_path = store.diary_path(&agent, &day_key(second));
+        let second_log = store.diary_log_path(&agent, &day_key(second));
+        let before_md = std::fs::read(&second_path)?;
+        let before_log = std::fs::read(&second_log)?;
+        assert!(gc(&store, &agent, now, 0).is_err());
+        assert_eq!(std::fs::read(&second_path)?, before_md);
+        assert_eq!(std::fs::read(&second_log)?, before_log);
+        let rollup = std::fs::read_to_string(store.diary_rollup_path(&agent, "2026-01"))?;
+        let rollup_log = std::fs::read_to_string(store.diary_rollup_log_path(&agent, "2026-01"))?;
+        assert!(rollup.contains("allowed fixture"));
+        assert!(!rollup.contains("operator only fixture"));
+        assert!(!rollup_log.contains("operator only fixture"));
+        let (frontmatter, _) = parse_frontmatter(&rollup)?;
+        assert_eq!(frontmatter.visibility, public.visibility);
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
