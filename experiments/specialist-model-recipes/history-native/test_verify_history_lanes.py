@@ -94,6 +94,14 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_command_cognition_pool_selection(self):
+        self.assertEqual(command_for("command-cognition-pool", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "--features", "native-command-evidence,native-command-cognition",
+            "native_advisory::tests::command_cognition_pool_links_distinct_products_without_dispatch",
+            "--", "--exact",
+        ])
+
     def test_command_cognition_followup_custody(self):
         self.assertEqual(command_for("command-cognition-custody", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",

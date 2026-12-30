@@ -26,6 +26,11 @@ use harw_native_model_bridge::plan_history_cpu::{self,PlanHistoryCpu};
 use harw_native_model_bridge::job_history_cpu::{self,JobHistoryCpu};
 #[cfg(all(target_os="linux",feature="native-command-evidence"))]
 pub(crate) mod job_owned_command;
+#[cfg(all(target_os="linux",feature="native-command-evidence",feature="native-command-cognition"))]
+pub(crate) mod job_owned_cognition;
+#[cfg(all(target_os="linux",feature="native-command-evidence",feature="native-command-cognition"))]
+pub use job_owned_cognition::{CommandCognitionAdvisory,CommandCognitionLimits};
+
 #[cfg(all(unix,feature="native-local-job-history"))]
 pub mod job_history_owner;
 #[cfg(all(unix,feature="native-local-workbench-density"))]
@@ -116,6 +121,47 @@ pub fn link_command_cognition(build:AdviceBuild<'static>,ir:&[u8],manifest:&[u8]
         construct:command_cognition_cpu::command_cognition_cpu_v1_factory,
     };
     factory.link_checked(build,ir,manifest,command_cognition_cpu::COMMAND_COGNITION_INTERFACE_V1)
+}
+
+/// Exact linked allocations for both products. Merely providing identical
+/// pack bytes in another allocation does not replace these mounts.
+#[cfg(all(target_os="linux",feature="native-command-evidence",feature="native-command-cognition"))]
+pub struct LinkedCommandCognitionJunction{
+    encoder:std::sync::Arc<LinkedAdvice<CommandEvidenceCpu>>,
+    cognition:std::sync::Arc<LinkedAdvice<CommandCognitionCpu>>,
+    checked:harw_agent_compiler::model_pack::command_cognition_junction::CheckedCommandCognitionJunction,
+}
+
+/// Canonical source material of the statically linked direct pairing path.
+/// Reviewers can pin this exact implementation before mounting it. Frame
+/// both sources independently so a change of either changes the reviewed
+/// implementation, not just a user-supplied label or generic encoder hook.
+#[cfg(all(target_os="linux",feature="native-command-evidence",feature="native-command-cognition"))]
+pub fn command_cognition_pairing_source()->Vec<u8>{
+    let sources:&[&[u8]]=&[
+        include_bytes!("native_advisory/job_owned_command.rs"),
+        include_bytes!("../../harw-native-model-bridge/src/work_state/command_evidence_cpu.rs"),
+    ];
+    let mut bytes=b"harw.direct-command-pairing-source/v1\0".to_vec();
+    for source in sources{
+        bytes.extend_from_slice(&(source.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(source);
+    }
+    bytes
+}
+
+/// Link an independently selected two-product program and exact compiled
+/// pairing implementation. No model starts and no scope is admitted here.
+#[cfg(all(target_os="linux",feature="native-command-evidence",feature="native-command-cognition"))]
+pub fn link_command_cognition_junction(
+    encoder:std::sync::Arc<LinkedAdvice<CommandEvidenceCpu>>,
+    cognition:std::sync::Arc<LinkedAdvice<CommandCognitionCpu>>,
+    spec:&harw_agent_compiler::model_pack::command_cognition_junction::CommandCognitionJunctionSpec,
+    expected_spec:ArtifactDigest,expected_program:ArtifactDigest,review_policy:&[u8])
+    ->Result<LinkedCommandCognitionJunction,harw_agent_compiler::model_pack::signal_planes::ProgramError>{
+    let source=command_cognition_pairing_source();
+    let checked=spec.check(&encoder.checked,&cognition.checked,expected_spec,expected_program,&source,review_policy)?;
+    Ok(LinkedCommandCognitionJunction{encoder,cognition,checked})
 }
 
 /// The local feature encoder has a unique native ABI and reviewed budget.
@@ -646,6 +692,72 @@ mod tests {
         assert_eq!(link_command_cognition(AdviceBuild{purpose:Purpose::CommandEvidenceEncoding,..build()},
             &i,&p,ArtifactDigest::of(SOURCE)).err(),Some(LinkError::Interface));
         assert_eq!(link_command_cognition(build(),&i,&p,ArtifactDigest::of(b"foreign")).err(),Some(LinkError::Implementation));
+        Ok(())
+    }
+
+    #[cfg(all(target_os="linux",feature="native-command-evidence",feature="native-command-cognition"))]
+    #[test]
+    fn command_cognition_pool_links_distinct_products_without_dispatch()->Result<(),Box<dyn std::error::Error>>{
+        use std::sync::Arc;
+        use harw_agent_compiler::model_pack::{advisory_pack::{CommandEvidenceBudgetSpec,CommandCognitionBudgetSpec},
+            command_cognition_junction::{CommandCognitionJunctionSpec,PairingSchema,COMMAND_EVIDENCE_PAIRING_INTERFACE_V1},
+            signal_graph::Budget};
+        use job_owned_cognition::{CommandCognitionLimits,CommandCognitionPool};
+        fn fixture(purpose:Purpose,owner:ArtifactDigest,partition:ArtifactDigest,weights:&'static [u8])
+            ->Result<(AdviceBuild<'static>,Vec<u8>,Vec<u8>),Box<dyn std::error::Error>>{
+            let pack=AdvicePack{schema:PackSchema::V1,purpose,
+                product:harw_agent_dsl::ids::DefinitionId::parse("fixture.model.command-pipeline@1")?,
+                version:serde_json::from_str(r#""1.0.0""#)?,target:"fixture-target".into(),
+                interface:ArtifactDigest::of(purpose.interface()),implementation:ArtifactDigest::of(SOURCE),
+                weights:Weights{storage:Storage::Embedded,digest:ArtifactDigest::of(weights)}};
+            let ir=AdviceIr{schema:IrSchema::V1,owner,partition,plane:purpose.plane(),purpose,
+                pack:pack.digest()?,review:Requirement::Required,
+                command_budget:(purpose==Purpose::CommandEvidenceEncoding).then_some(CommandEvidenceBudgetSpec{slots:2,max_millis:500}),
+                command_cognition_budget:(purpose==Purpose::CommandCognitionReview).then_some(CommandCognitionBudgetSpec{slots:1,max_millis:250,max_rows:16}),
+                memory_budget:None,dream_feedback_budget:None,diary_density_budget:None,workbench_density_budget:None,
+                goal_history_budget:None,plan_history_budget:None,job_history_budget:None};
+            let build=AdviceBuild{purpose,plane:ir.plane,owner,partition,release:ir.digest()?,
+                target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded};
+            Ok((build,serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?))
+        }
+        let mut bytes=b"HWCEV001".to_vec();bytes.extend([0u8;392*4]);
+        let weights:&'static [u8]=Box::leak(bytes.into_boxed_slice());
+        let build_encoder=||fixture(Purpose::CommandEvidenceEncoding,ArtifactDigest::of(b"system owner"),
+            ArtifactDigest::of(b"system partition"),weights);
+        let (build,ir,pack)=build_encoder()?;
+        let encoder=Arc::new(link_command_evidence(build,&ir,&pack,ArtifactDigest::of(SOURCE))?);
+        let (build,ir,pack)=build_encoder()?;
+        let foreign_same_product=Arc::new(link_command_evidence(build,&ir,&pack,ArtifactDigest::of(SOURCE))?);
+        let mut bytes=b"HWCCOG01".to_vec();bytes.extend([0u8;702*4]);
+        let weights:&'static [u8]=Box::leak(bytes.into_boxed_slice());
+        let (build,ir,pack)=fixture(Purpose::CommandCognitionReview,ArtifactDigest::of(b"cognitive owner"),
+            ArtifactDigest::of(b"cognitive partition"),weights)?;
+        let cognition=Arc::new(link_command_cognition(build,&ir,&pack,ArtifactDigest::of(SOURCE))?);
+        let policy=b"synthetic reviewed policy";
+        let spec=CommandCognitionJunctionSpec{schema:PairingSchema::V1,product:ArtifactDigest::of(b"pipeline"),
+            owner:ArtifactDigest::of(b"pairing owner"),encoder_release:encoder.release(),cognition_release:cognition.release(),
+            encoder_egress:encoder.installed().output_schema,cognition_ingress:cognition.installed().input_schema,
+            pairing_interface:ArtifactDigest::of(COMMAND_EVIDENCE_PAIRING_INTERFACE_V1),
+            pairing_implementation:ArtifactDigest::of(&command_cognition_pairing_source()),review_policy:ArtifactDigest::of(policy),
+            max_rows:8,budget:Budget{max_events_per_cycle:1,max_millis_per_event:60}};
+        let spec_pin=spec.digest()?;
+        let program_pin=spec.candidate(&encoder.checked,&cognition.checked)?.digest()?;
+        assert!(link_command_cognition_junction(encoder.clone(),cognition.clone(),&spec,spec_pin,
+            program_pin,b"foreign policy").is_err());
+        let linked=Arc::new(link_command_cognition_junction(encoder.clone(),cognition.clone(),&spec,spec_pin,program_pin,policy)?);
+        let limits=CommandCognitionLimits{slots:1,max_millis:200,max_rows:8};
+        assert!(CommandCognitionPool::new(linked.clone(),CommandCognitionLimits{slots:2,..limits}).is_none());
+        assert!(CommandCognitionPool::new(linked.clone(),CommandCognitionLimits{max_rows:9,..limits}).is_none());
+        assert!(CommandCognitionPool::new(linked.clone(),CommandCognitionLimits{max_millis:251,..limits}).is_none());
+        let pool=CommandCognitionPool::new(linked,limits).ok_or("cognition pool")?;
+        assert!(pool.matches_encoder(&encoder));
+        assert!(!pool.matches_encoder(&foreign_same_product));
+        assert_eq!(pool.available_slots(),1);
+        let declaration=pool.declaration().ok_or("declaration")?;
+        assert_eq!(declaration.max_rows,8);
+        assert_eq!(declaration.max_millis,200);
+        assert_eq!(declaration.release.as_bytes(),cognition.release().as_bytes());
+        assert_eq!(declaration.program.as_bytes(),program_pin.as_bytes());
         Ok(())
     }
 

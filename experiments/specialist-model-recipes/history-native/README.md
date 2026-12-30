@@ -888,3 +888,19 @@ cognitive owner must still check payload, product, pool and scoped
 consumer before using it. The original encoder-only physical mount
 still refuses combined policies until that explicit owner exists.
 Fixture expands the existing real bounded source job test, no model run.
+
+### Exact physical cognitive pool candidate
+
+Typed link binds the independently selected compiler spec/program and both
+actual linked Arc products; the static direct pairing sources are framed
+and pinned, not supplied by an agent. Separate configured cognition limits
+narrow compiler slots/wall and the projected row ceiling. A pool permit is
+acquired before the bounded encoder's one-shot cognitive follow-up moves;
+busy refuses without spending. The prepared object pins the exact
+physical pool allocation and holds its slot through native cleanup and
+final claim/descriptor readback. The model receives only a checked copy of
+the paired anonymous input. It returns typed per-obligation review scores
+only. No model runs by default or on an unrelated source/host/scope.
+Real receiver/mount selection and the actual Gate call path remain to be
+wired; the encoder-only owner still refuses combined policies. Rust
+fixture and real native inference have not executed.
