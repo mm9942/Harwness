@@ -94,6 +94,11 @@ LANES = {
         "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt",
         "harw-types/src/job_owned_review.rs",
     ),
+    "job-owned-approval-broker": (
+        "harw-session-store", None,
+        "job_store::job_owned_policy::broker::tests::real_pending_policy_broker_is_scoped_one_shot_and_nonblocking",
+        "harw-session-store/src/job_store/job_owned_policy/broker.rs",
+    ),
     "verifier-exact-owner": (
         "harw-plan-bridge", None,
         "verify_exec::tests::retained_verifier_owner_identity_is_not_the_path",

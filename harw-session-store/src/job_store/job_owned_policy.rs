@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Weak;
 use std::time::{Duration, Instant};
 
+pub mod broker;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobOwnedPolicyRefusal {
     InvalidDeclaration,
@@ -33,6 +35,11 @@ impl std::error::Error for JobOwnedPolicyRefusal {}
 use JobOwnedPolicyRefusal as E;
 type R<T> = Result<T, E>;
 
+fn authenticated_local_tui(principal:&Principal)->bool{
+    principal.kind()==PrincipalKind::Human && principal.surface()==IngressSurface::Tui
+        && principal.tier()>=PermissionTier::Operator && !principal.id().trim().is_empty()
+}
+
 struct Binding {
     store: Weak<JobStore>,
     source:Weak<RecordStore<StoredJob>>,
@@ -42,6 +49,13 @@ struct Binding {
 }
 
 impl Binding {
+    fn allows_human(&self,principal:&Principal,tenant:&TenantId,workspace:&WorkspaceId)->bool{
+        authenticated_local_tui(principal)
+            && self.original.scope.tenant()==tenant && self.original.scope.workspace()==workspace
+            && matches!(self.original.scope.submitter(),ApprovalActor::Operator{id}
+                if id==principal.id())
+    }
+
     fn check(&self, jobs: &JobStore) -> R<StoredJob> {
         if self.store.upgrade().is_none_or(|owner| !std::ptr::eq(owner.as_ref(),jobs)) {
             return Err(E::ForeignOwner);
@@ -235,14 +249,7 @@ impl PendingJobOwnedPolicy {
             return Err(E::ReviewMismatch);
         }
         if response.decision != ReviewDecision::ApprovedOnce
-            || response.principal.kind()!=PrincipalKind::Human
-            || response.principal.surface()!=IngressSurface::Tui
-            || response.principal.tier()<PermissionTier::Operator
-            || response.principal.id().trim().is_empty()
-            || self.binding.original.scope.tenant()!=response.tenant
-            || self.binding.original.scope.workspace()!=response.workspace
-            || !matches!(self.binding.original.scope.submitter(),ApprovalActor::Operator{id}
-                if id==response.principal.id())
+            || !self.binding.allows_human(response.principal,response.tenant,response.workspace)
         {return Err(E::Denied);}
         self.binding.check(jobs)?;
         let remaining_calls=self.binding.policy.max_calls;

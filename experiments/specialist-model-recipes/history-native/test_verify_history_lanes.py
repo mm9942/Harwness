@@ -154,6 +154,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_job_owned_broker_requires_scoped_authenticated_human(self):
+        self.assertEqual(command_for("job-owned-approval-broker", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",
+            "job_store::job_owned_policy::broker::tests::real_pending_policy_broker_is_scoped_one_shot_and_nonblocking",
+            "--", "--exact",
+        ])
+
     def test_verifier_owner_is_not_a_path_or_equivalent_store(self):
         self.assertEqual(command_for("verifier-exact-owner", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-plan-bridge", "--lib",

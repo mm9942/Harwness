@@ -608,3 +608,22 @@ original read-only sandbox and retained verifier with cancellation,
 revision-pin and physical-source checks. Preparation additionally
 compares exact sandbox reference and coordinator identity, not merely
 path. No separate policy approval handler or model call is installed.
+
+`job-owned-approval-broker` covers the separate opt-in process-local
+operator/worker rendezvous. It moves the genuine PendingJobOwnedPolicy
+into a bounded broker tied to the exact original JobStore allocation.
+An authenticated local TUI operator for the exact tenant/workspace
+and submitter can view the immutable notice and answer that exact
+request/digest. Only ApprovedOnce or explicit rejection consumes it;
+wrong actor/scope/digest or blanket approval does not consume another
+operator's request. The worker's nonblocking one-shot ticket, not the
+operator UI, receives the ApprovedJobOwnedPolicy. Poll and drop do not
+wait behind the broker's operator lock; a dropped ticket cancels via
+a monotone flag, while retired/expired owners are pruned. No persisted
+approval, new lease, row mutation, generic tool or model call occurs.
+Fixture covers actual issued claims/local policy, wrong human/model/
+surface/workspace/digest, explicit rejection, owner retirement, ticket/
+broker drop and same-directory foreign store. This is a process-local
+rendezvous, not yet exposed by a production authenticated TUI transport.
+Separate-process approval must not be reconstructed from a response
+file or an asserted principal.
