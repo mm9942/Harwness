@@ -349,6 +349,187 @@ mod tests {
         ReviewDecision, TenantId, ToolCallId, WorkspaceId,
     };
 
+    // The test deliberately uses a synthetic executor, not a WorkDriver
+    // scheduler claim. Everything around it is the real Core resume path,
+    // the actual durable human review store and the actual transcript writer.
+    struct ResumeFixture {
+        human: Principal,
+        succeeds: bool,
+    }
+
+    impl harw_tools::ToolExecutor for ResumeFixture {
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a harw_tools::ToolExecutionContext,
+            _call: &'a ToolCall,
+        ) -> harw_tools::ToolExecutorFuture<'a> {
+            Box::pin(async move {
+                // Capture even on failure to make the unsuccessful-result
+                // exclusion observable independently of capture eligibility.
+                observe_enqueue(ctx.session_id(),ctx.turn_id(),ctx.sandbox(),&self.human,
+                    |_|Some(42u32));
+                if !self.succeeds {
+                    return Err(harw_tools::ToolsError::ExecutionFailed("fixture failure".into()));
+                }
+                Ok(harw_tools::ToolOutput::Text {content:"fixture admitted".into()})
+            })
+        }
+    }
+
+    impl harw_extension_api::contributors::ToolProvider for ResumeFixture {
+        fn tools(&self) -> Vec<harw_tools::ToolSpec> {
+            vec![harw_tools::ToolSpec::Function(harw_tools::FunctionToolSpec {
+                name:ToolName::new("work_driver.enqueue"),
+                description:"synthetic test executor".into(),
+                parameters:harw_tools::JsonSchema::default(),
+                strict:false,
+            })]
+        }
+
+        fn executor(&self,name:&ToolName)->Option<Arc<dyn harw_tools::ToolExecutor>> {
+            (name.as_str()=="work_driver.enqueue").then(||Arc::new(Self {
+                human:self.human.clone(),succeeds:self.succeeds,
+            }) as Arc<dyn harw_tools::ToolExecutor>)
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_core_resume_visits_only_after_persisted_success_and_human_witness()
+        -> Result<(),Box<dyn std::error::Error>> {
+        use crate::activation::{SessionActivation, ToolProfile};
+        use crate::state_store::{StateStore,TranscriptStateStore};
+        use crate::turn_loop::{resume_after_resolved_approval,ApprovalResolution,TurnOutcome};
+        use harw_protocol::TurnItem;
+        use harw_session_store::{ApprovalRecord,ApprovalStore,TranscriptStore};
+        use harw_session_store::approval::HostedApprovalResponse;
+        use harw_types::{SystemClock,ThreadRef};
+        use std::sync::atomic::AtomicUsize;
+
+        for (succeeds,attested) in [(true,true),(false,true),(true,false)] {
+            let dir=tempfile::tempdir()?;
+            let tenant=TenantId::from_str("fixture-tenant");
+            let workspace=WorkspaceId::from_str("fixture-workspace");
+            std::fs::create_dir(dir.path().join("project"))?;
+            let registry=WorkspaceRegistry::build(dir.path(),[WorkspaceRegistration {
+                tenant:tenant.clone(),workspace:workspace.clone(),root:"project".into(),
+            }])?;
+            let actor=ApprovalActor::Operator{id:"creator".into()};
+            let human=Principal::trusted_ingress(PrincipalKind::Human,"creator",
+                IngressSurface::Gateway,PermissionTier::Operator);
+            let spawn=SpawnContext {
+                sandbox:SandboxSpec::from_resolved(registry.resolve(&tenant,&workspace)?,PermissionSet::empty()),
+                approval_actor:Some(actor.clone()),
+                suggestions:None,capability_snapshot:None,
+                organizational_role:AgentRoleId::RootOrchestrator,
+                allowed_child_orchestrators:Vec::new(),trace:None,ceiling:None,
+            };
+            let ledger=Arc::new(FileLedger::open(dir.path(),4096)?);
+            let (events,_receiver)=tokio::sync::mpsc::unbounded_channel();
+            let mut session=AgentSession::new(AgentRole::Assistant,None,
+                ExtensionRegistryBuilder::default().tool_provider(
+                    Arc::new(ResumeFixture {human:human.clone(),succeeds})).build(),events)
+                .with_activation(SessionActivation::new(ToolProfile::Full))
+                .with_spawn_context(spawn).with_context_ledger(Some(ledger.clone()));
+            let handle=session.try_start_turn().map_err(|_|"turn")?;
+            ledger.record(&[LedgerEntry::new(handle.session_id.as_str(),handle.turn_id.as_str(),
+                LedgerKind::Used,"fixture")]);
+            let call=ToolCall {
+                id:ToolCallId::new(),name:ToolName::new("work_driver.enqueue"),
+                arguments:serde_json::json!({"hosted_review":{
+                    "purpose":"encode_goal_history_v1","asset":"a".repeat(64),
+                    "release":"b".repeat(64),"partition":"c".repeat(64),"through_revision":3
+                }}),
+            };
+            let sid=session.id().clone();
+            let call_id=call.id.clone();
+            let store=TranscriptStateStore::new(TranscriptStore::new(dir.path()),
+                |_|ThreadRef::from_str("fixture-thread"));
+            session.history_mut().push_user_text("fixture request");
+            store.save_turn(&sid,session.history().last().ok_or("user item")?).await?;
+            session.history_mut().push_tool_call(call_id.clone(),call.name.as_str(),call.arguments.clone());
+            store.save_turn(&sid,session.history().last().ok_or("call item")?).await?;
+            session.begin_approval(call,ItemId::new(),actor.clone(),jiff::Timestamp::now())?;
+            let pending=session.pending_approval().ok_or("parked request")?.clone();
+            let wire=serde_json::json!({
+                "id":pending.request.as_str(),"timeout_at":pending.timeout_at,
+                "kind":{"kind":"dynamic_tool","tool_name":pending.call.name.as_str(),
+                    "arguments":pending.call.arguments.clone()}
+            });
+            let approvals=Arc::new(ApprovalStore::new(dir.path()));
+            approvals.issue_with_payload(&ApprovalRecord {
+                request:pending.request.clone(),session:sid.clone(),call_id:call_id.clone(),
+                actor:actor.clone(),issued_at:pending.requested_at,tenant:Some(tenant.clone()),
+            },&wire)?;
+            approvals.mark_hosted_turn(&sid,&pending.request)?;
+            let response=HostedApprovalResponse {actor:&actor,payload:&wire};
+            let decision=if attested {
+                approvals.resolve_hosted_human(&sid,&pending.request,ReviewDecision::Approved,
+                    None,response,&SystemClock,&human,&tenant)?
+            } else {
+                approvals.resolve_hosted_response(&sid,&pending.request,ReviewDecision::Approved,
+                    None,response,&SystemClock)?
+            };
+            assert_eq!(approvals.witnessed_goal_history(&decision,&wire,&SystemClock),attested);
+            let verify_store=approvals.clone();
+            let verify_sid=sid.clone();
+            let expected_turn=handle.turn_id.clone();
+            let verify_human=human.clone();
+            let verify_pending=pending.clone();
+            let visits=Arc::new(AtomicUsize::new(0));
+            let visitor:Arc<HostedWorkVisitor>=Arc::new({
+                let visits=visits.clone();
+                let archive=TranscriptStore::new(dir.path());
+                let expected_call=call_id.clone();
+                move |session,handle| {
+                    let capture=session.active_turn_control()
+                        .and_then(|control|control.current_work(session,handle))
+                        .and_then(|work|work.observation::<u32>().map(|v|*v.0));
+                    assert_eq!(capture,Some(42));
+                    // Independent reopening of the persisted transcript; a
+                    // merely in-memory ToolResult is not sufficient.
+                    let reader=archive.reader(session.id()).expect("durable reader");
+                    let mut matches=0;
+                    for record in reader {
+                        let record=record.expect("durable record");
+                        if let Ok(TurnItem::ToolResult(item))=serde_json::from_value::<TurnItem>(record.payload) {
+                            if item.call_id==expected_call {
+                                assert!(item.result.is_success());
+                                matches+=1;
+                            }
+                        }
+                    }
+                    assert_eq!(matches,1);
+                    visits.fetch_add(1,Ordering::AcqRel);
+                }
+            });
+            let work=Arc::new(WorkTurn::new(NonZeroU64::MIN,Box::new(move |pending,turn,principal| {
+                if turn!=&expected_turn || principal!=&verify_human
+                    || pending.request!=verify_pending.request || pending.call.id!=verify_pending.call.id
+                    || pending.actor!=verify_pending.actor || pending.call.arguments!=verify_pending.call.arguments
+                    || pending.timeout_at!=verify_pending.timeout_at || pending.requested_at!=verify_pending.requested_at {
+                    return None;
+                }
+                let resolved=verify_store.resolution(&verify_sid,&pending.request).ok()??;
+                (resolved==decision&&verify_store.witnessed_goal_history(&resolved,&wire,&SystemClock))
+                    .then_some(resolved)
+            })).with_visitor(Some(visitor)));
+            let control=TurnControl::new().with_work_turn(Some(work));
+            control.start();
+            session.set_active_turn_control(control);
+            let outcome=resume_after_resolved_approval(&mut session,
+                &crate::model::EchoModelProvider::new("fixture reply"),&store,&approvals,
+                actor,ApprovalResolution::Approve).await?;
+            assert!(matches!(outcome,TurnOutcome::Completed));
+            let result=session.history().items().iter().find_map(|item|match item {
+                TurnItem::ToolResult(item) if item.call_id==call_id=>Some(&item.result),
+                _=>None,
+            }).ok_or("missing actual tool result")?;
+            assert_eq!(result.is_success(),succeeds);
+            assert_eq!(visits.load(Ordering::Acquire),usize::from(succeeds&&attested));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn approved_enqueue_is_turn_local_and_revoked_by_stop_or_new_evidence()
     -> Result<(), Box<dyn std::error::Error>> {
