@@ -41,6 +41,21 @@ impl CommandEvidenceEmbeddings {
     /// Original command order. No aggregation over the Goal or loss of the
     /// distinction between invariant and criterion within the input owner.
     pub fn rows(&self) -> &[CommandEvidenceEmbedding] { &self.0 }
+
+    /// Canonical anonymous encoder egress pin: row count, then exact LE
+    /// f64 bits for current/prior/fused channels in original order.
+    /// No source identity, grants, or raw command are included here.
+    pub fn payload_digest(&self) -> std::io::Result<harw_digest::ContentDigest> {
+        harw_digest::ContentDigest::of_domain_stream("harw.command-evidence-egress/v1", |writer| {
+            writer.write_all(&(self.0.len() as u64).to_le_bytes())?;
+            for row in &self.0 {
+                for value in row.current.iter().chain(&row.prior).chain(&row.fused) {
+                    writer.write_all(&value.to_le_bytes())?;
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Anonymous, typed cognition input for an independent downstream strand.
@@ -76,6 +91,29 @@ impl CommandEvidenceCognitionInput {
 
     pub fn facts(&self) -> &CommandEvidenceInput { &self.facts }
     pub fn embeddings(&self) -> &CommandEvidenceEmbeddings { &self.embeddings }
+
+    /// Different identifier from bare encoder egress. Bind the exact
+    /// factual kind and independent current/prior six-count vectors in
+    /// order, and the complete learned egress digest. Relation/coverage
+    /// masks are deterministic from these stored counts. No identities,
+    /// raw source, paths or model authority enter the numeric payload pin.
+    pub fn payload_digest(&self) -> std::io::Result<harw_digest::ContentDigest> {
+        let vectors=self.embeddings.payload_digest()?;
+        harw_digest::ContentDigest::of_domain_stream("harw.command-cognition-ingress/v1", |writer| {
+            writer.write_all(&(self.facts.rows().len() as u64).to_le_bytes())?;
+            for row in self.facts.rows() {
+                writer.write_all(&[match row.kind() {
+                    CommandObligationKind::Criterion=>0,
+                    CommandObligationKind::Invariant=>1,
+                }])?;
+                for count in row.current().counts().into_iter().chain(row.prior().counts()) {
+                    writer.write_all(&count.to_le_bytes())?;
+                }
+            }
+            writer.write_all(vectors.as_bytes())?;
+            Ok(())
+        })
+    }
 
     /// Original obligation order; the matching factual row is inseparable
     /// from its anonymous current/prior/fused output when traversing pairs.
@@ -212,6 +250,39 @@ mod tests {
         let wrong = b"foreign/v1";
         let wrong_pin = PackagePin { interface: ContentDigest::of(wrong), ..pin };
         assert_eq!(model.start(wrong_pin, wrong, bytes, scope, command_evidence_cpu_v1_factory), Err(Error::PackageMismatch));
+    }
+
+    #[test]
+    fn paired_payload_pins_include_facts_and_order(){
+        use CommandObligationKind::{Criterion,Invariant};
+        use EvidenceEpoch::ExactGoalRevision;
+        use CommandObservation::{Retained,Unavailable};
+        use NativeExpectation::Met;
+        use RetainedProcessDisposition::Succeeded;
+        let support=Retained{expectation:Met,process:Succeeded,output_truncated:false};
+        let first=CommandEvidenceInput::from_observations(&[Criterion,Invariant],[
+            (0,ExactGoalRevision,support),(1,ExactGoalRevision,Unavailable)]).unwrap();
+        let reordered=CommandEvidenceInput::from_observations(&[Invariant,Criterion],[
+            (1,ExactGoalRevision,support),(0,ExactGoalRevision,Unavailable)]).unwrap();
+        let missing=CommandEvidenceInput::from_observations(&[Criterion,Invariant],[
+            (0,ExactGoalRevision,support)]).unwrap();
+        let row=CommandEvidenceEmbedding{current:[0.;WIDTH],prior:[0.;WIDTH],fused:[0.;WIDTH]};
+        let hidden=CommandEvidenceEmbeddings(vec![row;2]);
+        let bare=hidden.payload_digest().unwrap();
+        let a=CommandEvidenceCognitionInput::from_rechecked_projection(first.clone(),&first,hidden.clone()).unwrap();
+        let b=CommandEvidenceCognitionInput::from_rechecked_projection(reordered.clone(),&reordered,hidden.clone()).unwrap();
+        let c=CommandEvidenceCognitionInput::from_rechecked_projection(missing.clone(),&missing,hidden.clone()).unwrap();
+        assert_eq!(a.embeddings().payload_digest().unwrap(),bare);
+        assert_eq!(b.embeddings().payload_digest().unwrap(),bare);
+        assert_ne!(a.payload_digest().unwrap(),bare);
+        assert_ne!(a.payload_digest().unwrap(),b.payload_digest().unwrap());
+        assert_ne!(a.payload_digest().unwrap(),c.payload_digest().unwrap());
+        assert_eq!(a.payload_digest().unwrap(),a.payload_digest().unwrap());
+        let mut changed=hidden;
+        changed.0[1].prior[0]=1.;
+        let d=CommandEvidenceCognitionInput::from_rechecked_projection(first.clone(),&first,changed).unwrap();
+        assert_ne!(a.embeddings().payload_digest().unwrap(),d.embeddings().payload_digest().unwrap());
+        assert_ne!(a.payload_digest().unwrap(),d.payload_digest().unwrap());
     }
 
     #[test]

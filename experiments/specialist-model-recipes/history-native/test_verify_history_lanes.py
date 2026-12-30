@@ -94,6 +94,14 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_command_cognition_payload_commitment(self):
+        self.assertEqual(command_for("command-cognition-payload", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-native-model-bridge", "--lib",
+            "--features", "work-state",
+            "work_state::command_evidence_cpu::tests::paired_payload_pins_include_facts_and_order",
+            "--", "--exact",
+        ])
+
     def test_command_cognition_junction(self):
         self.assertEqual(command_for("command-cognition-junction", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-agent-compiler", "--lib",

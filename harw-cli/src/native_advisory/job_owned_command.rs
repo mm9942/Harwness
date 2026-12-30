@@ -176,6 +176,45 @@ impl CommandPolicySignal {
     pub fn review(&self)->&harw_types::job_owned_review::JobOwnedReview { &self.review }
     pub fn output(&self)->&harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings { self.paired.embeddings() }
     pub fn cognition(&self)->&harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCognitionInput { &self.paired }
+
+    /// Correlate a genuine post-readback signal with the compiler-pinned
+    /// directional projection. The source record descriptor and provenance
+    /// remain in the host, never in the cognitive numeric payload.
+    /// This does not grant cognitive inference; a separate current owner,
+    /// reviewed resource reservation and approval are still mandatory.
+    /// Call inside the scoped CommandPolicyInbox visit, not as evidence
+    /// that a detached historical signal is live.
+    pub fn correlate_cognition(&self,checked:&harw_agent_compiler::model_pack::command_cognition_junction::CheckedCommandCognitionJunction)
+        ->Result<harw_agent_compiler::model_pack::signal_planes::JunctionCandidate,
+            harw_agent_compiler::model_pack::signal_planes::ProgramError>{
+        use harw_agent_artifact::ArtifactDigest;
+        use harw_agent_compiler::model_pack::signal_planes::{ObservationPin,Plane,ProjectionPin,ProgramError};
+        let pin=|value:ContentDigest|ArtifactDigest::from_bytes(*value.as_bytes());
+        if !self.review.valid() || self.review.purpose!=JobOwnedReviewPurpose::EncodeCommandEvidenceV1
+            || pin(self.review.release)!=checked.spec().encoder_release
+            || self.paired.rows().len()>usize::from(checked.spec().max_rows){
+            return Err(ProgramError::Projection);
+        }
+        let source=&self.review.source;
+        let scope=pin(source.scope_commitment);
+        // This is a commitment to the exact reviewed/readback descriptor,
+        // not an invented durable journal record or independent approval.
+        let record=ContentDigest::of_domain_stream("harw.command-cognition-source-descriptor/v1",|writer|
+            serde_json::to_writer(writer,&self.review)).map_err(|_|ProgramError::Projection)?;
+        let junction=checked.junction();
+        let observed=ObservationPin{origin:Plane::InternalSystem,scope,
+            record:pin(record),provenance:pin(source.coverage_digest),
+            payload:pin(self.output().payload_digest().map_err(|_|ProgramError::Projection)?),
+            epoch:source.epoch,endpoint:junction.from};
+        let projection=ProjectionPin{source:observed,destination:junction.to,scope,
+            payload:pin(self.paired.payload_digest().map_err(|_|ProgramError::Projection)?),epoch:source.epoch};
+        let candidate=checked.correlate(observed,projection)?;
+        if candidate.source_plane().owner!=pin(self.review.asset)
+            || candidate.source_plane().partition!=pin(self.review.partition){
+            return Err(ProgramError::Partition);
+        }
+        Ok(candidate)
+    }
 }
 
 /// A distinct explicitly mounted local resource pool for this exact linked

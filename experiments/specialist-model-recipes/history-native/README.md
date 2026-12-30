@@ -832,3 +832,19 @@ No actual source or payload proof, automatic transfer, inference, default
 mount, approval or permission is created by graph checking. The real
 direct-claim owner still has to prove/read back and deliver the exact pair
 to an explicitly authorized receiving cognition owner.
+
+### Actual anonymous payload correlation
+
+Bare encoder egress and paired cognitive ingress now have different
+domain-separated deterministic numeric commitments. The egress commits
+row count and exact LE f64 current/prior/fused vectors; ingress commits
+row count, ordered obligation kind and exact current/prior factual counts
+plus egress digest. Thus equal vectors cannot hide changed factual rows,
+absence, order or channel direction. CommandPolicySignal can correlate
+the actual rechecked observation descriptor, private scope, lease epoch,
+coverage provenance and original encoder release/owner/partition with the
+checked junction's different destination payload. This is a host-only
+correlation, not a second source admission, durable receipt, live grant,
+current coverage proof or cognitive inference. A future receiving owner
+must invoke it inside the scoped inbox visit and independently authorize
+the cognitive model.

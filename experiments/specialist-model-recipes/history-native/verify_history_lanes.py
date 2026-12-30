@@ -144,6 +144,11 @@ LANES = {
         "work_driver::observations::tests::store_bound_command_policy_rechecks_exact_physical_sources",
         "harw-ops/src/work_driver/observations.rs",
     ),
+    "command-cognition-payload": (
+        "harw-native-model-bridge", "work-state",
+        "work_state::command_evidence_cpu::tests::paired_payload_pins_include_facts_and_order",
+        "harw-native-model-bridge/src/work_state/command_evidence_cpu.rs",
+    ),
     "command-cognition-junction": (
         "harw-agent-compiler", None,
         "model_pack::command_cognition_junction::tests::exact_paired_projection_is_not_the_encoder_output",
