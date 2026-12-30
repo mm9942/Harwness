@@ -649,7 +649,7 @@ impl ContextProvider for WorkbenchContextProvider {
         }
     }
 
-    fn observes_context_response(&self)->bool { self.density_delivery.is_some() }
+    fn observes_context_response(&self)->bool { self.density_delivery.as_ref().is_some_and(|tracker|tracker.is_active()) }
 
     fn begin_context_response(&self,session:&harw_types::SessionId,turn:&harw_types::TurnId,
         round:&harw_types::ItemId) {

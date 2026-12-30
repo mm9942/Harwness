@@ -125,6 +125,8 @@ use harw_types::{
 use tokio::sync::mpsc::UnboundedSender;
 
 mod local_memory_features;
+#[cfg(unix)]
+mod local_workbench_features;
 pub use local_memory_features::{LocalMemoryFeatureSelection,LocalMemoryFeatureSnapshot,LocalMemoryProductPin,
     LocalMemoryFeaturePolicy,LocalMemoryFeatureReservation,LocalMemoryFeatureRefusal,LocalMemoryDeliveredSelection,LocalMemoryResponsePort,AcceptedLocalMemoryReservation};
 mod personal_uia;
@@ -3097,9 +3099,16 @@ impl RuntimeAssemblyBuilder {
         // A separate ephemeral observation sink is useful only for the actual
         // local root. This is not a release of its source metadata or a grant
         // to use a released part as a native own-project fact source.
+        // A separate original-session Workbench source may exist without
+        // a mounted FactStore. No release-bound or remote root is eligible.
+        // This only permits an ephemeral ledger, not source observation.
+        let local_workbench_candidate = !isolated_context && actual_local_root
+            && isolated_project && released_reads.is_none()
+            && home_context.memory.reads().sources.is_empty()
+            && sandbox.permissions().contains(harw_authority::Permission::ReadWorkspace);
         let local_context_ledger = if !isolated_context && actual_local_root
             && config.harness.memory.context_ledger
-            && (local_project_fact_source.is_some() || (ordinary_project && release_bound
+            && (local_workbench_candidate || local_project_fact_source.is_some() || (ordinary_project && release_bound
                 && released_reads.is_some()))
         {
             Some(Arc::new(harw_context_ledger::EphemeralRootLedger::new(root_session_id.as_str())))
@@ -4686,6 +4695,12 @@ impl RuntimeAssemblyBuilder {
         //      Neben den beiden Schreib-Notizwerkzeugen bekommt die Wurzel
         //      das lesende `workbench.show` (auf das gebundene Projekt
         //      gedeckelt) und den Workbench-Kontext (Plan D1).
+        #[cfg(unix)]
+        let local_workbench_root = if workbench_allowed && local_workbench_candidate && local_context_ledger.is_some() {
+            services.knowledge_store().and_then(|store|
+                local_workbench_features::LocalWorkbenchRoot::prepare(
+                    Arc::clone(&home_context),sessions_root.clone(),root_session_id.clone(),Arc::clone(store)))
+        } else { None };
         let registry_builder = match services.knowledge_store() {
             Some(store) if workbench_allowed => registry_builder
                 .tool_provider(Arc::new(
@@ -4711,10 +4726,16 @@ impl RuntimeAssemblyBuilder {
                         ))
                         .with_project_memory(tool_memory.clone()),
                 ))
-                .context_provider(Arc::new(
-                    harw_registry_defaults::WorkbenchContextProvider::new(Arc::clone(store))
-                        .with_project_memory(tool_memory.clone()),
-                ))
+                .context_provider(Arc::new({
+                    let provider=harw_registry_defaults::WorkbenchContextProvider::new(Arc::clone(store))
+                        .with_project_memory(tool_memory.clone());
+                    #[cfg(unix)]
+                    let provider=match local_workbench_root.as_ref() {
+                        Some(root)=>provider.with_density_delivery_tracker(root.tracker()),
+                        None=>provider,
+                    };
+                    provider
+                }))
                 .map_err(|error| RuntimeError::Registry {
                     detail: format!("could not register the workbench context provider: {error}"),
                 })?,
@@ -5279,6 +5300,8 @@ impl RuntimeAssemblyBuilder {
             home_context,
             local_project_fact_source,
             local_memory_feature_gate:std::sync::OnceLock::new(),
+            #[cfg(unix)]
+            local_workbench_root,
             sandbox,
             ceiling,
             spawn_context,
@@ -9627,6 +9650,8 @@ pub struct RuntimeAssembly {
     home_context: Arc<harw_home::ResolvedHomeContext>,
     local_project_fact_source: Option<crate::memory_wiring::LocalProjectFactSource>,
     local_memory_feature_gate: std::sync::OnceLock<Option<Arc<local_memory_features::LocalMemoryFeatureGate>>>,
+    #[cfg(unix)]
+    local_workbench_root:Option<local_workbench_features::LocalWorkbenchRoot>,
     sandbox: SandboxSpec,
     ceiling: ContextCeiling,
     spawn_context: SpawnContext,
@@ -10923,6 +10948,8 @@ impl RuntimeAssembly {
         if let Some(source) = &self.local_project_fact_source {
             source.activate();
         }
+        #[cfg(unix)]
+        if let Some(source)=&self.local_workbench_root { source.activate_issued(); }
 
         Ok(RootSession {
             session,
@@ -10971,6 +10998,8 @@ impl RuntimeAssembly {
                 source.close();
             }
             self.revoke_local_memory_feature_policy();
+            #[cfg(unix)]
+            if let Some(source)=&self.local_workbench_root { source.close(); }
             if let Some(ledger) = &self.local_context_ledger {
                 ledger.close();
             }
