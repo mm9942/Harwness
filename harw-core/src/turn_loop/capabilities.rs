@@ -5,6 +5,8 @@ use harw_tools::{ToolName, ToolSpec};
 use harw_types::ContentDigest;
 use serde::Serialize;
 
+pub mod tool_suggestion;
+
 use crate::error::{CoreError, CoreResult};
 use crate::mode::InteractionMode;
 use crate::session::AgentSession;
@@ -62,6 +64,18 @@ pub fn has_tool_budget(session: &AgentSession) -> bool {
         .is_none_or(|limits| limits.max_tool_calls > 0)
 }
 
+/// Local correlation for the admitted registered schemas of this exact
+/// session visit. Generated handoffs remain under the live spawner. No
+/// descriptors, permissions, identities or tool names enter the model ABI.
+///
+/// # Errors
+/// A required missing or unclassified binding, stale provider or malformed
+/// projection prevents review. This digest grants no right to call a tool.
+pub fn registered_tool_revision(session: &AgentSession) -> CoreResult<ContentDigest> {
+    let (_, _, revision) = super::discovery::prepare_model_catalog(session)?;
+    Ok(revision)
+}
+
 /// Gather callable metadata through the same provider, activation, alias and
 /// delegation checks as the normal turn. Argument-specific policy, sandbox,
 /// approvals and source currentness are checked again by the real executor.
@@ -102,7 +116,9 @@ pub fn tool_capabilities(session: &AgentSession) -> CoreResult<Vec<ToolCapabilit
         let name = ToolName::new(spec.name());
         if let Ok(index) = admitted.binary_search_by(|tool| tool.full.name().cmp(name.as_str())) {
             let tool = &admitted[index];
-            if !tool.source.tool_source_is_current() || find_executor(session, &name).is_none() {
+            if !tool.explorer_visible(session) || !tool.source.tool_source_is_current()
+                || find_executor(session, &name).is_none()
+            {
                 continue;
             }
             let canonical = tool.source.activation_name(&name).unwrap_or(name.as_str());

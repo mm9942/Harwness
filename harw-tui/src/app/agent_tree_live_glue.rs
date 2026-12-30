@@ -13,19 +13,41 @@ use super::{ChatApp, Overlay};
 use crate::agent_tree::AgentRow;
 use crate::agent_tree_live::{enrich_rows, root_label};
 
+fn admitted_label(
+    role: harw_agent_dsl::roles::AgentRoleId,
+    explicit: Option<&str>,
+    uia: Option<&str>,
+) -> String {
+    if role == harw_agent_dsl::roles::AgentRoleId::UserInterface {
+        return root_label(None, uia);
+    }
+    let group = harw_core::delegation_visibility::role_label(role);
+    match explicit.map(str::trim).filter(|name| !name.is_empty() && *name != group) {
+        Some(name) => format!("{group} · {name}"),
+        None => group.to_owned(),
+    }
+}
+
 impl ChatApp {
-    /// Beschriftung der Wurzel: der explizit gestartete Wurzel-Agent, sonst
-    /// `UIA · <aktive UIA-Definition>`, sonst `UIA`.
+    /// Use the organizational role of this exact root. The selected name
+    /// is presentation metadata and cannot change the role.
+    pub(super) fn admitted_root_label(&self, session: &str) -> Option<String> {
+        let runtime = self.runtime.as_ref()?;
+        if runtime.root_session_id().as_str() != session || self.session_id().as_str() != session {
+            return None;
+        }
+        let role = runtime.spawn_context().organizational_role;
+        let spec = runtime.spec();
+        let uia = spec.embedded.as_ref()
+            .filter(|agent| agent.root_ir().role == role)
+            .map(|agent| agent.root_id())
+            .or(runtime.config().harness.active_uia_definition.as_deref());
+        Some(admitted_label(role, spec.active_agent.as_deref(), uia))
+    }
+
     pub(super) fn agent_tree_root_label(&self) -> String {
-        let explicit = self
-            .runtime
-            .as_ref()
-            .and_then(|rt| rt.spec().active_agent.clone());
-        let uia = self
-            .runtime
-            .as_ref()
-            .and_then(|rt| rt.config().harness.active_uia_definition.clone());
-        root_label(explicit.as_deref(), uia.as_deref())
+        self.admitted_root_label(self.session_id().as_str())
+            .unwrap_or_else(|| root_label(None, None))
     }
 
     /// Ergänzt die Baumzeilen um Live-Werte (Monitor) und Aufträge
@@ -57,6 +79,23 @@ mod tests {
     use super::super::{TurnEventState, handle_turn_event};
     use super::*;
     use crate::test_support::{TestError, TestResult};
+
+    #[test]
+    fn root_organization_is_independent_of_the_selected_name() {
+        use harw_agent_dsl::roles::AgentRoleId;
+        assert_eq!(
+            admitted_label(AgentRoleId::Worker, Some("lead-orchestrator"), Some("ui")),
+            "worker · lead-orchestrator"
+        );
+        assert_eq!(
+            admitted_label(AgentRoleId::ChildOrchestrator, None, Some("ui")),
+            "child-orchestrator"
+        );
+        assert_eq!(
+            admitted_label(AgentRoleId::UserInterface, Some("other"), Some("bound-ui")),
+            "UIA · bound-ui"
+        );
+    }
 
     /// Ohne Montage heißt die Wurzel `UIA`, nicht mehr
     /// „Wurzel-Orchestrator“; die Wurzel zeigt Live-Werte der Sitzung.

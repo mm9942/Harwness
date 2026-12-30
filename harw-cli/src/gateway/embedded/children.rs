@@ -501,7 +501,16 @@ pub(crate) fn attach(
     {
         return Err(REFUSED.into());
     }
+    let parent = spec.embedded.as_ref().ok_or(REFUSED)?;
+    let edges = &parent.bundle().root().ok_or(REFUSED)?.children;
+    // This remote policy selects exactly one role. A sibling cannot use
+    // this selection as evidence of a provider for its own edge.
+    if edges.len() != 1 || edges[0].name != policy.role {
+        return Err(REFUSED.into());
+    }
     spec.child_backend = Some(ChildBackendHandle(Arc::new(RemoteChildBackend {
+        image: parent.digest().to_string(),
+        assignment: parent.assignment().to_vec(),
         selection: selection.clone(),
         actor: AdmissionContext::new(policy.tenant.clone(), creator.approval_actor().clone()),
     })));
@@ -592,6 +601,8 @@ impl Drop for Pending<'_> {
 }
 
 struct RemoteChildBackend {
+    image: String,
+    assignment: Vec<String>,
     selection: Arc<Selection>,
     actor: AdmissionContext,
 }
@@ -811,6 +822,18 @@ impl RemoteChildBackend {
 }
 
 impl ChildBackend for RemoteChildBackend {
+    fn discover_job(
+        &self, parent: harw_core::child_backend::discovery::Parent<'_>,
+    ) -> Result<(), harw_core::child_backend::discovery::Block> {
+        use harw_core::child_backend::discovery::Block;
+        if parent.image != self.image || parent.assignment != self.assignment.as_slice()
+            || !self.selection.current()
+        {
+            return Err(Block::Denied);
+        }
+        Ok(())
+    }
+
     fn run<'a>(&'a self, spec: ChildRunSpec, io: &'a dyn ChildIo) -> ChildBackendFuture<'a> {
         Box::pin(async move {
             let since = Instant::now();
@@ -1000,11 +1023,23 @@ mod tests {
         Ok((
             home,
             RemoteChildBackend {
+                image: "test-bundle".to_owned(),
+                assignment: vec!["root".to_owned()],
                 selection: Arc::new(selection),
                 actor,
             },
             spec,
         ))
+    }
+
+    #[test]
+    fn job_probe_rejects_reassigned_remote_owner() -> TestResult {
+        use harw_core::child_backend::discovery::{Block, Parent};
+        let (_home, backend, _) = fixture()?;
+        let foreign = ["another".to_owned()];
+        let parent = Parent { image: "test-bundle", assignment: &foreign };
+        assert_eq!(backend.discover_job(parent), Err(Block::Denied));
+        Ok(())
     }
 
     #[test]

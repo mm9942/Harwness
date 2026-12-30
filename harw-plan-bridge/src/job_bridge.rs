@@ -205,7 +205,9 @@ impl PlanJobBridge {
         let snapshot = plan.current()?;
         let mut published = Vec::new();
         for node in &snapshot.nodes {
-            if node.status != PlanNodeStatus::InProgress || !JOB_KINDS.contains(&node.kind) {
+            if node.status != PlanNodeStatus::InProgress || !JOB_KINDS.contains(&node.kind)
+                || artifact_opt_in(node)
+            {
                 continue;
             }
             let Some(assignment) = node.assignment.as_ref() else {
@@ -348,6 +350,16 @@ impl PlanJobBridge {
     /// payload. The caller must separately check scope, state and the live lease.
     #[must_use]
     pub fn matches_admission(snapshot: &Plan, node: &PlanNode, record: &StoredJob) -> bool {
+        // A completed dependency needs the same proof at consumption as it
+        // did at publication. In particular a historical Job locator by
+        // itself cannot discharge today's criteria.
+        if node.status == PlanNodeStatus::Completed && requires_criterion_receipt(snapshot, node) {
+            return Self::artifact_receipt(snapshot, node, record).is_some();
+        }
+        Self::matches_admission_input(snapshot, node, record)
+    }
+
+    fn matches_admission_input(snapshot: &Plan, node: &PlanNode, record: &StoredJob) -> bool {
         let Some(assignment) = &node.assignment else {
             return false;
         };
@@ -363,10 +375,6 @@ impl PlanJobBridge {
             || !JOB_KINDS.contains(&node.kind)
             || assignment.job.as_deref() != Some(record.job.id.as_str())
             || record.job.kind != JobKind::Custom(PLAN_NODE_JOB_KIND.to_owned())
-            || admission_work_id(&snapshot.id, &node.id, revision)
-                .as_ref()
-                .ok()
-                != Some(&record.job.id)
         {
             return false;
         }
@@ -377,6 +385,14 @@ impl PlanJobBridge {
         else {
             return false;
         };
+        let identity = if artifact_opt_in(node) {
+            artifact_work_id(&snapshot.id, &node.id, revision, &contract.base_revision)
+        } else {
+            admission_work_id(&snapshot.id, &node.id, revision)
+        };
+        if identity.as_ref().ok() != Some(&record.job.id) {
+            return false;
+        }
         let expected = contract_from_node(node, contract.base_revision, revision);
         node_payload(
             snapshot.id.as_str(),
@@ -458,7 +474,7 @@ impl PlanJobBridge {
         let snapshot = plan.current()?;
         let candidates: Vec<TaskId> = graph::ready_nodes(&snapshot)
             .into_iter()
-            .filter(|node| JOB_KINDS.contains(&node.kind))
+            .filter(|node| JOB_KINDS.contains(&node.kind) && !artifact_opt_in(node))
             .map(|node| node.id.clone())
             .collect();
 
@@ -514,7 +530,9 @@ impl PlanJobBridge {
     /// Dies ist keine Job-Lease-/Claim-Prüfung und keine Transaktion über
     /// JobStore und PlanStore. Der Assignment-Attempt stammt aus der
     /// Admission, nicht aus einem aktuellen Lookup oder dem JobClaim-Retry.
-    /// Durable Worker müssen [`Self::on_job_completed_claimed`] verwenden.
+    /// Legacy only, without goal, criteria or verification duties. A claimed
+    /// callback has the same restriction. Use [`Self::publish_artifact_result`]
+    /// for the supported verified artifact contract.
     pub fn on_job_completed(
         plan: &dyn PlanStore,
         task: &TaskId,
@@ -555,6 +573,9 @@ impl PlanJobBridge {
             actor,
             |snapshot| {
                 let node = assigned_callback_node(snapshot, task, work_id, assignment_attempt)?;
+                if requires_criterion_receipt(snapshot, node) {
+                    return Err(callback_rejected(task, work_id, "completion requires independent criterion evidence"));
+                }
                 if node.status == PlanNodeStatus::Completed {
                     if node
                         .evidence
@@ -864,7 +885,28 @@ const ADMISSION_WORK_ID_PREFIX: &str = "plan-node-";
 fn job_candidate<'a>(snapshot: &'a Plan, task: &TaskId) -> Option<&'a PlanNode> {
     graph::ready_nodes(snapshot)
         .into_iter()
-        .find(|node| &node.id == task && JOB_KINDS.contains(&node.kind))
+        .find(|node| &node.id == task && JOB_KINDS.contains(&node.kind) && !artifact_opt_in(node))
+}
+
+fn assignment_actions(task: &TaskId, work_id: &WorkId, attempt: u32, actor: &str) -> Vec<PlanAction> {
+    vec![
+        PlanAction::UpdateNode {
+            id: task.clone(),
+            patch: NodePatch {
+                assignment: Some(Some(Assignment {
+                    worker: actor.to_owned(),
+                    attempt,
+                    job: Some(work_id.as_str().to_owned()),
+                })),
+                ..Default::default()
+            },
+        },
+        PlanAction::SetStatus {
+            id: task.clone(),
+            status: PlanNodeStatus::InProgress,
+            reason: Some(format!("Job '{}' admittiert", work_id.as_str())),
+        },
+    ]
 }
 
 /// Admittiert genau einen Knoten (siehe [`PlanJobBridge::admit_ready_nodes`]).
@@ -926,24 +968,7 @@ fn admit_node(
                 && current.revision == revision
                 && candidate.status == PlanNodeStatus::Ready =>
         {
-            vec![
-                PlanAction::UpdateNode {
-                    id: task.clone(),
-                    patch: NodePatch {
-                        assignment: Some(Some(Assignment {
-                            worker: actor.to_owned(),
-                            attempt,
-                            job: Some(work_id.as_str().to_owned()),
-                        })),
-                        ..Default::default()
-                    },
-                },
-                PlanAction::SetStatus {
-                    id: task.clone(),
-                    status: PlanNodeStatus::InProgress,
-                    reason: Some(format!("Job '{}' admittiert", work_id.as_str())),
-                },
-            ]
+            assignment_actions(task, &work_id, attempt, actor)
         }
         _ => Vec::new(),
     })?;
@@ -1094,9 +1119,7 @@ fn ensure_job_admitted(
         completion: None,
         cancellation: None,
         revision: 0,
-        // JobAdmissionTemplate (scope, budget, retry, base_revision,
-        // now) carries no trace context, and no production caller of
-        // `admit_ready_nodes` exists yet to supply one.
+        // JobAdmissionTemplate carries no trace context.
         trace: None,
     };
     match jobs.admit(&record) {
@@ -1229,7 +1252,7 @@ fn node_payload(
     let write_scope = scope_strings(&node.write_scope);
     let forbidden_scope = scope_strings(&node.forbidden_scope);
 
-    Ok(json!({
+    let mut payload = json!({
         "plan_id": plan_id,
         "task_id": node.id.as_str(),
         "plan_revision": plan_revision.value(),
@@ -1241,7 +1264,17 @@ fn node_payload(
         "read_scope": read_scope,
         "write_scope": write_scope,
         "forbidden_scope": forbidden_scope,
-    }))
+    });
+    // Bind opt-in verification to the immutable job input. A later plan edit
+    // must not retrofit a digest, change the verifier kind or swap its pin.
+    if artifact_opt_in(node) {
+        payload["artifact_contract"] = json!({
+            "kind": node.kind,
+            "inputs": node.input_contracts,
+            "outputs": node.output_contracts,
+        });
+    }
+    Ok(payload)
 }
 
 /// Wandelt eine Scope-Liste in ihre Zeichenketten-Darstellung.
@@ -2841,5 +2874,875 @@ mod tests {
             assert_eq!(record.job.retry, original.retry);
         }
         Ok(())
+    }
+}
+
+// A deliberately narrow input contract. Only the canonical content digest
+// in the confirmed plan is an expectation. Descriptions are never parsed.
+const ARTIFACT_CONTRACT: &str = "harw.artifact.bytes.v1:";
+
+fn artifact_opt_in(node: &PlanNode) -> bool {
+    node.input_contracts.iter().any(|c| c.as_str().starts_with(ARTIFACT_CONTRACT))
+}
+
+fn requires_criterion_receipt(plan: &Plan, node: &PlanNode) -> bool {
+    plan.goal_id.is_some() || !node.acceptance_criteria.is_empty()
+        || node.kind == PlanNodeKind::Verification
+        || artifact_opt_in(node)
+}
+
+/// Historical observation of one exact artifact. This proves byte equality
+/// at verification time, never that a worker wrote it or that a goal is met.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactReceipt {
+    /// Digest independently read from the workspace.
+    pub artifact_digest: ContentDigest,
+    /// Exact nonzero size of the observation.
+    pub bytes: usize,
+    /// Revision in progress before attachment.
+    pub verified_revision: u64,
+    /// One-based job incarnation, separate from the plan assignment attempt.
+    pub job_attempt: u32,
+    /// JobStore fence retained after the lease is consumed.
+    pub lease_epoch: u64,
+    /// Exact criterion, path and contract.
+    pub criterion_digest: ContentDigest,
+    schema: String,
+    work_id: WorkId,
+    assignment_attempt: u32,
+    task: TaskId,
+    plan_id: PlanId,
+    snapshot: ContentDigest,
+    binding: ContentDigest,
+    root: ContentDigest,
+    worker: String,
+    actor: String,
+}
+
+pub(crate) fn artifact_spec(node: &PlanNode) -> Option<(&str, ContentDigest)> {
+    use harw_plan::{PathOrSymbol, VerificationStep};
+    let [criterion] = node.acceptance_criteria.as_slice() else { return None };
+    let [VerificationStep::Artifact { path }] = criterion.verification.as_slice() else { return None };
+    let [PathOrSymbol::Path(allowed)] = node.read_scope.as_slice() else { return None };
+    let [contract] = node.input_contracts.as_slice() else { return None };
+    let pin = contract.as_str().strip_prefix(ARTIFACT_CONTRACT)?;
+    let digest = pin.parse::<ContentDigest>().ok()?;
+    if pin != digest.to_string() || node.kind != PlanNodeKind::Verification
+        || path != allowed || !node.write_scope.is_empty() || !node.forbidden_scope.is_empty()
+        || !node.output_contracts.is_empty() || criterion.description.trim().is_empty()
+        || path.contains(':') || path.trim() != path
+    {
+        return None;
+    }
+    crate::source_collection::validate_source_path(path).ok()?;
+    Some((path.as_str(), digest))
+}
+
+fn artifact_hash(value: impl serde::Serialize) -> Option<ContentDigest> {
+    let mut bytes = b"harw/plan/artifact-receipt/v1\0".to_vec();
+    serde_json::to_writer(&mut bytes, &value).ok()?;
+    Some(ContentDigest::of(&bytes))
+}
+
+// The profile ledger is shared by independent projects. Names and a local
+// plan counter alone cannot distinguish otherwise identical submissions.
+fn artifact_work_id(
+    id: &PlanId, task: &TaskId, revision: RevisionId, base: &RepoRevision,
+) -> Result<WorkId, PlanBridgeError> {
+    let identity = serde_json::to_vec(&("harw.artifact-work/v1", id, task, revision, base))?;
+    let digest = ContentDigest::of(&identity);
+    WorkId::try_from_str(format!("{ADMISSION_WORK_ID_PREFIX}{digest}"))
+        .map_err(|error| PlanBridgeError::JobStore(error.to_string()))
+}
+
+impl PlanJobBridge {
+    /// Bind the operator scope to a specific project directory incarnation.
+    /// Callers must still authenticate the operator and resolve the ledger.
+    ///
+    /// # Errors
+    /// The opened project has no stable local identity.
+    pub fn artifact_base(
+        root: &std::path::Path, scope: &JobScope, plan: &str, task: &str, revision: u64,
+    ) -> Result<RepoRevision, String> {
+        let opened = harw_tool_fsread::scope::Scope::new(root)
+            .map_err(|_| "artifact root unavailable")?;
+        opened_artifact_base(&opened, scope, plan, task, revision)
+    }
+}
+
+pub(crate) fn opened_artifact_base(
+    opened: &harw_tool_fsread::scope::Scope, scope: &JobScope, plan: &str, task: &str, revision: u64,
+) -> Result<RepoRevision, String> {
+    use std::os::unix::fs::MetadataExt;
+    let fd = opened.root_fd().try_clone_to_owned().map_err(|_| "artifact root unavailable")?;
+    let meta = std::fs::File::from(fd).metadata().map_err(|_| "artifact root unavailable")?;
+    if !meta.is_dir() {
+        return Err("artifact root changed".into());
+    }
+    let bytes = serde_json::to_vec(&("harw.local-artifact-admission/v1",
+        opened.root(), meta.dev(), meta.ino(), scope, plan, task, revision))
+        .map_err(|_| "invalid local artifact binding")?;
+    Ok(RepoRevision(format!("harw-artifact/v1/{}", ContentDigest::of(&bytes))))
+}
+
+fn artifact_binding(plan: &Plan, node: &PlanNode, record: &StoredJob) -> Option<ContentDigest> {
+    let assigned = node.assignment.as_ref()?;
+    let actual = find_node(plan, &node.id)?;
+    if plan.goal_id.is_some() || plan.tenant.as_ref() != Some(record.scope.tenant())
+        || assigned.worker.trim().is_empty()
+        || plan.nodes.iter().filter(|n| n.id == node.id).count() != 1
+        || artifact_hash(actual)? != artifact_hash(node)?
+        || !PlanJobBridge::matches_admission_input(plan, node, record)
+        || record.input.get("artifact_contract").is_none()
+        || record.input.get("dispatch_owner") != Some(&json!(PlanDispatchOwner::LegacyPlanJobs {}))
+        || record.lease_epoch == 0 || record.job.usage.tool_calls != 1 || record.job.usage.tokens != 0
+        || record.job.budget.check(&record.job.usage).is_err()
+    {
+        return None;
+    }
+    artifact_hash((
+        &record.scope, &record.input, &record.job.id, &record.job.kind, record.submitted_at,
+        &record.job.budget, &record.job.retry, assigned, &node.dependencies, node.parent.as_ref(),
+        &node.invalidation_conditions, node.wave, node.created_at,
+    ))
+}
+
+fn confirmed_artifact(
+    plan: &Plan, meta: harw_plan::PlanMeta, receipt: &ArtifactReceipt,
+) -> harw_plan::PlanResult<()> {
+    if meta.archived || meta.approval != harw_plan::PlanApproval::Confirmed
+        || plan.revision.value() != receipt.verified_revision
+        || harw_plan::parent_progress::snapshot_digest(plan)? != receipt.snapshot
+    {
+        return Err(harw_plan::PlanError::Io(std::io::Error::other(
+            "artifact verification requires the exact confirmed plan",
+        )));
+    }
+    Ok(())
+}
+
+fn workspace_key(
+    sandbox: &harw_authority::SandboxSpec, record: &StoredJob,
+) -> Result<ContentDigest, String> {
+    let workspace = sandbox.workspace();
+    if workspace.tenant() != record.scope.tenant()
+        || workspace.workspace() != record.scope.workspace()
+        || !sandbox.permissions().contains(harw_authority::Permission::ReadWorkspace)
+    {
+        return Err("artifact read outside authorized workspace".into());
+    }
+    Ok(ContentDigest::of(workspace.canonical_root().as_os_str().as_encoded_bytes()))
+}
+
+fn observe_artifact(
+    node: &PlanNode, record: &StoredJob, sandbox: &harw_authority::SandboxSpec,
+) -> Result<(ContentDigest, usize), String> {
+    let _root = workspace_key(sandbox, record)?;
+    let (path, expected) = artifact_spec(node).ok_or("unsupported artifact verification contract")?;
+    let scope = harw_tool_fsread::scope::Scope::new(sandbox.workspace().canonical_root())
+        .map_err(|_| "artifact workspace unavailable")?;
+    let contract: MutationContract = serde_json::from_value(record.input["contract"].clone())
+        .map_err(|_| "artifact contract missing")?;
+    let plan = record.input["plan_id"].as_str().ok_or("missing plan")?;
+    let revision = record.input["plan_revision"].as_u64().ok_or("missing revision")?;
+    if opened_artifact_base(&scope, &record.scope, plan, node.id.as_str(), revision)?
+        != contract.base_revision || !sandbox.write_scope().allows_path(std::path::Path::new(path))
+    {
+        return Err("artifact path or root identity changed".into());
+    }
+    read_pinned_artifact(&scope, path, expected, None)
+}
+
+pub(crate) fn read_pinned_artifact(
+    scope: &harw_tool_fsread::scope::Scope, path: &str, expected: ContentDigest,
+    observed: Option<&std::fs::Metadata>,
+) -> Result<(ContentDigest, usize), String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let limit = crate::source_collection::MAX_FILE_BYTES;
+    let relative = scope.rel_readable(path).map_err(|_| "artifact path denied")?;
+    let open = || scope.open_read(&relative).map_err(|_| "artifact unavailable");
+    let file = open()?;
+    let before = file.metadata().map_err(|_| "artifact unavailable")?;
+    if relative.display() != path || before.nlink() != 1 || before.len() == 0
+        || before.len() > limit as u64
+        || observed.is_some_and(|m| !m.is_file() || m.nlink() != 1
+            || m.dev() != before.dev() || m.ino() != before.ino() || m.len() != before.len()
+            || m.ctime() != before.ctime() || m.ctime_nsec() != before.ctime_nsec())
+    {
+        return Err("artifact must be one bounded regular file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|_| "artifact read failed")?;
+    let after = open()?.metadata().map_err(|_| "artifact unavailable")?;
+    let digest = ContentDigest::of(&bytes);
+    if after.nlink() != 1 || after.dev() != before.dev() || after.ino() != before.ino()
+        || after.len() != before.len() || before.len() != bytes.len() as u64
+        || after.ctime() != before.ctime() || after.ctime_nsec() != before.ctime_nsec()
+        || digest != expected
+    {
+        return Err("artifact content does not match the confirmed contract".into());
+    }
+    Ok((digest, bytes.len()))
+}
+
+impl ArtifactReceipt {
+    fn matches(&self, plan: &Plan, node: &PlanNode, record: &StoredJob) -> bool {
+        self.schema == "harw.plan.verified-artifact.v1"
+            && !self.actor.trim().is_empty() && !self.worker.trim().is_empty()
+            && self.task == node.id && self.plan_id == plan.id && self.work_id == record.job.id
+            && node.assignment.as_ref().map(|a| a.attempt) == Some(self.assignment_attempt)
+            && record.job.attempts.checked_add(1) == Some(self.job_attempt)
+            && self.lease_epoch == record.lease_epoch
+            && self.bytes > 0 && self.bytes <= crate::source_collection::MAX_FILE_BYTES
+            && artifact_binding(plan, node, record) == Some(self.binding)
+            && artifact_spec(node).is_some_and(|(_, digest)| digest == self.artifact_digest)
+            && artifact_hash((&node.acceptance_criteria, &node.read_scope, &node.input_contracts))
+                == Some(self.criterion_digest)
+            && record.input["plan_revision"].as_u64().and_then(|r| r.checked_add(2))
+                == Some(self.verified_revision)
+    }
+
+    fn from_terminal(plan: &Plan, node: &PlanNode, record: &StoredJob) -> Option<Self> {
+        let completion = record.completion.as_ref()?;
+        let harw_job_runtime::JobOutcome::Succeeded { result } = &completion.outcome else { return None };
+        if record.job.state != JobState::Completed || record.cancellation.is_some()
+            || record.lease.is_some() || record.job.updated_at != completion.completed_at
+            || completion.completed_at < record.submitted_at
+            || completion.completed_at > jiff::Timestamp::now()
+        {
+            return None;
+        }
+        let receipt: Self = serde_json::from_value(result.clone()).ok()?;
+        receipt.matches(plan, node, record).then_some(receipt)
+    }
+}
+
+impl PlanJobBridge {
+    /// Observe one pinned artifact under the exact JobStore lease. The runner
+    /// commits the return value as its fenced terminal result. Until then the
+    /// plan remains untouched. Blocking, with lock order job then plan.
+    ///
+    /// # Errors
+    /// Rejects missing authority, stale bindings and unverifiable content.
+    pub fn verify_artifact_claim(
+        plan: &dyn PlanStore, jobs: &JobStore, claim: &harw_job_runtime::JobClaim,
+        sandbox: &harw_authority::SandboxSpec, task: &TaskId, revision: RevisionId, actor: &str,
+    ) -> Result<serde_json::Value, String> {
+        if claim.token.work_id != claim.job.id || claim.lease.token() != claim.token {
+            return Err("foreign artifact claim".into());
+        }
+        let held = jobs.hold_live_lease(&claim.token).map_err(|_| "artifact lease unavailable")?;
+        // JobStore::get uses RecordStore::load (descriptor-relative read,
+        // no record lock acquisition). Do not use a mutating call here.
+        let record = jobs.get(&claim.job.id).map_err(|_| "artifact job missing")?;
+        let attempt = claim.job.attempts.checked_add(1).ok_or("job attempt overflow")?;
+        if record.scope != claim.scope || record.job.id != claim.job.id
+            || record.lease.as_ref().is_none_or(|lease| lease.holder != claim.lease.holder)
+            || !record.admits_endpoint_attempt(
+                attempt, claim.token.epoch, claim.token.endpoint_commitment(), jiff::Timestamp::now(),
+            )
+        {
+            return Err("unbound artifact job claim".into());
+        }
+        let current = plan.current().map_err(|_| "artifact plan missing")?;
+        let node = find_node(&current, task).ok_or("artifact node missing")?;
+        if current.revision != revision || node.status != PlanNodeStatus::InProgress
+            || record.input["plan_revision"].as_u64().and_then(|r| r.checked_add(2)) != Some(revision.value())
+            || !node.evidence.is_empty() || actor.trim().is_empty()
+        {
+            return Err("stale artifact assignment".into());
+        }
+        let mut receipt = ArtifactReceipt {
+            schema: "harw.plan.verified-artifact.v1".into(),
+            plan_id: current.id.clone(),
+            task: task.clone(),
+            work_id: claim.job.id.clone(),
+            verified_revision: revision.value(),
+            snapshot: harw_plan::parent_progress::snapshot_digest(&current)
+                .map_err(|_| "artifact snapshot unavailable")?,
+            assignment_attempt: node.assignment.as_ref().ok_or("assignment missing")?.attempt,
+            job_attempt: attempt,
+            lease_epoch: claim.token.epoch,
+            worker: claim.lease.holder.clone(),
+            actor: actor.to_owned(),
+            root: workspace_key(sandbox, &record)?,
+            binding: artifact_binding(&current, node, &record).ok_or("artifact admission mismatch")?,
+            criterion_digest: artifact_hash((&node.acceptance_criteria, &node.read_scope, &node.input_contracts))
+                .ok_or("artifact criterion unavailable")?,
+            artifact_digest: artifact_spec(node).ok_or("unsupported verification criterion")?.1,
+            bytes: 0,
+        };
+        let observed = std::cell::OnceCell::new();
+        plan.apply_snapshot_checked(
+            &current.id, Vec::new(), actor, revision,
+            &|snapshot, meta| confirmed_artifact(snapshot, meta, &receipt),
+            &|| {
+                held.still_live().map_err(|_| artifact_error("artifact claim expired"))?;
+                let read = observe_artifact(node, &record, sandbox)
+                    .map_err(|_| artifact_error("artifact verification failed"))?;
+                observed.set(read).map_err(|_| artifact_error("duplicate observation"))?;
+                held.still_live().map_err(|_| artifact_error("artifact claim expired"))
+            },
+        ).map_err(|_| "artifact verification unavailable or content differs")?;
+        let (digest, bytes) = observed.into_inner().ok_or("missing observation")?;
+        receipt.bytes = bytes;
+        if receipt.artifact_digest != digest || !receipt.matches(&current, node, &record) {
+            return Err("artifact observation mismatch".into());
+        }
+        serde_json::to_value(receipt).map_err(|_| "artifact receipt unavailable".into())
+    }
+
+    /// Reconcile one *committed* result. The terminal record is the durable
+    /// outbox. The two plan events in one CAS acknowledge it. Never replay a
+    /// model turn, mint a job, or infer success from a job ID alone.
+    ///
+    /// # Errors
+    /// A stale assignment, mismatched source or unavailable store leaves the
+    /// node untouched for explicit reconciliation.
+    pub fn publish_artifact_result(
+        plan: &dyn PlanStore, jobs: &JobStore, sandbox: &harw_authority::SandboxSpec,
+        task: &TaskId, work: &WorkId, actor: &str, worker: &str,
+    ) -> Result<(), String> {
+        let current = plan.current().map_err(|_| "artifact plan unavailable")?;
+        let node = find_node(&current, task).ok_or("artifact task unavailable")?;
+        if Self::assigned_admission_id(node).as_ref() != Some(work) {
+            return Err("foreign artifact assignment".into());
+        }
+        let record = jobs.get(work).map_err(|_| "artifact job unavailable")?;
+        let receipt = ArtifactReceipt::from_terminal(&current, node, &record)
+            .ok_or("unverified terminal artifact result")?;
+        if receipt.actor != actor || receipt.worker != worker
+            || workspace_key(sandbox, &record)? != receipt.root
+        {
+            return Err("artifact observer identity changed".into());
+        }
+        if node.status == PlanNodeStatus::Completed {
+            return Self::artifact_receipt(&current, node, &record)
+                .map(|_| ()).ok_or_else(|| "unverified artifact replay".into());
+        }
+        if node.status != PlanNodeStatus::InProgress || !node.evidence.is_empty() {
+            return Err("artifact assignment is no longer pending".into());
+        }
+        let completion = record.completion.as_ref().ok_or("missing completion")?;
+        let digest = artifact_hash(&record).ok_or("artifact evidence unavailable")?;
+        let actions = vec![
+            PlanAction::AttachEvidence {
+                id: task.clone(),
+                evidence: EvidenceRef {
+                    kind: EvidenceKind::Job,
+                    locator: work.as_str().to_owned(),
+                    attached_at: crate::offset_from_timestamp(completion.completed_at),
+                    actor: actor.to_owned(),
+                    digest: Some(digest),
+                },
+            },
+            PlanAction::SetStatus {
+                id: task.clone(), status: PlanNodeStatus::Completed,
+                reason: Some("independent artifact content verification".into()),
+            },
+        ];
+        plan.apply_snapshot_checked(
+            &current.id, actions, actor, current.revision,
+            &|snapshot, meta| confirmed_artifact(snapshot, meta, &receipt),
+            &|| {
+                if observe_artifact(node, &record, sandbox).ok()
+                    != Some((receipt.artifact_digest, receipt.bytes))
+                {
+                    return Err(artifact_error("artifact changed before publication"));
+                }
+                Ok(())
+            },
+        ).map_err(|_| "artifact publication rejected or pending recovery")?;
+        Ok(())
+    }
+
+    /// Read-only, historical projection. The caller must enforce audience
+    /// visibility before providing the authoritative plan and terminal job.
+    #[must_use]
+    pub fn artifact_receipt(plan: &Plan, node: &PlanNode, record: &StoredJob) -> Option<ArtifactReceipt> {
+        let receipt = ArtifactReceipt::from_terminal(plan, node, record)?;
+        let [evidence] = node.evidence.as_slice() else { return None };
+        let completed = record.completion.as_ref()?;
+        (node.status == PlanNodeStatus::Completed
+            && receipt.verified_revision < plan.revision.value()
+            && evidence.kind == EvidenceKind::Job
+            && evidence.locator == record.job.id.as_str()
+            && evidence.actor == receipt.actor
+            // The plan owner stamps the attachment at commit. The job
+            // completion precedes it and is covered by the record digest.
+            && evidence.attached_at >= crate::offset_from_timestamp(completed.completed_at)
+            && evidence.attached_at <= node.updated_at
+            && evidence.digest == Some(artifact_hash(record)?))
+            .then_some(receipt)
+    }
+}
+
+fn artifact_error(detail: &'static str) -> harw_plan::PlanError {
+    harw_plan::PlanError::Io(std::io::Error::other(detail))
+}
+
+#[cfg(test)]
+mod artifact_tests {
+    use super::*;
+    use crate::test_support::{TestResult, ctx};
+    use crate::testing::{admission_template, coding_node, plan_id, temp_job_store};
+    use harw_authority::{Permission, PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry};
+    use harw_plan::{ContractRef, Criterion, InMemoryPlanStore, PathOrSymbol, PlanApproval, VerificationStep};
+
+    fn artifact(path: &str) -> PlanNode {
+        let mut node = coding_node("verify", PlanNodeStatus::Draft);
+        node.kind = PlanNodeKind::Verification;
+        node.write_scope.clear();
+        node.input_contracts = vec![ContractRef::new(format!(
+            "{ARTIFACT_CONTRACT}{}", ContentDigest::of(b"expected"),
+        ))];
+        node.read_scope = vec![PathOrSymbol::Path(path.into())];
+        node.acceptance_criteria = vec![Criterion {
+            description: "Exact bytes match the approved input".into(),
+            verification: vec![VerificationStep::Artifact { path: path.into() }],
+        }];
+        node
+    }
+
+    #[test]
+    fn legacy_callback_excludes_criteria_verification_and_goal_bound_work() -> TestResult {
+        let mut node = coding_node("legacy", PlanNodeStatus::Ready);
+        let mut plan = crate::testing::plan_with(vec![node.clone()])?;
+        assert!(!requires_criterion_receipt(&plan, &node));
+        plan.goal_id = Some("goal".into());
+        assert!(requires_criterion_receipt(&plan, &node));
+        plan.goal_id = None;
+        node.kind = PlanNodeKind::Verification;
+        assert!(requires_criterion_receipt(&plan, &node));
+        node.kind = PlanNodeKind::Coding;
+        node.acceptance_criteria.push(Criterion {
+            description: "no supporting check".into(), verification: vec![],
+        });
+        assert!(requires_criterion_receipt(&plan, &node));
+        Ok(())
+    }
+
+    #[test]
+    fn exact_artifact_refuses_ambiguous_mixed_unpinned_or_unsafe_contracts() {
+        let node = artifact("check.txt");
+        assert_eq!(artifact_spec(&node), Some(("check.txt", ContentDigest::of(b"expected"))));
+        for path in ["", ".env", "a/../b", "/tmp/file", "a//b", "x::symbol", "a/*", "./check.txt"] {
+            assert!(artifact_spec(&artifact(path)).is_none());
+        }
+        let mutations: [fn(&mut PlanNode); 8] = [
+            |n| n.input_contracts.clear(),
+            |n| n.read_scope.clear(),
+            |n| n.read_scope[0] = PathOrSymbol::new("other"),
+            |n| n.write_scope.push(PathOrSymbol::new("check.txt")),
+            |n| n.forbidden_scope.push(PathOrSymbol::new("check.txt")),
+            |n| n.acceptance_criteria[0].verification.push(VerificationStep::Manual { note: "done".into() }),
+            |n| n.acceptance_criteria.clear(),
+            |n| n.kind = PlanNodeKind::Coding,
+        ];
+        for mutate in mutations {
+            let mut changed = node.clone();
+            mutate(&mut changed);
+            assert!(artifact_spec(&changed).is_none());
+        }
+    }
+
+    #[test]
+    fn proposal_cannot_approve_itself_or_replace_an_existing_plan() -> TestResult {
+        let template = admission_template()?;
+        let plan = InMemoryPlanStore::new();
+        let id = plan_id("verify-proposed")?;
+        let task = TaskId::new("proof");
+        let digest = ContentDigest::of(b"external reference");
+        let propose = |path| PlanJobBridge::propose_artifact(
+            &plan, &template.scope, &id, &task, path, digest,
+        );
+        assert!(propose("../outside").is_err());
+        let revision = propose("check.txt").map_err(ctx("propose"))?;
+        assert!(propose("different.txt").is_err());
+        let current = plan.current().map_err(ctx("selected"))?;
+        assert_eq!(current.revision, revision);
+        assert_eq!(plan.plan_meta(&id).map_err(ctx("state"))?.approval, PlanApproval::Proposed);
+        assert_eq!(artifact_spec(&current.nodes[0]), Some(("check.txt", digest)));
+        assert!(current.nodes[0].assignment.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn exact_opt_in_rejects_stale_unconfirmed_and_foreign_work_without_admitting_siblings() -> TestResult {
+        let template = admission_template()?;
+        let (jobs, _dir) = temp_job_store()?;
+        let plan = InMemoryPlanStore::new();
+        let id = plan_id("artifacts")?;
+        plan.create_proposed_for_tenant(
+            id.clone(), "observations".into(), Some(template.scope.tenant().clone()), "operator",
+        ).map_err(ctx("proposal"))?;
+        plan.switch_plan(&id, "operator").map_err(ctx("select proposal"))?;
+        let node = artifact("check.txt");
+        let task = node.id.clone();
+        let mut sibling = artifact("other.txt");
+        sibling.id = TaskId::new("other");
+        plan.apply_batch(&id, vec![
+            PlanAction::AddNode { node },
+            PlanAction::AddNode { node: sibling },
+            PlanAction::SetStatus { id: task.clone(), status: PlanNodeStatus::Ready, reason: None },
+            PlanAction::SetStatus {
+                id: TaskId::new("other"), status: PlanNodeStatus::Ready, reason: None,
+            },
+        ], "owner", plan.revision()).map_err(ctx("ready tasks"))?;
+        let offer = |target: &PlanId, revision, request: &JobAdmissionTemplate| {
+            PlanJobBridge::admit_artifact_verification(
+                &plan, &jobs, target, &task, revision, |_| Ok(request.clone()),
+            )
+        };
+        let source = plan.revision();
+        assert!(offer(&id, source, &template).is_err());
+        plan.set_approval(&id, PlanApproval::Confirmed, "owner").map_err(ctx("approve"))?;
+        assert!(offer(&id, source.next(), &template).is_err());
+        assert!(offer(&plan_id("wrong")?, source, &template).is_err());
+        let mut foreign = template.clone();
+        foreign.scope = JobScope::new(
+            harw_types::TenantId::from_str("foreign"), template.scope.workspace().clone(),
+            template.submitter().clone(),
+        );
+        assert!(offer(&id, source, &foreign).is_err());
+        assert_eq!(crate::testing::job_count(&jobs)?, 0);
+        let work = offer(&id, source, &template).map_err(ctx("one admitted task"))?;
+        assert!(offer(&id, source, &template).is_err());
+        assert!(offer(&id, plan.revision(), &template).is_err());
+        assert_eq!(crate::testing::job_count(&jobs)?, 1);
+        assert_eq!(jobs.get(&work).map_err(ctx("job"))?.job.state, JobState::Ready);
+        let current = plan.current().map_err(ctx("active plan"))?;
+        assert!(current.nodes.iter().any(|n| n.id.as_str() == "other"
+            && n.status == PlanNodeStatus::Ready && n.assignment.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn pending_artifact_requires_fresh_opt_in_matching_the_original_project_pin() -> TestResult {
+        let template = admission_template()?;
+        let (jobs, _dir) = temp_job_store()?;
+        let plan = InMemoryPlanStore::new();
+        let id = plan_id("pending-artifact")?;
+        plan.create_for_tenant(
+            id.clone(), "verify".into(), Some(template.scope.tenant().clone()), "owner",
+        ).map_err(ctx("plan"))?;
+        let node = artifact("check.txt");
+        let task = node.id.clone();
+        plan.apply_batch(&id, vec![
+            PlanAction::AddNode { node },
+            PlanAction::SetStatus { id: task.clone(), status: PlanNodeStatus::Ready, reason: None },
+        ], "owner", plan.revision()).map_err(ctx("ready"))?;
+        let ready = plan.current().map_err(ctx("snapshot"))?;
+        let source = ready.revision;
+        let work = artifact_work_id(&id, &task, source, &template.base_revision).map_err(ctx("work id"))?;
+        let contract = contract_from_node(&ready.nodes[0], template.base_revision.clone(), source);
+        let input = node_payload(id.as_str(), &ready.nodes[0], source, 0, &contract)
+            .map_err(ctx("input"))?;
+        ensure_job_admitted(&jobs, &template, &work, input, id.as_str(), &task)
+            .map_err(ctx("stage"))?;
+        let ApprovalActor::Operator { id: actor } = template.submitter() else {
+            return Err(crate::test_support::TestError::Missing("operator"));
+        };
+        plan.apply_batch(&id, assignment_actions(&task, &work, 0, actor), actor, source)
+            .map_err(ctx("commit assignment before crash"))?;
+        let recovered = PlanJobBridge::recover_pending_admissions(&plan, &jobs, template.now)
+            .map_err(ctx("generic recovery"))?;
+        assert!(recovered.is_empty());
+        let resume = |request: &JobAdmissionTemplate| PlanJobBridge::admit_artifact_verification(
+            &plan, &jobs, &id, &task, plan.revision(), |revision| {
+                assert_eq!(revision, source.value());
+                Ok(request.clone())
+            },
+        );
+        let mut other = template.clone();
+        other.base_revision = RepoRevision("other-project".into());
+        let foreign = artifact_work_id(&id, &task, source, &other.base_revision)
+            .map_err(ctx("other project"))?;
+        assert_ne!(work, foreign);
+        assert!(resume(&other).is_err());
+        assert_eq!(jobs.get(&work).map_err(ctx("pending"))?.job.state, JobState::Pending);
+        assert_eq!(resume(&template).map_err(ctx("resume"))?, work);
+        assert_eq!(jobs.get(&work).map_err(ctx("ready"))?.job.state, JobState::Ready);
+        Ok(())
+    }
+
+    #[test]
+    fn committed_artifact_outbox_recovers_once_after_approval_and_independent_reread() -> TestResult {
+        let mut template = admission_template()?;
+        template.now = jiff::Timestamp::now();
+        let tenant = template.scope.tenant().clone();
+        let workspace = template.scope.workspace().clone();
+        let dir = tempfile::tempdir().map_err(ctx("workspace"))?;
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).map_err(ctx("mkdir"))?;
+        let path = root.join("check.txt");
+        let registry = WorkspaceRegistry::build(dir.path(), [WorkspaceRegistration {
+            tenant: tenant.clone(), workspace: workspace.clone(), root: "repo".into(),
+        }]).map_err(ctx("workspace registry"))?;
+        let sandbox = SandboxSpec::from_resolved(
+            registry.resolve(&tenant, &workspace).map_err(ctx("scope"))?,
+            PermissionSet::from_policy([Permission::ReadWorkspace]),
+        );
+        let plan = InMemoryPlanStore::new();
+        let id = plan_id("verify-artifact")?;
+        plan.create_for_tenant(id.clone(), "verify".into(), Some(tenant), "owner")
+            .map_err(ctx("create"))?;
+        let node = artifact("check.txt");
+        let task = node.id.clone();
+        plan.apply_batch(&id, vec![
+            PlanAction::AddNode { node },
+            PlanAction::SetStatus { id: task.clone(), status: PlanNodeStatus::Ready, reason: None },
+        ], "owner", plan.revision()).map_err(ctx("ready"))?;
+        let (jobs, _store_dir) = temp_job_store()?;
+        let source = plan.revision();
+        template.base_revision = PlanJobBridge::artifact_base(
+            &root, &template.scope, id.as_str(), task.as_str(), source.value(),
+        ).map_err(ctx("root pin"))?;
+        assert!(PlanJobBridge::admit_ready_nodes(&plan, &jobs, &template, "owner").is_err());
+        let work = PlanJobBridge::admit_artifact_verification(
+            &plan, &jobs, &id, &task, source, |_| Ok(template.clone()),
+        ).map_err(ctx("admit"))?;
+        let claim = jobs.claim(&work, &harw_session_store::ClaimRequest {
+            worker_id: "worker".into(), lease_ttl: jiff::SignedDuration::from_secs(60),
+            now: jiff::Timestamp::now(),
+        }).map_err(ctx("claim"))?;
+        let mut usage = claim.job.usage.clone();
+        claim.job.budget.charge_tool_call(&mut usage).map_err(ctx("budget"))?;
+        jobs.record_usage(&work, &claim.token, &usage).map_err(ctx("reserve"))?;
+        let revision = plan.revision();
+        assert!(PlanJobBridge::on_job_completed_claimed(
+            &plan, &jobs, &claim.token, &task, 0, "assumed", "observer",
+            crate::offset_from_timestamp(jiff::Timestamp::now()),
+        ).is_err());
+        let observe = || PlanJobBridge::verify_artifact_claim(
+            &plan, &jobs, &claim, &sandbox, &task, revision, "observer",
+        );
+        let publish = || PlanJobBridge::publish_artifact_result(
+            &plan, &jobs, &sandbox, &task, &work, "observer", "worker",
+        );
+        std::fs::write(&path, b"wrong").map_err(ctx("wrong bytes"))?;
+        assert!(observe().is_err());
+        std::fs::write(&path, b"expected").map_err(ctx("expected bytes"))?;
+        let alias = root.join("alias.txt");
+        std::fs::hard_link(&path, &alias).map_err(ctx("shared inode"))?;
+        assert!(observe().is_err());
+        std::fs::remove_file(alias).map_err(ctx("remove alias"))?;
+        let result = observe().map_err(ctx("observed"))?;
+        assert!(publish().is_err());
+        assert_eq!(plan.revision(), revision);
+        jobs.complete(&work, &harw_session_store::CompleteRequest {
+            token: claim.token.clone(), completed_at: jiff::Timestamp::now(),
+            outcome: harw_job_runtime::JobOutcome::Succeeded { result },
+        }).map_err(ctx("commit outbox"))?;
+        assert!(observe().is_err());
+        plan.set_approval(&id, PlanApproval::Proposed, "owner").map_err(ctx("withdraw"))?;
+        assert!(publish().is_err());
+        plan.set_approval(&id, PlanApproval::Confirmed, "owner").map_err(ctx("confirm"))?;
+        std::fs::write(&path, b"changed").map_err(ctx("changed"))?;
+        assert!(publish().is_err());
+        assert_eq!(plan.revision(), revision);
+        std::fs::write(&path, b"expected").map_err(ctx("restore"))?;
+        assert!(PlanJobBridge::publish_artifact_result(
+            &plan, &jobs, &sandbox, &task, &work, "other-observer", "worker",
+        ).is_err());
+        assert!(PlanJobBridge::publish_artifact_result(
+            &plan, &jobs, &sandbox, &task, &work, "observer", "other-worker",
+        ).is_err());
+        publish().map_err(ctx("recover outbox"))?;
+        let published = plan.current().map_err(ctx("published plan"))?;
+        publish().map_err(ctx("replay"))?;
+        assert_eq!(plan.revision(), published.revision);
+        let record = jobs.get(&work).map_err(ctx("terminal record"))?;
+        let receipt = |job: &StoredJob| PlanJobBridge::artifact_receipt(&published, &published.nodes[0], job);
+        assert!(receipt(&record).is_some());
+        assert!(PlanJobBridge::matches_admission(&published, &published.nodes[0], &record));
+        let mut foreign = record.clone();
+        foreign.lease_epoch += 1;
+        assert!(receipt(&foreign).is_none());
+        let mut foreign = record.clone();
+        foreign.job.attempts += 1;
+        assert!(receipt(&foreign).is_none());
+        let mut fabricated = record.clone();
+        if let Some(done) = fabricated.completion.as_mut() {
+            done.outcome = harw_job_runtime::JobOutcome::Succeeded { result: json!({"assistant":"done"}) };
+        }
+        assert!(receipt(&fabricated).is_none());
+        assert!(!PlanJobBridge::matches_admission(&published, &published.nodes[0], &fabricated));
+    }
+}
+
+impl PlanJobBridge {
+    /// Create a new proposed plan and explicitly select it for human review.
+    /// This operation never reads the target file or issues a job. A failure
+    /// after creation can leave an empty proposal. Never reuse an existing ID.
+    ///
+    /// # Errors
+    /// Rejects unsafe paths, unknown owners, collisions and approval races.
+    pub fn propose_artifact(
+        plans: &dyn PlanStore, scope: &JobScope, id: &PlanId, task: &TaskId,
+        path: &str, expected: ContentDigest,
+    ) -> Result<RevisionId, String> {
+        use harw_plan::{ContractRef, Criterion, PathOrSymbol, VerificationStep};
+        let ApprovalActor::Operator { id: actor } = scope.submitter() else {
+            return Err("A local operator is required".into());
+        };
+        if actor.trim().is_empty() || task.as_str().is_empty() || task.as_str().len() > 128
+            || !task.as_str().bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            || path.chars().any(char::is_control)
+        {
+            return Err("Invalid verification identity or path".into());
+        }
+        let objective = format!("Verify exact bytes of {path} against {expected}");
+        let node = PlanNode {
+            id: task.clone(), objective: objective.clone(), dependencies: Vec::new(),
+            input_contracts: vec![ContractRef::new(format!("{ARTIFACT_CONTRACT}{expected}"))],
+            output_contracts: Vec::new(), read_scope: vec![PathOrSymbol::Path(path.into())],
+            write_scope: Vec::new(), forbidden_scope: Vec::new(),
+            acceptance_criteria: vec![Criterion {
+                description: objective.clone(),
+                verification: vec![VerificationStep::Artifact { path: path.into() }],
+            }],
+            invalidation_conditions: Vec::new(), status: PlanNodeStatus::Draft,
+            evidence: Vec::new(), kind: PlanNodeKind::Verification, wave: None,
+            assignment: None, parent: None,
+            created_at: OffsetDateTime::UNIX_EPOCH, updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        if artifact_spec(&node) != Some((path, expected)) {
+            return Err("Unsupported artifact proposal".into());
+        }
+        let created = plans.create_proposed_for_tenant(
+            id.clone(), objective.clone(), Some(scope.tenant().clone()), actor,
+        ).map_err(|_| "Could not create a new proposed plan")?;
+        plans.switch_plan(id, actor)
+            .map_err(|_| "Proposal created but not selected. Inspect the proposal before continuing")?;
+        let batch = plans.apply_snapshot_checked(id, vec![
+            PlanAction::AddNode { node },
+            PlanAction::SetStatus { id: task.clone(), status: PlanNodeStatus::Ready, reason: None },
+        ], actor, created.revision, &|view, meta| {
+            if meta.archived || meta.approval != harw_plan::PlanApproval::Proposed
+                || view.tenant.as_ref() != Some(scope.tenant()) || view.goal_id.is_some()
+                || !view.nodes.is_empty() || view.goal_statement != objective
+            {
+                return Err(artifact_error("Proposal changed before attachment"));
+            }
+            Ok(())
+        }, &|| Ok(())).map_err(|_| "Proposal created but verification was not attached")?;
+        Ok(batch.revision)
+    }
+
+    /// Admit just the selected Ready artifact verifier. A second explicit
+    /// request may finish publishing an unchanged, still Pending binding
+    /// after a crash. It cannot issue another attempt or run a successor.
+    /// The caller resolves the template from local authority and the original
+    /// source revision. Nothing in this operation confirms a proposed plan.
+    ///
+    /// # Errors
+    /// Rejects any mismatch, missing approval, ambiguous or reused assignment.
+    /// Job staging is separate from the plan CAS. Pending alone cannot run.
+    pub fn admit_artifact_verification(
+        plan: &dyn PlanStore, jobs: &JobStore, id: &PlanId, task: &TaskId,
+        expected: RevisionId,
+        make_template: impl FnOnce(u64) -> Result<JobAdmissionTemplate, String>,
+    ) -> Result<WorkId, String> {
+        let current = plan.current().map_err(|_| "Active verification plan unavailable")?;
+        if &current.id != id || current.revision != expected || current.goal_id.is_some()
+            || current.nodes.iter().filter(|n| &n.id == task).count() != 1
+        {
+            return Err("Wrong verification plan, task or revision".into());
+        }
+        let node = find_node(&current, task).ok_or("Verification task unavailable")?;
+        if artifact_spec(node).is_none() || !node.evidence.is_empty() {
+            return Err("Expected one exact pinned artifact verification".into());
+        }
+        let fresh = node.status == PlanNodeStatus::Ready && node.assignment.is_none()
+            && graph::ready_nodes(&current).iter().any(|n| &n.id == task);
+        let source = if fresh {
+            expected.value()
+        } else if node.status == PlanNodeStatus::InProgress {
+            // Exactly two plan events bind this route. Any intervening edit
+            // changes the deterministic WorkId and invalidates recovery.
+            expected.value().checked_sub(2).ok_or("Missing source revision")?
+        } else {
+            return Err("Verification task is not ready".into());
+        };
+        let bound = source.checked_add(2).ok_or("Verification revision exhausted")?;
+        if source == 0 || bound == u64::MAX {
+            return Err("Invalid verification revision".into());
+        }
+        let template = make_template(source)?;
+        let ApprovalActor::Operator { id: actor } = template.submitter() else {
+            return Err("Verification requires the local operator".into());
+        };
+        if actor.trim().is_empty() || current.tenant.as_ref() != Some(template.scope.tenant()) {
+            return Err("Verification plan tenant does not match the operator scope".into());
+        }
+        let revision = RevisionId::new(source);
+        let work = artifact_work_id(id, task, revision, &template.base_revision)
+            .map_err(|_| "Invalid verification ID")?;
+        let assignment = Assignment {
+            worker: actor.clone(), attempt: 0, job: Some(work.as_str().to_owned()),
+        };
+        if !fresh && node.assignment.as_ref() != Some(&assignment) {
+            return Err("Cannot resume a foreign verification assignment".into());
+        }
+        let contract = contract_from_node(node, template.base_revision.clone(), revision);
+        let input = node_payload(id.as_str(), node, revision, 0, &contract)
+            .map_err(|_| "Invalid verification payload")?;
+        let pending = || -> Result<(), String> {
+            let record = jobs.get(&work).map_err(|_| "Missing staged verification")?;
+            if record.job.id != work || record.job.kind != JobKind::Custom(PLAN_NODE_JOB_KIND.into())
+                || record.job.state != JobState::Pending || record.job.attempts != 0
+                || record.revision != 0 || record.lease_epoch != 0 || record.lease.is_some()
+                || record.completion.is_some() || record.cancellation.is_some()
+                || record.job.usage != harw_job_runtime::BudgetUsage::default()
+                || record.job.retry != template.retry || record.job.budget != template.budget
+                || record.scope != template.scope || record.input != input
+            {
+                return Err("Staged verification does not match this admission".into());
+            }
+            Ok(())
+        };
+        let exact = |view: &Plan, meta: harw_plan::PlanMeta| {
+            if meta.archived || meta.approval != harw_plan::PlanApproval::Confirmed
+                || harw_plan::parent_progress::snapshot_digest(view)?
+                    != harw_plan::parent_progress::snapshot_digest(&current)?
+            {
+                return Err(artifact_error("Verification requires an active confirmed plan"));
+            }
+            Ok(())
+        };
+        plan.apply_snapshot_checked(id, Vec::new(), actor, expected, &exact, &|| Ok(()))
+            .map_err(|_| "Verification plan not confirmed or changed")?;
+        if fresh {
+            ensure_job_admitted(jobs, &template, &work, input.clone(), id.as_str(), task)
+                .map_err(|_| "Could not stage verification job")?;
+            pending()?;
+            plan.apply_snapshot_checked(
+                id, assignment_actions(task, &work, 0, actor), actor, expected, &exact, &|| Ok(()),
+            ).map_err(|_| "Verification assignment not confirmed")?;
+        }
+        pending()?;
+        plan.apply_snapshot_checked(
+            id, Vec::new(), actor, RevisionId::new(bound),
+            &|view, meta| {
+                let assigned = find_node(view, task).ok_or(harw_plan::PlanError::PlanNotFound)?;
+                if meta.archived || meta.approval != harw_plan::PlanApproval::Confirmed
+                    || view.tenant.as_ref() != Some(template.scope.tenant()) || view.goal_id.is_some()
+                    || assigned.assignment.as_ref() != Some(&assignment)
+                    || assigned.status != PlanNodeStatus::InProgress || !assigned.evidence.is_empty()
+                    || artifact_spec(assigned).is_none()
+                    || node_payload(id.as_str(), assigned, revision, 0, &contract)
+                        .map_err(|_| artifact_error("Invalid bound payload"))? != input
+                {
+                    return Err(artifact_error("Verification assignment changed"));
+                }
+                Ok(())
+            }, &|| Ok(()),
+        ).map_err(|_| "Bound verification no longer confirmed")?;
+        publish_bound_job(plan, jobs, id.as_str(), task, &work, 0, template.now)
+            .map_err(|_| "Verification assignment publication not confirmed")?;
+        Ok(work)
     }
 }

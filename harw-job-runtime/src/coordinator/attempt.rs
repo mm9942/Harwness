@@ -83,6 +83,9 @@ pub struct AttemptRecord<I> {
     pub runner_id: RunnerId,
     /// Fencing epoch of the claim.
     pub epoch: u64,
+    /// Present only on the exact sealed, reviewed Python attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_commitment: Option<harw_types::ContentDigest>,
     /// Current lifecycle state.
     pub state: LifecycleState,
     /// Every validated transition, in order.
@@ -137,6 +140,7 @@ impl<I> AttemptRecord<I> {
             attempt_id,
             runner_id,
             epoch,
+            python_commitment: None,
             state: claim.target_state(),
             transitions: vec![claim],
             identity: None,

@@ -1,6 +1,6 @@
 [package]
 name = "harw-tool-python"
-description = "Host-only Workbench review preparation for structured Python plans"
+description = "Read-only structured Python planning and separate host review preparation"
 publish.workspace = true
 version.workspace = true
 edition.workspace = true
@@ -8,7 +8,15 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+supervised-worker = ["dep:harw-protocol", "dep:harw-job-runtime", "dep:harw-job-store", "dep:jiff", "dep:tokio"]
+
 [dependencies]
+harw-protocol = { path = "../harw-protocol", optional = true }
+harw-job-runtime = { path = "../harw-job-runtime", optional = true }
+harw-job-store = { path = "../harw-job-store", optional = true }
+jiff = { workspace = true, optional = true }
+tokio = { version = "1", features = ["rt"], optional = true }
 harw-authority = { path = "../harw-authority" }
 harw-job-core = { path = "../harw-job-core" }
 harw-knowledge = { path = "../harw-knowledge" }
@@ -16,8 +24,7 @@ harw-python-core = { path = "../harw-python-core" }
 harw-session-store = { path = "../harw-session-store" }
 harw-tools = { path = "../harw-tools" }
 harw-types = { path = "../harw-types" }
-
-[dev-dependencies]
+harw-extension-api = { path = "../harw-extension-api" }
 serde_json.workspace = true
 
 [lints]

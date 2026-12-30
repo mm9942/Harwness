@@ -1,0 +1,17 @@
+schema = "harwness.family/v1"
+id = "harwness.family.assigned-read@1"
+version = "1.0.0"
+name = "Assigned Workspace Read"
+invariants = ["workers_are_read_only", "children_never_pause", "findings_carry_sources"]
+
+[universe]
+capabilities = ["fs.read"]
+
+[orchestrators]
+allowed = ["harwness.agent.assigned-read-supervisor@1"]
+
+[workers]
+allowed = ["harwness.agent.assigned-reader@1"]
+
+[defaults]
+return_contract = "harwness.return.envelope@1"

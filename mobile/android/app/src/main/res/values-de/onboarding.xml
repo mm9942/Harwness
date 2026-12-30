@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="onboarding_title">Willkommen bei %1$s</string>
+    <string name="onboarding_intro_locale">de</string>
     <string name="onboarding_intro">Wähle, wie du starten möchtest. Du kannst die Einrichtung überspringen und später in den Einstellungen fortsetzen.</string>
     <string name="onboarding_connect_title">Mit deinem Rechner oder Server verbinden</string>
     <string name="onboarding_connect_detail">Kopple die App per QR-Code oder Profil mit %1$s auf deinem Rechner oder Server. Dort laufen Agenten, Jobs, Codex und Claude.</string>

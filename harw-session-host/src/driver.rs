@@ -72,6 +72,11 @@ pub enum DriverEvent {
 
 /// Non-blocking sink for driver events of one session.
 pub trait EventSink: Send + Sync {
+    /// Available only on a live authenticated creator attachment.
+    fn work_origin(&self, _input: &TurnInput) -> Option<crate::host::HostedWorkOrigin> {
+        None
+    }
+
     /// Optional observation for this precise queued input. A sink without
     /// authenticated host provenance stays silent.
     fn work_audit(&self, _input: &TurnInput) -> Option<harw_tools::executor::WorkAudit> {

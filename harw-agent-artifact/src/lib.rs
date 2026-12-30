@@ -138,3 +138,37 @@ pub use transport::{
 
 #[cfg(test)]
 mod test_support;
+
+/// Native entry point bound by the compiler-generated agent attribute.
+pub struct NativeRegistration {
+    /// Fully qualified definition ID.
+    pub id: &'static str,
+    /// Closed role label.
+    pub role: &'static str,
+    /// Full version of the generated package.
+    pub version: &'static str,
+    /// Compiler-pinned artifact digest.
+    pub digest: &'static str,
+}
+
+impl NativeRegistration {
+    /// Invoke only the entry point bound to these exact bytes and root.
+    #[must_use]
+    pub fn launch(&self, bytes: &[u8], entry: fn() -> std::process::ExitCode) -> std::process::ExitCode {
+        let Ok(artifact) = Artifact::from_bytes(bytes) else {
+            return std::process::ExitCode::FAILURE;
+        };
+        let Ok(bundle) = Bundle::from_artifact(&artifact) else {
+            return std::process::ExitCode::FAILURE;
+        };
+        let ir = &bundle.header.ir;
+        if artifact.digest().to_hex() != self.digest || bundle.header.root != self.id
+            || ir.get("id").and_then(serde_json::Value::as_str) != Some(self.id)
+            || ir.get("role").and_then(serde_json::Value::as_str) != Some(self.role)
+            || ir.get("version").and_then(serde_json::Value::as_str) != Some(self.version)
+        {
+            return std::process::ExitCode::FAILURE;
+        }
+        entry()
+    }
+}

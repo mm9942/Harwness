@@ -44,7 +44,9 @@ pub fn dirty(graph: &[Unit<'_>], changed: &[u32]) -> Result<Vec<u32>, GraphError
     Ok(order)
 }
 
-#[derive(Clone, Copy)]
+pub mod required;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target { Html, ReactData }
 
 /// Version 1, target, owner-supplied digests, big-endian byte count, payload.

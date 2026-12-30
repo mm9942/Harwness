@@ -1,37 +1,29 @@
-//! Outcome-Zyklus über Fakten (X5): `OutcomeTracker` an der Fakten-Rückmeldung.
+//! Review-Zyklus über beobachtete Faktenlieferungen.
 //!
-//! Ein Fakt, der geliefert wurde, bekommt eine vorgemerkte Prüfung
-//! ([`PendingOutcomeCheck`], Frist [`OUTCOME_WINDOW_DAYS`]). Beim nächsten
-//! Konsolidierungslauf wird sie anhand der Rückmeldung (`used`/`corrected`,
-//! siehe `FactStore::feedback`) aufgelöst:
-//!
-//! - genutzt (≥ [`CONFIRM_MIN_USED`]) und nie korrigiert → `Confirmed`, die
-//!   Konfidenz steigt leicht ([`CONFIDENCE_STEP`], höchstens
-//!   [`CONFIDENCE_CEILING`]);
-//! - öfter korrigiert als genutzt → `Refuted` (Demotion übernimmt der
-//!   reguläre Verfall, siehe `FactStore::decay`);
-//! - Frist ohne eindeutige Rückmeldung → `Inconclusive` (`auto_close_overdue`).
-//!
-//! Der Zustand liegt als `outcomes.json` neben den Fakten (nur Fakt-Namen und
-//! Verdikte, kein Inhalt). Eine unlesbare Datei beginnt leer (best-effort).
+//! Wortübereinstimmungen in Antworten, erkannte Korrekturformulierungen
+//! und zeitlich folgende Werkzeugresultate sind Hinweise zur Prüfung, keine
+//! unabhängigen Belege für Wahrheit, Wirkung oder Kausalität. Die früher
+//! aus diesen Zählern erzeugten Confirmed/Refuted-Einträge bleiben in der
+//! Historie, dürfen aber nicht als verifizierte Outcomes zurückgegeben werden.
+//! Offene Prüfungen ohne unabhängigen Nachweis schließen nur Inconclusive.
+//! Dieser Zyklus verändert keine gespeicherte Fakten-Konfidenz.
 
 use std::path::{Path, PathBuf};
 
 use time::OffsetDateTime;
 
-use crate::epistemic::OutcomeVerdict;
-use crate::facts::{FactStore, Feedback};
-use crate::outcome_tracker::{OutcomeReport, OutcomeTracker, PendingOutcomeCheck};
+use crate::facts::FactStore;
+use crate::outcome_tracker::{OutcomeTracker, PendingOutcomeCheck, VerdictStats};
 
 /// Dateiname des Tracker-Zustands in der Fakten-Wurzel.
 pub const OUTCOMES_FILE: &str = "outcomes.json";
 /// Beobachtungsfenster bis zur automatischen Auflösung (Tage).
 pub const OUTCOME_WINDOW_DAYS: i64 = 14;
-/// Mindestzahl Nutzungen für `Confirmed`.
+/// Historische Heuristik-Schwelle; keine Bestätigung.
 pub const CONFIRM_MIN_USED: u64 = 2;
-/// Konfidenzzuwachs je bestätigtem Fakt.
+/// Historischer Konfidenzschritt; wird nicht mehr automatisch angewandt.
 pub const CONFIDENCE_STEP: f32 = 0.05;
-/// Obergrenze, bis zu der Bestätigung die Konfidenz anhebt.
+/// Historische Obergrenze; keine autorisierte Evidenz-Regel.
 pub const CONFIDENCE_CEILING: f32 = 0.95;
 /// So lange bleiben aufgelöste Reports in der History (Tage).
 const HISTORY_MAX_AGE_DAYS: i64 = 90;
@@ -41,9 +33,9 @@ const HISTORY_MAX_AGE_DAYS: i64 = 90;
 pub struct OutcomeCycleReport {
     /// Neu vorgemerkte Prüfungen.
     pub tracked: usize,
-    /// Als bestätigt aufgelöst.
+    /// Verifizierte Bestätigungen; dieser beobachtende Zyklus liefert keine.
     pub confirmed: usize,
-    /// Als widerlegt aufgelöst.
+    /// Verifizierte Widerlegungen; dieser beobachtende Zyklus liefert keine.
     pub refuted: usize,
     /// Per Fristablauf ohne klares Ergebnis geschlossen.
     pub inconclusive: usize,
@@ -64,23 +56,15 @@ fn save(memories_root: &Path, tracker: &OutcomeTracker) {
     let Ok(bytes) = serde_json::to_vec(tracker) else {
         return;
     };
-    if let Err(error) = std::fs::write(state_path(memories_root), bytes) {
+    if let Err(error) = harw_fsutil::write_atomic(
+        &state_path(memories_root), &bytes, harw_fsutil::AtomicWriteOptions::private(),
+    ) {
         tracing::warn!(%error, "memory.outcomes.save_failed");
     }
 }
 
-fn decide(feedback: &Feedback) -> Option<OutcomeVerdict> {
-    if feedback.corrected > feedback.used {
-        Some(OutcomeVerdict::Refuted)
-    } else if feedback.used >= CONFIRM_MIN_USED && feedback.corrected == 0 {
-        Some(OutcomeVerdict::Confirmed)
-    } else {
-        None
-    }
-}
-
-/// Führt einen Zyklus aus (best-effort, schreibt höchstens `outcomes.json` und
-/// die Konfidenz bestätigter Fakten).
+/// Führt einen beobachtenden Zyklus aus (best-effort). Nur der lokale
+/// Review-Zustand wird geschrieben, nicht die Fakten selbst.
 pub fn run_outcome_cycle(
     store: &FactStore,
     memories_root: &Path,
@@ -101,35 +85,16 @@ pub fn run_outcome_cycle(
         }
         tracker.track(PendingOutcomeCheck {
             signal_id: name.clone(),
-            context: "geliefert in einer Sitzung".to_owned(),
+            context: "beobachtete Lieferung; unabhängige Prüfung offen".to_owned(),
             applied_at: now,
             deadline: now + time::Duration::days(OUTCOME_WINDOW_DAYS),
         });
         report.tracked += 1;
     }
 
-    // 2. Entscheidbare Prüfungen auflösen.
-    let pending_names: Vec<String> = tracker.pending.keys().cloned().collect();
-    for name in pending_names {
-        let Some((_, fb)) = feedback.iter().find(|(n, _)| n == &name) else {
-            continue;
-        };
-        let Some(verdict) = decide(fb) else { continue };
-        tracker.report(OutcomeReport {
-            signal_id: name.clone(),
-            verdict,
-            note: None,
-            reported_at: now,
-        });
-        match verdict {
-            OutcomeVerdict::Confirmed => {
-                report.confirmed += 1;
-                bump_confidence(store, &name, now);
-            }
-            OutcomeVerdict::Refuted => report.refuted += 1,
-            OutcomeVerdict::Inconclusive => {}
-        }
-    }
+    // 2. Kein Confirmed/Refuted aus Name, Worttreffern oder Häufigkeit.
+    // Es gibt hier weder einen ausgewählten Beleg noch dessen Revision und
+    // unabhängige aktuelle Prüfung. Behauptung und Beobachtung bleiben getrennt.
 
     // 3. Überfälliges ohne Ergebnis schließen, Altes aus der History werfen.
     report.inconclusive = tracker.auto_close_overdue(now, "Frist ohne eindeutige Rückmeldung");
@@ -138,24 +103,24 @@ pub fn run_outcome_cycle(
     report
 }
 
-fn bump_confidence(store: &FactStore, name: &str, now: OffsetDateTime) {
-    let Ok(Some(mut fact)) = store.read(name) else {
-        return;
-    };
-    if fact.confidence >= CONFIDENCE_CEILING {
-        return;
-    }
-    fact.confidence = (fact.confidence + CONFIDENCE_STEP).min(CONFIDENCE_CEILING);
-    fact.updated = now;
-    if let Err(error) = store.write(&fact) {
-        tracing::warn!(%error, "memory.outcomes.bump_failed");
-    }
+/// Die unveränderten historischen Heuristik-Verdikte zur Diagnose.
+/// Nicht als Beleg, Training-Label oder Konfidenz zu verwenden.
+#[must_use]
+pub fn legacy_heuristic_verdict_stats(memories_root: &Path) -> VerdictStats {
+    load(memories_root).verdict_stats()
 }
 
-/// Aggregierte Verdikte aus `outcomes.json` (leer, wenn die Datei fehlt).
+/// Keine Bestätigung/Widerlegung ist aus der name-basierten Historie
+/// verifizierbar. Geschlossene Altfälle gelten epistemisch als unbestimmt;
+/// die ursprünglichen Einträge bleiben unverändert in der Roh-Historie.
 #[must_use]
-pub fn verdict_stats(memories_root: &Path) -> crate::outcome_tracker::VerdictStats {
-    load(memories_root).verdict_stats()
+pub fn verdict_stats(memories_root: &Path) -> VerdictStats {
+    let old = legacy_heuristic_verdict_stats(memories_root);
+    VerdictStats {
+        confirmed: 0,
+        refuted: 0,
+        inconclusive: old.inconclusive.saturating_add(old.confirmed).saturating_add(old.refuted),
+    }
 }
 
 #[cfg(test)]
@@ -189,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn feedback_resolves_pending_checks_and_confirmation_raises_confidence() -> TestResult {
+    fn feedback_does_not_resolve_truth_or_change_confidence() -> TestResult {
         let (store, root) = store("cycle")?;
         let now = OffsetDateTime::now_utc();
         for name in ["good-fact", "bad-fact", "quiet-fact"] {
@@ -207,32 +172,62 @@ mod tests {
         store
             .record_corrected(&["bad-fact"])
             .map_err(ctx("corrected"))?;
+        let snapshots = ["good-fact", "bad-fact", "quiet-fact"].map(|name|
+            std::fs::read(root.join("facts").join(format!("{name}.md"))));
         let second = run_outcome_cycle(&store, &root, now);
         assert_eq!(
             (second.confirmed, second.refuted, second.tracked),
-            (1, 1, 0)
+            (0, 0, 0)
         );
         let good = store
             .read("good-fact")
             .map_err(ctx("read"))?
             .map(|f| f.confidence);
-        assert!(good.is_some_and(|c| (c - 0.65).abs() < 0.001), "{good:?}");
+        assert!(good.is_some_and(|c| (c - 0.6).abs() < 0.001), "{good:?}");
+        for (name, before) in ["good-fact", "bad-fact", "quiet-fact"].into_iter().zip(snapshots) {
+            assert_eq!(std::fs::read(root.join("facts").join(format!("{name}.md")))
+                .map_err(ctx("read fact after review"))?, before.map_err(ctx("read original fact"))?);
+        }
 
-        // The undecided fact is closed as inconclusive once its window passed.
+        // All three remain unconfirmed until the review window expires.
         let later = now + time::Duration::days(OUTCOME_WINDOW_DAYS + 1);
         let third = run_outcome_cycle(&store, &root, later);
-        assert_eq!(third.inconclusive, 1);
+        assert_eq!(third.inconclusive, 3);
         let stats = verdict_stats(&root);
         assert_eq!(
             (stats.confirmed, stats.refuted, stats.inconclusive),
-            (1, 1, 1)
+            (0, 0, 3)
         );
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 
     #[test]
-    fn a_resolved_fact_is_not_tracked_again_and_a_corrupt_state_file_starts_empty() -> TestResult {
+    fn old_heuristic_verdicts_are_not_verified_outcomes() -> TestResult {
+        use crate::epistemic::OutcomeVerdict;
+        use crate::outcome_tracker::OutcomeReport;
+        let (_store, root) = store("legacy")?;
+        let now = OffsetDateTime::now_utc();
+        let mut tracker = OutcomeTracker::default();
+        for (signal, verdict) in [
+            ("good-fact", OutcomeVerdict::Confirmed), ("bad-fact", OutcomeVerdict::Refuted),
+        ] {
+            tracker.history.push(OutcomeReport {
+                signal_id: signal.to_owned(), verdict, note: None, reported_at: now,
+            });
+        }
+        save(&root, &tracker);
+        assert_eq!(legacy_heuristic_verdict_stats(&root),
+            VerdictStats { confirmed: 1, refuted: 1, inconclusive: 0 });
+        assert_eq!(verdict_stats(&root),
+            VerdictStats { confirmed: 0, refuted: 0, inconclusive: 2 });
+        assert_eq!(load(&root).history, tracker.history);
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn an_existing_review_is_not_tracked_again_and_a_corrupt_state_file_starts_empty() -> TestResult {
         let (store, root) = store("again")?;
         let now = OffsetDateTime::now_utc();
         store.record_usage(&["good-fact"]).map_err(ctx("usage"))?;
@@ -241,7 +236,7 @@ mod tests {
             .map_err(ctx("used"))?;
         let _ = run_outcome_cycle(&store, &root, now);
         let again = run_outcome_cycle(&store, &root, now);
-        assert_eq!(again.tracked, 0, "already resolved");
+        assert_eq!(again.tracked, 0, "still pending");
         std::fs::write(state_path(&root), b"not json").map_err(ctx("corrupt"))?;
         let recovered = run_outcome_cycle(&store, &root, now);
         assert_eq!(recovered.tracked, 1, "starts empty instead of failing");

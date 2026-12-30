@@ -51,6 +51,7 @@ internal class OwnerWindow private constructor(
     private val app: HarwApplication,
     private val ui: LifecycleOwner,
     private val registration: ReviewedRegistration,
+    private val installFence: ReviewedInstallFence,
 ) : LifecycleEventObserver, Closeable {
     private val caller = registration.caller
     private val correlation = registration.correlation
@@ -75,7 +76,8 @@ internal class OwnerWindow private constructor(
             if (!registration.correlation.isPin() || !registration.current() ||
                 ui.lifecycle.currentState != Lifecycle.State.RESUMED ||
                 app.existingConnection?.state?.value?.appOwnerScope() != registration.scope) return null
-            val window = OwnerWindow(app, ui, registration)
+            val observation = IncomingApp.observeReviewedInstall(app, registration.caller) ?: return null
+            val window = OwnerWindow(app, ui, registration, ReviewedInstallFence(observation))
             if (!offered.compareAndSet(null, window)) return null
             ui.lifecycle.addObserver(window)
             if (!window.live()) {
@@ -91,7 +93,8 @@ internal class OwnerWindow private constructor(
     private fun live(): Boolean = !ended.get() && offered.get() === this &&
         registration.caller == caller && registration.correlation == correlation &&
         registration.scope == scope && registration.current() &&
-        app.existingConnection?.state?.value?.appOwnerScope() == scope
+        installFence.accepts(IncomingApp.observeReviewedInstall(app, caller)) &&
+        app.existingConnection?.state?.value?.appOwnerScope() == scope && !ended.get()
 
     // One independent native decision for each operation. Even reads consume
     // a review. The correlation and caller's ephemeral token are not grants.
@@ -115,6 +118,7 @@ internal class OwnerWindow private constructor(
 
     override fun close() {
         if (!ended.compareAndSet(false, true)) return
+        installFence.retire()
         offered.compareAndSet(this, null)
         try {
             registration.revoke()
@@ -138,7 +142,10 @@ internal class OwnerWindow private constructor(
         val os = IncomingApp.capture(app, caller) ?: return JobReply.Denied
         if (!inUse.compareAndSet(false, true)) return JobReply.Denied
         try {
-            if (!live()) return JobReply.Denied
+            if (!installFence.accepts(os.observation) || !live()) {
+                close()
+                return JobReply.Denied
+            }
             if (call.op == Operation.OPEN) {
                 if (SystemClock.elapsedRealtime() - started !in 0L until 30_000L ||
                     !peer.compareAndSet(null, token)) return JobReply.Denied

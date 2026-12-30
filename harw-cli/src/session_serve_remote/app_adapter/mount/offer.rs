@@ -9,16 +9,29 @@ use harw_protocol::app_adapter::page::{
     offer::BrowserSourceOffer,
     offer_transport::{OfferCall, OfferChallenge, OfferReply, SealedBrowserOffer},
 };
-use harw_secrets::DekWrapper;
+use harw_secrets::{DekWrapper, LocalHpkeDekWrapper, PublicHpkeDekWrapper};
 use harw_types::{ContentDigest, ItemId, ReviewDecision};
 use std::{
     collections::BTreeMap,
-    sync::Mutex,
+    sync::{Mutex, atomic::{AtomicU8, Ordering}},
     time::{Duration, Instant},
 };
 type Digest = [u8; 32];
 pub(in crate::session_serve_remote) type OfferInspect = dyn Fn() -> Option<Digest> + Send + Sync;
 const MAX_INBOX: usize = 16;
+// The owner must transmit the exact approved ticket over its existing
+// authenticated installation channel before any wire challenge is admitted.
+// Dropping the owner ticket immediately retires even an in-flight mailbox.
+#[derive(Default)]
+struct OfferLife(AtomicU8);
+impl OfferLife {
+    fn current(&self) -> bool { self.0.load(Ordering::Acquire) != 2 }
+    fn claim_delivery(&self) -> bool {
+        self.0.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+    fn delivered(&self) -> bool { self.0.load(Ordering::Acquire) == 1 }
+    fn retire(&self) { self.0.store(2, Ordering::Release); }
+}
 #[derive(Default)]
 pub(super) struct Inbox(Mutex<BTreeMap<Digest, Arc<Entry>>>);
 struct State {
@@ -40,21 +53,23 @@ struct Entry {
     generation: u32,
     revision: ContentDigest,
     state: Mutex<State>,
+    life: OfferLife,
 }
 impl Entry {
     fn live(&self) -> bool {
-        Instant::now() < self.deadline
+        self.life.current() && Instant::now() < self.deadline
             && self.visit.current()
             && self.owner.current().is_ok()
             && (self.inspect)() == Some(self.decision)
             && self.scope.recipient_matches(self.wrapper.as_ref())
             && self.wrapper.public_wrap_pin() == Some(self.challenge.recipient)
+            && self.life.current()
     }
 }
 impl Inbox {
     fn insert(&self, entry: Arc<Entry>) -> Result<(), HostError> {
         let mut rows = self.0.lock().map_err(|_| HostError::Revoked)?;
-        rows.retain(|_, e| Instant::now() < e.deadline);
+        rows.retain(|_, e| e.life.current() && Instant::now() < e.deadline);
         if rows.len() >= MAX_INBOX || rows.contains_key(&entry.challenge.visit) {
             return Err(HostError::Revoked);
         }
@@ -73,7 +88,7 @@ impl Inbox {
             .get(&call.visit())
             .cloned()
             .ok_or(HostError::Revoked)?;
-        if !entry.visit.same_connection(visit) || !entry.live() {
+        if !entry.visit.same_connection(visit) || !entry.life.delivered() || !entry.live() {
             return Err(HostError::Revoked);
         }
         // Decode ciphertext metadata only. The expensive signature/decryption
@@ -112,7 +127,7 @@ impl Inbox {
                 OfferReply::Accepted { receipt }
             }
         };
-        if !entry.live() {
+        if !entry.life.delivered() || !entry.live() {
             return Err(HostError::Revoked);
         }
         Ok(reply)
@@ -160,16 +175,54 @@ impl OfferPresentation {
 /// Private local owner handle. The opaque visit pin may be handed to the
 /// protected enrolled installation, never a generic tool or untrusted page.
 pub(in crate::session_serve_remote) struct OfferTicket(Arc<Entry>);
+/// Local, authenticated owner-channel handoff only. The wrapper is public-key
+/// custody: it cannot decrypt or export the gateway's seed. No job authority.
+pub(in crate::session_serve_remote) struct OfferDelivery {
+    pub association: harw_protocol::app_adapter::companion::Association,
+    pub visit: Digest,
+    /// Independently authenticated pin; not an authority from descriptor bytes.
+    pub recipient_pin: Digest,
+    pub recipient_descriptor: Vec<u8>,
+}
 impl OfferTicket {
-    pub(in crate::session_serve_remote) fn visit_pin(&self) -> Digest {
-        self.0.challenge.visit
+    /// A failed or cancelled handoff cannot be retried. The callback must be
+    /// supplied by the existing authenticated enrollment owner, not a model,
+    /// RPC handler or arbitrary caller-supplied route. The ticket is not a
+    /// bearer grant: the existing AppJobVisit and ML-DSA checks still apply.
+    pub(super) fn deliver_public(
+        &self, recipient: &LocalHpkeDekWrapper,
+        current: impl Fn() -> bool,
+        deliver: impl FnOnce(OfferDelivery) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        let e = &self.0;
+        let attempt = || {
+            if !current() || !e.live() || !e.scope.recipient_matches(recipient) ||
+                !e.life.claim_delivery() { return Err(HostError::Revoked); }
+            let pin = recipient.public_wrap_pin().ok_or(HostError::Revoked)?;
+            if pin != e.challenge.recipient { return Err(HostError::Revoked); }
+            let public = PublicHpkeDekWrapper::from_pinned(recipient.key_id(), recipient.key_generation(),
+                recipient.policy(), recipient.public_key_bytes().to_vec(), pin).map_err(|_| HostError::Revoked)?;
+            if !current() || !e.live() || !e.scope.recipient_matches(&public) { return Err(HostError::Revoked); }
+            let descriptor=public.encode_public_descriptor().map_err(|_|HostError::Revoked)?;
+            if !current() || !e.live() { return Err(HostError::Revoked); }
+            deliver(OfferDelivery { association: e.owner.registered_association().clone(),
+                visit: e.challenge.visit, recipient_pin:pin, recipient_descriptor:descriptor })?;
+            if !current() || !e.live() || !e.life.delivered() { return Err(HostError::Revoked); }
+            Ok(())
+        };
+        let result=attempt();
+        if result.is_err() { e.life.retire(); }
+        result
     }
     pub(in crate::session_serve_remote) fn ready(&self) -> bool {
-        self.0.live() && self.0.state.lock().is_ok_and(|s| s.queued.is_some())
+        self.0.life.delivered() && self.0.live() && self.0.state.lock().is_ok_and(|s| s.queued.is_some())
     }
 }
+impl Drop for OfferTicket {
+    fn drop(&mut self) { self.0.life.retire(); }
+}
 impl Issuer {
-    fn source_current(
+    pub(super) fn source_current(
         &self,
         visit: &AppJobVisit,
         session: &SessionId,
@@ -314,6 +367,7 @@ impl Issuer {
                     session,
                     generation,
                     revision,
+                    life: OfferLife::default(),
                     state: Mutex::new(State {
                         pending: Some(pending),
                         issued: false,
@@ -326,6 +380,16 @@ impl Issuer {
             })
             .ok_or(HostError::Revoked)?
     }
+    /// Ticket handoff is a local-owner operation, outside wire handling. It
+    /// rechecks the exact host/member/session/Workbench revision before and
+    /// after the authenticated installer-channel callback.
+    pub(super) fn deliver_browser_offer(
+        &self, ticket: &OfferTicket, recipient: &LocalHpkeDekWrapper,
+        deliver: impl FnOnce(OfferDelivery) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        let e=&ticket.0;
+        ticket.deliver_public(recipient, || self.source_current(&e.visit, &e.session, e.generation, e.revision), deliver)
+    }
     /// Call on the local owner worker only after the mailbox acknowledges
     /// ciphertext. Recheck actual host/member/session/owner before and after
     /// expensive crypto; never hold the inbox or membership lock during it.
@@ -333,9 +397,9 @@ impl Issuer {
         &self,
         ticket: OfferTicket,
     ) -> Result<BrowserSourceOffer, HostError> {
-        let e = ticket.0;
+        let e = ticket.0.clone();
         let current = || {
-            (e.live() && self.source_current(&e.visit, &e.session, e.generation, e.revision))
+            (e.life.delivered() && e.live() && self.source_current(&e.visit, &e.session, e.generation, e.revision))
                 .then_some(e.scope)
         };
         if current().is_none() {
@@ -361,5 +425,23 @@ impl Issuer {
         pending
             .open(signed, e.wrapper.as_ref(), current)
             .map_err(|_| HostError::Revoked)
+    }
+}
+
+#[cfg(test)]
+mod life_tests {
+    use super::*;
+    #[test]
+    fn wire_delivery_is_single_use_and_retirement_wins() {
+        let life=OfferLife::default();assert!(life.current());assert!(!life.delivered());
+        assert!(life.claim_delivery());assert!(life.delivered());assert!(!life.claim_delivery());
+        life.retire();assert!(!life.current());assert!(!life.delivered());assert!(!life.claim_delivery());
+    }
+    #[test]
+    fn concurrent_delivery_claims_only_once() {
+        let life=Arc::new(OfferLife::default());let barrier=Arc::new(std::sync::Barrier::new(16));
+        let handles:Vec<_>=(0..16).map(|_|{let l=life.clone();let b=barrier.clone();std::thread::spawn(move||{b.wait();l.claim_delivery()})}).collect();
+        assert_eq!(handles.into_iter().map(|h|h.join().unwrap()).filter(|x|*x).count(),1);
+        life.retire();assert!(!life.delivered());
     }
 }

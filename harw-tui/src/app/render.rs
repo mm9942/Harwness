@@ -134,13 +134,14 @@ impl<'a> MissionContent<'a> {
             .live_source(&app.monitoring.agent_monitor, now);
         let tool_started = source.and_then(|(live, _)| app.monitoring.mission.tool_started(live));
         let activity = app.monitoring.jobs_ui.work_driver.as_ref();
+        let history = super::jobs_glue::command_history(app);
         let active_work_driver = activity.filter(|activity| {
             activity.is_active()
                 && !source.is_some_and(|(_, pinned)| pinned)
                 && app.monitoring.mission.live_detail_agent().is_none()
         });
         let live = match active_work_driver {
-            Some(activity) => live_window::work_driver_view(activity, app.theme),
+            Some(activity) => live_window::work_driver_view(activity, history, app.theme),
             None => live_window::view(
                 source,
                 tool_started,
@@ -166,7 +167,14 @@ impl<'a> MissionContent<'a> {
             tool_started,
             live,
             finished,
-            work_driver: activity.map(super::jobs_glue::work_driver_line),
+            work_driver: activity.map(|activity| {
+                let mut line = super::jobs_glue::work_driver_line(activity);
+                if let Some(history) = history {
+                    line.push_str(" · ");
+                    line.push_str(history);
+                }
+                line
+            }),
             work_driver_body: active_work_driver.is_some(),
             now,
         }
@@ -510,6 +518,23 @@ fn draw_cards(
                 theme,
                 focus == PaneFocus::Agents,
             );
+            // Durable samples own no hit targets and never enter the
+            // process-job selection or the stop command.
+            let jobs = jobs.map(|mut area| {
+                for sample in super::jobs_glue::plan_jobs::lines(app) {
+                    if area.height <= 3 {
+                        break;
+                    }
+                    let line = crate::status_line::fit_width(sample, usize::from(area.width));
+                    ratatui::widgets::Widget::render(
+                        Paragraph::new(line).style(style::dim_style(theme)),
+                        Rect { height: 1, ..area }, buf,
+                    );
+                    area.y = area.y.saturating_add(1);
+                    area.height -= 1;
+                }
+                area
+            });
             if let Some(jobs_area) = jobs {
                 jobs_window::render(
                     app.monitoring.agent_monitor.jobs(),

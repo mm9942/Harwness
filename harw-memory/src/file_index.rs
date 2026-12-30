@@ -329,6 +329,8 @@ fn parse_last_seen(entry: &FileKnowledge) -> OffsetDateTime {
 pub struct FileKnowledgeIndex {
     /// `<memories_root>/files/`.
     dir: PathBuf,
+    #[cfg(unix)]
+    anchor: fs::File,
     /// Serialisiert Schreibzugriffe prozessintern.
     write_lock: Mutex<()>,
 }
@@ -342,22 +344,25 @@ impl FileKnowledgeIndex {
     /// Rechte nicht gesetzt werden können.
     pub fn open(memories_root: &Path) -> MemoryResult<Self> {
         let dir = memories_root.join("files");
-        fs::create_dir_all(&dir).map_err(|e| MemoryError::Io {
-            path: dir.clone(),
-            source: e,
-        })?;
+        let fail = |source| MemoryError::Io { path: dir.clone(), source };
+        fs::create_dir_all(memories_root).map_err(fail)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-                MemoryError::Io {
-                    path: dir.clone(),
-                    source: e,
-                }
-            })?;
-        }
+        let anchor = {
+            use std::os::{fd::AsFd, unix::fs::PermissionsExt};
+            let root = harw_fsutil::open_dir_nofollow(memories_root).map_err(fail)?;
+            let name = Path::new("files");
+            harw_fsutil::mkdir_at(root.as_fd(), name, 0o700).map_err(fail)?;
+            let anchor = harw_fsutil::open_dir_at(root.as_fd(), name).map_err(fail)?;
+            harw_fsutil::ensure_owned_directory(&anchor).map_err(fail)?;
+            anchor.set_permissions(fs::Permissions::from_mode(0o700)).map_err(fail)?;
+            anchor
+        };
+        #[cfg(not(unix))]
+        fs::create_dir_all(&dir).map_err(fail)?;
         Ok(Self {
             dir,
+            #[cfg(unix)]
+            anchor,
             write_lock: Mutex::new(()),
         })
     }
@@ -366,19 +371,67 @@ impl FileKnowledgeIndex {
         self.dir.join("index.json")
     }
 
+    #[cfg(unix)]
+    fn check_anchor(&self) -> io::Result<()> {
+        use std::os::fd::AsFd;
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let root = harw_fsutil::open_dir_nofollow(self.dir.parent().ok_or_else(denied)?)?;
+        harw_fsutil::ensure_owned_directory(&self.anchor)?;
+        if !harw_fsutil::same_file_at(root.as_fd(), Path::new("files"), &self.anchor)? {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn read_bound_index(&self) -> io::Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        use std::os::{fd::AsFd, unix::fs::MetadataExt};
+        self.check_anchor()?;
+        let name = Path::new("index.json");
+        let file = match harw_fsutil::open_beneath(
+            self.anchor.as_fd(), name, harw_fsutil::OpenMode::read_only(),
+        ) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            opened => opened?,
+        };
+        harw_fsutil::ensure_private_regular(&file)?;
+        if file.metadata()?.nlink() != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut bytes = Vec::new();
+        (&file).read_to_end(&mut bytes)?;
+        if !harw_fsutil::same_file_at(self.anchor.as_fd(), name, &file)?
+            || file.metadata()?.nlink() != 1
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.check_anchor()?;
+        Ok(Some(bytes))
+    }
+
     fn read_index(&self) -> MemoryResult<IndexFile> {
         let path = self.index_path();
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| MemoryError::Serde {
-                context: "files/index.json lesen",
-                source: e,
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(IndexFile {
-                version: 1,
-                entries: Vec::new(),
-            }),
-            Err(e) => Err(MemoryError::Io { path, source: e }),
+        #[cfg(unix)]
+        let read = self.read_bound_index();
+        #[cfg(not(unix))]
+        let read = match fs::read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        };
+        let Some(bytes) = read.map_err(|source| MemoryError::Io { path: path.clone(), source })? else {
+            return Ok(IndexFile { version: 1, entries: Vec::new() });
+        };
+        let index: IndexFile = serde_json::from_slice(&bytes).map_err(|source| MemoryError::Serde {
+            context: "files/index.json lesen", source,
+        })?;
+        let mut paths = std::collections::HashSet::new();
+        if index.version != 1 || index.entries.len() > FILE_INDEX_MAX_ENTRIES
+            || index.entries.iter().any(|e| !paths.insert(e.path.as_str()))
+        {
+            return Err(MemoryError::Io { path, source: io::ErrorKind::InvalidData.into() });
         }
+        Ok(index)
     }
 
     fn write_index(&self, index: &IndexFile) -> MemoryResult<()> {
@@ -387,12 +440,21 @@ impl FileKnowledgeIndex {
             context: "files/index.json schreiben",
             source: e,
         })?;
-        harw_fsutil::write_atomic(
-            &path,
-            &bytes,
-            harw_fsutil::AtomicWriteOptions::with_mode(INDEX_FILE_MODE),
-        )
-        .map_err(|e| MemoryError::Io { path, source: e })
+        let opts = harw_fsutil::AtomicWriteOptions::with_mode(INDEX_FILE_MODE);
+        #[cfg(unix)]
+        let result = self.check_anchor().and_then(|()| {
+            use harw_fsutil::atomic::{AtomicWriteOutcome, write_atomic_at_with_outcome};
+            use std::os::fd::AsFd;
+            match write_atomic_at_with_outcome(
+                self.anchor.as_fd(), std::ffi::OsStr::new("index.json"), &bytes, opts,
+            )? {
+                AtomicWriteOutcome::Committed => Ok(()),
+                AtomicWriteOutcome::DurabilityUncertain(error) => Err(error),
+            }
+        });
+        #[cfg(not(unix))]
+        let result = harw_fsutil::write_atomic(&path, &bytes, opts);
+        result.map_err(|source| MemoryError::Io { path, source })
     }
 
     /// Fügt `entry` ein oder aktualisiert den bestehenden Eintrag für
@@ -529,6 +591,23 @@ mod tests {
         OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recall_index_refuses_redirected_files_and_replaced_directory() -> TestResult {
+        let root = tmp_root("redirect");
+        let index = FileKnowledgeIndex::open(&root).map_err(ctx("open"))?;
+        let path = root.join("files/index.json");
+        let outside = root.join("outside.json");
+        fs::write(&outside, br#"{"version":1,"entries":[]}"#).map_err(ctx("outside"))?;
+        std::os::unix::fs::symlink(&outside, &path).map_err(ctx("symlink"))?;
+        assert!(index.list().is_err());
+        fs::rename(root.join("files"), root.join("old")).map_err(ctx("move"))?;
+        fs::create_dir(root.join("files")).map_err(ctx("replacement"))?;
+        assert!(index.search(&["private".to_owned()], 1).is_err());
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     // -- is_secret_path / extract_file_knowledge ---------------------------

@@ -168,6 +168,92 @@ fn create_never_overwrites_an_existing_record() -> TestResult {
 }
 
 #[test]
+fn checked_creation_reports_refusal_visible_unsynced_and_durable_result_loss() -> TestResult {
+    use crate::record_store::CheckedCreateStage;
+    let temp = tempfile::tempdir()?;
+    let store = note_store(temp.path())?;
+    let refused = note("denied", 1);
+    let status = store.create_once_checked_report(&refused, || {
+        Err(StoreError::Io(io::Error::other("authority refused")))
+    });
+    assert!(matches!(status, Err(failure) if failure.stage == CheckedCreateStage::PredicateRefused));
+    assert!(matches!(store.load("denied"), Err(StoreError::NotFound { .. })));
+
+    let uncertain = note("linked", 2);
+    let status = store.create_once_checked_report_with_sync(&uncertain, || Ok::<(), StoreError>(()), |_| {
+        // This is the actual final name, after the actual no-clobber link.
+        assert_eq!(store.load("linked").map_err(io::Error::other)?, uncertain);
+        Err(io::Error::other("fixture: directory sync failed"))
+    });
+    assert!(matches!(status, Err(failure) if failure.stage == CheckedCreateStage::LinkedNotSynced));
+    // Visibility on this process is deliberately NOT a crash-durability receipt.
+    assert_eq!(store.load("linked")?, uncertain);
+    let checked = std::cell::Cell::new(false);
+    let status = store.create_once_checked_report(&uncertain, || {
+        checked.set(true);
+        Ok::<(), StoreError>(())
+    });
+    assert!(matches!(status, Err(failure) if failure.stage == CheckedCreateStage::BeforeLink
+        && matches!(&failure.error, StoreError::AlreadyExists { .. })));
+    assert!(!checked.get());
+
+    let committed = note("durable", 3);
+    store.create_once_checked_report(&committed, || Ok::<(), StoreError>(()))
+        .map_err(|failure| failure.error)?;
+    // Simulate losing the response after the store returned success. The
+    // observer may compare the exact existing request; it must not resubmit.
+    assert_eq!(store.load("durable")?, committed);
+    let different = note("durable", 4);
+    let status = store.create_once_checked_report(&different, || {
+        checked.set(true);
+        Ok::<(), StoreError>(())
+    });
+    assert!(matches!(status, Err(failure) if failure.stage == CheckedCreateStage::BeforeLink
+        && matches!(&failure.error, StoreError::AlreadyExists { .. })));
+    assert_eq!(store.load("durable")?, committed);
+    assert_ne!(store.load("durable")?, different);
+    assert!(!checked.get());
+    Ok(())
+}
+
+#[test]
+fn checked_once_creation_refuses_after_staging_and_keeps_quarantine_fence() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let store = note_store(temp.path())?;
+    let path = records_path(temp.path());
+    let row = note("checked", 7);
+    // Observe the actual synced staging file under the original ID lock.
+    let refused = store.create_once_checked(&row, || -> TestResult {
+        assert!(matches!(store.lock("checked"), Err(StoreError::Contended { .. })));
+        assert!(matches!(store.load("checked"), Err(StoreError::NotFound { .. })));
+        let staged = file_names(&path)?;
+        assert_eq!(staged.len(), 1);
+        assert!(staged[0].starts_with(".checked.") && staged[0].ends_with(".tmp"));
+        let staged_row: Note = serde_json::from_slice(&std::fs::read(path.join(&staged[0]))?)?;
+        assert_eq!(staged_row, row);
+        Err(TestError::Missing("publish authority"))
+    });
+    assert!(matches!(refused, Err(TestError::Missing("publish authority"))));
+    assert!(file_names(&path)?.is_empty());
+    assert!(matches!(store.load("checked"), Err(StoreError::NotFound { .. })));
+    // A refusal is not publication; an explicit new checked call is allowed.
+    store.create_once_checked(&row, || Ok::<(), StoreError>(()))?;
+    assert_eq!(store.load("checked")?, row);
+    assert_eq!(file_names(&path)?, ["checked.json"]);
+    let called = std::cell::Cell::new(false);
+    let check = || { called.set(true); Ok::<(), StoreError>(()) };
+    assert!(matches!(store.create_once_checked(&note("checked", 9), check),
+        Err(StoreError::AlreadyExists { .. })));
+    assert!(!called.get());
+    std::fs::write(path.join("checked.json"), b"invalid")?;
+    assert!(matches!(store.update_locked("checked", |_| Ok::<(), StoreError>(())),
+        Err(StoreError::Corrupt { .. })));
+    assert!(matches!(store.create_once_checked(&row, check), Err(StoreError::AlreadyExists { .. })));
+    assert!(!called.get());
+    Ok(())
+}
+
+#[test]
 fn missing_records_and_unsafe_ids_are_typed_errors() -> TestResult {
     let temp = tempfile::tempdir()?;
     let store = note_store(temp.path())?;
@@ -1001,5 +1087,69 @@ fn usage_survives_reclaim_and_is_visible_in_the_next_claim() -> TestResult {
     let second = store.claim_job(&work_id, &runner("runner-b")?, terms(60, later(expiry, 2)?))?;
 
     assert_eq!(second.job.usage, reported);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn bounded_source_reads_charge_actual_bytes_and_refuse_changed_or_oversized_records() -> TestResult {
+    use crate::bounded_source::{SourceReadBudget,SourceReadRefusal as E};
+    use std::{cell::Cell,fs,os::unix::fs::symlink};
+    let temp=tempfile::tempdir()?;
+    let store=note_store(temp.path())?;
+    let original=note("one",17);
+    store.create(&original)?;
+    store.write_sidecar("attempts","one",b"abcdef")?;
+    store.write_control("tip",b"tip")?;
+    let row_len=fs::metadata(records_path(temp.path()).join("one.json"))?.len();
+    let new=|n| SourceReadBudget::new(n).ok_or(TestError::Missing("budget"));
+    let budget=new(2*row_len+2*6+3+1)?;
+    let mut live=||true;
+    for _ in 0..2 {
+        assert_eq!(store.read_bounded_record("one",1024,&budget,&mut live),Ok(Some(original.clone())));
+        assert_eq!(store.read_bounded_sidecar("attempts","one",6,&budget,&mut live),Ok(Some(b"abcdef".to_vec())));
+    }
+    assert_eq!(store.read_bounded_control("tip",3,&budget,&mut live),Ok(Some(b"tip".to_vec())));
+    assert_eq!(budget.used_bytes(),2*row_len+15);
+    assert_eq!(store.read_bounded_control("absent",3,&budget,&mut live),Ok(None));
+    assert_eq!(store.read_bounded_control("tip",3,&budget,&mut live),Err(E::Budget));
+    assert!(!budget.available());
+    assert_eq!(budget.used_bytes(),2*row_len+15);
+    assert_eq!(store.read_bounded_record("one",1024,&budget,&mut live),Err(E::Denied));
+
+    // Refuse the known size before payload I/O; no sentinel outside the cap.
+    let short=new(row_len)?;
+    assert_eq!(store.read_bounded_record("one",1024,&short,&mut live),Err(E::Budget));
+    assert_eq!(short.used_bytes(),0);
+    // Prove cancellation after actual read retires even a complete document.
+    let first=new(1024)?;
+    let count=Cell::new(0);
+    let mut cancel=||{count.set(count.get()+1); count.get()<3};
+    assert_eq!(store.read_bounded_control("tip",3,&first,&mut cancel),Err(E::Denied));
+    assert_eq!(first.used_bytes(),3);
+    assert!(!first.available());
+
+    // Replace the name after the first actual read, before the EOF probe.
+    // The old descriptor may still be readable but it no longer binds tip.
+    let replaced=new(1024)?;
+    let calls=Cell::new(0);
+    let mut replace=||{
+        calls.set(calls.get()+1);
+        calls.get()!=3 || store.write_control("tip",b"new").is_ok()
+    };
+    assert_eq!(store.read_bounded_control("tip",3,&replaced,&mut replace),Err(E::Changed));
+    assert_eq!(replaced.used_bytes(),3);
+    assert!(!replaced.available());
+    assert_eq!(store.read_control("tip",3)?,Some(b"new".to_vec()));
+
+    let foreign=new(1024)?;
+    symlink(records_path(temp.path()).join("one.json"),temp.path().join("notes").join("link.json"))?;
+    assert!(store.read_bounded_control("link",1024,&foreign,&mut live).is_err());
+    assert_eq!(foreign.used_bytes(),0);
+    let malformed=new(1024)?;
+    fs::write(records_path(temp.path()).join("one.json"),b"{}")?;
+    assert_eq!(store.read_bounded_record("one",1024,&malformed,&mut live),Err(E::Invalid));
+    assert!(!malformed.available());
+    assert_eq!(fs::read(records_path(temp.path()).join("one.json"))?,b"{}");
     Ok(())
 }

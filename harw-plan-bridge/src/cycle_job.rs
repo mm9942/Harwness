@@ -44,6 +44,16 @@ pub struct IntentCycleJobInput {
 }
 
 impl IntentCycleJobInput {
+    fn execution_matches(&self, tokens: Option<u64>) -> bool {
+        use crate::cycle_spec::Execution;
+        match self.spec.execution {
+            Execution::Adaptive => true,
+            Execution::CompiledRead { .. } => self.personal_execution.is_none() && tokens.is_none(),
+            Execution::ScoredAdaptive { token_budget, minimum_sources } => minimum_sources > 0 && self.personal_execution.is_none()
+                && token_budget > 0 && Some(token_budget) == tokens,
+        }
+    }
+
     /// Decodes the established worker input for this exact stored job identity.
     pub fn from_job(record: &StoredJob) -> io::Result<Self> {
         if !is_intent_cycle_job(record) {
@@ -59,6 +69,9 @@ impl IntentCycleJobInput {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if input.schema_version != INTENT_CYCLE_INPUT_SCHEMA_VERSION
             || input.cycle_id != record.job.id.as_str()
+            || input.intent_id != format!("intent-{}", record.job.id.as_str())
+            || !input.execution_matches(record.job.budget.max_tokens)
+            || (needs_personal_launcher(record) && input.personal_execution.is_none())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -111,6 +124,7 @@ pub fn build_ready_cycle_job(
 ) -> CycleJobAdmissionResult<StoredJob> {
     if input.schema_version != INTENT_CYCLE_INPUT_SCHEMA_VERSION
         || input.cycle_id != work_id.as_str()
+        || !input.execution_matches(token_budget)
         || input.intent_id != format!("intent-{}", work_id.as_str())
         || input.requested_by.trim().is_empty()
         || input

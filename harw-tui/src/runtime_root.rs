@@ -1422,12 +1422,10 @@ fn build_root_runtime(
     // PL-97 R1: Darstellung der Reasoning-Zusammenfassungen (`[tui] reasoning`).
     app = app.with_reasoning_mode(assembly.config().harness.tui.reasoning);
     // Runde 5, Teil I: Live-Stream der Kind-Agenten (`[tui] child_stream`);
-    // Orchestrator-Erkennung über die Rollendefinitionen (eingebaut + lokal).
+    // Orchestrator-Erkennung über den aufgelösten Roster dieses Laufs.
     app = app.with_child_stream(
         assembly.config().harness.tui.child_stream.into(),
-        crate::child_stream::OrchestratorRoles::from_definitions(
-            assembly.config_agents().executable_agents.values(),
-        ),
+        crate::child_stream::OrchestratorRoles::from_roster(assembly.agent_roster()),
     );
     app = app.with_footer_counts(assembly.config().harness.tui.footer_counts);
     app = app.with_cell_aspect(assembly.config().harness.tui.cell_aspect);

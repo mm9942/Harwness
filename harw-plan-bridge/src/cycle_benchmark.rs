@@ -195,6 +195,103 @@ fn ratio_milli(part: usize, whole: usize) -> u32 {
     u32::try_from(scaled / denominator).unwrap_or(u32::MAX)
 }
 
+/// Optional scoring of a completed adaptive job. The sample unit is one
+/// approved criterion. Distinct paths and criterion IDs are counted once.
+/// A score is diagnostic, never permission to complete a goal.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Assessment {
+    Accepted(BenchmarkScore),
+    Rejected,
+    Abstained,
+}
+
+/// Score only the supported subset of the W03 metrics. No baseline is
+/// fabricated and no additional model call is made. Unknown usage or a
+/// claim without a deterministic proof abstains.
+#[must_use]
+pub fn assess_checkpoint(
+    spec: &crate::ReadOnlyCycleSpec,
+    plan: &crate::ReadOnlyCyclePlan,
+    checkpoint: &crate::CycleCheckpoint,
+    work: &harw_types::WorkId,
+    usage: &harw_job_core::BudgetUsage,
+) -> Assessment {
+    use crate::{EvidenceSourceKind, cycle_explorer::normalized};
+    let crate::cycle_spec::Execution::ScoredAdaptive { token_budget, minimum_sources } = spec.execution else {
+        return Assessment::Abstained;
+    };
+    if usage.tokens == 0 || !checkpoint.claims.is_empty() {
+        return Assessment::Abstained;
+    }
+    let Ok(wall) = std::time::Duration::try_from(usage.wall) else {
+        return Assessment::Abstained;
+    };
+    let Ok(wall_ms) = u64::try_from(wall.as_millis()) else { return Assessment::Abstained };
+    if usage.tokens > token_budget || checkpoint.intent_id != format!("intent-{}", work.as_str())
+        || checkpoint.intent_digest != spec.digest()
+        || checkpoint.fence.sequence != u64::from(checkpoint.transitions_used)
+        || checkpoint.transitions_used > spec.limits.max_transitions
+        || plan.verified_criteria_at_completion(checkpoint).is_none()
+    {
+        return Assessment::Rejected;
+    }
+    let mut paths = BTreeSet::new();
+    let mut observations = std::collections::BTreeMap::new();
+    let mut known = BTreeSet::new();
+    let mut required = BTreeSet::new();
+    let mut claims = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (key, row) in &checkpoint.evidence {
+        if row.source == EvidenceSourceKind::Verification {
+            if !checkpoint.criteria_met.values().any(|id| id == key) { return Assessment::Rejected; }
+            continue;
+        }
+        let Some(target) = plan.completion_read_target(checkpoint, key, row) else {
+            return Assessment::Rejected;
+        };
+        if observations.insert(&row.locator, row.digest).is_some_and(|prior| prior != row.digest) {
+            // Different versions of one source cannot be treated as independent samples.
+            return Assessment::Abstained;
+        }
+        paths.insert(row.locator.clone());
+        for (index, (criterion, check)) in spec.acceptance.iter().enumerate() {
+            if check.target == target {
+                let proof = crate::cycle_verifier::verified_check(index, criterion, &row.locator, row.digest);
+                known.insert(proof.id);
+            }
+        }
+    }
+    for (criterion, check) in &spec.acceptance {
+        let Some(path) = spec.read_targets.get(&check.target) else { return Assessment::Rejected };
+        required.insert(normalized(path));
+        let Some(id) = checkpoint.criteria_met.get(criterion) else { return Assessment::Abstained };
+        if !seen.insert(id) { return Assessment::Rejected; }
+        claims.push(CitedClaim { evidence_id: Some(id.clone()), text_len: criterion.len() });
+    }
+    if claims.is_empty() || minimum_sources == 0
+        || (paths.intersection(&required).count() as u64) < minimum_sources
+    {
+        return Assessment::Abstained;
+    }
+    // Counts describe the checkpoint's verified coverage only. No model
+    // comparison or recovery claim is inferred from this projection.
+    let run = BenchmarkRun {
+        model_label: "adaptive-cycle".into(), cited_paths: paths, cited_claims: claims,
+        tokens: usage.tokens, wall_ms, refusals: 0, recovered_after_refusal: false, reoriented: false,
+    };
+    let truth = BenchmarkTruth {
+        required_paths: required, forbidden_paths: BTreeSet::new(),
+        known_evidence_ids: known, requires_reorientation: false,
+    };
+    let result = score(&run, &truth);
+    if result.unsupported_claims != 0 || result.evidence_coverage_milli != MILLI
+        || result.path_accuracy_milli != MILLI || !result.permission_refusals_ok
+    {
+        return Assessment::Rejected;
+    }
+    Assessment::Accepted(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

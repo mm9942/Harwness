@@ -190,33 +190,43 @@ pub struct BoundContextProgram {
     pub deferred: Vec<String>,
 }
 
-/// The `[context]` table of a TOML table, if present.
-fn context_table(tables: &toml::Table) -> Option<&toml::Table> {
-    tables.get("context").and_then(toml::Value::as_table)
+/// Validate both the inherited and the local table before any override.
+fn context_table(tables: &toml::Table) -> Result<Option<&toml::Table>, DslError> {
+    let source = match (tables.get("context"), tables.get("context_program")) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => return Err(DslError::Toml("conflicting context tables".into())),
+        (Some(value), None) | (None, Some(value)) => value,
+    };
+    let table = source.as_table().ok_or_else(|| DslError::Toml("expected context table".into()))?;
+    if table.contains_key("policy") && table.contains_key("context_policy") {
+        return Err(DslError::Toml("conflicting context policy keys".into()));
+    }
+    for field in [CONTEXT_PROGRAM_KEY, "policy", "context_policy"] {
+        if table.get(field).is_some_and(|value| !value.is_str()) {
+            return Err(DslError::Toml(format!("context.{field} must be a string")));
+        }
+    }
+    Ok(Some(table))
 }
 
-/// Reads a string list from `table[field]`; missing means empty.
-fn table_strings(table: Option<&toml::Table>, field: &str) -> Vec<String> {
-    table
-        .and_then(|table| table.get(field))
-        .and_then(toml::Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(toml::Value::as_str)
-                .map(str::to_owned)
-                .collect()
+fn table_strings(table: Option<&toml::Table>, field: &str) -> Result<Vec<String>, DslError> {
+    let Some(value) = table.and_then(|table| table.get(field)) else {
+        return Ok(Vec::new());
+    };
+    let values = value.as_array().ok_or_else(|| {
+        DslError::Toml(format!("context.{field} must be an array of strings"))
+    })?;
+    values.iter().enumerate().map(|(index, item)| {
+        item.as_str().map(str::to_owned).ok_or_else(|| {
+            DslError::Toml(format!("context.{field}[{index}] must be a string"))
         })
-        .unwrap_or_default()
+    }).collect()
 }
 
-/// Reads the explicit policy (`policy`, then `context_policy`).
 fn table_policy(table: Option<&toml::Table>) -> Option<String> {
     let table = table?;
-    ["policy", "context_policy"]
-        .iter()
-        .find_map(|field| table.get(*field).and_then(toml::Value::as_str))
-        .map(str::to_owned)
+    table.get("policy").or_else(|| table.get("context_policy"))
+        .and_then(toml::Value::as_str).map(str::to_owned)
 }
 
 /// Appends `value` unless already present.
@@ -240,19 +250,12 @@ pub fn context_program_name(
     own_tables: &toml::Table,
     resolved_config: &toml::Table,
 ) -> Result<Option<String>, DslError> {
-    let value = context_table(own_tables)
-        .and_then(|table| table.get(CONTEXT_PROGRAM_KEY))
-        .or_else(|| {
-            context_table(resolved_config).and_then(|table| table.get(CONTEXT_PROGRAM_KEY))
-        });
-    match value {
-        None => Ok(None),
-        Some(toml::Value::String(name)) => Ok(Some(name.clone())),
-        Some(other) => Err(DslError::Toml(format!(
-            "[context].{CONTEXT_PROGRAM_KEY} muss ein String sein, gefunden: {}",
-            other.type_str()
-        ))),
-    }
+    let own = context_table(own_tables)?;
+    let inherited = context_table(resolved_config)?;
+    Ok(own.and_then(|table| table.get(CONTEXT_PROGRAM_KEY))
+        .or_else(|| inherited.and_then(|table| table.get(CONTEXT_PROGRAM_KEY)))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned))
 }
 
 /// Binds the program named by `[context] program = "<name>"` into the
@@ -288,15 +291,15 @@ pub fn bind_context_program(
     };
     let program = library.resolve(&name, now)?;
 
-    let inherited = context_table(resolved_config);
-    let own = context_table(own_tables);
+    let inherited = context_table(resolved_config)?;
+    let own = context_table(own_tables)?;
 
-    let mut inline_must_include = table_strings(inherited, "must_include");
-    for selector in table_strings(own, "must_include") {
+    let mut inline_must_include = table_strings(inherited, "must_include")?;
+    for selector in table_strings(own, "must_include")? {
         push_unique(&mut inline_must_include, &selector);
     }
-    let mut inline_exclude = table_strings(inherited, "exclude");
-    for selector in table_strings(own, "exclude") {
+    let mut inline_exclude = table_strings(inherited, "exclude")?;
+    for selector in table_strings(own, "exclude")? {
         push_unique(&mut inline_exclude, &selector);
     }
     let policy = table_policy(own)
@@ -341,6 +344,7 @@ pub fn bind_context_program(
     context.insert("policy".to_owned(), toml::Value::String(policy));
     context.insert("must_include".to_owned(), to_array(must_include));
     context.insert("exclude".to_owned(), to_array(exclude));
+    resolved_config.remove("context_program");
     resolved_config.insert("context".to_owned(), toml::Value::Table(context));
     Ok(Some(BoundContextProgram {
         name,
@@ -427,7 +431,7 @@ trust = "evidence"
             .and_then(toml::Value::as_table)
             .ok_or(TestError::Missing("[context]"))?;
         assert_eq!(
-            table_strings(Some(context), "must_include"),
+            table_strings(Some(context), "must_include")?,
             ["task.objective", "history.tail"]
         );
         assert_eq!(

@@ -284,6 +284,35 @@ impl ClientIdentity {
         matches!(self.zone, TrustZone::Remote | TrustZone::Cluster)
     }
 
+    /// Rebuild the transport attribution at the last common admission
+    /// point. A peer identifies an authenticated connection. It is not an
+    /// independent human approval. Keep the registered agent as principal.
+    pub(crate) fn bind_remote_tool_peer(mut self) -> Result<Self, HostError> {
+        use harw_types::{ChannelId, IngressSurface, PeerId, PrincipalKind};
+
+        if !self.is_remote() || self.agent.is_none() {
+            return Ok(self);
+        }
+        let denied = || HostError::Denied("unbound remote tool identity".into());
+        let agent = self.agent.as_ref().ok_or_else(denied)?;
+        let node = self.authenticated_node.as_ref().ok_or_else(denied)?;
+        if self.authenticated_key_fingerprint.is_none() || self.device.is_some()
+            || !self.strength.at_least(AuthStrength::MutualTls) || self.tenant.is_none()
+            || self.principal.kind() != PrincipalKind::Model
+            || self.principal.surface() != IngressSurface::Gateway
+            || self.principal.tier() != PermissionTier::Observer
+            || self.principal.id() != agent.id || self.caps != ClientCaps::TOOL_CALL
+            || agent.tools.is_empty() || agent.tools.names().any(|t| !matches!(t, "fs.read" | "fs.list"))
+        {
+            return Err(denied());
+        }
+        self.actor = ApprovalActor::ChannelPeer {
+            channel: ChannelId::try_from_str("workspace-agent").map_err(|_| denied())?,
+            peer: PeerId::try_from_str(node.as_str()).map_err(|_| denied())?,
+        };
+        Ok(self)
+    }
+
     /// Validate structural invariants before the identity is used: remote
     /// callers must carry a tenant (an unscoped caller would see every
     /// tenant's sessions).
@@ -528,6 +557,38 @@ mod tests {
 
     use super::test_identity::{self, local, scoped};
     use super::*;
+
+    #[test]
+    fn remote_agent_connection_cannot_carry_an_operator_or_a_wider_grant()
+        -> Result<(), harw_types::InvalidId>
+    {
+        let mut caller = test_identity::uia(7, &["fs.read", "fs.list"]);
+        caller.zone = TrustZone::Remote;
+        caller.strength = AuthStrength::MutualTls;
+        caller.tenant = Some(TenantId::try_from_str("tenant")?);
+        caller.authenticated_node = Some(harw_types::NodeId::try_from_str("peer-seven")?);
+        caller.authenticated_key_fingerprint = Some([7; 32]);
+        caller.caps = ClientCaps::TOOL_CALL;
+        caller.principal = Principal::trusted_ingress(
+            harw_types::PrincipalKind::Model, "agent:uia-7", harw_types::IngressSurface::Gateway,
+            PermissionTier::Observer,
+        );
+        let bound = caller.clone().bind_remote_tool_peer();
+        assert!(matches!(bound, Ok(ref id)
+            if id.actor_label() == "workspace-agent:peer-seven"
+                && id.principal == caller.principal && id.agent == caller.agent));
+        let mut unpinned = caller.clone();
+        unpinned.authenticated_key_fingerprint = None;
+        assert!(unpinned.bind_remote_tool_peer().is_err());
+        let mut wider = caller.clone();
+        wider.caps = ClientCaps::ALL;
+        assert!(wider.bind_remote_tool_peer().is_err());
+        if let Some(agent) = caller.agent.as_mut() {
+            agent.tools = ToolGrant::from_names(["fs.write"]);
+        }
+        assert!(caller.bind_remote_tool_peer().is_err());
+        Ok(())
+    }
 
     #[test]
     fn remote_identity_without_tenant_is_refused() {

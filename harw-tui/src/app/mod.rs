@@ -3427,7 +3427,8 @@ pub(crate) async fn run_loop(
                         Some(SessionEvent::SessionConfigured { model, .. }) => {
                             app.set_export_session_model(model);
                         }
-                        Some(SessionEvent::TurnCompleted { usage, .. }) => {
+                        Some(SessionEvent::TurnCompleted { session_id, turn_id, usage }) => {
+                        jobs_glue::completed_turn(app, gateway.session_mut(), session_id, turn_id);
                         app.session_ui.total_usage.add(&usage);
                         // Plan Schritt 7: einmalige Titel-Job-Anstoßung nach dem
                         // ersten abgeschlossenen Turn der Sitzung. Der Kontext wird
@@ -3515,6 +3516,7 @@ pub(crate) async fn run_loop(
                     }
                 }
                 _ = tokio::time::sleep(jobs_glue::JOBS_REFRESH_INTERVAL), if jobs_tick => {
+                    jobs_glue::check_review_session(app, gateway.session_mut());
                     if jobs_glue::refresh_idle(app) {
                         frame_req.schedule_frame();
                     }
@@ -3902,6 +3904,7 @@ async fn run_turn_streaming(
     // also ends the previous turn for the store decorator (it releases a lease
     // that is still held); a failure fails this turn before it starts, and
     // the caller shows that error, so the boundary notice need not repeat it.
+    jobs_glue::clear_review(app);
     let changed = app.apply_pending_controller_state(gateway.session_mut());
     if (changed || turn_state.state_unsaved)
         && let Err(error) = persist_turn_boundary(gateway, turn_state).await

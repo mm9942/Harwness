@@ -22,6 +22,7 @@
 //! check-then-open sequence; the race window can only swap in a link that
 //! still resolves beneath the store root, never outside it.
 
+use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +32,7 @@ use cap_std::fs::OpenOptionsExt;
 use cap_std::fs::{Dir, File, OpenOptions};
 
 use crate::error::{StoreError, StoreResult};
+use crate::record_store::CheckedCreateStage;
 
 /// Extension of a durable record file.
 pub(crate) const RECORD_EXTENSION: &str = "json";
@@ -273,32 +275,46 @@ fn rename_into_place(dir: &Dir, temp: &str, name: &str) -> io::Result<()> {
 ///
 /// # Errors
 /// [`StoreError::AlreadyExists`] if `name` exists, [`StoreError::Unsupported`]
-/// if the filesystem has no hard links, otherwise [`StoreError::Io`].
-pub(crate) fn create_noclobber(
+/// if the filesystem has no hard links, otherwise [`StoreError::Io`], or
+/// the supplied final publication refusal. Refusal removes the staged temp
+/// (best effort on filesystem failure) without publishing `name`.
+pub(crate) fn create_noclobber_checked<E: From<StoreError>>(
     dir: &Dir,
     name: &str,
     owner: &str,
     bytes: &[u8],
-) -> StoreResult<()> {
-    let temp = write_temp(dir, owner, bytes)?;
+    before_link: impl FnOnce() -> Result<(), E>,
+    stage: &Cell<CheckedCreateStage>,
+    sync: impl FnOnce(&Dir) -> io::Result<()>,
+) -> Result<(), E> {
+    let temp = write_temp(dir, owner, bytes).map_err(StoreError::Io)?;
+    // As with checked replacement, the callback runs after the expensive
+    // write/sync and immediately before the atomic publication operation.
+    if let Err(refusal) = before_link() {
+        stage.set(CheckedCreateStage::PredicateRefused);
+        remove_quietly(dir, &temp);
+        return Err(refusal);
+    }
+    stage.set(CheckedCreateStage::LinkOutcomeUnknown);
     let linked = dir.hard_link(&temp, dir, name);
     remove_quietly(dir, &temp);
     match linked {
-        Ok(()) => {}
+        Ok(()) => { stage.set(CheckedCreateStage::LinkedNotSynced); }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             return Err(StoreError::AlreadyExists {
                 id: owner.to_owned(),
-            });
+            }.into());
         }
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
             return Err(StoreError::Unsupported {
                 operation: "no-clobber persist (hard link)",
                 detail: error.to_string(),
-            });
+            }.into());
         }
-        Err(error) => return Err(StoreError::Io(error)),
+        Err(error) => return Err(StoreError::Io(error).into()),
     }
-    sync_dir(dir)?;
+    sync(dir).map_err(StoreError::Io)?;
+    stage.set(CheckedCreateStage::Synced);
     Ok(())
 }
 

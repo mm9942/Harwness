@@ -335,7 +335,12 @@ impl KnowledgeStore {
         let mut frontmatter = artifact.frontmatter.clone();
         frontmatter.set_origin(&self.origin_for_write(path, artifact.kind));
         let rendered = render_frontmatter(&frontmatter, &artifact.body)?;
-        write_atomic(path, &rendered)
+        // Diary and Workbench surfaces can carry explicitly granted or
+        // self-only material even inside a shared knowledge store. New
+        // canonical files must not inherit permissive creation bits.
+        let private=matches!(artifact.kind,ArtifactKind::DiaryEntry
+            |ArtifactKind::WorkbenchNote|ArtifactKind::WorkbenchHypothesis);
+        write_atomic_with_mode(path, &rendered, private)
     }
 
     /// The label a write to `path` may carry.
@@ -379,12 +384,84 @@ impl KnowledgeStore {
     /// Steuerzeichen); sonst [`KnowledgeError::Frontmatter`]/[`KnowledgeError::Io`]
     /// beim Rendern bzw. Schreiben.
     pub fn write_dream_report(&self, report: &DreamReport) -> KnowledgeResult<PathBuf> {
+        self.write_dream_with_data(report, &report.to_data())
+    }
+
+    /// Compare the complete on-disk projection, including the bound origin.
+    ///
+    /// # Errors
+    /// Refuses missing, unreadable or inconsistent Markdown.
+    pub fn check_dream_markdown(&self, report: &DreamReport) -> KnowledgeResult<()> {
+        let id = report.work_id.as_str();
+        ensure_path_component(id)?;
+        let path = self.dream_path(&report.report_date(), id);
+        let mut meta = report.frontmatter();
+        meta.set_origin(self.write_origin());
+        if std::fs::read_to_string(path)? != render_frontmatter(&meta, &report.render_body())? {
+            return Err(KnowledgeError::Io(std::io::Error::other("dream projection changed")));
+        }
+        Ok(())
+    }
+
+    /// Idempotent projection of an already committed report. The sidecar
+    /// precedes the index-visible file. Recovery never resets a human decision.
+    ///
+    /// # Errors
+    /// Refuses conflicts, including a different origin or an altered proposal.
+    pub fn project_committed_dream(
+        &self,
+        report: &DreamReport,
+        data: &crate::dream::DreamReportData,
+    ) -> KnowledgeResult<()> {
+        let id = report.work_id.as_str();
+        ensure_path_component(id)?;
+        let date = report.report_date();
+        crate::dream::validate_report_binding(data, &date, id)?;
+        let path = self.dream_path(&date, id);
+        let _lock = crate::lock::KnowledgeLock::for_target(&self.dream_data_path(&date, id))?;
+        if data.created_at != report.created_at || data.summary != report.summary
+            || data.original() != *data
+        {
+            return Err(KnowledgeError::Io(std::io::Error::other("invalid dream projection")));
+        }
+        let visible = path.try_exists()?;
+        if visible {
+            self.check_dream_markdown(report)?;
+        }
+        match crate::dream::read_report_data(self, &date, id)? {
+            Some(stored) if stored.original() == *data => {}
+            None if !visible => {
+                crate::dream::write_report_data(self, &date, id, data)?;
+            }
+            _ => return Err(KnowledgeError::Io(std::io::Error::other("dream sidecar conflict"))),
+        }
+        if !visible {
+            self.write_artifact(&path, &report.to_artifact())?;
+        }
+        self.check_dream_markdown(report)
+    }
+
+    /// Publish only the final typed suggestions. A temporary inferred sidecar
+    /// would let a concurrent reviewer decide against different content.
+    ///
+    /// # Errors
+    /// Propagates identity, serialization and filesystem errors.
+    pub fn write_dream_with_data(
+        &self,
+        report: &DreamReport,
+        data: &crate::dream::DreamReportData,
+    ) -> KnowledgeResult<PathBuf> {
         let job_id = report.work_id.as_str();
         ensure_path_component(job_id)?;
+        crate::dream::validate_report_binding(data, &report.report_date(), job_id)?;
+        if data.created_at != report.created_at || data.summary != report.summary {
+            return Err(KnowledgeError::Io(std::io::Error::other("dream report mismatch")));
+        }
         let date = report.report_date();
         let path = self.dream_path(&date, job_id);
+        let _lock = crate::lock::KnowledgeLock::for_target(&self.dream_data_path(&date, job_id))?;
         self.write_artifact(&path, &report.to_artifact())?;
-        crate::dream::write_report_data(self, &date, job_id, &report.to_data())?;
+        crate::dream::write_report_data(self, &date, job_id, data)?;
         Ok(path)
     }
 }
@@ -435,6 +512,10 @@ pub(crate) fn ensure_path_component(component: &str) -> KnowledgeResult<()> {
 /// final directory sync fails, the new contents are already visible but their
 /// durability is unknown.
 pub fn write_atomic(path: &Path, contents: &str) -> KnowledgeResult<()> {
+    write_atomic_with_mode(path, contents, false)
+}
+
+fn write_atomic_with_mode(path: &Path, contents: &str, private: bool) -> KnowledgeResult<()> {
     use std::io::Write;
 
     if let Some(parent) = path.parent() {
@@ -445,7 +526,7 @@ pub fn write_atomic(path: &Path, contents: &str) -> KnowledgeResult<()> {
     // staging path. `create_new` below remains the authority: it refuses a
     // pre-existing regular file, hard link, or symlink rather than following it.
     let first_sequence = TEMP_FILE_SEQUENCE.fetch_add(TEMP_FILE_ATTEMPTS, Ordering::Relaxed);
-    let (tmp, file) = create_temp_sibling(path, first_sequence)?;
+    let (tmp, file) = create_temp_sibling(path, first_sequence, private)?;
     let write_result = {
         let mut file = file;
         (|| -> std::io::Result<()> {
@@ -491,12 +572,22 @@ fn sync_directory(_directory: &Path) -> std::io::Result<()> {
 fn create_temp_sibling(
     path: &Path,
     first_sequence: u64,
+    private: bool,
 ) -> std::io::Result<(PathBuf, std::fs::File)> {
     use std::fs::OpenOptions;
 
     for offset in 0..TEMP_FILE_ATTEMPTS {
         let tmp = tmp_sibling(path, first_sequence.wrapping_add(offset));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match options.open(&tmp) {
             Ok(file) => return Ok((tmp, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -646,7 +737,7 @@ mod tests {
         std::os::unix::fs::symlink(&redirected, &linked_temp)
             .map_err(crate::test_support::ctx("create staging symlink"))?;
 
-        let (created_temp, file) = create_temp_sibling(&path, first_sequence).map_err(
+        let (created_temp, file) = create_temp_sibling(&path, first_sequence, false).map_err(
             crate::test_support::ctx("allocate staging file after symlink collision"),
         )?;
         drop(file);

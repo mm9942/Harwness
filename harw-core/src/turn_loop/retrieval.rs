@@ -11,7 +11,7 @@ use harw_extension_api::TurnInputContext;
 use harw_extension_api::contributors::{
     ContextOutput, ContextProvider, ContextRead, ContextReadRequest, ContextSourceRevision,
 };
-use harw_types::{ApprovalActor, ContentDigest, ModelId, ProviderId, SessionId, TurnId};
+use harw_types::{ApprovalActor, ContentDigest, ItemId, ModelId, ProviderId, SessionId, TurnId};
 
 use crate::activation::SessionActivation;
 use crate::cancel::CancelToken;
@@ -176,13 +176,16 @@ impl ContextCache {
     }
 }
 
+#[derive(Clone)]
 struct RevisionWitness {
     source: Weak<dyn ContextProvider>,
     revision: ContentDigest,
     outputs: Vec<ContextOutput>,
+    observed: Option<Vec<(ContextOutput, crate::context_ledger_hook::FragmentFacts)>>,
+    admitted: Option<Vec<ContextOutput>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ContextRevisions(Vec<RevisionWitness>);
 
 impl ContextRevisions {
@@ -199,37 +202,103 @@ impl ContextRevisions {
         Some(ContentDigest::of(&revisions))
     }
 
+    pub(super) fn has_response_observers(&self) -> bool {
+        self.0.iter().any(|witness| witness.observed.is_some())
+    }
+
     pub(super) fn into_attempt(
-        self,
+        mut self,
         session: &AgentSession,
         input: &TurnInputContext,
+        gathered: Option<&[crate::context_ledger_hook::FragmentFacts]>,
+        selected: Option<&[crate::context_ledger_hook::FragmentFacts]>,
     ) -> Option<ContextAttempt> {
         if self.0.is_empty() {
             return None;
+        }
+        // Only a unique originating fragment with an exact selected identity
+        // is attributable. No label-only fallback for legacy assembly.
+        if let (Some(gathered), Some(selected)) = (gathered, selected) {
+            for witness in &mut self.0 {
+                if let Some(observed) = &witness.observed {
+                    witness.admitted = Some(observed.iter().filter_map(|(output, fact)| {
+                        let unique = |facts: &[crate::context_ledger_hook::FragmentFacts]| {
+                            facts.iter().filter(|other| fact.same_identity(other)).count() == 1
+                        };
+                        (unique(gathered) && unique(selected)
+                            && observed.iter().filter(|(other, _)| other == output).count() == 1)
+                            .then_some(*output)
+                    }).collect());
+                }
+            }
         }
         Some(ContextAttempt {
             revisions: self,
             input: input.clone(),
             user_query: session.history().last_user_text().map(str::to_owned),
             cache: Arc::downgrade(&session.context_cache),
-            stale: AtomicBool::new(false),
+            stale: Arc::new(AtomicBool::new(false)),
         })
     }
 }
 
 /// A request-scoped live read fence. It owns neither a source nor its cache.
+// A tool proposal retains the revision witnesses across approval, but
+// never a strong reference to the model transport's dispatch capability.
+#[derive(Clone)]
 pub(crate) struct ContextAttempt {
     revisions: ContextRevisions,
     input: TurnInputContext,
     user_query: Option<String>,
     cache: Weak<ContextCache>,
-    stale: AtomicBool,
+    stale: Arc<AtomicBool>,
 }
 
 pub(crate) const STALE_CONTEXT: &str =
     "Context source changed before model dispatch. Submit a new turn to read it again.";
 
+/// Begin at the actual model dispatch, not at gather time. Disabled,
+/// unavailable and omitted providers must clear the prior round as well.
+pub(super) fn begin_response(session: &AgentSession, turn: &TurnId) -> Option<ItemId> {
+    let mut round = None;
+    for source in session.registry().context_providers() {
+        if source.observes_context_response() {
+            let id = round.get_or_insert_with(ItemId::new);
+            source.begin_context_response(session.id(), turn, id);
+        }
+    }
+    round
+}
+
 impl ContextAttempt {
+    // Called exactly once by the original responding turn, never by a
+    // retained tool proposal or a context-cache hit on its own.
+    pub(super) fn has_response_observations(&self) -> bool {
+        self.revisions.0.iter().any(|witness| witness.admitted.is_some())
+    }
+
+    pub(super) fn observe_response(&self, round: &ItemId, cancel: &CancelToken) -> bool {
+        let mut observed=false;
+        for witness in &self.revisions.0 {
+            let Some(admitted) = &witness.admitted else { continue };
+            if cancel.is_cancelled() { return false; }
+            let Some(source) = witness.source.upgrade() else { continue };
+            let request = ContextReadRequest {
+                input: &self.input,
+                outputs: Some(&witness.outputs),
+                user_query: self.user_query.as_deref(),
+            };
+            if !self.stale.load(Ordering::Acquire)
+                && source.context_revision(&request) == ContextSourceRevision::Current(witness.revision)
+                && !cancel.is_cancelled()
+            {
+                source.observe_context_response(&request, round, witness.revision, admitted);
+                observed=true;
+            }
+        }
+        observed && !cancel.is_cancelled()
+    }
+
     pub(crate) fn is_current(&self) -> bool {
         if self.stale.load(Ordering::Acquire) {
             return false;
@@ -389,10 +458,21 @@ pub(super) async fn gather(
                     read_current(session, source, &request, revision, can_reuse).await?;
                 cache_miss = miss;
                 if !fragments.is_empty() {
+                    let observed = source.observes_context_response().then(|| {
+                        fragments.iter().filter_map(|fragment| {
+                            let output = outputs.iter().find(|output|
+                                output.label == fragment.label.as_str()
+                                    && output.section == fragment.section.as_str()
+                                    && output.trust == fragment.trust)?;
+                            Some((*output, crate::context_ledger_hook::FragmentFacts::from_fragment(fragment)))
+                        }).collect()
+                    });
                     witness = Some(RevisionWitness {
                         source: Arc::downgrade(source),
                         revision,
                         outputs: outputs.clone(),
+                        observed,
+                        admitted: None,
                     });
                 }
                 fragments

@@ -200,6 +200,11 @@ impl Inner {
     /// # Argumente
     /// - `entry` (`StmEntry`): Der neu hinzuzufügende Eintrag.
     fn push(&mut self, entry: StmEntry) {
+        // Ein Eintrag, der schon allein nicht passt, darf auch bei hoher
+        // Salience keine bestehenden Einträge aus dem Puffer verdrängen.
+        if self.capacity == 0 || entry.estimated_tokens() > self.token_budget {
+            return;
+        }
         self.deque.push_back(entry);
         // Verdränge, bis Kapazität und Token-Budget eingehalten werden.
         while self.deque.len() > self.capacity || self.total_tokens() > self.token_budget {
@@ -352,57 +357,38 @@ impl ShortTermMemory {
         inner.deque.iter().cloned().collect()
     }
 
-    /// Rendert den Buffer-Inhalt als komprimierten Kontextstring.
-    ///
-    /// # Beschreibung
-    /// Sortiert einen Snapshot der Einträge temporär nach `at` absteigend
-    /// (jüngste zuerst). Nimmt dann der Reihe nach Einträge auf, bis das
-    /// `max_tokens`-Budget erschöpft ist. Einträge, die das Budget
-    /// überschreiten würden, werden übersprungen — dabei werden Einträge
-    /// mit niedrigerer Salience bevorzugt übersprungen.
-    ///
-    /// Format pro Zeile: `[<rolle-kebab>] <inhalt>\n`
-    ///
-    /// # Argumente
-    /// - `max_tokens` (`usize`): Maximale Token-Summe (Schätzung `len / 4`).
-    ///
-    /// # Rückgabe
-    /// Gerenderter Kontextstring. Kapazität des internen `String` ist
-    /// `max_tokens * 4` (kein Alloc-Sturm).
-    ///
-    /// # Nebenläufigkeit
-    /// Erfordert ein gemeinsames Leserecht.
+    /// Liefert vollständige Zeilen im Format `[rolle] inhalt\n`.
+    /// Neuere Einträge haben Vorrang. Bei gleichem Zeitstempel gilt die
+    /// Einfügereihenfolge. Das Budget umfasst auch Rolle und Trennzeichen
+    /// und rechnet wie die Kontextauswahl mit vier Bytes je geschätztem Token.
     #[must_use]
     pub fn render(&self, max_tokens: usize) -> String {
-        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        self.render_above_salience(max_tokens, 0)
+    }
 
-        // Sammle Einträge; jüngste zuerst für die Auswahl, aber
-        // wir brauchen Referenzen, um Klone zu vermeiden.
-        let mut sorted: Vec<&StmEntry> = inner.deque.iter().collect();
-        // Sortiere nach Zeitstempel absteigend (jüngste zuerst).
-        sorted.sort_by_key(|b| std::cmp::Reverse(b.at));
-
-        // Wähle Einträge gierig aus (jüngste zuerst), bis Budget erschöpft.
-        let mut selected: Vec<&StmEntry> = Vec::new();
-        let mut used_tokens: usize = 0;
-
-        for entry in &sorted {
-            let tokens = entry.estimated_tokens();
-            if used_tokens + tokens <= max_tokens {
-                selected.push(entry);
-                used_tokens += tokens;
-            }
-            // Einträge, die nicht passen, werden übersprungen.
-            // Die Sortierung stellt sicher: zuerst werden jüngere/höhere
-            // Einträge bevorzugt aufgenommen; übersprungene haben implizit
-            // niedrigere Salience-oder-Alter-Priorisierung.
+    /// Gemeinsame Budgetierung für die direkte und die gefilterte Auswahl.
+    #[must_use]
+    pub(crate) fn render_above_salience(&self, max_tokens: usize, min_salience: u8) -> String {
+        if max_tokens == 0 {
+            return String::new();
         }
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut sorted: Vec<_> = inner.deque.iter()
+            .filter(|entry| entry.salience >= min_salience)
+            .collect();
+        sorted.sort_by_key(|entry| std::cmp::Reverse(entry.at));
 
-        // Baue den String auf — voralloziert mit max_tokens * 4.
-        let mut out = String::with_capacity(max_tokens * 4);
-        for entry in &selected {
+        // Das Budget begrenzt die Ausgabe, es ist keine Vorabreservierung.
+        let max_bytes = max_tokens.saturating_mul(4);
+        let mut out = String::new();
+        for entry in sorted {
+            let role = entry.role.as_kebab();
+            let bytes = entry.content.len().saturating_add(role.len() + 4);
+            if bytes > max_bytes - out.len() {
+                continue;
+            }
             out.push('[');
-            out.push_str(entry.role.as_kebab());
+            out.push_str(role);
             out.push_str("] ");
             out.push_str(&entry.content);
             out.push('\n');
@@ -508,6 +494,30 @@ mod tests {
             rendered_tokens <= 25,
             "rendered token estimate {rendered_tokens} must be <= max_tokens 25; got:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn short_term_budget_includes_role_and_multibyte_text_without_reserving_the_ceiling() {
+        let stm = ShortTermMemory::new("one", 4, 100);
+        stm.push(StmRole::User, 70, "üö");
+        assert!(stm.render(2).is_empty());
+        assert_eq!(stm.render(3), "[user] üö\n");
+        assert_eq!(stm.render(usize::MAX), stm.render(3));
+        stm.push(StmRole::Assistant, 20, "private");
+        assert_eq!(stm.render_above_salience(usize::MAX, 70), "[user] üö\n");
+        assert!(stm.render_above_salience(3, 71).is_empty());
+        assert_eq!(stm.render(3), "[user] üö\n");
+        assert!(stm.render(0).is_empty());
+        assert_eq!(stm.len(), 2);
+    }
+
+    #[test]
+    fn oversized_high_salience_input_cannot_empty_the_session_buffer() {
+        let stm = ShortTermMemory::new("one", 2, 3);
+        stm.push(StmRole::User, 1, "kept");
+        stm.push(StmRole::Tool, 100, "x".repeat(16));
+        assert_eq!(stm.render(3), "[user] kept\n");
+        assert_eq!(stm.len(), 1);
     }
 
     #[test]

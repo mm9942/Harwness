@@ -867,6 +867,12 @@ const DREAM: &[HintEntry] = &[
         "commands.subcommand.dream.review",
         "Review, accept or reject proposals",
     ),
+    HintEntry::new(
+        "learn",
+        "<work-id> | approve-once|reject <request> <binding>",
+        "commands.subcommand.dream.learn",
+        "Review local project command outcomes once",
+    ),
 ];
 
 /// `/learn`, Grammatik aus `harw-ops/src/learn.rs`: schlägt nur vor, jede

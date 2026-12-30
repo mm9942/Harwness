@@ -155,7 +155,9 @@ impl LiveView {
 }
 
 /// A bounded status view of the selected job's trusted checkpoint.
-pub(crate) fn work_driver_view(activity: &WorkDriverActivity, theme: Theme) -> LiveView {
+pub(crate) fn work_driver_view(
+    activity: &WorkDriverActivity, history: Option<&str>, theme: Theme,
+) -> LiveView {
     let style = style::dim_style(theme);
     let status = |text| LiveLine {
         kind: LineKind::Status,
@@ -171,6 +173,9 @@ pub(crate) fn work_driver_view(activity: &WorkDriverActivity, theme: Theme) -> L
     }
     if let Some(verification) = activity.verification {
         lines.push(status(verification.to_owned()));
+    }
+    if let Some(history) = history {
+        lines.push(status(history.to_owned()));
     }
     LiveView {
         label: Some("WorkDriver".to_owned()),

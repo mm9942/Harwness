@@ -64,6 +64,10 @@ impl BuiltinDefaults for RegistryCompilerDefaults {
         })
     }
 
+    fn missing_owner(&self, tool: &str) -> Option<&'static str> {
+        capability_catalog::runtime_gap(tool).map(|gap| gap.missing)
+    }
+
     fn catalog_labels(&self) -> Vec<String> {
         capability_catalog::CATALOG
             .iter()
@@ -117,6 +121,10 @@ impl BuiltinDefaults for RegistryCompilerDefaults {
         embedded_agents::builtin_base_irs(now).map_err(|error| error.to_string())
     }
 
+    fn assigned_ancestry(&self, name: &str) -> Option<&'static [&'static str]> {
+        crate::profile::role_names::assigned_ancestry(name)
+    }
+
     fn roles(&self) -> RoleDefaults {
         RoleDefaults {
             base_definition_names: embedded_agents::BASE_DEFINITION_NAMES,
@@ -150,6 +158,17 @@ mod tests {
     use crate::roster::{AgentRoster, RosterSkipReason, RosterWarning};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_missing_runtime_never_supplies_a_provider() {
+        let defaults = RegistryCompilerDefaults;
+        for tool in capability_catalog::UNBOUND_SURFACES {
+            assert!(defaults.missing_owner(tool).is_some());
+            assert!(defaults.capability(tool).is_none());
+        }
+        assert!(defaults.missing_owner("py30.exec").is_none());
+        assert!(defaults.missing_owner("browser.open").is_none());
+    }
 
     #[test]
     fn test_capability_mirrors_the_catalog_row() -> TestResult {
@@ -432,6 +451,45 @@ mod tests {
 
         let (_, flow) = checked(&mut compiler, "tester")?;
         assert_eq!(flow.over_base.added_tools, ["cargo.test_one"]);
+        Ok(())
+    }
+
+    #[test]
+    fn assigned_read_compiles_only_below_its_exact_builtin_parent_chain() -> TestResult {
+        use crate::profile::role_names::{
+            ASSIGNED_READ_SUPERVISOR as LEAD, ASSIGNED_READER as READER, ROOT_ORCHESTRATOR as ROOT,
+        };
+        let home = tempfile::tempdir()?;
+        let mut compiler = compiler_in(home.path())?;
+        for name in [LEAD, READER] {
+            let Err(error) = compiler.compile_input(&AgentInput::Name(name.into())) else {
+                return Err(format!("standalone {name} unexpectedly compiled").into());
+            };
+            assert!(error.to_string().contains("exact built-in parent chain"));
+        }
+        let compiled = compiler.compile_input(&AgentInput::Name(ROOT.into()))?;
+        for (parent, name, depth) in [(ROOT, LEAD, 1), (LEAD, READER, 2)] {
+            let links: Vec<_> = compiled.unit.children.iter().filter(|edge| edge.name == name).collect();
+            assert!(matches!(links.as_slice(), [edge] if edge.parent == parent
+                && edge.id == format!("harwness.agent.{name}@1")
+                && edge.depth == depth && edge.read_only && !edge.snapshot.is_empty()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn assigned_reader_rejects_config_layer_name_shadow() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("agents/assigned-reader");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("definition.toml"), definition(
+            "assigned-reader", "worker", Some("worker-base"), "[tools]\nadmitted = ['fs.read']",
+        ))?;
+        let mut compiler = compiler_in(home.path())?;
+        let Err(error) = compiler.compile_input(&AgentInput::Name("root-orchestrator".into())) else {
+            return Err("a local alias is not a trusted reader".into());
+        };
+        assert!(error.to_string().contains("exact built-in parent chain"), "{error}");
         Ok(())
     }
 

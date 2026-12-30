@@ -176,7 +176,7 @@ pub use assistant_recall::{
 pub use assistant_submit_receipt::{
     AssistantSubmitIntent, AssistantSubmitReceipt, AssistantSubmitStatus,
 };
-pub use builder::{DEFAULT_PRINCIPAL_ID, HarwnessBuilder, Mode, ReasoningEffort};
+pub use builder::{DEFAULT_PRINCIPAL_ID, EmbeddedIngress, HarwnessBuilder, Mode, ReasoningEffort};
 #[cfg(all(unix, feature = "cloud-files"))]
 #[doc(hidden)]
 pub use cloud_files::SealedFilesRetire;

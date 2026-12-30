@@ -48,6 +48,74 @@ pub fn run(g: &GlobalArgs, a: AgentAction) -> Result<(), String> {
     match a {
         #[cfg(all(target_os = "linux", feature = "onion"))]
         AgentAction::Tools { action } => crate::agent_tool_policy::run(g, action),
+        AgentAction::CheckRelations { directory, release, layout, target } => {
+            let root = working_dir(g)?.join(directory);
+            let report = harw_agent_compiler::backend::native::check_relation_product(
+                &root, &release, &layout, &target,
+            ).map_err(|error| error.to_string())?;
+            Printer::new(g.output()).value(
+                "Relationspaket und UIA-Artefakt geprüft. Factory ungeprüft, kein Build, keine Aktivierung.",
+                report,
+            )
+        }
+        AgentAction::CheckMemoryContext { directory, role, release, layout, target } => {
+            use harw_agent_compiler::model_pack::memory_context_pack::ContextRole;
+            let role = match role.as_str() {
+                "memory" => ContextRole::Memory,
+                "dream" => ContextRole::Dream,
+                _ => return Err("unbekannter Memory-Kontextzweck".into()),
+            };
+            let root = working_dir(g)?.join(directory);
+            let report = harw_agent_compiler::backend::native::check_memory_context_product(
+                &root, role, &release, &layout, &target,
+            ).map_err(|error| error.to_string())?;
+            Printer::new(g.output()).value(
+                "Kontextpaket und Verbraucher-Artefakt geprüft. Factory ungeprüft, kein Build, keine Aktivierung.",
+                report,
+            )
+        }
+        AgentAction::PrepareCommandEvidence { directory, release, partition, target, home_name, harw_src, output } => {
+            if directory.as_os_str().is_empty() || harw_src.as_os_str().is_empty()
+                || output.as_ref().is_some_and(|p|p.as_os_str().is_empty()) {
+                return Err("explizite nichtleere Produkt- und Quellpfade erforderlich".into());
+            }
+            let cwd=working_dir(g)?;
+            let root=cwd.join(directory);
+            let source=cwd.join(harw_src);
+            let output=output.map(|path|cwd.join(path));
+            let report=harw_agent_compiler::backend::native::prepare_command_evidence_product(
+                &root,&release,&partition,&target,&home_name,&source,output.as_deref(),
+            ).map_err(|error|error.to_string())?;
+            Printer::new(g.output()).value(
+                if output.is_some() {
+                    "Command-Evidence-Produkt geprüft und native Crate erzeugt. Kein Build, keine Aktivierung."
+                } else {
+                    "Command-Evidence-Produkt geprüft. Kein Build, keine Aktivierung."
+                },report,
+            )
+        }
+        AgentAction::PrepareLocalHistory {directory,kind,release,partition,target,home_name,harw_src,output} => {
+            use harw_agent_compiler::backend::native::LocalHistoryKind;
+            let kind=match kind.as_str() {
+                "goal"=>LocalHistoryKind::Goal,"plan"=>LocalHistoryKind::Plan,"job"=>LocalHistoryKind::Job,
+                _=>return Err("unbekannter History-Zweck".into()),
+            };
+            if directory.as_os_str().is_empty() || harw_src.as_os_str().is_empty()
+                || output.as_ref().is_some_and(|p|p.as_os_str().is_empty()) {
+                return Err("explizite nichtleere Produkt- und Quellpfade erforderlich".into());
+            }
+            let cwd=working_dir(g)?;
+            let root=cwd.join(directory);
+            let source=cwd.join(harw_src);
+            let output=output.map(|p|cwd.join(p));
+            let report=harw_agent_compiler::backend::native::prepare_local_history_product(
+                &root,kind,&release,&partition,&target,&home_name,&source,output.as_deref(),
+            ).map_err(|error|error.to_string())?;
+            Printer::new(g.output()).value(
+                if output.is_some() {"History-Produkt geprüft und native Crate gerendert. Kein Build, keine Aktivierung."}
+                else {"History-Produkt geprüft. Kein Build, keine Aktivierung."},report,
+            )
+        }
         AgentAction::UiaNew => {
             Printer::new(g.output()).require_text("harw agent uia-new")?;
             crate::uia_bootstrap::run_new_uia_command(g.home.clone())?;
@@ -230,6 +298,8 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
             output,
             target_triple,
             harw_src,
+            work_release,
+            check_work_product,
             transport_profile,
         } => AgentCommand::Build(BuildArgs {
             target: agent,
@@ -244,6 +314,8 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
             output,
             target_triple,
             harw_src,
+            work_release,
+            check_work_product,
             transport_profile,
         }),
         AgentAction::Inspect { target } => AgentCommand::Inspect { target },
@@ -302,7 +374,11 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
         AgentAction::AutoBuildUia { .. } => AgentCommand::AutoBuildUia,
         #[cfg(all(target_os = "linux", feature = "onion"))]
         AgentAction::Tools { .. } => return Err("kein Compiler-Befehl".to_owned()),
-        AgentAction::UiaNew
+        AgentAction::CheckRelations { .. }
+        | AgentAction::CheckMemoryContext { .. }
+        | AgentAction::PrepareCommandEvidence { .. }
+        | AgentAction::PrepareLocalHistory { .. }
+        | AgentAction::UiaNew
         | AgentAction::UiaExport(_)
         | AgentAction::UiaImport(_)
         | AgentAction::List { .. }

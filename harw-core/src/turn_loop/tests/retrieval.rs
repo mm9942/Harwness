@@ -21,6 +21,11 @@ struct VersionedContext {
     /// Probe numbers at which the source changes to a new generation.
     change_at_probes: Vec<usize>,
     across_turns: bool,
+    observe: bool,
+    padding: usize,
+    observations: Mutex<Vec<(ContentDigest, Vec<ContextOutput>)>>,
+    starts: Mutex<Vec<(TurnId, harw_types::ItemId)>>,
+    response_rounds: Mutex<Vec<harw_types::ItemId>>,
     block_read: AtomicBool,
     started: tokio::sync::Notify,
 }
@@ -72,6 +77,27 @@ impl ContextProvider for VersionedContext {
         self.across_turns
     }
 
+    fn observes_context_response(&self) -> bool {
+        self.observe
+    }
+
+    fn begin_context_response(
+        &self, _: &SessionId, turn: &TurnId, round: &harw_types::ItemId,
+    ) {
+        self.starts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((turn.clone(), round.clone()));
+    }
+
+    fn observe_context_response(
+        &self, _: &ContextReadRequest<'_>, round: &harw_types::ItemId, revision: ContentDigest,
+        admitted: &[ContextOutput],
+    ) {
+        self.response_rounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(round.clone());
+        self.observations.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((revision, admitted.to_vec()));
+    }
+
     fn read_context<'a>(
         &'a self,
         request: &'a ContextReadRequest<'a>,
@@ -86,8 +112,8 @@ impl ContextProvider for VersionedContext {
             let fragment = request.wants(LABEL).then(|| ContextFragment {
                 label: LABEL.to_owned(),
                 content: format!(
-                    "{BODY} generation={}",
-                    self.generation.load(Ordering::SeqCst)
+                    "{BODY} generation={}{}",
+                    self.generation.load(Ordering::SeqCst), "x".repeat(self.padding)
                 ),
             });
             ContextRead::from_v1(fragment, revision)
@@ -127,6 +153,47 @@ fn session_with_source(source: Arc<VersionedContext>, id: SessionId) -> TestResu
 #[derive(Default)]
 struct ContextWire(Mutex<Vec<Option<String>>>);
 
+#[tokio::test]
+async fn explorer_rechecks_the_model_context_after_an_approval_pause() -> TestResult {
+    let source = Arc::new(VersionedContext::default());
+    let template = session_with_source(source.clone(), SessionId::new())?;
+    let spawn = template.spawn_context().cloned().ok_or(TestError::Missing("fixture scope"))?;
+    let id = ToolCallId::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler = Arc::new(CountingApproval::new(vec![(
+        id.clone(), ApprovalDecision::AskUser(harw_types::ItemId::new()),
+    )]));
+    let registry = ExtensionRegistryBuilder::default()
+        .tool_provider(StubParallelProvider::instant(&["explore.projects"], calls.clone()))
+        .approval_handler(handler.clone())
+        .context_provider(source.clone()).map_err(ctx("versioned Explorer source"))?
+        .build();
+    let (events, _) = mpsc::unbounded_channel();
+    let mut session = AgentSession::new(AgentRole::Assistant, None, registry, events)
+        .with_spawn_context(spawn)
+        .with_tool_permission_check(|_, _| harw_tools::discovery::Gate::CheckAtDispatch)
+        .with_explorer_check(super::explorer::projects);
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = ScriptedModel::new(vec![
+        response_with(vec![ToolCall {
+            id: id.clone(), name: ToolName::new("explore.projects"), arguments: serde_json::json!({}),
+        }]),
+        crate::model::ModelResponse::text("done"),
+    ]);
+    let outcome = run_turn(&mut session, &model, &store, TurnInput::user("projects"))
+        .await.map_err(ctx("Explorer approval"))?;
+    assert!(matches!(outcome, TurnOutcome::AwaitingApproval { .. }));
+    source.generation.fetch_add(1, Ordering::SeqCst);
+    let actor = ApprovalActor::Operator { id: "test-operator".to_owned() };
+    resume_after_approval(&mut session, &model, &store, actor, ApprovalResolution::Approve)
+        .await.map_err(ctx("stale Explorer source"))?;
+    assert_eq!(handler.total_reviews(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(error_of(&error_results(&session), &id)
+        .is_some_and(|message| message.contains(explorer_preflight::REFUSAL)));
+    Ok(())
+}
+
 impl ModelProvider for ContextWire {
     fn respond<'a>(&'a self, request: ModelRequest) -> crate::model::ModelFuture<'a> {
         self.0
@@ -135,6 +202,126 @@ impl ModelProvider for ContextWire {
             .push(request.data_block);
         Box::pin(async { Ok(crate::model::ModelResponse::text("answer")) })
     }
+}
+
+#[tokio::test]
+async fn response_round_starts_when_source_is_disabled_and_no_old_user_text_is_replayed() -> TestResult {
+    #[derive(Default)]
+    struct Texts(Mutex<Vec<(bool, String)>>);
+    impl crate::capture::ToolOutcomeObserver for Texts {
+        fn on_tool_outcome(&self, _: &SessionId, _: &crate::capture::ToolOutcome<'_>) {}
+        fn on_user_message(&self, _: &SessionId, text: &str) {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((true, text.into()));
+        }
+        fn on_assistant_message(&self, _: &SessionId, text: &str) {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((false, text.into()));
+        }
+    }
+    let source = Arc::new(VersionedContext { observe: true, ..Default::default() });
+    let text = Arc::new(Texts::default());
+    let mut session = session_with_source(source.clone(), SessionId::new())?
+        .with_tool_outcome_observer(Some(text.clone()));
+    let wire = ContextWire::default();
+    let store = crate::state_store::InMemoryStateStore::new();
+    assert!(matches!(run_turn(&mut session, &wire, &store, TurnInput::user("fresh input")).await?,
+        TurnOutcome::Completed));
+    session.activation_mut().disable_context(LABEL);
+    // No fresh user item, but a normal model response is still possible.
+    assert!(matches!(run_turn(&mut session, &wire, &store, TurnInput::default()).await?,
+        TurnOutcome::Completed));
+    let starts = source.starts.lock().map_err(ctx("starts"))?;
+    let responses = source.response_rounds.lock().map_err(ctx("responses"))?;
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[0].0, starts[1].0);
+    assert_ne!(starts[0].1, starts[1].1);
+    assert_eq!(responses.as_slice(), &[starts[0].1.clone()]);
+    assert_eq!(text.0.lock().map_err(ctx("text observations"))?.as_slice(),
+        &[(true, "fresh input".to_owned()), (false, "answer".to_owned()), (false, "answer".to_owned())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn response_observations_require_unique_selected_current_fragments() -> TestResult {
+    let source = Arc::new(VersionedContext {
+        across_turns: true, observe: true, ..Default::default()
+    });
+    let mut session = session_with_source(source.clone(), SessionId::new())?;
+    // The response hook is independent of persistent ledger configuration.
+    let wire = ContextWire::default();
+    let store = crate::state_store::InMemoryStateStore::new();
+    for query in ["first response", "cached response"] {
+        assert!(matches!(run_turn(&mut session, &wire, &store, TurnInput::user(query)).await?,
+            TurnOutcome::Completed));
+    }
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    {
+        let observations = source.observations.lock().map_err(ctx("observations"))?;
+        assert_eq!(observations.len(), 2);
+        let ContextSourceRevision::Current(expected) = source.revision() else {
+            return Err(TestError::Missing("fixture revision"));
+        };
+        assert!(observations.iter().all(|(revision, outputs)|
+            *revision == expected && outputs.as_slice() == &[ContextOutput::legacy(LABEL)]));
+    }
+
+    struct Duplicate;
+    impl ContextProvider for Duplicate {
+        fn contribute<'a>(&'a self, _: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {
+            Box::pin(async { vec![ContextFragment {
+                label: LABEL.to_owned(), content: format!("{BODY} generation=0"),
+            }] })
+        }
+    }
+    let source = Arc::new(VersionedContext { observe: true, ..Default::default() });
+    let template = session_with_source(source.clone(), SessionId::new())?;
+    let spawn = template.spawn_context().cloned().ok_or(TestError::Missing("fixture scope"))?;
+    let registry = ExtensionRegistryBuilder::default()
+        .context_provider(source.clone()).map_err(ctx("versioned provider"))?
+        .context_provider(Arc::new(Duplicate)).map_err(ctx("duplicate provider"))?
+        .build();
+    let (events, _) = mpsc::unbounded_channel();
+    let mut session = AgentSession::new(AgentRole::Assistant, None, registry, events)
+        .with_spawn_context(spawn);
+    let wire = ContextWire::default();
+    run_turn(&mut session, &wire, &store, TurnInput::user("ambiguous origin")).await?;
+    assert!(source.observations.lock().map_err(ctx("ambiguous observations"))?
+        .iter().all(|(_, outputs)| outputs.is_empty()));
+
+    let oversized = Arc::new(VersionedContext {
+        observe: true, padding: 10000, ..Default::default()
+    });
+    let mut session = session_with_source(oversized.clone(), SessionId::new())?;
+    let wire = ContextWire::default();
+    run_turn(&mut session, &wire, &store, TurnInput::user("omit oversized")).await?;
+    assert!(wire.0.lock().map_err(ctx("wire"))?.iter()
+        .all(|block| block.as_deref().is_none_or(|body| !body.contains(BODY))));
+    assert!(oversized.observations.lock().map_err(ctx("omitted observations"))?
+        .iter().all(|(_, outputs)| outputs.is_empty()));
+
+    struct Changed(Arc<VersionedContext>);
+    impl ModelProvider for Changed {
+        fn respond<'a>(&'a self, _: ModelRequest) -> crate::model::ModelFuture<'a> {
+            self.0.generation.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(crate::model::ModelResponse::text("answer")) })
+        }
+    }
+    let source = Arc::new(VersionedContext { observe: true, ..Default::default() });
+    let mut session = session_with_source(source.clone(), SessionId::new())?;
+    run_turn(&mut session, &Changed(source.clone()), &store, TurnInput::user("stale return")).await?;
+    assert!(source.observations.lock().map_err(ctx("stale observations"))?.is_empty());
+
+    struct Refused;
+    impl ModelProvider for Refused {
+        fn respond<'a>(&'a self, _: ModelRequest) -> crate::model::ModelFuture<'a> {
+            Box::pin(async { Err(crate::model::ModelError::Refusal { detail: None }) })
+        }
+    }
+    let source = Arc::new(VersionedContext { observe: true, ..Default::default() });
+    let mut session = session_with_source(source.clone(), SessionId::new())?;
+    let _ = run_turn(&mut session, &Refused, &store, TurnInput::user("refused return")).await;
+    assert!(source.observations.lock().map_err(ctx("refused observations"))?.is_empty());
+
+    Ok(())
 }
 
 #[tokio::test]
@@ -728,5 +915,83 @@ async fn complete_unversioned_declaration_cannot_emit_a_hidden_label() -> TestRe
         metadata: serde_json::Value::Null,
     };
     assert!(gather_context(&session, &input).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_context_port_observes_real_response_without_blocking_primary_tool_round()->TestResult {
+    use harw_context_ledger::LedgerSink;
+    use crate::turn_loop::accepted_context::AcceptedContextPort;
+    use std::time::Duration;
+    let source=Arc::new(VersionedContext { observe:true,..Default::default() });
+    let template=session_with_source(source.clone(),SessionId::new())?;
+    let spawn=template.spawn_context().cloned().ok_or(TestError::Missing("fixture scope"))?;
+    let executions=Arc::new(AtomicUsize::new(0));
+    let provider=StubParallelProvider::joined(&["lookup"],Arc::clone(&executions),2);
+    let barrier=provider.barrier.clone().ok_or(TestError::Missing("tool barrier"))?;
+    let registry=ExtensionRegistryBuilder::default()
+        .tool_provider(provider)
+        .approval_handler(Arc::new(CountingApproval::allow_everything()))
+        .context_provider(source.clone()).map_err(ctx("accepted round context"))?
+        .build();
+    let (events,_)=mpsc::unbounded_channel();
+    let mut session=AgentSession::new(AgentRole::Assistant,None,registry,events)
+        .with_spawn_context(spawn)
+        .with_tool_permission_check(|_,_|harw_tools::discovery::Gate::CheckAtDispatch);
+    let ledger:Arc<dyn LedgerSink>=Arc::new(harw_context_ledger::EphemeralRootLedger::new(session.id().as_str()));
+    let alien:Arc<dyn LedgerSink>=Arc::new(harw_context_ledger::EphemeralRootLedger::new(session.id().as_str()));
+    session=session.with_context_ledger(Some(Arc::clone(&ledger)));
+    let (port,mut receiver)=AcceptedContextPort::new(session.id().clone(),Duration::from_secs(5),2)
+        .ok_or(TestError::Missing("accepted context port"))?;
+    let control=TurnControl::new().with_accepted_context_port(Arc::new(port));
+    let model=ScriptedModel::new(vec![response_with(vec![call(&ToolCallId::new(),"lookup")]),
+        crate::model::ModelResponse::text("done")]);
+    let store=crate::state_store::InMemoryStateStore::new();
+    let owner=async {
+        let work=receiver.recv().await.ok_or(TestError::Missing("actual accepted round"))?;
+        assert!(work.is_live());
+        assert!(work.snapshot_for(&ledger).is_some());
+        assert!(work.snapshot_for(&alien).is_none());
+        assert_eq!(source.response_rounds.lock().map_err(ctx("response round"))?.as_slice(),
+            &[work.round_id().clone()]);
+        // The real tool has to reach this barrier without awaiting the
+        // advisory receiver or its held ticket. Next dispatch retires it.
+        barrier.wait().await;
+        Ok::<_,TestError>(work)
+    };
+    let (outcome,work)=tokio::time::timeout(Duration::from_secs(6),async {
+        tokio::join!(run_turn(&mut session,&model,&store,TurnInput::user("accepted context").with_control(control)),owner)
+    }).await.map_err(ctx("actual port and foreground completed"))?;
+    assert!(matches!(outcome?,TurnOutcome::Completed));
+    let work=work?;
+    assert!(!work.is_live());
+    assert!(work.snapshot_for(&ledger).is_none());
+    assert_eq!(executions.load(Ordering::SeqCst),1);
+    // The old ticket was held throughout round two, so no replacement
+    // worker ticket could have been allocated while it was draining.
+    assert!(receiver.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_response_produces_no_accepted_context_ticket()->TestResult {
+    use crate::turn_loop::accepted_context::AcceptedContextPort;
+    use std::time::Duration;
+    struct Refused;
+    impl ModelProvider for Refused {
+        fn respond<'a>(&'a self,_:ModelRequest)->crate::model::ModelFuture<'a> {
+            Box::pin(async { Err(crate::model::ModelError::Cancelled) })
+        }
+    }
+    let source=Arc::new(VersionedContext { observe:true,..Default::default() });
+    let mut session=session_with_source(source,SessionId::new())?;
+    let ledger=Arc::new(harw_context_ledger::EphemeralRootLedger::new(session.id().as_str()));
+    session=session.with_context_ledger(Some(ledger));
+    let (port,mut receiver)=AcceptedContextPort::new(session.id().clone(),Duration::from_secs(1),1)
+        .ok_or(TestError::Missing("accepted context port"))?;
+    let control=TurnControl::new().with_accepted_context_port(Arc::new(port));
+    let store=crate::state_store::InMemoryStateStore::new();
+    let _=run_turn(&mut session,&Refused,&store,TurnInput::user("cancelled response").with_control(control)).await;
+    assert!(receiver.try_recv().is_err());
     Ok(())
 }

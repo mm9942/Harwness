@@ -1,0 +1,26 @@
+schema = "harwness.agent/v1"
+id = "harwness.agent.assigned-reader@1"
+version = "1.0.0"
+extends = { id = "harwness.agent.worker-base@1" }
+role = "worker"
+specialization = "assigned-reader"
+name = "Assigned Reader"
+description = "Liest nur explizit beauftragte Workspace-Dateien und meldet Befunde mit Pfad und Fundstelle oder fehlende Evidenz."
+
+[tools]
+admitted = ["fs.read"]
+forbidden = ["fs.write", "fs.edit", "shell.exec", "web.fetch", "web.search", "web.docs_rs", "web.crates_io", "delegate_wave"]
+
+[selection]
+requires = ["fs.read"]
+
+[spawn]
+max_depth = 0
+
+[spawn.budget]
+max_tokens = 30000
+max_tool_calls = 16
+max_wall_secs = 120
+
+[return]
+contract = "harwness.return.envelope@1"

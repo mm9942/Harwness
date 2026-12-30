@@ -54,6 +54,12 @@ type SetupError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) struct MountedWorkerChildren;
 
 impl harw_core::child_backend::ChildBackend for MountedWorkerChildren {
+    fn discover_job(
+        &self, _: harw_core::child_backend::discovery::Parent<'_>,
+    ) -> Result<(), harw_core::child_backend::discovery::Block> {
+        Err(harw_core::child_backend::discovery::Block::Denied)
+    }
+
     fn run<'a>(
         &'a self,
         _: ChildRunSpec,

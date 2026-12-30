@@ -54,6 +54,28 @@ impl Association {
     }
 }
 
+/// Enrollment-only possession challenge. It is not a job call, bearer
+/// capability, installer identity or approval. The protected native owner
+/// must independently bind the association, context and fresh local review.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct EnrollmentChallenge {
+    pub association: [u8;32],
+    pub context: [u8;32],
+    pub nonce: [u8;32],
+}
+impl EnrollmentChallenge {
+    #[must_use]
+    pub fn transcript(&self) -> Option<Vec<u8>> {
+        if [self.association,self.context,self.nonce].contains(&[0;32]) {return None;}
+        let mut bytes=b"harwness.paired.companion.enrollment.v1\0".to_vec();
+        bytes.extend(self.association); bytes.extend(self.context); bytes.extend(self.nonce); Some(bytes)
+    }
+    #[must_use]
+    pub fn review_binding(&self) -> Option<[u8;32]> {
+        Some(blake3::derive_key("harwness.paired.companion.enrollment-review.v1",&self.transcript()?))
+    }
+}
+
 /// Build locally from the exact approved operation and owner-issued binding.
 /// Only the independently enrolled installation signs this transcript.
 #[must_use]
@@ -130,6 +152,22 @@ pub enum Response {
 mod tests {
     use super::*;
     use harw_types::WorkId;
+
+    #[test]
+    fn enrollment_challenge_has_exact_distinct_typed_transcript() {
+        let c=EnrollmentChallenge{association:[1;32],context:[2;32],nonce:[3;32]};
+        let mut expected=b"harwness.paired.companion.enrollment.v1\0".to_vec();
+        expected.extend([1;32]);expected.extend([2;32]);expected.extend([3;32]);
+        assert_eq!(c.transcript().unwrap(),expected);
+        assert_eq!(c.review_binding(),Some(blake3::derive_key("harwness.paired.companion.enrollment-review.v1",&expected)));
+        for changed in [EnrollmentChallenge{association:[4;32],..c},EnrollmentChallenge{context:[4;32],..c},EnrollmentChallenge{nonce:[4;32],..c}] {
+            assert_ne!(changed.review_binding(),c.review_binding());
+        }
+        assert!(EnrollmentChallenge{nonce:[0;32],..c}.transcript().is_none());
+        assert!(EnrollmentChallenge{context:[0;32],..c}.review_binding().is_none());
+        let action=Request::Status{job:WorkId::new()};
+        assert_ne!(transcript(c.association,c.context,&action,c.nonce).unwrap(),expected);
+    }
 
     #[test]
     fn attributed_calls_have_no_legacy_fallback_or_mixed_shape() -> Result<(), serde_json::Error> {

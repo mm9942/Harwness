@@ -45,6 +45,7 @@ if [[ "$publish" == 1 || "$variant" == release ]]; then
         exit 2
     fi
     export HARW_LOCAL_UIA=1
+    export HARW_REQUIRE_OWNER=1
 fi
 case "${HARW_LOCAL_UIA:-0}" in
     0) ;;
@@ -95,7 +96,27 @@ fi
 [[ "$code" =~ ^[0-9]+$ && "$version" =~ ^[0-9]+(\.[0-9]+){1,2}([-+][0-9A-Za-z.]+)?$ ]] || { echo "Ungueltige Version/Code" >&2; exit 2; }
 
 echo "Version: $cur_name ($cur_code) -> $version ($code)   Kanal: ${pub_code:-0}"
-sed -i -E "s/^([[:space:]]*versionCode = )[0-9]+/\1$code/; s/^([[:space:]]*versionName = )\"[^\"]*\"/\1\"$version\"/" "$gradle_file"
+case "${HARW_REQUIRE_OWNER-0}" in
+    1)
+        [[ "$cur_name" == "$version" && "$cur_code" == "$code" ]] || {
+            echo "Commit versionName/versionCode before the required owner build." >&2
+            exit 2
+        }
+        [[ "${HARW_OWNER_CERT_SHA256-}" =~ ^[0-9a-fA-F]{64}$ ]] || {
+            echo "Missing independent HARW_OWNER_CERT_SHA256." >&2
+            exit 2
+        }
+        revision=$(git -C "$repo_root" rev-parse HEAD)
+        [[ "$revision" =~ ^[0-9a-f]{40}$ && "${HARW_OWNER_REVISION-$revision}" == "$revision" ]] || exit 2
+        git_state=$(git -C "$repo_root" status --porcelain)
+        [[ -z "$git_state" ]] || { echo "Dirty owner source." >&2; exit 2; }
+        export HARW_OWNER_REVISION="$revision"
+        ;;
+    0)
+        sed -i -E "s/^([[:space:]]*versionCode = )[0-9]+/\1$code/; s/^([[:space:]]*versionName = )\"[^\"]*\"/\1\"$version\"/" "$gradle_file"
+        ;;
+    *) echo "HARW_REQUIRE_OWNER must be 0 or 1." >&2; exit 2 ;;
+esac
 
 export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 build_source=$(python3 -I "$mobile_root/scripts/apk-provenance.py" source "$mobile_root")

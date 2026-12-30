@@ -38,9 +38,15 @@ use crate::error::{RuntimeError, RuntimeResult};
 pub struct EmbeddedAgent {
     bundle: Bundle,
     blobs: BTreeMap<ArtifactDigest, Vec<u8>>,
+    skill_files: BTreeMap<String, String>,
     agent_irs: BTreeMap<String, AgentIr>,
     digest: ArtifactDigest,
     rights: EffectiveRights,
+    // Separate ceilings. Only `rights` is used for the current agent's tools.
+    delegable: EffectiveRights,
+    // Set only by a live, assigned launcher. Replaying a path is insufficient.
+    assigned_process: bool,
+    assignment: Vec<String>,
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     worker_mount: Option<crate::deployment::worker_mount::WorkerMountEvidence>,
     #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
@@ -62,10 +68,64 @@ impl EmbeddedAgent {
     /// zeigt (sollte für ein bereits verifiziertes Bundle nicht vorkommen —
     /// hier trotzdem fail-closed erneut geprüft).
     pub fn from_bundle(bundle: Bundle, artifact: &Artifact) -> RuntimeResult<Self> {
+        let verified = Bundle::from_artifact(artifact).map_err(|error| RuntimeError::Config {
+            detail: format!("invalid agent artifact: {error}"),
+        })?;
+        if verified != bundle {
+            return Err(RuntimeError::Config {
+                detail: "caller supplied a bundle different from the verified artifact".into(),
+            });
+        }
+        drop(verified);
         let mut agent_irs = BTreeMap::new();
+        let mut skill_files = BTreeMap::<String, String>::new();
         let mut blobs: BTreeMap<ArtifactDigest, Vec<u8>> = BTreeMap::new();
         for (id, entry) in &bundle.agents {
             let ir = decode_ir(&entry.ir, id)?;
+            let mut local_skills = BTreeMap::new();
+            for file in entry.payload_refs.iter().filter(|file| file.kind == "skill") {
+                let path = file.logical_path.as_str();
+                let text = bundle.resolve(artifact, file)
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .ok_or_else(|| RuntimeError::Config {
+                        detail: format!("agent {id}: unreadable skill file {path}"),
+                    })?;
+                if skill_files.get(path).is_some_and(|previous| previous != text) {
+                    return Err(RuntimeError::Config {
+                        detail: format!("agent {id}: conflicting shared skill file {path}"),
+                    });
+                }
+                if let Some(dir) = path.strip_prefix("skills/")
+                    .and_then(|path| path.strip_suffix("/skill.toml"))
+                {
+                    // The runtime indexes by manifest name. Another directory
+                    // must not shadow the name or redirect its pinned body.
+                    let valid = toml::from_str::<toml::Table>(text).is_ok_and(|manifest| {
+                        manifest.get("name").and_then(toml::Value::as_str) == Some(dir)
+                            && manifest.get("instructions_file")
+                                .is_none_or(|file| file.as_str() == Some("instructions.md"))
+                    });
+                    if !valid {
+                        return Err(RuntimeError::Config {
+                            detail: format!("agent {id}: invalid skill manifest {path}"),
+                        });
+                    }
+                }
+                local_skills.insert(path, file.blake3);
+                skill_files.entry(path.to_owned()).or_insert_with(|| text.to_owned());
+            }
+            for skill in &ir.skills.entries {
+                let Some(expected) = skill.hash.as_ref() else { continue };
+                let body = format!("skills/{}/instructions.md", skill.name);
+                let manifest = format!("skills/{}/skill.toml", skill.name);
+                if local_skills.get(body.as_str()).is_none_or(|hash| hash.to_hex() != *expected)
+                    || !local_skills.contains_key(manifest.as_str())
+                {
+                    return Err(RuntimeError::Config {
+                        detail: format!("agent {id}: incomplete or stale skill {}", skill.name),
+                    });
+                }
+            }
             agent_irs.insert(id.clone(), ir);
             for reference in &entry.payload_refs {
                 if blobs.contains_key(&reference.blake3) {
@@ -107,12 +167,24 @@ impl EmbeddedAgent {
                     .to_owned(),
             });
         }
+        verify_agent_bindings(&bundle, &agent_irs)?;
+        verify_skill_bindings(&skill_files, &agent_irs)?;
         let root_permissions = root.permissions.clone();
         let rights = EffectiveRights::from_manifest(&root_permissions);
+        // No launching parent exists at the bundle root. An authored
+        // pass_on_tools entry cannot establish process execution there.
+        let mut delegable = delegation_ceiling(root);
+        delegable.shell &= rights.shell;
+        let delegable = delegable.consistent_tools();
+        let assignment = vec![bundle.header.root.clone()];
         Ok(Self {
+            delegable,
+            assigned_process: false,
+            assignment,
             digest: artifact.digest(),
             bundle,
             blobs,
+            skill_files,
             agent_irs,
             rights,
             #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
@@ -160,31 +232,11 @@ impl EmbeddedAgent {
 
     /// Jede `skill`-Payload der ganzen Delegationshülle als
     /// `(logischer Pfad, Inhalt)` — bereit für
-    /// [`harw_catalog::SkillIndex::build_with_bundle`] als eingebettetes
-    /// Bündel. Der erste Agent, der einen gegebenen logischen Pfad
-    /// deklariert, gewinnt (Skills sind ohnehin über den Blob-Pool
-    /// dedupliziert, siehe Moduldoku von `harw_agent_artifact::bundle`). Eine
-    /// Payload, deren Bytes kein gültiges UTF-8 sind, wird übersprungen
-    /// (Skills sind immer Text).
+    /// [`harw_catalog::SkillIndex::build_with_bundle`]. Bereits beim Laden
+    /// geprüfte, UTF-8-kodierte Dateien. Gleiche Pfade müssen übereinstimmen.
     #[must_use]
     pub fn skill_bundle(&self) -> Vec<(String, String)> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for entry in self.bundle.agents.values() {
-            for reference in &entry.payload_refs {
-                if reference.kind != "skill" || !seen.insert(reference.logical_path.clone()) {
-                    continue;
-                }
-                let Some(bytes) = self.blobs.get(&reference.blake3) else {
-                    continue;
-                };
-                let Ok(text) = std::str::from_utf8(bytes) else {
-                    continue;
-                };
-                out.push((reference.logical_path.clone(), text.to_owned()));
-            }
-        }
-        out
+        self.skill_files.iter().map(|(path, text)| (path.clone(), text.clone())).collect()
     }
 
     /// Das zugrunde liegende Bundle (Kindbeziehungen, Payload-Referenzen).
@@ -215,7 +267,107 @@ impl EmbeddedAgent {
     #[must_use]
     pub fn with_rights(mut self, rights: EffectiveRights) -> Self {
         self.rights = self.rights.intersect(&rights);
+        self.delegable = self.delegable.intersect(&rights).consistent_tools();
+        self.rights = self.rights.consistent_tools();
         self
+    }
+
+    /// This ceiling is consumed only by the child spawner. It cannot
+    /// enable a tool in the current session or approve its use.
+    #[must_use]
+    pub fn may_pass_write(&self) -> bool {
+        self.may_pass_tool("fs.write") || self.may_pass_tool("fs.edit")
+    }
+
+    /// An exact static edge, independently narrowed on every assignment.
+    /// It cannot prove the parent's live grant or its workspace binding.
+    #[must_use]
+    pub fn may_pass_tool(&self, name: &str) -> bool {
+        use harw_agent_dsl::roles::AgentRoleId;
+        let permitted = match name {
+            "fs.write" | "fs.edit" => self.delegable.write,
+            "shell.exec" => self.delegable.shell,
+            _ => false,
+        };
+        permitted
+            && matches!(self.root_ir().role,
+                AgentRoleId::RootOrchestrator | AgentRoleId::ChildOrchestrator)
+            && self.delegable.tools.contains(name)
+            && self.root_ir().spawn.pass_on_tools.iter().any(|tool| tool == name)
+    }
+
+    /// Only a live process grant on this exact assigned hop can supply
+    /// ExecuteProcess to an otherwise process-free delegation sandbox.
+    #[must_use]
+    pub(crate) fn has_assigned_process(&self) -> bool {
+        self.assigned_process && self.may_pass_tool("shell.exec")
+    }
+
+    /// Compatibility with the original v2 assignment, which spoke only
+    /// about fs.write and never authorized editing or starting a process.
+    #[must_use]
+    pub fn with_assignment_rights(self, rights: EffectiveRights, onward_write: bool) -> Self {
+        let mut grants = BTreeSet::new();
+        if onward_write {
+            grants.insert("fs.write".to_owned());
+        }
+        self.with_assignment_tools(rights, &grants)
+    }
+
+    /// Intersect the assigned live grants with the entire checked path. An
+    /// executing tool is not by itself an explicit onward grant. A relay is
+    /// never copied back into the current agent's execution rights.
+    #[must_use]
+    pub fn with_assignment_tools(mut self, rights: EffectiveRights, grants: &BTreeSet<String>) -> Self {
+        let mut relay = rights.clone();
+        self.assigned_process = false;
+        if self.assignment.len() > 1 {
+            for name in ["fs.write", "fs.edit", "shell.exec"] {
+                if grants.contains(name) && self.may_pass_tool(name) {
+                    relay.tools.insert(name.to_owned());
+                    if name == "shell.exec" {
+                        self.assigned_process = true;
+                        relay.shell = true;
+                    } else {
+                        relay.write = true;
+                    }
+                } else {
+                    relay.tools.remove(name);
+                }
+            }
+        }
+        self.rights = self.rights.intersect(&rights).consistent_tools();
+        self.delegable = self.delegable.intersect(&relay).consistent_tools();
+        self
+    }
+
+    /// Apply operator restrictions independently to execution and delegation.
+    #[must_use]
+    pub fn with_flags(mut self, flags: &RightsFlags) -> Self {
+        self.rights = self.rights.narrowed_by(flags).consistent_tools();
+        self.delegable = self.delegable.narrowed_by(flags).consistent_tools();
+        self
+    }
+
+    /// Exact checked root-to-current assignment, including the current ID.
+    #[must_use]
+    pub fn assignment(&self) -> &[String] {
+        &self.assignment
+    }
+
+    /// Replay a launcher assignment from a freshly verified root. The path
+    /// only narrows the manifest and does not provide the live parent grant.
+    ///
+    /// # Errors
+    /// Reject missing, skipped, cyclic or mismatched assignments.
+    pub fn replay_assignment(&self, path: &[String], id: &str) -> RuntimeResult<Self> {
+        if self.assignment.len() != 1 || path.len() < 2 || path.len() > self.agent_irs.len()
+            || path.first().map(String::as_str) != Some(self.root_id())
+            || path.last().map(String::as_str) != Some(id)
+        {
+            return Err(RuntimeError::Config { detail: "invalid child assignment".into() });
+        }
+        path.iter().skip(1).try_fold(self.clone(), |agent, next| agent.for_agent(next))
     }
 
     #[cfg(all(target_os = "linux", feature = "eop-client-gateway"))]
@@ -453,8 +605,24 @@ impl EmbeddedAgent {
         let ir = self.agent_ir(id).ok_or_else(|| RuntimeError::Config {
             detail: format!("agent '{id}' is not present in the compiled bundle"),
         })?;
+        if id == self.root_id() {
+            return Err(RuntimeError::Config { detail: "self assignment is forbidden".into() });
+        }
+        for (depth, ancestor) in self.assignment.iter().rev().enumerate() {
+            if self.agent_irs[ancestor].spawn.max_depth.is_some_and(|limit| depth >= limit as usize) {
+                return Err(RuntimeError::Config { detail: "child exceeds assigned depth".into() });
+            }
+        }
         let mut selected = self.clone();
-        if id != self.root_id() {
+        {
+            if !self.bundle.root().is_some_and(|parent| {
+                parent.children.iter().any(|link| link.id == id)
+            }) {
+                return Err(RuntimeError::Config {
+                    detail: format!("no direct assignment from {} to {id}", self.root_id()),
+                });
+            }
+            selected.bundle.header.ir = self.bundle.agents[id].ir.clone();
             selected.bundle.header.transport = None;
             #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
             {
@@ -462,7 +630,11 @@ impl EmbeddedAgent {
             }
         }
         selected.bundle.header.root = id.to_owned();
-        selected.rights = EffectiveRights::from_manifest(&ir.permissions).intersect(&self.rights);
+        selected.assignment.push(id.to_owned());
+        selected.assigned_process = false;
+        selected.rights = EffectiveRights::from_manifest(&ir.permissions)
+            .intersect(&self.delegable).consistent_tools();
+        selected.delegable = delegation_ceiling(ir).intersect(&self.delegable).consistent_tools();
         Ok(selected)
     }
 
@@ -485,20 +657,92 @@ impl EmbeddedAgent {
     }
 }
 
+/// Never add delegated tools to the current execution surface. A tool
+/// declaration alone cannot manufacture network hosts or host privileges.
+fn delegation_ceiling(ir: &AgentIr) -> EffectiveRights {
+    let mut ceiling = EffectiveRights::from_manifest(&ir.permissions);
+    use harw_agent_dsl::roles::AgentRoleId;
+    if !matches!(ir.role, AgentRoleId::RootOrchestrator | AgentRoleId::ChildOrchestrator) {
+        return ceiling;
+    }
+    for tool in &ir.spawn.pass_on_tools {
+        if let Some(row) = harw_registry_defaults::capability_catalog::lookup(tool) {
+            let classes = row.class.tool_classes();
+            ceiling.tools.insert(tool.clone());
+            ceiling.write |= classes.write_workspace;
+            ceiling.shell |= classes.shell;
+        }
+    }
+    ceiling
+}
+
+/// Check the same indexed snapshot that the assembly will use. A manifest
+/// silently skipped by the catalog cannot satisfy a pinned requirement.
+fn verify_skill_bindings(
+    files: &BTreeMap<String, String>,
+    irs: &BTreeMap<String, AgentIr>,
+) -> RuntimeResult<()> {
+    let refs: Vec<_> = files.iter().map(|(p, text)| (p.as_str(), text.as_str())).collect();
+    let index = harw_catalog::SkillIndex::build_with_bundle(&[], &refs);
+    for (id, ir) in irs {
+        for skill in &ir.skills.entries {
+            let Some(expected) = skill.hash.as_ref() else { continue };
+            if !index.get(&skill.name).is_some_and(|entry| {
+                let snapshot = entry.snapshot();
+                snapshot.name == skill.name
+                    && ArtifactDigest::of(snapshot.instructions.as_bytes()).to_hex() == *expected
+            }) {
+                return Err(RuntimeError::Config {
+                    detail: format!("agent {id}: unresolved pinned skill {}", skill.name),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compare the typed spawn contract with the already indexed, acyclic graph.
+/// Check on every edge so a grandchild cannot shed requirements at a relay.
+fn verify_agent_bindings(bundle: &Bundle, irs: &BTreeMap<String, AgentIr>) -> RuntimeResult<()> {
+    for (id, entry) in &bundle.agents {
+        let parent = &irs[id];
+        let mut required = BTreeMap::new();
+        for name in parent.spawn.delegation_targets.iter().flatten() {
+            required.insert(name, "delegation");
+        }
+        for name in &parent.spawn.child_orchestrators {
+            if name != harw_agent_dsl::ir_v2::ANY_CHILD_ORCHESTRATOR {
+                required.entry(name).or_insert("child-orchestrator");
+            }
+        }
+        if !parent.has_valid_binding(id) || required.len() != entry.children.len() {
+            return Err(RuntimeError::Config {
+                detail: format!("agent {id}: inconsistent identity, tools or child closure"),
+            });
+        }
+        for link in &entry.children {
+            let child = &irs[&link.id];
+            let targets = &child.requirements.targets;
+            if required.get(&link.name).copied() != Some(link.via.as_str())
+                || !parent.admits_child_binding(&link.name, child)
+                || parent.requirements.union_child(&child.requirements) != parent.requirements
+                || (!targets.is_empty() && parent.requirements.targets.iter()
+                    .any(|target| !targets.contains(target)))
+            {
+                return Err(RuntimeError::Config {
+                    detail: format!("agent {id}: unproven assignment to {}", link.id),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Deserialisiert und verifiziert eine Agenten-IR aus dem Bundle-JSON.
 fn decode_ir(value: &serde_json::Value, id: &str) -> RuntimeResult<AgentIr> {
-    let ir: AgentIr =
-        serde_json::from_value(value.clone()).map_err(|error| RuntimeError::Config {
-            detail: format!("agent {id}: invalid agent IR: {error}"),
-        })?;
-    if !ir.verify_snapshot() {
-        return Err(RuntimeError::Config {
-            detail: format!(
-                "agent {id}: snapshot mismatch — the artifact may have been tampered with"
-            ),
-        });
-    }
-    Ok(ir)
+    AgentIr::decode_artifact(value, id).map_err(|error| RuntimeError::Config {
+        detail: format!("agent {id}: invalid agent IR: {error}"),
+    })
 }
 
 /// Die aus einem Manifest ([`Permissions`]) abgeleiteten, nur verengbaren
@@ -565,6 +809,30 @@ pub struct EffectiveRights {
 }
 
 impl EffectiveRights {
+    // Tool names cannot stand in for refused live permission dimensions.
+    fn consistent_tools(mut self) -> Self {
+        self.tools.retain(|tool| {
+            harw_registry_defaults::capability_catalog::lookup(tool).is_some_and(|entry| {
+                let class = entry.class.tool_classes();
+                (!class.write_workspace || self.write)
+                    && (!class.network || self.network_open)
+                    && (!class.shell || self.shell)
+                    && (!class.host || self.host)
+            })
+        });
+        // A class bit is not a substitute for an enabled tool. In
+        // particular an edit-only grant cannot keep a denied writer alive.
+        self.write &= self.tools.iter().any(|name| {
+            harw_registry_defaults::capability_catalog::lookup(name)
+                .is_some_and(|entry| entry.class.tool_classes().write_workspace)
+        });
+        self.shell &= self.tools.iter().any(|name| {
+            harw_registry_defaults::capability_catalog::lookup(name)
+                .is_some_and(|entry| entry.class.tool_classes().shell)
+        });
+        self
+    }
+
     /// Intersects capabilities and every resource limit.
     ///
     /// Strictly monotonic: every set is intersected and **every** boolean is
@@ -704,8 +972,11 @@ mod tests {
 schema = "harwness.agent/v1"
 id = "acme.agent.embedded-root@1"
 version = "1.0.0"
-role = "worker"
+role = "root-orchestrator"
 specialization = "embedded-root"
+
+[delegation]
+targets = ["child"]
 
 [tools]
 admitted = ["fs.read", "fs.write", "shell.exec", "web.fetch"]
@@ -747,7 +1018,7 @@ admitted = ["fs.read"]
         let root_ir = compile(ROOT_DEF, "acme.agent.embedded-root@1")?;
         let child_ir = compile(CHILD_DEF, "acme.agent.embedded-child@1")?;
         let root = AgentInput {
-            id: "root".to_owned(),
+            id: "acme.agent.embedded-root@1".to_owned(),
             name: "root".to_owned(),
             ir: serde_json::to_value(&root_ir)?,
             files: vec![(
@@ -757,12 +1028,12 @@ admitted = ["fs.read"]
             )],
             children: vec![ChildLink {
                 name: "child".to_owned(),
-                id: "child".to_owned(),
+                id: "acme.agent.embedded-child@1".to_owned(),
                 via: "delegation".to_owned(),
             }],
         };
         let child = AgentInput {
-            id: "child".to_owned(),
+            id: "acme.agent.embedded-child@1".to_owned(),
             name: "child".to_owned(),
             ir: serde_json::to_value(&child_ir)?,
             files: vec![(
@@ -778,6 +1049,85 @@ admitted = ["fs.read"]
     }
 
     #[test]
+    fn grandchild_requires_every_direct_assignment_and_inherited_ceiling() -> TestResult {
+        let source = |id: &str, role: &str, body: &str| -> TestResult<AgentIr> {
+            compile(&format!(
+                "schema = 'harwness.agent/v1'\nid = '{id}'\nversion = '1.0.0'\nrole = '{role}'\nspecialization = 'fixture'\n{body}"
+            ), id)
+        };
+        let root = source("acme.agent.root@1", "root-orchestrator",
+            "[tools]\nadmitted = ['shell.exec']\n[spawn]\nchild_orchestrators = ['lead']\nmax_depth = 2\n[delegation]\npass_on_tools = ['fs.write', 'fs.edit', 'shell.exec']")?;
+        let lead = source("acme.agent.lead@1", "child-orchestrator",
+            "[delegation]\ntargets = ['worker']\npass_on_tools = ['fs.write', 'fs.edit', 'shell.exec']")?;
+        let worker = source("acme.agent.worker@1", "worker",
+            "[tools]\nadmitted = ['fs.write', 'fs.edit', 'shell.exec']")?;
+        let input = |ir: &AgentIr, children: Vec<ChildLink>| -> TestResult<AgentInput> {
+            Ok(AgentInput {
+                id: ir.id.to_string(), name: ir.id.name.clone(), ir: serde_json::to_value(ir)?,
+                files: Vec::new(), children,
+            })
+        };
+        let link = |ir: &AgentIr, via: &str| ChildLink {
+            id: ir.id.to_string(), name: ir.id.name.clone(), via: via.into(),
+        };
+        let artifact = BundleBuilder::new(input(&root, vec![link(&lead, "child-orchestrator")])?)
+            .add_agent(input(&lead, vec![link(&worker, "delegation")])?)
+            .add_agent(input(&worker, vec![])?).build()?;
+        let agent = EmbeddedAgent::from_bundle(Bundle::from_artifact(&artifact)?, &artifact)?;
+        let leaf = worker.id.to_string();
+        let path = [root.id.to_string(), lead.id.to_string(), leaf.clone()];
+        assert!(agent.for_agent(&leaf).is_err());
+        assert!(agent.replay_assignment(&path[..2], &leaf).is_err());
+        assert!(!agent.rights().write);
+        assert!(!agent.for_agent(&path[1])?.rights().write);
+        assert!(agent.replay_assignment(&path, &leaf)?.rights().write);
+        let assigned = agent.replay_assignment(&path[..2], &path[1])?;
+        let live = assigned.rights().clone();
+        let no_relay = assigned.clone().with_assignment_rights(live.clone(), false);
+        assert!(!no_relay.may_pass_write());
+        assert!(!no_relay.for_agent(&leaf)?.rights().tools.contains("fs.write"));
+        assert!(!assigned.has_assigned_process());
+        for bits in 0..8 {
+            let grants: BTreeSet<String> = ["fs.write", "fs.edit", "shell.exec"]
+                .into_iter().enumerate().filter_map(|(index, name)| {
+                    (bits & (1 << index) != 0).then_some(name.to_owned())
+                }).collect();
+            let lead = assigned.clone().with_assignment_tools(live.clone(), &grants);
+            assert!(!lead.rights().write && !lead.rights().shell);
+            assert!(lead.rights().tools.is_disjoint(&grants));
+            assert_eq!(lead.has_assigned_process(), grants.contains("shell.exec"));
+            let worker = lead.for_agent(&leaf)?;
+            assert_eq!(worker.rights().tools, grants);
+            assert_eq!(worker.rights().write, bits & 3 != 0);
+            assert_eq!(worker.rights().shell, bits & 4 != 0);
+            assert!(!worker.has_assigned_process());
+            let denied = lead.with_flags(&RightsFlags {
+                deny_tools: vec!["fs.write".into(), "shell.exec".into()],
+                ..RightsFlags::default()
+            });
+            assert!(!denied.has_assigned_process());
+            let worker = denied.for_agent(&leaf)?;
+            assert_eq!(worker.rights().tools.contains("fs.edit"), bits & 2 != 0);
+            assert!(!worker.rights().tools.contains("fs.write"));
+            assert!(!worker.rights().shell);
+        }
+        let relay = assigned.with_assignment_rights(live, true);
+        assert!(!relay.may_pass_tool("fs.edit"));
+        assert!(!relay.has_assigned_process());
+        assert!(relay.may_pass_write());
+        assert!(!relay.rights().write);
+        assert!(!relay.rights().tools.contains("fs.write"));
+        assert!(relay.for_agent(&leaf)?.rights().tools.contains("fs.write"));
+        let denied = relay.with_flags(&RightsFlags { read_only: true, ..RightsFlags::default() });
+        assert!(!denied.may_pass_write());
+        let restricted = agent.with_flags(&RightsFlags { read_only: true, ..RightsFlags::default() });
+        let selected = restricted.replay_assignment(&path, &leaf)?;
+        assert!(!selected.rights().write);
+        assert!(!selected.rights().tools.contains("fs.write"));
+        Ok(())
+    }
+
+    #[test]
     fn selected_child_keeps_its_identity_and_parent_restrictions() -> TestResult {
         let (bundle, artifact) = build_bundle()?;
         let parent = EmbeddedAgent::from_bundle(bundle, &artifact)?.with_rights(
@@ -790,8 +1140,8 @@ admitted = ["fs.read"]
                 ..RightsFlags::default()
             }),
         );
-        let child = parent.for_agent("child")?;
-        assert_eq!(child.root_id(), "child");
+        let child = parent.for_agent("acme.agent.embedded-child@1")?;
+        assert_eq!(child.root_id(), "acme.agent.embedded-child@1");
         assert_eq!(child.root_ir().specialization, "embedded-child");
         assert!(child.rights().tools.is_empty());
         assert!(!child.rights().write);
@@ -800,6 +1150,10 @@ admitted = ["fs.read"]
             Some(7)
         );
         assert!(parent.for_agent("missing").is_err());
+        assert!(parent.for_agent(parent.root_id()).is_err());
+        assert_eq!(parent.replay_assignment(child.assignment(), child.root_id())?, child);
+        assert!(parent.replay_assignment(&[], child.root_id()).is_err());
+        assert!(child.for_agent(parent.root_id()).is_err());
         Ok(())
     }
 
@@ -833,10 +1187,10 @@ admitted = ["fs.read"]
         let (bundle, artifact) = build_bundle()?;
         let agent = EmbeddedAgent::from_bundle(bundle, &artifact)?;
 
-        assert_eq!(agent.root_id(), "root");
+        assert_eq!(agent.root_id(), "acme.agent.embedded-root@1");
         assert_eq!(agent.root_ir().specialization, "embedded-root");
         assert_eq!(
-            agent.agent_ir("child").map(|ir| ir.specialization.as_str()),
+            agent.agent_ir("acme.agent.embedded-child@1").map(|ir| ir.specialization.as_str()),
             Some("embedded-child")
         );
         assert_eq!(agent.digest(), &artifact.digest());
@@ -844,19 +1198,19 @@ admitted = ["fs.read"]
         // Der geteilte Skill ist über beide Agenten hinweg gleich erreichbar
         // (die Deduplizierung im Pool ändert die logische Sicht nicht).
         assert_eq!(
-            agent.payload("root", "skill", "skills/review/instructions.md"),
+            agent.payload("acme.agent.embedded-root@1", "skill", "skills/review/instructions.md"),
             Some(&b"# review skill"[..])
         );
         assert_eq!(
-            agent.payload("child", "skill", "skills/review/instructions.md"),
+            agent.payload("acme.agent.embedded-child@1", "skill", "skills/review/instructions.md"),
             Some(&b"# review skill"[..])
         );
-        assert_eq!(agent.payload("root", "skill", "skills/missing.md"), None);
+        assert_eq!(agent.payload("acme.agent.embedded-root@1", "skill", "skills/missing.md"), None);
         assert_eq!(agent.payload("no-such-agent", "skill", "x"), None);
 
         let mut ids: Vec<&str> = agent.agent_ids().collect();
         ids.sort_unstable();
-        assert_eq!(ids, ["child", "root"]);
+        assert_eq!(ids, ["acme.agent.embedded-child@1", "acme.agent.embedded-root@1"]);
 
         let bundle = agent.skill_bundle();
         assert_eq!(bundle.len(), 1, "the shared skill is deduplicated");
@@ -871,12 +1225,130 @@ admitted = ["fs.read"]
     }
 
     #[test]
+    fn rejects_detached_bundle_and_missing_declared_child() -> TestResult {
+        let (mut bundle, artifact) = build_bundle()?;
+        bundle.header.root = "acme.agent.embedded-child@1".into();
+        assert!(EmbeddedAgent::from_bundle(bundle, &artifact).is_err());
+        let ir = compile(ROOT_DEF, "acme.agent.embedded-root@1")?;
+        let missing = BundleBuilder::new(AgentInput {
+            id: ir.id.to_string(),
+            name: "root".into(),
+            ir: serde_json::to_value(ir)?,
+            files: vec![],
+            children: vec![],
+        }).build()?;
+        let verified = Bundle::from_artifact(&missing)?;
+        assert!(EmbeddedAgent::from_bundle(verified, &missing).is_err());
+        Ok(())
+    }
+
+    fn pinned_skill_artifact(body: &[u8], manifest: bool) -> TestResult<Artifact> {
+        pinned_skill_with_manifest(body, manifest.then_some("name = 'review'\ndescription = 'fixture'\n"))
+    }
+
+    fn pinned_skill_with_manifest(body: &[u8], manifest: Option<&str>) -> TestResult<Artifact> {
+        let mut ir = compile(CHILD_DEF, "acme.agent.embedded-child@1")?;
+        ir.skills.entries.push(harw_agent_dsl::ir_v2::SkillEntry {
+            name: "review".to_owned(),
+            hash: Some(ArtifactDigest::of(b"expected").to_hex()),
+        });
+        let mut files = vec![(
+            "skill".to_owned(),
+            "skills/review/instructions.md".to_owned(),
+            body.to_vec(),
+        )];
+        if let Some(manifest) = manifest {
+            files.push((
+                "skill".to_owned(),
+                "skills/review/skill.toml".to_owned(),
+                manifest.as_bytes().to_vec(),
+            ));
+        }
+        let agent = AgentInput {
+            id: ir.id.to_string(),
+            name: "root".to_owned(),
+            ir: serde_json::to_value(ir.with_snapshot())?,
+            files,
+            children: Vec::new(),
+        };
+        Ok(BundleBuilder::new(agent).build()?)
+    }
+
+    #[test]
+    fn pinned_skill_requires_its_own_body_and_manifest() -> TestResult {
+        for (body, manifest, accepted) in [
+            (b"expected".as_slice(), true, true),
+            (b"alternate".as_slice(), true, false),
+            (b"\xff".as_slice(), true, false),
+            (b"expected".as_slice(), false, false),
+        ] {
+            let artifact = pinned_skill_artifact(body, manifest)?;
+            let bundle = Bundle::from_artifact(&artifact)?;
+            assert_eq!(EmbeddedAgent::from_bundle(bundle, &artifact).is_ok(), accepted);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_skill_rejects_redirected_disabled_or_unindexed_manifest() -> TestResult {
+        for manifest in [
+            "name = 'other'",
+            "name = 'review'\ninstructions_file = 'other.md'",
+            "name = 'review'\nenabled = false",
+            "name = 'review'\nunknown_field = true",
+        ] {
+            let artifact = pinned_skill_with_manifest(b"expected", Some(manifest))?;
+            let bundle = Bundle::from_artifact(&artifact)?;
+            assert!(EmbeddedAgent::from_bundle(bundle, &artifact).is_err(), "{manifest}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn matching_blobs_do_not_authorize_a_different_bundle() -> TestResult {
+        let artifact = pinned_skill_artifact(b"expected", true)?;
+        let mut detached = Bundle::from_artifact(&artifact)?;
+        detached.header.agents.values_mut().next().ok_or("root")?.snapshot.clear();
+        assert!(EmbeddedAgent::from_bundle(detached, &artifact).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_shared_skill_path_cannot_silently_select_the_first_agent() -> TestResult {
+        let make = |id: &str, ir: AgentIr, body: &[u8]| -> TestResult<AgentInput> {
+            Ok(AgentInput {
+                id: id.to_owned(),
+                name: if ir.role == harw_agent_dsl::roles::AgentRoleId::Worker {
+                    "child".into()
+                } else {
+                    "root".into()
+                },
+                ir: serde_json::to_value(ir)?,
+                files: vec![("skill".into(), "skills/s/instructions.md".into(), body.to_vec())],
+                children: Vec::new(),
+            })
+        };
+        let mut root = make("acme.agent.embedded-root@1", compile(ROOT_DEF, "acme.agent.embedded-root@1")?, b"A")?;
+        root.children.push(ChildLink {
+            name: "child".into(),
+            id: "acme.agent.embedded-child@1".into(),
+            via: "delegation".into(),
+        });
+        let child = make("acme.agent.embedded-child@1", compile(CHILD_DEF, "acme.agent.embedded-child@1")?, b"B")?;
+        let artifact = BundleBuilder::new(root).add_agent(child).build()?;
+        let bundle = Bundle::from_artifact(&artifact)?;
+        assert!(matches!(EmbeddedAgent::from_bundle(bundle, &artifact),
+            Err(RuntimeError::Config { detail }) if detail.contains("conflicting shared skill")));
+        Ok(())
+    }
+
+    #[test]
     fn from_bundle_rejects_a_tampered_snapshot() -> TestResult {
         let root_ir = compile(ROOT_DEF, "acme.agent.embedded-root@1")?;
         let mut tampered = serde_json::to_value(&root_ir)?;
         tampered["specialization"] = serde_json::Value::String("tampered".to_owned());
         let root = AgentInput {
-            id: "root".to_owned(),
+            id: "acme.agent.embedded-root@1".to_owned(),
             name: "root".to_owned(),
             ir: tampered,
             files: vec![],
@@ -1125,7 +1597,7 @@ admitted = ["fs.read"]
             .with_rights(effective)
             .with_rights(ceiling);
         assert!(!agent.rights().full_access);
-        assert!(!agent.for_agent("child")?.rights().full_access);
+        assert!(!agent.for_agent("acme.agent.embedded-child@1")?.rights().full_access);
         Ok(())
     }
 }

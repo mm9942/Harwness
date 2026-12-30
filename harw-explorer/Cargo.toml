@@ -9,6 +9,7 @@ rust-version.workspace = true
 description = "Universeller, projektunabhängiger Explorer: durchsucht den gesamten Baum ab einer Wurzel und erkennt Projekte, Dateitypen und Relationen."
 
 [dependencies]
+harw-digest = { path = "../harw-digest" }
 ignore = "0.4.32"
 infer = "0.22.0"
 globset = "0.4.19"

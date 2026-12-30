@@ -89,3 +89,66 @@ async fn work_observations_require_the_live_creator_and_a_mounted_sink() -> Test
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn hosted_work_origin_expires_on_detach_even_if_creator_reattaches() -> TestResult {
+    let gate = Arc::new(Notify::new());
+    let fx = fixture_with(|driver| driver.gate = Some(Arc::clone(&gate)))?;
+    let tenant = TenantId::try_from_str("work-tenant")?;
+    let identity = scoped(17, PermissionTier::Operator, &tenant);
+    let client = connect(&fx.host, identity.clone()).await?;
+    let session = client.create(CreateParams::default()).await?.session_id;
+    let (_, mut frames) = client.attach(attach(&session, None)).await?;
+    client
+        .submit(submit(&session, "work", "msg", Cursor::default()))
+        .await?;
+    let delta = wait_for(&mut frames, |f| {
+        matches!(f, SessionFrame::Turn(TurnEvent::AssistantDelta { .. }))
+    })
+    .await?;
+    let SessionFrame::Turn(TurnEvent::AssistantDelta { turn_id, .. }) = delta.frame else {
+        return Err("delta".into());
+    };
+    let sink = fx.driver.sink().ok_or("sink")?;
+    let mut input = TurnInput {
+        session_id: session.clone(),
+        text: "work".into(),
+        images: vec![],
+        files: vec![],
+        file_context: String::new(),
+        client_msg_id: "msg".into(),
+        submitted_by: identity.label.clone(),
+        title_seed_human: true,
+        actor: identity.actor.clone(),
+        origin: identity.connection,
+        rewind_before: None,
+        rewrite_replacement_id: None,
+    };
+    let admission = fx
+        .driver
+        .admissions
+        .lock()
+        .map_err(|_| "admissions")?
+        .last()
+        .cloned()
+        .ok_or("execution")?;
+    let origin = sink.work_origin(&input).ok_or("origin")?;
+    assert!(origin.admits(&session, &turn_id, &tenant, &admission));
+    assert!(!origin.admits(&session, &TurnId::new(), &tenant, &admission));
+    assert!(!origin.admits(
+        &session,
+        &turn_id,
+        &TenantId::try_from_str("other")?,
+        &admission
+    ));
+    input.client_msg_id = "foreign".into();
+    assert!(sink.work_origin(&input).is_none());
+    client.detach(session.clone()).await?;
+    drop(frames);
+    let (_reply, _frames) = client.attach(attach(&session, None)).await?;
+    assert!(!origin.admits(&session, &turn_id, &tenant, &admission));
+    gate.notify_one();
+    wait_idle(&client, &session).await?;
+    assert_eq!(fx.driver.turns.load(Ordering::SeqCst), 1);
+    Ok(())
+}

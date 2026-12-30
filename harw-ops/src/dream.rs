@@ -17,13 +17,17 @@
 //! - `status` — Scheduler-Zustand aus `dreams/state.json` und `[dream]`:
 //!   aktiv?, Auslösung, letzter Lauf, läuft gerade?, nächster Lauf, Ledger-
 //!   Zustand des letzten Jobs, offene Vorschläge; `data` = `{"status":{…}}`.
+//! - `learn <work-id>` legt der lokalen TUI eine einmalige Freigabe zur
+//!   historischen Auswertung im eigenen isolierten Projekt vor. Eine
+//!   separate Antwort mit `approve-once` oder `reject` gilt nur für die
+//!   aktuelle Anfrage und den unveränderten Stand. Kein Modellturn.
 //! - `review [<id>]` — offene Vorschläge aller bzw. eines Berichts;
 //!   `data` = `{"reviews":[{"id","date","pending":[…]}]}` bzw.
 //!   `{"report":{"id","date","suggestions":[…]}}`.
 //! - `review <id> accept|reject <p-id> [grund…]` — entscheidet einen
-//!   Vorschlag. `accept` führt den Schreibpfad aus (siehe unten) und setzt
-//!   dann den Status (`harw_knowledge::dream::decide_suggestion`, mit dem
-//!   Ergebnis bzw. Grund als Notiz); `data` =
+//!   Vorschlag. `accept` reserviert den Vorschlag vor jeder Wirkung. Ein
+//!   unklarer Ausgang bleibt `applying` und verlangt eine manuelle Prüfung.
+//!   Erst eine bestätigte Wirkung führt zu `accepted`. `data` =
 //!   `{"decision":{"report","suggestion","status","note"}}`.
 //!
 //! Liegt neben dem Bericht die strukturierte Seitendatei
@@ -78,13 +82,17 @@
 //! - [`OpError::Execution`] — Index-/Ein-/Ausgabefehler, gescheiterter oder
 //!   bereits laufender Traum.
 
+pub mod episode;
+mod project_review;
+pub use project_review::ProjectReviewHost;
+
 use std::sync::Arc;
 
 use harw_config::ResolvedConfig;
 use harw_knowledge::artifact::{ArtifactId, ArtifactKind, KnowledgeArtifact, RecallQuery};
 use harw_knowledge::dream::{
     DreamReportData, DreamSuggestion, DreamSuggestionKind, DreamSuggestionStatus,
-    decide_suggestion, read_report_data, read_scheduler_state, split_report_id,
+    DreamReviewClaim, begin_review, reject_review, read_report_data, read_scheduler_state, split_report_id,
 };
 use harw_knowledge::index::KnowledgeIndex;
 use harw_knowledge::memory::recall::{ListAllRanker, search_with};
@@ -108,9 +116,9 @@ use crate::knowledge_common::{
 use crate::learn::{LearnProposalStore, LearnTarget, file_external_proposal};
 use crate::project_memory::{self, refuse_isolated};
 
-/// Diary-Agent einer angenommenen Reflexion ohne (gültiges) Ziel — derselbe
+/// Diary-Agent einer angenommenen Reflexion ohne angegebenes Ziel — derselbe
 /// Vorgabe-Agent wie die Diary-Verdrahtung der Laufzeit.
-pub const DEFAULT_REFLECTION_AGENT: &str = "root";
+pub const DEFAULT_REFLECTION_AGENT: &str = harw_knowledge::diary::DEFAULT_REFLECTION_AGENT;
 
 /// Id-Präfix, unter dem der Index Traumberichte führt.
 const DREAM_ID_PREFIX: &str = "dream/";
@@ -146,7 +154,7 @@ impl harw_operations::FromRawArgs for DreamArgs {
 /// Siehe Moduldoku.
 #[operation(
     name = "dream",
-    summary = "Traumläufe und -berichte: list, show <id>, run, status, review [<id>] [accept|reject <p-id> [grund]].",
+    summary = "Traumläufe und -berichte: list, show <id>, run, status, review [<id>] [accept|reject <p-id> [grund]], learn <work-id> (lokale TUI).",
     domain = "knowledge",
     permission = "operator",
     command(
@@ -165,9 +173,15 @@ async fn dream(ctx: &OpContext, args: DreamArgs) -> Result<OpOutput, OpError> {
 
 /// Verteilt auf die Subcommands.
 async fn dispatch(ctx: &OpContext, args: &DreamArgs) -> Result<OpOutput, OpError> {
+    crate::plan::require_principal(ctx)?;
+    let parsed = KnowledgeArgs::parse(&args.tokens, &[])?;
+    if parsed.subcommand() == Some("learn") {
+        // Separate local approval. Do not select or create any knowledge
+        // destination, start a model turn, or invoke the Dream scheduler.
+        return project_review::dispatch(ctx, parsed.rest());
+    }
     let store = knowledge_store(ctx)?;
     let caller = KnowledgeCaller::from_context(ctx);
-    let parsed = KnowledgeArgs::parse(&args.tokens, &[])?;
     match parsed.subcommand() {
         Some("run") => run(ctx).await,
         Some("status") => {
@@ -231,7 +245,11 @@ async fn dispatch(ctx: &OpContext, args: &DreamArgs) -> Result<OpOutput, OpError
                 now: Timestamp::now(),
                 isolated,
             };
-            let reviewed = run_review_as(&store, &caller.viewer, parsed.rest(), &env)?;
+            let jobs = ctx.service::<Arc<JobStore>>()
+                .filter(|jobs| scope.is_none_or(|scope| scope.owns_ledger(jobs)));
+            let reviewed = run_review_bound(
+                &store, &caller.viewer, parsed.rest(), &env, jobs.map(Arc::as_ref),
+            )?;
             for (area, id) in &reviewed.touched {
                 publish_knowledge(ctx, area, id.clone());
             }
@@ -277,7 +295,7 @@ pub fn run_dream_as(
             None,
             Timestamp::now(),
         ),
-        Some(sub @ ("run" | "review")) => Err(OpError::NotAvailable(format!(
+        Some(sub @ ("run" | "review" | "learn")) => Err(OpError::NotAvailable(format!(
             "/dream {sub} braucht den Op-Kontext einer Sitzung"
         ))),
         Some(other) => Err(OpError::InvalidArguments(format!(
@@ -298,6 +316,19 @@ fn visible_reports(
     let index = KnowledgeIndex::rebuild(store).map_err(|error| {
         OpError::Execution(format!("Knowledge-Index-Aufbau fehlgeschlagen: {error}"))
     })?;
+    // Filter before ranking, pagination and sidecar resolution. A bare
+    // work id in a colocated project must never select a foreign report.
+    let origins = crate::diary::operator_origins(store);
+    let mut visible = KnowledgeIndex::new();
+    for artifact in index.iter() {
+        if artifact.kind == ArtifactKind::DreamReport
+            && artifact.frontmatter.visibility.visible_to_caller(viewer)
+            && origins.allows(&artifact.frontmatter.origin())
+        {
+            visible.insert(artifact.clone());
+        }
+    }
+    let index = visible;
     let mut query = RecallQuery::new(String::new(), viewer.clone());
     query.kinds = vec![ArtifactKind::DreamReport];
     query.max_hops = 0;
@@ -506,6 +537,9 @@ fn check_run(ctx: &OpContext, launcher: &dyn DreamLauncher) -> Result<(), OpErro
 
 /// `/dream run`: ein Lauf über den [`DreamLauncher`] des Kontexts.
 async fn run(ctx: &OpContext) -> Result<OpOutput, OpError> {
+    if !KnowledgeCaller::from_context(ctx).viewer.is_operator_only() {
+        return Err(OpError::NotAvailable("Traumlauf nur für Operatoren".into()));
+    }
     let launcher = ctx
         .service::<Arc<dyn DreamLauncher>>()
         .cloned()
@@ -516,6 +550,11 @@ async fn run(ctx: &OpContext) -> Result<OpOutput, OpError> {
             )
         })?;
     check_run(ctx, &*launcher)?;
+    let scope = project_memory::resolve(ctx)?;
+    let jobs = ctx.service::<Arc<JobStore>>()
+        .filter(|jobs| scope.is_none_or(|scope| scope.owns_ledger(jobs)))
+        .ok_or_else(|| OpError::NotAvailable("Kein passendes Traum-Ledger".into()))?;
+    let store = knowledge_store(ctx)?;
     let mut outcome = launcher
         .launch(DreamTrigger::Manual)
         .await
@@ -527,6 +566,11 @@ async fn run(ctx: &OpContext) -> Result<OpOutput, OpError> {
                 OpError::Execution(format!("Traumlauf fehlgeschlagen: {message}"))
             }
         })?;
+    if project_memory::resolve_learnable(ctx)?.is_some_and(|current| !current.owns_ledger(jobs)) {
+        return Err(OpError::NotAvailable("Projektfreigabe nach Traumlauf ungültig".into()));
+    }
+    crate::dream_run::publication::verify_launch(&store, jobs, &outcome)
+        .map_err(OpError::Execution)?;
     for error in &mut outcome.maintenance.errors {
         *error = project_memory::redact_text(ctx, std::mem::take(error));
     }
@@ -595,11 +639,30 @@ pub fn run_status(
     jobs: Option<&JobStore>,
     now: Timestamp,
 ) -> Result<OpOutput, OpError> {
-    let state = read_scheduler_state(store).map_err(|error| {
+    if !viewer.is_operator_only() {
+        return Err(OpError::NotAvailable("Traumstatus nur für Operatoren".into()));
+    }
+    let mut state = read_scheduler_state(store).map_err(|error| {
         OpError::Execution(format!(
             "Traum-Zustand (dreams/state.json) nicht lesbar: {error}"
         ))
     })?;
+    if state.last_status == Some(harw_knowledge::DreamRunStatus::Succeeded) {
+        let verified = state.last_report_id.as_deref()
+            .and_then(|id| split_report_id(&harw_knowledge::artifact::ArtifactId::new(id)))
+            .and_then(|(date, work)| read_report_data(store, &date, &work).ok().flatten())
+            .is_some_and(|data| {
+                state.last_work_id.as_deref() == Some(data.work_id.as_str())
+                    && state.last_run_at == Some(data.created_at)
+                    && jobs.is_some_and(|jobs| {
+                        crate::dream_run::publication::verify_review(store, jobs, &data).is_ok()
+                    })
+            });
+        if !verified {
+            state.last_status = None;
+            state.last_report_id = None;
+        }
+    }
     let running = state.running_marker(now, settings.running_stale_after());
     let decision = scheduler_decision(settings, &state, None, now);
     let (reports, _) = visible_reports(store, viewer)?;
@@ -608,13 +671,10 @@ pub fn run_status(
         .filter_map(|report| sidecar(store, report))
         .map(|data| pending_of(&data).len())
         .sum();
-    let ledger_state = state.last_work_id.as_deref().and_then(|work_id| {
-        jobs.and_then(|jobs| {
-            jobs.get(&harw_job_runtime::WorkId::from_str(work_id))
-                .ok()
-                .map(|record| format!("{:?}", record.job.state).to_lowercase())
-        })
-    });
+    // Do not turn an untrusted scheduler work id into a cross-job lookup.
+    // The verified success above already checked this exact terminal state.
+    let ledger_state = (state.last_status == Some(harw_knowledge::DreamRunStatus::Succeeded))
+        .then_some("completed");
 
     let mode = match &settings.schedule {
         Some(expression) => format!("Zeitplan „{expression}“ (UTC)"),
@@ -782,7 +842,7 @@ pub trait FollowUpSink: Send + Sync {
     /// zur Entscheidung.
     ///
     /// # Fehler
-    /// Bei jedem Fehler bleibt der Vorschlag im Bericht offen.
+    /// Bei unklarem Ausgang bleibt der Vorschlag bis zur manuellen Prüfung gesperrt.
     fn propose(&self, source: &str, text: &str) -> Result<String, OpError>;
 }
 
@@ -816,7 +876,8 @@ pub struct ReviewOutcome {
     pub touched: Touched,
 }
 
-/// `/dream review …` (Tokens nach `review`).
+/// Lesesicht für `/dream review …` (Tokens nach `review`). Änderungen
+/// benötigen das im Operationskontext gebundene Job-Ledger.
 ///
 /// # Fehler
 /// Siehe Moduldoku.
@@ -825,6 +886,16 @@ pub fn run_review_as(
     viewer: &VisibilityScope,
     tail: &[String],
     env: &DreamReviewEnv<'_>,
+) -> Result<ReviewOutcome, OpError> {
+    run_review_bound(store, viewer, tail, env, None)
+}
+
+fn run_review_bound(
+    store: &KnowledgeStore,
+    viewer: &VisibilityScope,
+    tail: &[String],
+    env: &DreamReviewEnv<'_>,
+    jobs: Option<&JobStore>,
 ) -> Result<ReviewOutcome, OpError> {
     const USAGE: &str = "/dream review [<id>] | /dream review <id> accept|reject <p-id> [grund]";
     let read_only = |output| ReviewOutcome {
@@ -840,6 +911,7 @@ pub fn run_review_as(
             let (date, work_id) = split_report_id(&report.id).ok_or_else(|| {
                 OpError::InvalidArguments(format!("'{}' ist keine Traumbericht-Id", report.id))
             })?;
+            let jobs = jobs.ok_or_else(|| OpError::NotAvailable("Kein passendes Traum-Ledger".into()))?;
             let data = read_report_data(store, &date, &work_id)
                 .map_err(map_knowledge_error)?
                 .ok_or_else(|| {
@@ -848,6 +920,8 @@ pub fn run_review_as(
                         report.id
                     ))
                 })?;
+            crate::dream_run::publication::verify_review(store, jobs, &data)
+                .map_err(OpError::Execution)?;
             let suggestion = data
                 .suggestions
                 .iter()
@@ -866,20 +940,27 @@ pub fn run_review_as(
                 )));
             }
             let reason = reason.join(" ");
-            let (status, note, mut touched) = if verb == "accept" {
-                let (note, touched) = accept(store, env, &work_id, &date, &suggestion)?;
-                (DreamSuggestionStatus::Accepted, note, touched)
+            let (decided, note, mut touched) = if verb == "accept" {
+                preflight_review(store, env, &suggestion)?;
+                let claim = begin_review(store, &data, &suggestion.id).map_err(map_knowledge_error)?;
+                let (note, touched) = accept(env, &claim).map_err(|error| {
+                    OpError::Execution(format!(
+                        "Wirkung unbestätigt, Vorschlag gesperrt. Vor einer Fortsetzung prüfen. {error}"
+                    ))
+                })?;
+                let decided = claim.finish(&note).map_err(map_knowledge_error)?;
+                (decided, note, touched)
             } else {
                 let note = if reason.trim().is_empty() {
                     "abgelehnt".to_owned()
                 } else {
                     reason.trim().to_owned()
                 };
-                (DreamSuggestionStatus::Rejected, note, Vec::new())
-            };
-            let decided =
-                decide_suggestion(store, &date, &work_id, &suggestion.id, status, Some(&note))
+                let decided = reject_review(store, &data, &suggestion.id, &note)
                     .map_err(map_knowledge_error)?;
+                (decided, note, Vec::new())
+            };
+            let status = decided.status;
             touched.push((AREA_DREAM, Some(report.id.as_str().to_owned())));
             let text = format!(
                 "{} {} in {}: {}
@@ -912,33 +993,57 @@ pub fn run_review_as(
     }
 }
 
-/// Führt den Schreibpfad eines angenommenen Vorschlags aus.
-///
-/// # Rückgabe
-/// `(notiz, berührte flächen)`.
-fn accept(
-    store: &KnowledgeStore,
-    env: &DreamReviewEnv<'_>,
-    work_id: &str,
-    date: &str,
-    suggestion: &DreamSuggestion,
-) -> Result<(String, Touched), OpError> {
-    if env.isolated && suggestion.kind == DreamSuggestionKind::AgentIdea {
-        return Err(refuse_isolated("Agentenprofil"));
+// Deterministic refusals happen before reserving. Once a destination
+// operation has started, even an I/O error may follow a durable write.
+fn preflight_review(
+    store: &KnowledgeStore, env: &DreamReviewEnv<'_>, suggestion: &DreamSuggestion,
+) -> Result<(), OpError> {
+    match suggestion.kind {
+        DreamSuggestionKind::AgentIdea if env.isolated => return Err(refuse_isolated("Agentenprofil")),
+        DreamSuggestionKind::DiaryReflection => {
+            harw_knowledge::diary::reflection_agent(suggestion.target.as_deref())
+                .map_err(map_knowledge_error)?;
+        }
+        DreamSuggestionKind::Topic | DreamSuggestionKind::Palace => {
+            if let Some(raw) = suggestion.target.as_deref() {
+                let slug = raw.strip_prefix("topic/").or_else(|| {
+                    (suggestion.kind == DreamSuggestionKind::Palace)
+                        .then(|| raw.strip_prefix("palace/")).flatten()
+                }).unwrap_or(raw);
+                if slug.is_empty() || harw_knowledge::memory::topic::slugify(slug) != slug {
+                    return Err(OpError::InvalidArguments("Ungültiges Themenziel".into()));
+                }
+                if suggestion.kind == DreamSuggestionKind::Topic
+                    && store.topic_path(slug).try_exists().map_err(|e| OpError::Execution(e.to_string()))?
+                {
+                    return Err(OpError::InvalidArguments("Thema existiert. Vorschlag bleibt offen".into()));
+                }
+            }
+        }
+        _ => {}
     }
-    let source = format!("dream:{work_id}/{}", suggestion.id);
+    Ok(())
+}
+
+/// The only effect path consumes a durably reserved proposal.
+fn accept(
+    env: &DreamReviewEnv<'_>,
+    claim: &DreamReviewClaim<'_>,
+) -> Result<(String, Touched), OpError> {
+    let store = claim.store();
+    let suggestion = claim.suggestion();
+    let source = claim.source();
     match suggestion.kind {
         DreamSuggestionKind::Topic => {
-            propose_from_suggestion(store, env, work_id, date, suggestion)
+            propose_from_suggestion(env, claim)
         }
         DreamSuggestionKind::Palace => {
-            let existing = suggestion.target.as_deref().and_then(|target| {
-                KnowledgeIndex::rebuild(store).ok().and_then(|index| {
-                    index
-                        .get(&ArtifactId::new(target))
-                        .map(|_| target.to_owned())
-                })
-            });
+            let existing = if let Some(target) = suggestion.target.as_deref() {
+                let index = KnowledgeIndex::rebuild(store).map_err(|e| OpError::Execution(e.to_string()))?;
+                index.get(&ArtifactId::new(target)).map(|_| target.to_owned())
+            } else {
+                None
+            };
             match existing {
                 Some(target) => Ok((
                     format!(
@@ -946,23 +1051,12 @@ fn accept(
                     ),
                     Vec::new(),
                 )),
-                None => propose_from_suggestion(store, env, work_id, date, suggestion),
+                None => propose_from_suggestion(env, claim),
             }
         }
         DreamSuggestionKind::DiaryReflection => {
-            let agent = suggestion
-                .target
-                .as_deref()
-                .map(AgentId::new)
-                .filter(|agent| harw_knowledge::diary::validate_agent_id(agent).is_ok())
-                .unwrap_or_else(|| AgentId::new(DEFAULT_REFLECTION_AGENT));
-            harw_knowledge::diary::record_dream_reflection(
-                store,
-                &agent,
-                &suggestion.text,
-                env.now,
-            )
-            .map_err(map_knowledge_error)?;
+            let agent = harw_knowledge::diary::record_reviewed_reflection(claim, env.now)
+                .map_err(map_knowledge_error)?;
             Ok((
                 format!("Diary-Eintrag (dream-reflection) für {}", agent.as_str()),
                 vec![(AREA_DIARY, Some(agent.as_str().to_owned()))],
@@ -976,7 +1070,7 @@ fn accept(
             };
             let learn = (env.learn)()?;
             let (proposal, created) =
-                file_external_proposal(&learn, env.skills, target, &suggestion.text, &source)?;
+                file_external_proposal(&learn, env.skills, target, &suggestion.text, source)?;
             let next = match &proposal.skill_proposal_id {
                 Some(skill_id) => format!("prüfen: /skills review {skill_id}"),
                 None => format!("prüfen: /learn show {}", proposal.id),
@@ -999,7 +1093,7 @@ fn accept(
                 .follow_ups
                 .filter(|_| suggestion.kind == DreamSuggestionKind::FollowUp);
             let note = match sink {
-                Some(sink) => sink.propose(&source, &suggestion.text)?,
+                Some(sink) => sink.propose(source, &suggestion.text)?,
                 None => FOLLOW_UP_NOTED.to_owned(),
             };
             Ok((note, Vec::new()))
@@ -1009,12 +1103,11 @@ fn accept(
 
 /// Legt einen Topic-/Palace-Vorschlag als `provisional` Thema an.
 fn propose_from_suggestion(
-    store: &KnowledgeStore,
     env: &DreamReviewEnv<'_>,
-    work_id: &str,
-    date: &str,
-    suggestion: &DreamSuggestion,
+    claim: &DreamReviewClaim<'_>,
 ) -> Result<(String, Touched), OpError> {
+    let store = claim.store();
+    let suggestion = claim.suggestion();
     let slug = suggestion.target.as_deref().map(|target| {
         target
             .strip_prefix("topic/")
@@ -1037,8 +1130,8 @@ fn propose_from_suggestion(
         tags: vec!["dream".to_owned()],
         origin: TopicOrigin {
             kind: "dream".to_owned(),
-            id: format!("{work_id}/{}", suggestion.id),
-            detail: Some(date.to_owned()),
+            id: claim.source().to_owned(),
+            detail: Some(env.author.as_str().to_owned()),
         },
     };
     let slug = propose_topic(
@@ -1048,14 +1141,15 @@ fn propose_from_suggestion(
         VisibilityScope::OperatorOnly,
         env.now,
     )
-    .map_err(|error| match &error {
-        harw_knowledge::KnowledgeError::Io(io)
-            if io.kind() == std::io::ErrorKind::AlreadyExists =>
-        {
-            OpError::InvalidArguments(format!("{error} — Vorschlag bleibt offen"))
-        }
-        _ => map_knowledge_error(error),
-    })?;
+    .map_err(map_knowledge_error)?;
+    let observed = harw_knowledge::memory::topic::read(store, &slug).map_err(map_knowledge_error)?;
+    let origin = observed.frontmatter.extra.get("origin")
+        .ok_or_else(|| OpError::Execution("Herkunft des Themas fehlt".into()))?;
+    if origin["kind"] != "dream" || origin["id"] != claim.source()
+        || observed.body.trim_end() != proposal.body.trim_end()
+    {
+        return Err(OpError::Execution("Themenbeleg stimmt nicht überein".into()));
+    }
     Ok((
         format!(
             "topic/{slug} als provisional angelegt — übernehmen mit /palace promote topic/{slug}"
@@ -1257,7 +1351,9 @@ mod tests {
                 "lesender Aufruf muss erlaubt bleiben: {safe:?}"
             );
         }
-        let mutating_calls: [&[&str]; 6] = [
+        let mutating_calls: [&[&str]; 8] = [
+            &["learn", "work-driver-1"],
+            &["learn", "approve-once", "request", "challenge"],
             &["accept"],
             &["review", "accept", "p-1"],
             &["review", "d-1", "accept", "p-1"],
@@ -1329,6 +1425,29 @@ mod tests {
             output.text
         );
         std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn project_reports_are_filtered_before_listing_and_bare_id_lookup() -> TestResult {
+        use harw_knowledge::{KnowledgeOrigin, OriginProjectId};
+        let profile = temporary_store("dream-report-origin")?;
+        let project = |digit: &str| -> TestResult<KnowledgeStore> {
+            let id = OriginProjectId::parse(&digit.repeat(32)).ok_or(TestError::Missing("project"))?;
+            Ok(profile.clone().with_write_origin(KnowledgeOrigin::Project(id)))
+        };
+        let own = project("a")?;
+        let foreign = project("b")?;
+        for (store, id) in [(&profile, "unknown"), (&foreign, "other"), (&own, "local")] {
+            store.write_dream_report(&report(id, 0, 1)?).map_err(ctx("write report"))?;
+        }
+        let output = run(&own, &["list"]).map_err(ctx("scoped reports"))?;
+        let data = output.data.ok_or(TestError::Missing("list data"))?;
+        assert_eq!(data["reports"].as_array().map(Vec::len), Some(1));
+        assert_eq!(data["reports"][0]["id"], "dream/1970-01-01/local");
+        assert!(run(&own, &["show", "other"]).is_err());
+        assert!(run(&own, &["show", "unknown"]).is_err());
+        std::fs::remove_dir_all(profile.root()).ok();
         Ok(())
     }
 
@@ -1418,7 +1537,7 @@ mod tests {
 
     // ── run / status / review ──────────────────────────────────────────────
 
-    use super::{DreamReviewEnv, FollowUpSink, ReviewOutcome, run_review_as, run_status};
+    use super::{DreamReviewEnv, FollowUpSink, ReviewOutcome, run_review_bound, run_status};
     use crate::dream_run::{
         DreamFuture, DreamLauncher, DreamReasoner, DreamRunError, DreamRunOutcome, DreamRunRequest,
         DreamSettings, DreamTrigger, run_dream as run_core,
@@ -1452,6 +1571,7 @@ mod tests {
 
     /// Launcher über den echten Kern mit festem Modell.
     struct TestLauncher {
+        jobs: super::JobStore,
         store: KnowledgeStore,
         now: jiff::Timestamp,
     }
@@ -1467,7 +1587,7 @@ mod tests {
                     &Fixed(MODEL_REPLY),
                     DreamRunRequest {
                         knowledge: &self.store,
-                        jobs: None,
+                        jobs: Some(&self.jobs),
                         transcript_context: "",
                         settings: &settings,
                         trigger,
@@ -1485,6 +1605,7 @@ mod tests {
 
     async fn dreamed(store: &KnowledgeStore) -> TestResult<DreamRunOutcome> {
         let launcher = TestLauncher {
+            jobs: super::JobStore::new(store.root()),
             store: store.clone(),
             now: at(1_758_715_200)?,
         };
@@ -1553,7 +1674,10 @@ mod tests {
                     .map_err(|error| OpError::Execution(error.to_string()))?,
                 isolated: self.isolated,
             };
-            run_review_as(store, &VisibilityScope::OperatorOnly, &toks(tokens), &env)
+            run_review_bound(
+                store, &VisibilityScope::OperatorOnly, &toks(tokens), &env,
+                Some(&super::JobStore::new(store.root())),
+            )
         }
     }
 
@@ -1613,14 +1737,19 @@ mod tests {
         let project = IsolatedProject::new(Reads::default())?;
         let shared = harw_home::knowledge_dir(&project.profile_dir());
         let own = project.layout()?.knowledge;
-        for (root, launches) in [(None, 0), (Some(shared), 0), (Some(own), 1)] {
+        let part = project.layout()?.root;
+        for (root, ledger, launches) in [
+            (None, &part, 0), (Some(shared), &part, 0),
+            (Some(own.clone()), &own, 0), (Some(own.clone()), &part, 1),
+        ] {
             let launcher = Arc::new(CountingLauncher {
                 root,
                 launches: std::sync::atomic::AtomicUsize::new(0),
             });
             let mut services = project.services();
+            services.insert(Arc::new(super::JobStore::new(ledger)));
             services.insert(Arc::clone(&launcher) as Arc<dyn DreamLauncher>);
-            let op = crate::knowledge_test_support::op_context(services)?;
+            let op = crate::diary::isolated_support::operator_context(services)?;
             let result = super::run(&op).await;
             assert_eq!(
                 launcher.launches.load(std::sync::atomic::Ordering::SeqCst),
@@ -1635,12 +1764,18 @@ mod tests {
     /// Nimmt `p6` über die Op an und gibt die Notiz und das Übergebene zurück.
     async fn accept_through_the_op(
         mut services: harw_operations::context::ServiceMap,
+        root: &std::path::Path,
     ) -> TestResult<(String, Vec<(String, String)>)> {
+        services.insert(Arc::new(super::JobStore::new(root)));
         let sink = Arc::new(Sink::default());
         services.insert(Arc::clone(&sink) as Arc<dyn FollowUpSink>);
-        let op = crate::knowledge_test_support::op_context(services)?;
+        let op = crate::diary::isolated_support::operator_context(services)?;
         let store = crate::knowledge_common::knowledge_store(&op).map_err(ctx("store"))?;
-        let work = dreamed(&store).await?.work_id;
+        let launcher = TestLauncher {
+            jobs: super::JobStore::new(root), store: store.as_ref().clone(), now: at(1_758_715_200)?,
+        };
+        let work = launcher.launch(DreamTrigger::Manual).await
+            .map_err(|error| TestError::Unexpected(error.to_string()))?.work_id;
         let args = DreamArgs {
             tokens: toks(&["review", &work, "accept", "p6"]),
         };
@@ -1662,7 +1797,7 @@ mod tests {
         let store = temporary_store("review-op-sink")?;
         let mut services = harw_operations::context::ServiceMap::new();
         services.insert(Arc::new(store.clone()));
-        let (note, proposed) = accept_through_the_op(services).await?;
+        let (note, proposed) = accept_through_the_op(services, store.root()).await?;
         assert_eq!(note, "wartet auf Bestätigung");
         assert_eq!(proposed.len(), 1);
         assert_eq!(proposed[0].1, "Deploy prüfen");
@@ -1678,7 +1813,7 @@ mod tests {
         let shared = harw_home::knowledge_dir(&project.profile_dir());
         let mut services = project.services();
         services.insert(Arc::new(KnowledgeStore::new(&shared)));
-        let (note, proposed) = accept_through_the_op(services).await?;
+        let (note, proposed) = accept_through_the_op(services, &project.layout()?.root).await?;
         assert_eq!(note, super::FOLLOW_UP_NOTED);
         assert!(proposed.is_empty());
         Ok(())
@@ -1693,7 +1828,7 @@ mod tests {
         let shared = harw_home::knowledge_dir(&project.profile_dir());
         let mut services = project.services();
         services.insert(Arc::new(KnowledgeStore::new(&shared)));
-        let op = crate::knowledge_test_support::op_context(services)?;
+        let op = crate::diary::isolated_support::operator_context(services)?;
         let own = crate::knowledge_common::knowledge_store(&op).map_err(ctx("part store"))?;
         update_scheduler_state(&own, |state| {
             state.last_run_at = Some(jiff::Timestamp::UNIX_EPOCH);
@@ -1746,6 +1881,8 @@ mod tests {
             harw_knowledge::memory::palace::PalaceStatus::Provisional
         );
         assert_eq!(topic.frontmatter.extra["origin"]["kind"], "dream");
+        assert_eq!(topic.frontmatter.extra["origin"]["id"],
+            format!("{}#p1@{}", outcome.report_id, outcome.report_digest));
 
         // p2 palace ohne bestehendes Ziel → ebenfalls Thema.
         env.review(&store, &[&work, "accept", "p2"])
@@ -1821,7 +1958,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_accepted_follow_up_reaches_the_sink_and_stays_pending_on_failure() -> TestResult {
+    async fn changed_sidecar_cannot_reach_the_review_sink() -> TestResult {
+        let store = temporary_store("review-replaced")?;
+        let mut outcome = dreamed(&store).await?;
+        let env = Env { follow_ups: Some(Sink::default()), ..Env::new()? };
+        outcome.data.suggestions[5].text.push_str(" replaced");
+        assert!(harw_knowledge::dream::write_report_data(
+            &store, &outcome.data.report_date(), &outcome.work_id, &outcome.data,
+        ).is_err());
+        std::fs::write(
+            store.dream_data_path(&outcome.data.report_date(), &outcome.work_id),
+            serde_json::to_vec(&outcome.data).map_err(ctx("serialize changed data"))?,
+        ).map_err(ctx("replace"))?;
+        assert!(env.review(&store, &[&outcome.work_id, "accept", "p6"]).is_err());
+        let sink = env.follow_ups.as_ref().ok_or(TestError::Missing("sink"))?;
+        assert!(sink.proposed.lock().map_err(|_| TestError::Missing("proposed"))?.is_empty());
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uncertain_sink_outcome_blocks_retry_and_rejection() -> TestResult {
         let store = temporary_store("review-follow-up")?;
         let work = dreamed(&store).await?.work_id;
         let mut env = Env {
@@ -1842,64 +1999,51 @@ mod tests {
                 .map(|row| row.status)
                 .ok_or(TestError::Missing("suggestion"))
         };
-        assert_eq!(status("p6")?, DreamSuggestionStatus::Pending);
-
+        assert_eq!(status("p6")?, DreamSuggestionStatus::Applying);
         env.follow_ups = Some(Sink::default());
-        let accepted = env
-            .review(&store, &[&work, "accept", "p6"])
-            .map_err(ctx("accept follow-up"))?;
-        let data = accepted.output.data.ok_or(TestError::Missing("decision"))?;
-        assert_eq!(data["decision"]["note"], "wartet auf Bestätigung");
-        assert_eq!(status("p6")?, DreamSuggestionStatus::Accepted);
+        assert!(env.review(&store, &[&work, "accept", "p6"]).is_err());
+        assert!(env.review(&store, &[&work, "reject", "p6"]).is_err());
         let sink = env.follow_ups.as_ref().ok_or(TestError::Missing("sink"))?;
-        let proposed = sink
-            .proposed
-            .lock()
-            .map_err(|_| TestError::Missing("proposed"))?;
-        assert_eq!(
-            *proposed,
-            vec![(format!("dream:{work}/p6"), "Deploy prüfen".to_owned())]
-        );
+        assert!(sink.proposed.lock().map_err(|_| TestError::Missing("proposed"))?.is_empty());
         std::fs::remove_dir_all(store.root()).ok();
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_follow_up_without_a_sink_and_maintenance_are_only_noted() -> TestResult {
+    async fn a_follow_up_without_a_sink_is_only_noted() -> TestResult {
         let store = temporary_store("review-noted")?;
         let work = dreamed(&store).await?.work_id;
-        let mut suggestion = read_report_data(&store, "2025-09-24", &work)
-            .map_err(ctx("sidecar"))?
-            .and_then(|data| data.suggestions.into_iter().find(|row| row.id == "p6"))
-            .ok_or(TestError::Missing("suggestion"))?;
         let env = Env::new()?;
-        let learn = || Ok(Arc::clone(&env.learn));
-        let skills = || Ok(Arc::clone(&env.skills));
-        let sink = Sink::default();
-        let mut review = DreamReviewEnv {
-            author: AgentId::new("operator"),
-            learn: &learn,
-            skills: &skills,
-            follow_ups: None,
-            now: at(1_758_720_000)?,
-            isolated: false,
-        };
-        let noted = super::FOLLOW_UP_NOTED;
-        let (note, touched) = super::accept(&store, &review, &work, "2025-09-24", &suggestion)
-            .map_err(ctx("without sink"))?;
-        assert_eq!(note, noted);
-        assert!(touched.is_empty());
-        suggestion.kind = harw_knowledge::dream::DreamSuggestionKind::Maintenance;
-        review.follow_ups = Some(&sink);
-        let (note, _) = super::accept(&store, &review, &work, "2025-09-24", &suggestion)
-            .map_err(ctx("maintenance"))?;
-        assert_eq!(note, noted);
-        assert!(
-            sink.proposed
-                .lock()
-                .map_err(|_| TestError::Missing("proposed"))?
-                .is_empty()
-        );
+        let outcome = env.review(&store, &[&work, "accept", "p6"]).map_err(ctx("accept"))?;
+        assert_eq!(outcome.touched.len(), 1);
+        assert!(outcome.output.text.contains(super::FOLLOW_UP_NOTED));
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_diary_review_cannot_repeat_or_turn_into_rejection() -> TestResult {
+        let store = temporary_store("review-uncertain-diary")?;
+        let outcome = dreamed(&store).await?;
+        let work = &outcome.work_id;
+        let date = outcome.data.report_date();
+        let claim = super::begin_review(&store, &outcome.data, "p3").map_err(ctx("claim"))?;
+        let now = at(1_758_720_000)?;
+        let agent = harw_knowledge::diary::record_reviewed_reflection(&claim, now)
+            .map_err(ctx("reflection"))?;
+        assert!(harw_knowledge::diary::record_reviewed_reflection(&claim, now).is_err());
+        drop(claim); // lost final acknowledgement
+        let env = Env::new()?;
+        assert!(env.review(&store, &[work, "accept", "p3"]).is_err());
+        assert!(harw_knowledge::dream::decide_suggestion(
+            &store, &date, work, "p3", DreamSuggestionStatus::Rejected, None,
+        ).is_err());
+        let day = harw_knowledge::diary::read_day_entries(&store, &agent, &date)
+            .map_err(ctx("diary"))?.ok_or(TestError::Missing("day"))?;
+        assert!(day.structured);
+        assert_eq!(day.entries.len(), 1);
+        let origin = format!("[{}#p3@{}]", outcome.report_id, outcome.report_digest);
+        assert!(day.entries[0].text.starts_with(&origin));
         std::fs::remove_dir_all(store.root()).ok();
         Ok(())
     }
@@ -1966,11 +2110,15 @@ mod tests {
         assert!(fresh.text.contains("Läuft gerade: nein"));
 
         let outcome = dreamed(&store).await?;
+        assert!(run_status(
+            &store, &VisibilityScope::SelfOnly, &DreamSettings::default(),
+            Some(&super::JobStore::new(store.root())), at(1_758_715_260)?,
+        ).is_err());
         let status = run_status(
             &store,
             &VisibilityScope::OperatorOnly,
             &DreamSettings::default(),
-            None,
+            Some(&super::JobStore::new(store.root())),
             at(1_758_715_260)?,
         )
         .map_err(ctx("status after run"))?;
@@ -1980,6 +2128,7 @@ mod tests {
             outcome.work_id.as_str()
         );
         assert_eq!(data["status"]["last_run"]["status"], "succeeded");
+        assert_eq!(data["status"]["last_run"]["ledger_state"], "completed");
         assert_eq!(data["status"]["next"]["kind"], "cooldown");
         assert_eq!(data["status"]["pending_suggestions"], 6);
         assert_eq!(data["status"]["running"], serde_json::Value::Null);
@@ -2002,6 +2151,8 @@ mod tests {
             at(1_758_715_260)?,
         )
         .map_err(ctx("status disabled"))?;
+        let unavailable = disabled.data.as_ref().ok_or(TestError::Missing("disabled data"))?;
+        assert!(unavailable["status"]["last_run"]["ledger_state"].is_null());
         assert!(disabled.text.contains("deaktiviert"), "{}", disabled.text);
         assert!(
             disabled.text.contains("Zeitplan „0 3 * * 1“"),
@@ -2023,12 +2174,23 @@ mod tests {
         let mut services = ServiceMap::new();
         services.insert(Arc::new(store.clone()));
         services.insert(Arc::clone(&hub));
+        services.insert(Arc::new(super::JobStore::new(store.root())));
         let launcher: Arc<dyn DreamLauncher> = Arc::new(TestLauncher {
+            jobs: super::JobStore::new(store.root()),
             store: store.clone(),
             now: at(1_758_715_200)?,
         });
+        let mut unbound = ServiceMap::new();
+        unbound.insert(Arc::new(store.clone()));
+        unbound.insert(Arc::new(super::JobStore::new(store.root())));
+        unbound.insert(Arc::clone(&launcher));
+        let unbound = crate::knowledge_test_support::op_context(unbound)?;
+        let result = super::DreamOperation.run(
+            &unbound, harw_operations::OpInput::command("/dream", toks(&["run"])),
+        ).await;
+        assert!(matches!(result, Err(OpError::NotAvailable(_))));
         services.insert(launcher);
-        let ctx_op = crate::knowledge_test_support::op_context(services)?;
+        let ctx_op = crate::diary::isolated_support::operator_context(services)?;
 
         let output = super::DreamOperation
             .run(
@@ -2046,7 +2208,7 @@ mod tests {
             AgentEventKind::Knowledge { ref area, .. } if area == "dream"
         ));
 
-        let without = crate::knowledge_test_support::op_context({
+        let without = crate::diary::isolated_support::operator_context({
             let mut services = ServiceMap::new();
             services.insert(Arc::new(store.clone()));
             services

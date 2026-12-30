@@ -7,7 +7,15 @@
 
 mod app_models;
 #[cfg(feature = "app-provider-management")]
+pub mod adapter;
+#[cfg(feature = "app-provider-management")]
+pub mod content;
+#[cfg(feature = "app-provider-management")]
+pub mod analysis;
+#[cfg(feature = "app-provider-management")]
 mod local_translation;
+#[cfg(feature = "app-provider-management")]
+mod render;
 #[cfg(feature = "app-provider-management")]
 mod local_chat;
 #[cfg(feature = "app-provider-management")]
@@ -486,35 +494,7 @@ impl ProviderStore {
     /// Existing explicitly listed models and their order remain intact.
     pub fn refresh_route_catalog(&self, route_id:String) -> Result<ProviderValidation,MobileError> {
         ensure_outside_runtime()?;
-        let (before,mut provider,key)={
-            let _guard=ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
-            let provider=self.load_route(&route_id)?.ok_or_else(unknown_route)?;
-            let before=route_revision(&self.route_path(&route_id))
-                .ok_or_else(||internal("could not read the selected route"))?;
-            let key=match provider.auth.as_ref() {
-                Some(_) => match route_secret_slot(&route_id,&provider)
-                    .ok_or(SecretError::InvalidSlot).and_then(|slot| self.secrets.resolve_slot(slot)) {
-                    Ok(key)=>Some(key),
-                    Err(_)=>return Ok(invalid_route("the stored API key could not be read".into())),
-                },
-                None=>None,
-            };
-            (before,provider,key)
-        };
-        let mut result=discover_blocking(&route_id,&provider,key.as_ref().map(|key|key.expose_secret()))?;
-        if result.outcome!=ValidationOutcome::Valid {return Ok(result);}
-        let _guard=ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
-        let path=self.route_path(&route_id);
-        if route_revision(&path).as_deref()!=Some(before.as_str()) {
-            return Ok(invalid_route("provider changed during model discovery; refresh again".into()));
-        }
-        if merge_discovered_models(&mut provider.models,&result.models) {
-            let text=toml::to_string(&provider).map_err(|_|internal("could not render the refreshed model list"))?;
-            write_private_atomic(&path,text.as_bytes())?;
-            let _=self.ensure_model_files(&route_id,&provider,WindowChange::Keep);
-        }
-        result.saved=true;
-        Ok(result)
+        self.refresh_catalog_with(&route_id, discover_blocking)
     }
 
     /// The models stored in a route, the default first.
@@ -800,6 +780,63 @@ impl ProviderStore {
 
     fn route_path(&self, id: &str) -> PathBuf {
         self.home.providers_dir().join(format!("{id}.toml"))
+    }
+
+    // Only the transport is substituted in tests. Both snapshots and the
+    // entire commit use the same writer lock across all settings handles.
+    fn refresh_catalog_with(
+        &self,
+        route_id: &str,
+        discover: impl FnOnce(
+            &str,
+            &ProviderToml,
+            Option<&str>,
+        ) -> Result<ProviderValidation, MobileError>,
+    ) -> Result<ProviderValidation, MobileError> {
+        check_id(route_id).map_err(|_| unknown_route())?;
+        let path = self.route_path(route_id);
+        let (mut provider, before, credential, key) = {
+            let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+            let (provider, before) =
+                read_route_snapshot(&path, route_id).ok_or_else(unknown_route)?;
+            let (credential, key) = match provider.auth.as_ref() {
+                Some(_) => {
+                    let slot = route_secret_slot(route_id, &provider).ok_or_else(unknown_route)?;
+                    let credential = crate::secrets::CatalogCredential::watch(slot);
+                    let Ok(key) = self.secrets.resolve_slot(slot) else {
+                        return Ok(invalid_route("the stored API key could not be read".into()));
+                    };
+                    (Some(credential), Some(key))
+                }
+                None => (None, None),
+            };
+            (provider, before, credential, key)
+        };
+
+        let response = discover(route_id, &provider, key.as_ref().map(|key| key.expose_secret()));
+        drop(key);
+        let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        // Two rotations can restore byte-identical TOML with a different key.
+        // Even a late rejection must not be attributed to the replacement.
+        if credential.as_ref().is_some_and(|pin| pin.revoked())
+            || route_revision(&path).as_deref() != Some(before.as_str())
+        {
+            return Ok(invalid_route(
+                "provider changed during model discovery; refresh again".into(),
+            ));
+        }
+        let mut result = response?;
+        if result.outcome != ValidationOutcome::Valid {
+            return Ok(result);
+        }
+        if merge_discovered_models(&mut provider.models, &result.models) {
+            let text = toml::to_string(&provider)
+                .map_err(|_| internal("could not render the refreshed model list"))?;
+            write_private_atomic(&path, text.as_bytes())?;
+            let _ = self.ensure_model_files(route_id, &provider, WindowChange::Keep);
+        }
+        result.saved = true;
+        Ok(result)
     }
 
     /// Reads one app-managed route file. `None` when absent or foreign.
@@ -1614,11 +1651,16 @@ fn bundled_image_input(_route: &str, _base_url: &str, _model: &str) -> bool {
 
 /// Parses a route file and keeps it only when the app manages it.
 fn read_route_file(path: &std::path::Path, stem: &str) -> Option<ProviderToml> {
+    read_route_snapshot(path, stem).map(|(provider, _)| provider)
+}
+
+// Parse the exact bounded bytes used for compare-and-commit.
+fn read_route_snapshot(path: &std::path::Path, stem: &str) -> Option<(ProviderToml, String)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_ROUTE_FILE_BYTES {
         return None;
     }
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = route_revision(path)?;
     let provider: ProviderToml = toml::from_str(&text).ok()?;
     let managed = check_id(stem).is_ok()
         && provider.name == stem
@@ -1627,7 +1669,7 @@ fn read_route_file(path: &std::path::Path, stem: &str) -> Option<ProviderToml> {
             Some(SecretRef::Secrets(_)) => route_secret_slot(stem, &provider).is_some(),
             Some(_) => false,
         };
-    managed.then_some(provider)
+    managed.then_some((provider, text))
 }
 
 fn host_of(base_url: &str) -> String {
@@ -2168,6 +2210,173 @@ mod tests {
         Ok((dir, keystore, store))
     }
 
+    fn catalog_route(id: &str) -> ProviderRoute {
+        route(id, ProviderKind::OpenAiCompatible, "https://catalog.invalid/v1", "default")
+    }
+
+    fn rotate_catalog_key(store: &ProviderStore, id: &str, byte: u8) -> Result<(), MobileError> {
+        let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        let prepared = store
+            .prepare(&catalog_route(id), &[byte], &store.read_all()?)
+            .map_err(|detail| MobileError::Session { detail })?;
+        store.persist_prepared(prepared)
+    }
+
+    fn catalog_response() -> ProviderValidation {
+        ProviderValidation {
+            outcome: ValidationOutcome::Valid,
+            http_status: None,
+            model_count: 1,
+            models: vec!["discovered".into()],
+            detail: None,
+            saved: false,
+        }
+    }
+
+    fn assert_stale_catalog(result: ProviderValidation) {
+        assert_eq!(
+            result,
+            invalid_route("provider changed during model discovery; refresh again".into())
+        );
+    }
+
+    #[test]
+    fn catalog_rejects_two_rotations_even_when_the_route_bytes_return() -> TestResult {
+        let (dir, keystore, reader) = store()?;
+        let writer =
+            ProviderStore::new(dir.path().to_str().ok_or("profile path")?.into(), keystore)?;
+        let id = "catalog-aba";
+        rotate_catalog_key(&writer, id, b'a')?;
+        let path = reader.route_path(id);
+        let before = std::fs::read(&path)?;
+        let result = reader.refresh_catalog_with(id, |_, _, key| {
+            assert!(key.is_some());
+            rotate_catalog_key(&writer, id, b'b')?;
+            rotate_catalog_key(&writer, id, b'c')?;
+            assert!(route_revision(&path).is_some_and(|text| text.as_bytes() == before.as_slice()));
+            Ok(catalog_response())
+        })?;
+        assert_stale_catalog(result);
+        assert!(std::fs::read(path)? == before);
+        assert_eq!(writer.route_models(id.into())?, ["default"]);
+        assert!(!reader.model_file(id, "discovered").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_discards_a_late_rejection_after_same_slot_replacement() -> TestResult {
+        let (_dir, _keys, reader) = store()?;
+        let id = "catalog-rejection";
+        rotate_catalog_key(&reader, id, b'a')?;
+        let result = reader.refresh_catalog_with(id, |id, provider, _| {
+            let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+            let slot = route_secret_slot(id, provider).ok_or_else(unknown_route)?;
+            reader
+                .secrets
+                .store(slot, Zeroizing::new(vec![b'b']))
+                .map_err(secret_failure)?;
+            Ok(outcome_only(ValidationOutcome::Rejected, Some(401), "denied"))
+        })?;
+        assert_stale_catalog(result);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_preserves_newer_edits_and_does_not_recreate_deleted_routes() -> TestResult {
+        let (_dir, _keys, reader) = store()?;
+        let id = "catalog-edits";
+        reader.import_route(catalog_route(id), vec![])?;
+        assert_stale_catalog(reader.refresh_catalog_with(id, |_, _, key| {
+            assert!(key.is_none());
+            reader.set_route_models(id.into(), vec!["manual".into()])?;
+            Ok(catalog_response())
+        })?);
+        assert_eq!(reader.route_models(id.into())?, ["manual"]);
+        assert_stale_catalog(reader.refresh_catalog_with(id, |_, _, _| {
+            reader.delete_route(id.into())?;
+            Ok(catalog_response())
+        })?);
+        assert!(!reader.route_path(id).exists());
+        assert!(!reader.model_file(id, "discovered").exists());
+        let missing = reader.refresh_catalog_with(id, |_, _, _| Err(internal("unexpected probe")));
+        assert!(matches!(missing, Err(MobileError::Session { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_accepts_other_slot_changes_and_writes_only_the_selected_home() -> TestResult {
+        let (_dir, _keys, reader) = store()?;
+        let (_other_dir, _other_keys, other) = store()?;
+        let id = "catalog-scope";
+        rotate_catalog_key(&reader, id, b'a')?;
+        other.import_route(catalog_route(id), vec![])?;
+        let result = reader.refresh_catalog_with(id, |_, _, _| {
+            rotate_catalog_key(&reader, "catalog-other", b'b')?;
+            Ok(catalog_response())
+        })?;
+        assert!(result.saved);
+        assert_eq!(reader.route_models(id.into())?, ["default", "discovered"]);
+        assert_eq!(reader.route_models("catalog-other".into())?, ["default"]);
+        assert_eq!(other.route_models(id.into())?, ["default"]);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_current_failures_are_distinct_and_never_saved() -> TestResult {
+        let (_dir, _keys, reader) = store()?;
+        let id = "catalog-errors";
+        reader.import_route(catalog_route(id), vec![])?;
+        for (outcome, status) in [
+            (ValidationOutcome::Rejected, Some(403)),
+            (ValidationOutcome::DiscoveryUnsupported, Some(405)),
+            (ValidationOutcome::NotChecked, None),
+            (ValidationOutcome::Unreachable, None),
+            (ValidationOutcome::Failed, None),
+        ] {
+            let expected = outcome_only(outcome, status, "synthetic");
+            let actual = reader.refresh_catalog_with(id, |_, _, _| Ok(expected.clone()))?;
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(reader.route_models(id.into())?, ["default"]);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "app-provider-management")]
+    fn adapter_selection_is_single_use_and_revocable() -> TestResult {
+        use super::adapter::{AdapterCapability::*, AdapterManifest, SelectionError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Refused(AtomicUsize);
+        impl super::adapter::ReviewedSelection for Refused {
+            fn take_selection(&self) -> Result<super::content::ContentFrame, SelectionError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(SelectionError::Unavailable)
+            }
+        }
+        let (_dir, _keys, store) = store()?;
+        let grants = vec![TranslateContent, ReviewedSelection];
+        let session = store.register_app_adapter(AdapterManifest {
+            app_id: "dev.harw.fixture".into(),
+            contract_version: 1,
+            requested: grants.clone(),
+        }, grants)?;
+        assert!(matches!(session.prepare_chat("test".into()), Err(MobileError::Denied { .. })));
+        let selection = Arc::new(Refused(AtomicUsize::new(0)));
+        session.offer_selection(selection.clone())?;
+        assert!(session.offer_selection(selection.clone()).is_err());
+        let prepare = || session.prepare_selection(super::content::ContentSource::Passage,
+            "en".into(), "de".into());
+        assert!(prepare().is_err());
+        assert!(prepare().is_err());
+        session.offer_selection(selection.clone())?;
+        session.revoke();
+        session.revoke();
+        assert!(matches!(prepare(), Err(MobileError::Revoked)));
+        assert!(session.capabilities().is_empty());
+        assert_eq!(selection.0.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
     #[test]
     fn application_model_choices_use_existing_provider_store_and_survive_reopen() -> TestResult {
         let (dir, keys, store) = store()?;
@@ -2224,9 +2433,37 @@ mod tests {
         let answer=serde_json::json!({"values":(1..=80).map(|i|format!("Text {i}")).collect::<Vec<_>>()}).to_string();
         permit.accept_batch(frame(),0,answer.clone(),100)?;
         assert_eq!(permit.progress().tasks[0].phase,DocumentTaskPhase::Validated);
-        assert_eq!(permit.finish_confirmed(frame())?.len(),80);
+        let generated = permit.finish_confirmed(frame())?;
+        assert_eq!(permit.take_if_current(frame(), generated)?.len(),80);
+        assert!(permit.take_if_current(frame(), generated).is_err());
         assert_eq!(permit.progress().phase,DocumentPhase::Compiled);
         assert!(permit.finish_confirmed(frame()).is_err());
+        for mutation in 0..12 {
+            let pending = prepare()?;
+            pending.take_confirmed_batch(frame(), 0)?;
+            pending.accept_batch(frame(), 0, answer.clone(), 100)?;
+            let revision = pending.finish_confirmed(frame())?;
+            let mut probe = frame();
+            match mutation {
+                0 => probe.surface.push('!'),
+                1 => probe.navigation.push('!'),
+                2 => probe.epoch += 1,
+                3 => probe.revision += 1,
+                4 => probe.literals[1].id += 1,
+                5 => probe.literals[1].group += 1,
+                6 => probe.literals[1].role = LocalPageRole::Heading,
+                7 => probe.literals[1].text.push('!'),
+                8 => probe.literals.swap(0, 1),
+                9 => { probe.literals.pop(); }
+                10 => pending.cancel(),
+                _ => {
+                    store.set_app_model_assignment(AppFunction::Translation, AppModelChoice::Disabled)?;
+                    store.set_app_model_assignment(AppFunction::Translation, selection.clone())?;
+                }
+            }
+            assert!(pending.take_if_current(probe, revision).is_err());
+            assert!(pending.take_if_current(frame(), revision).is_err());
+        }
         let stale=prepare()?;
         store.set_app_model_assignment(AppFunction::Translation,AppModelChoice::Disabled)?;
         store.set_app_model_assignment(AppFunction::Translation,selection.clone())?;

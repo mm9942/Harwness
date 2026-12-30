@@ -37,7 +37,7 @@ use harw_tool_job::{JobState, ManagedJobOrigin};
 use jiff::Timestamp;
 
 use crate::agent_monitor::{AgentLive, AgentMonitor, AgentPhase};
-use crate::jobs_panel::JobRow;
+use crate::jobs_panel::{ChildRunLink, JobRow};
 use crate::sanitize::sanitize_inline;
 
 /// Constituents one Finished / Failed row lists at most (newest first); the
@@ -92,18 +92,36 @@ fn agent_category(role: &str) -> String {
 /// Keep a short hand-off from the active list to the grouped history.
 const RECENT_FINISHED_JOB_ROWS: usize = 3;
 
-/// Rows of the Active Jobs window: all active jobs (in snapshot order)
-/// followed by the last few completions. The grouped Finished / Failed
+/// A terminal row whose linked run or suspension is unresolved remains visible:
+/// the absence of a terminal event is not permission to hide a live divergence.
+pub(super) fn requires_attention(row: &JobRow) -> bool {
+    row.active
+        || row.suspension_unresolved
+        || matches!(
+            row.child_link,
+            ChildRunLink::Pending | ChildRunLink::RunActive
+        )
+}
+
+/// Rows that stay visible even when the history is collapsed.
+pub(super) fn attention_rows(jobs: &[JobRow]) -> Vec<&JobRow> {
+    jobs.iter()
+        .filter(|row| row.is_listed() && requires_attention(row))
+        .collect()
+}
+
+/// Expanded Jobs window: active and unresolved rows in snapshot order,
+/// followed by the latest resolved completions. The grouped Finished / Failed
 /// projection still sees the complete snapshot. The fallback order for jobs
 /// without an end timestamp is newest in the manager snapshot first.
 #[must_use]
 pub(crate) fn job_window_rows(jobs: &[JobRow]) -> Vec<&JobRow> {
-    let mut rows = Vec::new();
+    let mut rows = attention_rows(jobs);
     let mut recent: Vec<&JobRow> = Vec::with_capacity(RECENT_FINISHED_JOB_ROWS);
     for row in jobs
         .iter()
         .rev()
-        .filter(|row| !row.active && row.is_listed())
+        .filter(|row| row.is_listed() && !requires_attention(row))
     {
         let index = recent.partition_point(|previous| previous.ended_at >= row.ended_at);
         if index < RECENT_FINISHED_JOB_ROWS {
@@ -113,7 +131,6 @@ pub(crate) fn job_window_rows(jobs: &[JobRow]) -> Vec<&JobRow> {
             recent.insert(index, row);
         }
     }
-    rows.extend(jobs.iter().filter(|row| row.active && row.is_listed()));
     rows.extend(recent);
     rows
 }
@@ -122,7 +139,7 @@ pub(crate) fn job_window_rows(jobs: &[JobRow]) -> Vec<&JobRow> {
 #[cfg(test)]
 pub(crate) fn older_job_count(jobs: &[JobRow]) -> usize {
     jobs.iter()
-        .filter(|row| !row.active && row.is_listed())
+        .filter(|row| row.is_listed() && !requires_attention(row))
         .count()
         .saturating_sub(RECENT_FINISHED_JOB_ROWS)
 }
@@ -595,7 +612,6 @@ pub(crate) mod tests {
     mod panels;
 
     use super::*;
-    use crate::jobs_panel::ChildRunLink;
     use crate::mission::tests::{thinking, turn_event};
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_protocol::TurnEvent;

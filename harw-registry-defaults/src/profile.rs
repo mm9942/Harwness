@@ -68,6 +68,7 @@ use harw_tool_cargo::{CargoToolProvider, ShellDelegate};
 use harw_tool_deps::DepsToolProvider;
 use harw_tool_doc::DocToolProvider;
 use harw_tool_explorer::ExplorerToolProvider;
+pub use harw_tool_explorer::explorer_demand;
 use harw_tool_fs::FsToolProvider;
 use harw_tool_fsread::FsreadToolProvider;
 use harw_tool_gitread::GitReadToolProvider;
@@ -394,14 +395,29 @@ pub mod role_names {
     /// `agents/analysis-orchestrator.toml`.
     pub const ANALYSIS_ORCHESTRATOR: &str = "analysis-orchestrator";
 
-    /// Die eingebauten Child-Orchestratoren (`AgentRoleId::ChildOrchestrator`)
-    /// — nur die mitgelieferten. Der Root-Orchestrator gibt in
-    /// `[spawn].child_orchestrators` mit `"*"` jeden Child-Orchestrator frei,
-    /// den der Roster zulässt, also auch eigene.
+    /// Supervisor for individually authorized reads. No file tools of its own.
+    pub const ASSIGNED_READ_SUPERVISOR: &str = "assigned-read-supervisor";
+
+    /// The dedicated workspace reader, distinct from implementation workers.
+    pub const ASSIGNED_READER: &str = "assigned-reader";
+
+    /// Exact built-in ancestry for roles that require an independently
+    /// authorized session. Neither role is a standalone entry point.
+    #[must_use]
+    pub fn assigned_ancestry(role: &str) -> Option<&'static [&'static str]> {
+        match role {
+            ASSIGNED_READ_SUPERVISOR => Some(&[ROOT_ORCHESTRATOR]),
+            ASSIGNED_READER => Some(&[ROOT_ORCHESTRATOR, ASSIGNED_READ_SUPERVISOR]),
+            _ => None,
+        }
+    }
+
+    /// The embedded child orchestrators, all named explicitly by the root.
     pub const CHILD_ORCHESTRATORS: &[&str] = &[
         CODING_ORCHESTRATOR,
         RESEARCH_ORCHESTRATOR,
         ANALYSIS_ORCHESTRATOR,
+        ASSIGNED_READ_SUPERVISOR,
     ];
 
     /// Alle bekannten eingebauten Rollen.
@@ -415,6 +431,7 @@ pub mod role_names {
     /// O11) enthalten.
     pub const ALL: &[&str] = &[
         ROOT_ORCHESTRATOR,
+        ASSIGNED_READER,
         EXPLORER,
         RESEARCHER_DEPS,
         DEPENDENCY_RESEARCHER,
@@ -444,6 +461,7 @@ pub mod role_names {
         CODING_ORCHESTRATOR,
         RESEARCH_ORCHESTRATOR,
         ANALYSIS_ORCHESTRATOR,
+        ASSIGNED_READ_SUPERVISOR,
     ];
 }
 
@@ -570,7 +588,11 @@ pub const SKILL_CATALOG_TOOLS: &[&str] = &["skills.search", "skills.load"];
 /// [`LOCKFILE_READ_TOOLS`] bzw. gar kein Werkzeug admittiert) und die vier
 /// Matrix-Sitze (feste, exakt geprüfte Leseflächen; ihre Anweisungen kommen
 /// vom Matrix-Runner).
+/// The assigned-read seats also receive no skill catalog, so neither seat
+/// can broaden its surface through skill loading.
 pub const SKILL_CATALOG_EXCLUDED_ROLES: &[&str] = &[
+    role_names::ASSIGNED_READER,
+    role_names::ASSIGNED_READ_SUPERVISOR,
     role_names::SECURITY_EGRESS_TRIAGE,
     role_names::SECURITY_BASELINE_TRIAGE,
     role_names::SECURITY_STRUCTURE_TRIAGE,
@@ -1780,7 +1802,7 @@ pub const JOB_CONTROL_TOOLS: &[&str] = &harw_tool_job::JOB_CONTROL_TOOLS;
 /// ```
 #[must_use]
 pub fn job_control_tools_for_role(role: &str) -> &'static [&'static str] {
-    if is_orchestrator_role(role) {
+    if is_orchestrator_role(role) && role != role_names::ASSIGNED_READ_SUPERVISOR {
         JOB_CONTROL_TOOLS
     } else {
         &[]
@@ -2293,6 +2315,8 @@ pub enum RegistryProfile {
     /// Reducer der Rollen bleibt
     /// [`crate::authority::AuthorityReducer::ReadOnly`] — kein Netz.
     MatrixReader,
+    /// Only the read operation on a file named in the assigned workspace task.
+    AssignedReader,
     /// LaTeX-Schreibspezialisierung der UIA: alle sieben `fs.*`-Werkzeuge
     /// inklusive `fs.write` ([`FS_FULL_TOOLS`]) plus [`DOC_TOOLS`]
     /// (`doc.read_pdf`) plus [`LATEX_TOOLS`] (`latex.build`, `latex.template`,
@@ -2345,6 +2369,7 @@ impl RegistryProfile {
         RegistryProfile::ReadOnlyResearch,
         RegistryProfile::WorkspaceEdit,
         RegistryProfile::MatrixReader,
+        RegistryProfile::AssignedReader,
         RegistryProfile::UiaLatexWriter,
     ];
 
@@ -2384,6 +2409,7 @@ impl RegistryProfile {
             RegistryProfile::ReadOnlyResearch => "read-only research agent",
             RegistryProfile::WorkspaceEdit => "workspace editing agent without shell",
             RegistryProfile::MatrixReader => "matrix game seat reading its materials",
+            RegistryProfile::AssignedReader => "assigned workspace file reader",
             RegistryProfile::UiaLatexWriter => {
                 "LaTeX writing specialization of the user interface agent"
             }
@@ -2511,6 +2537,7 @@ impl RegistryProfile {
             // Siehe die Begründung bei `RegistryProfile::NoTools`: keine
             // Werkzeuge registriert, keine beworben.
             RegistryProfile::NoTools => Vec::new(),
+            RegistryProfile::AssignedReader => vec!["fs.read"],
             // Alle sieben `fs.*`-Werkzeuge (inklusive `fs.write`) plus
             // `doc.read_pdf`, aber kein `shell.exec` — siehe die Begründung
             // bei `RegistryProfile::MemoryStewardship`.
@@ -2759,6 +2786,8 @@ impl RegistryProfile {
 pub fn profile_for_role(role: &str) -> Option<RegistryProfile> {
     match role {
         role_names::PRIVATE_TRANSLATOR => Some(RegistryProfile::NoTools),
+        role_names::ASSIGNED_READER => Some(RegistryProfile::AssignedReader),
+        role_names::ASSIGNED_READ_SUPERVISOR => Some(RegistryProfile::NoTools),
         // Orchestratoren (Root und die drei Child-Orchestratoren) teilen die
         // read-only Planungsoberfläche ohne Netz; ihr Fan-out-Werkzeug
         // `delegate_wave` steuert die Composition-Root bei (siehe
@@ -2890,6 +2919,7 @@ pub fn profile_for_role(role: &str) -> Option<RegistryProfile> {
 #[must_use]
 pub fn role_description_for_role(role: &str) -> Option<&'static str> {
     match role {
+        role_names::ASSIGNED_READ_SUPERVISOR => Some("supervisor for individually approved reads"),
         role_names::INTEL_SCOUT => Some("read-only advisory correlation agent"),
         role_names::CONTEXT_STEWARD => Some("read-only context curation agent"),
         _ => None,
@@ -3738,6 +3768,10 @@ fn profile_tool_providers(
         }
         // Keine Provider: siehe die Begründung bei `RegistryProfile::NoTools`.
         RegistryProfile::NoTools => Vec::new(),
+        RegistryProfile::AssignedReader => vec![Arc::new(RestrictedToolProvider::new(
+            Arc::new(FsToolProvider::default()),
+            &["fs.read"],
+        ))],
         // Der volle, ungefilterte `FsToolProvider` (alle sieben `fs.*`, inklusive
         // `fs.write`) plus der lesende Doc-Provider — aber kein
         // `ShellToolProvider`. Siehe die Begründung bei
@@ -5932,8 +5966,12 @@ mod tests {
         {
             assert_eq!(
                 profile_for_role(role),
-                Some(RegistryProfile::Planning),
-                "Orchestrator {role} muss Planning bekommen"
+                Some(if *role == role_names::ASSIGNED_READ_SUPERVISOR {
+                    RegistryProfile::NoTools
+                } else {
+                    RegistryProfile::Planning
+                }),
+                "Orchestrator {role}"
             );
         }
     }
@@ -6127,7 +6165,9 @@ mod tests {
             assert_ne!(description, Some(triage), "{role}");
         }
         for role in role_names::ALL {
-            if *role != role_names::INTEL_SCOUT && *role != role_names::CONTEXT_STEWARD {
+            if *role == role_names::ASSIGNED_READ_SUPERVISOR {
+                assert_ne!(role_description_for_role(role), Some(triage));
+            } else if *role != role_names::INTEL_SCOUT && *role != role_names::CONTEXT_STEWARD {
                 assert_eq!(role_description_for_role(role), None, "{role}");
             }
         }
@@ -6418,7 +6458,9 @@ mod tests {
         }
         // Orchestratoren (ohne Shell) bekommen nur die Kontrollwerkzeuge.
         for role in role_names::ALL {
-            let expected: &[&str] = if is_orchestrator_role(role) {
+            let expected: &[&str] = if is_orchestrator_role(role)
+                && *role != role_names::ASSIGNED_READ_SUPERVISOR
+            {
                 JOB_CONTROL_TOOLS
             } else {
                 &[]
@@ -6552,11 +6594,32 @@ mod tests {
     }
 
     #[test]
+    fn assigned_reader_registers_only_fs_read_and_no_ambient_helpers() -> TestResult {
+        let reader = RegistryProfile::AssignedReader;
+        assert_eq!(reader.tool_names(), ["fs.read"]);
+        let assembled = assemble(reader)?;
+        assert_eq!(registered_names(&assembled), ["fs.read"]);
+        let executable = |name: &str| assembled.registry.tool_providers().iter()
+            .any(|provider| provider.executor(&ToolName::new(name)).is_some());
+        assert!(executable("fs.read"));
+        for tool in ["fs.write", "fs.edit", "fs.list", "fs.glob", "fs.search", "shell.exec", "web.fetch"] {
+            assert!(!executable(tool), "{tool}");
+        }
+        assert!(reader.tool_names_for(&PermissionSet::from_policy([])).is_empty());
+        for role in [role_names::ASSIGNED_READ_SUPERVISOR, role_names::ASSIGNED_READER] {
+            assert!(job_control_tools_for_role(role).is_empty());
+            assert!(skill_catalog_tools_for_role(role).is_empty());
+            assert!(knowledge_tools_for_role(role).is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_child_orchestrators_are_listed_in_all() {
         for role in role_names::CHILD_ORCHESTRATORS {
             assert!(role_names::ALL.contains(role), "{role} fehlt in ALL");
         }
-        assert_eq!(role_names::CHILD_ORCHESTRATORS.len(), 3);
+        assert_eq!(role_names::CHILD_ORCHESTRATORS.len(), 4);
     }
 
     #[test]

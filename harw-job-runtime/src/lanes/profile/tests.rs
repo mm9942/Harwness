@@ -216,6 +216,41 @@ fn current_slot_requires_the_exact_persisted_token_without_disclosing_it() -> Te
 }
 
 #[test]
+fn active_profile_permit_binds_exact_original_claim_without_granting_a_lease() -> TestResult {
+    let temp = tempfile::tempdir().map_err(ctx("temp"))?;
+    let root = temp.path();
+    let records = Records::create_ambient(root).map_err(ctx("open"))?;
+    let row = ready(&records, "bound-permit", "work_driver")?;
+    let running = run(root, &records, &row)?;
+    assert!(running.permit.matches_activated_claim(&running.claim));
+    let mut wrong = running.claim.clone();
+    wrong.scope = JobScope::new(
+        TenantId::from_str("tenant"),
+        WorkspaceId::from_str("other-workspace"),
+        ApprovalActor::Operator { id: "local".into() },
+    );
+    assert!(!running.permit.matches_activated_claim(&wrong));
+    wrong = running.claim.clone();
+    wrong.lease.nonce = "other-nonce".into();
+    wrong.token = wrong.lease.token();
+    assert!(!running.permit.matches_activated_claim(&wrong));
+    wrong = running.claim.clone();
+    wrong.lease.holder = "other-worker".into();
+    assert!(!running.permit.matches_activated_claim(&wrong));
+    wrong = running.claim.clone();
+    wrong.job.kind = JobKind::Custom("intent_cycle".into());
+    assert!(!running.permit.matches_activated_claim(&wrong));
+    let other_row = ready(&records, "other-bound-permit", "work_driver")?;
+    let other = run(root, &records, &other_row)?;
+    assert!(!running.permit.matches_activated_claim(&other.claim));
+    assert!(!other.permit.matches_activated_claim(&running.claim));
+    finish(&records, other)?;
+    finish(&records, running)?;
+    assert_eq!(counts(root, LANE_WORK_DRIVER)?, (2, 0, 2));
+    Ok(())
+}
+
+#[test]
 fn matching_id_and_epoch_from_another_store_cannot_activate_a_reservation() -> TestResult {
     let temp = tempfile::tempdir().map_err(ctx("temp"))?;
     let root = temp.path();

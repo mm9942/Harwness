@@ -52,6 +52,75 @@ pub enum AgentAction {
         #[arg(value_name = "NAME|PFAD", value_hint = ValueHint::AnyPath)]
         targets: Vec<String>,
     },
+    /// Prüft ein lokales Relationspaket und dessen UIA-Artefakt ohne Build oder Aktivierung.
+    CheckRelations {
+        /// Vertrauenswürdiges lokales Eingabeverzeichnis.
+        #[arg(value_name = "VERZEICHNIS", value_hint = ValueHint::DirPath)]
+        directory: PathBuf,
+        /// Separat freigegebener Digest der Relations-IR.
+        #[arg(long, value_parser = harw_agent_compiler::commands::parse_work_release)]
+        release: String,
+        /// Separat freigegebener Digest des Feldlayouts.
+        #[arg(long, value_parser = harw_agent_compiler::commands::parse_work_release)]
+        layout: String,
+        /// Erwartetes Ziel-Triple.
+        #[arg(long, value_name = "TRIPLE")]
+        target: String,
+    },
+    /// Prüft ein lokales Memory/Dream-Kontextpaket ohne Build oder Aktivierung.
+    CheckMemoryContext {
+        #[arg(value_name = "VERZEICHNIS", value_hint = ValueHint::DirPath)]
+        directory: PathBuf,
+        /// Separat ausgewählter Verwendungszweck.
+        #[arg(long, value_parser = ["memory", "dream"])]
+        role: String,
+        #[arg(long, value_parser = harw_agent_compiler::commands::parse_work_release)]
+        release: String,
+        #[arg(long, value_parser = harw_agent_compiler::commands::parse_work_release)]
+        layout: String,
+        #[arg(long, value_name = "TRIPLE")]
+        target: String,
+    },
+    /// Prüft ein separates lokales Encoder-Produkt und generiert optional dessen native Crate.
+    PrepareCommandEvidence {
+        #[arg(value_name = "VERZEICHNIS", value_hint = ValueHint::DirPath)]
+        directory: PathBuf,
+        /// Separat freigegebener AdvisoryIR-Digest.
+        #[arg(long, value_parser = harw_agent_compiler::commands::parse_work_release)]
+        release: String,
+        /// Separat freigegebener Ausführungspartitions-Digest.
+        #[arg(long, value_parser = harw_agent_compiler::commands::parse_work_release)]
+        partition: String,
+        #[arg(long, value_name = "TRIPLE")]
+        target: String,
+        #[arg(long, value_name = "NAME")]
+        home_name: String,
+        #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+        harw_src: PathBuf,
+        /// Ohne Ausgabe nur prüfen. Neues Verzeichnis, kein Überschreiben.
+        #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+        output: Option<PathBuf>,
+    },
+    /// Prüft eine separate lokale Goal-, Plan- oder Job-History-ModelIR und rendert optional eine native Crate.
+    PrepareLocalHistory {
+        #[arg(value_name = "VERZEICHNIS", value_hint = ValueHint::DirPath)]
+        directory:PathBuf,
+        #[arg(long,value_parser=["goal","plan","job"])]
+        kind:String,
+        #[arg(long,value_parser=harw_agent_compiler::commands::parse_work_release)]
+        release:String,
+        #[arg(long,value_parser=harw_agent_compiler::commands::parse_work_release)]
+        partition:String,
+        #[arg(long,value_name="TRIPLE")]
+        target:String,
+        #[arg(long,value_name="NAME")]
+        home_name:String,
+        #[arg(long,value_name="DIR",value_hint=ValueHint::DirPath)]
+        harw_src:PathBuf,
+        /// Ohne Ausgabe nur prüfen. Neues Verzeichnis, kein Build.
+        #[arg(long,value_name="DIR",value_hint=ValueHint::DirPath)]
+        output:Option<PathBuf>,
+    },
     /// Kompiliert einen Agenten nach `~/.harw/bin/<name>` (versioniert).
     Build {
         /// Definitionsname oder Pfad.
@@ -61,7 +130,7 @@ pub enum AgentAction {
         /// cli, repl, mcp, http, tui.
         #[arg(long = "interface", value_delimiter = ',', value_name = "LISTE")]
         interface: Vec<String>,
-        /// Natives Backend: erzeugte Crate plus `cargo build --release`.
+        /// Wählt das native Backend. Ohne `--check-work-product` baut Cargo die erzeugte Crate.
         #[arg(long, conflicts_with = "artifact_only")]
         native: bool,
         /// Nur das Artefakt (`.harwa`), ohne Runner.
@@ -80,6 +149,22 @@ pub enum AgentAction {
         /// Installationsvermerk von `make install`).
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         harw_src: Option<PathBuf>,
+        /// Bindet das Work-Modell der UIA an den freigegebenen ModelIR-Digest (64 Hexzeichen).
+        #[arg(
+            long,
+            value_name = "DIGEST",
+            value_parser = harw_agent_compiler::commands::parse_work_release,
+            requires_all = ["native", "harw_src"],
+            conflicts_with_all = ["runner", "artifact_only"]
+        )]
+        work_release: Option<String>,
+        /// Prüft das ausgewählte Work-Produkt ohne Cargo-Aufruf, Installation oder Ausführung.
+        #[arg(
+            long,
+            requires_all = ["native", "harw_src", "work_release"],
+            conflicts_with_all = ["runner", "artifact_only", "output"]
+        )]
+        check_work_product: bool,
         /// Auswahl des eingebetteten Transports durch den Betreiber.
         #[arg(long, value_name = "PROFIL")]
         transport_profile: Option<harw_agent_artifact::TransportProfile>,
@@ -315,4 +400,99 @@ pub enum ToolGrantAction {
         #[arg(long)]
         node: String,
     },
+}
+
+#[cfg(test)]
+mod memory_context_args {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Probe {
+        #[command(subcommand)]
+        action: AgentAction,
+    }
+
+    #[test]
+    fn memory_context_preflight_requires_role_release_layout_target_and_no_build_flag() {
+        let release = "12".repeat(32);
+        let layout = "ab".repeat(32);
+        let args = ["harw", "check-memory-context", "fixture", "--role", "dream",
+            "--release", &release, "--layout", &layout, "--target", "fixture-target"];
+        let parsed = Probe::try_parse_from(args).unwrap();
+        assert!(matches!(parsed.action, AgentAction::CheckMemoryContext { role, release: r, layout: l, .. }
+            if role == "dream" && r == release && l == layout));
+        for skip in [3,5,7,9] {
+            let mut incomplete = args.to_vec();
+            incomplete.drain(skip..skip+2);
+            assert!(Probe::try_parse_from(incomplete).is_err());
+        }
+        let mut wrong = args;
+        wrong[4] = "work";
+        assert!(Probe::try_parse_from(wrong).is_err());
+        let mut native = args.to_vec();
+        native.push("--native");
+        assert!(Probe::try_parse_from(native).is_err());
+    }
+}
+
+#[cfg(test)]
+mod command_evidence_cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cue {
+        #[command(subcommand)]
+        action:AgentAction,
+    }
+
+    #[test]
+    fn command_evidence_needs_independent_release_partition_and_explicit_source() {
+        let release="a".repeat(64);
+        let partition="b".repeat(64);
+        let parsed=Cue::try_parse_from(["harw","prepare-command-evidence","input",
+            "--release",&release,"--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","encoder","--harw-src","src"]).unwrap();
+        assert!(matches!(parsed.action,AgentAction::PrepareCommandEvidence { output:None,.. }));
+        assert!(Cue::try_parse_from(["harw","prepare-command-evidence","input",
+            "--release",&release,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","encoder","--harw-src","src"]).is_err());
+        assert!(Cue::try_parse_from(["harw","prepare-command-evidence","input",
+            "--release",&release,"--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","encoder"]).is_err());
+        assert!(Cue::try_parse_from(["harw","prepare-command-evidence","input",
+            "--release","missing","--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","encoder","--harw-src","src"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod local_history_cli_tests {
+    use super::*;
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cue {
+        #[command(subcommand)]
+        action:AgentAction,
+    }
+    #[test]
+    fn history_requires_explicit_purpose_release_and_checkout() {
+        let release="a".repeat(64);let partition="b".repeat(64);
+        for kind in ["goal","plan","job"] {
+            let parsed=Cue::try_parse_from(["harw","prepare-local-history","input","--kind",kind,
+                "--release",&release,"--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+                "--home-name","history","--harw-src","src"]).unwrap();
+            assert!(matches!(parsed.action,AgentAction::PrepareLocalHistory {kind:actual,output:None,..} if actual==kind));
+        }
+        assert!(Cue::try_parse_from(["harw","prepare-local-history","input",
+            "--release",&release,"--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","history","--harw-src","src"]).is_err());
+        assert!(Cue::try_parse_from(["harw","prepare-local-history","input","--kind","memory",
+            "--release",&release,"--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","history","--harw-src","src"]).is_err());
+        assert!(Cue::try_parse_from(["harw","prepare-local-history","input","--kind","job",
+            "--release",&release,"--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","history"]).is_err());
+    }
 }

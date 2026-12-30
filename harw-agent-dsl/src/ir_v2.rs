@@ -68,6 +68,10 @@ pub const PERSONA_FIELDS_IR_CAPABILITY: &str = "agent-ir-persona-fields-v1";
 /// fields do not require this extension.
 pub const SELECTION_IR_CAPABILITY: &str = "agent-ir-selection-v1";
 
+/// Runner supports explicit launch contracts, required executors and the
+/// assignment frame of the v1 child transport.
+pub const BOUND_AGENT_IR_CAPABILITY: &str = "agent-ir-bound-v1";
+
 /// Domain tag of the v7 snapshot hash.
 pub const AGENT_IR_SNAPSHOT_DOMAIN: &str = "harwness.agent-ir.snapshot/v7";
 
@@ -474,6 +478,44 @@ pub struct Budget {
 /// root orchestrators and user-interface agents may use it
 /// (`HARW-ROLE-003`).
 pub const ANY_CHILD_ORCHESTRATOR: &str = "*";
+
+/// Explicit intent of a temporary grant. The installed Plan 27 owner can
+/// authorize a worker start only. A supervisor appointment is a separate
+/// exact spawn edge. Neither edge mints a delegable grant.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantDistribution {
+    /// Existing Plan 27 protocol. No permission until the live checks pass.
+    #[default]
+    WorkerExecution,
+    /// Appoint a supervisor by grant instead of a compiled appointment.
+    AppointSupervisor,
+    /// Issue an attenuated grant to a named distributor.
+    IssueDerived,
+    /// Spend a distributor's bounded authority to issue a descendant.
+    DistributeDerived,
+}
+
+impl GrantDistribution {
+    /// No runtime owner currently verifies the parent grant, user mandate,
+    /// family/clan/cell membership, version, expiry, budget and revocation
+    /// together. Reject both onward operations even with a named recipient.
+    pub fn require_worker_only(self) -> Result<(), &'static str> {
+        match self {
+            Self::WorkerExecution => Ok(()),
+            Self::AppointSupervisor => Err("an appointment requires an exact supervisor binding"),
+            Self::IssueDerived | Self::DistributeDerived => Err("derived grant owner unavailable"),
+        }
+    }
+
+    /// Administration is never an ordinary execution grant.
+    #[must_use]
+    pub fn transferable(tool: &str) -> bool {
+        !tool.is_empty() && tool.trim() == tool && !tool.contains('*')
+            && !matches!(tool, "py3.plan" | "agent.grant" | "agent.revoke_grant"
+                | "agent.issue_derived" | "agent.distribute_derived" | "agent.appoint_supervisor")
+    }
+}
 
 /// Spawn parameters (`[spawn]`, `[delegation]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -936,7 +978,10 @@ impl TargetSpec {
         if rest.is_empty() {
             return None;
         }
-        let os = if rest.contains(&"linux") {
+        // The Linux kernel component is also present in Android triples.
+        let os = if rest.contains(&"android") || rest.contains(&"androideabi") {
+            "android".to_owned()
+        } else if rest.contains(&"linux") {
             "linux".to_owned()
         } else if rest.contains(&"darwin") || rest.contains(&"macos") {
             "macos".to_owned()
@@ -1225,6 +1270,49 @@ pub struct AgentIrSnapshot {
     pub digest: String,
 }
 
+/// Authored launch obligations. These can strengthen the classifier's
+/// requirements but cannot grant tools, network access or process rights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchContract {
+    /// Confinement requested independently of individual tool policies.
+    pub sandbox: SandboxRequirementLevels,
+    /// Optional positive ceilings. Supplying a ceiling demands enforcement.
+    pub memory_max_bytes: Option<u64>,
+    /// Maximum number of processes or threads in the launch scope.
+    pub pids_max: Option<u64>,
+}
+
+impl LaunchContract {
+    /// Refuse malformed declarations, including an empty contract.
+    #[must_use]
+    pub fn valid(self) -> bool {
+        self.memory_max_bytes != Some(0) && self.pids_max != Some(0)
+            && (self.sandbox != SandboxRequirementLevels::default()
+                || self.memory_max_bytes.is_some() || self.pids_max.is_some())
+    }
+
+    /// Apply the contract monotonically, retaining stricter inferred limits.
+    pub fn strengthen(self, req: &mut ExecutionRequirements) {
+        req.sandbox = req.sandbox.strongest(self.sandbox);
+        req.resources.memory_max_bytes = min_option(req.resources.memory_max_bytes, self.memory_max_bytes);
+        req.resources.pids_max = min_option(req.resources.pids_max, self.pids_max);
+        if req.resources.needs_cgroup() {
+            req.sandbox.resource_limits = RequirementLevel::Required;
+            req.kernel.cgroup_v2 = true;
+        }
+    }
+
+    /// A host probe cannot prove isolation of an already running process.
+    #[must_use]
+    pub fn needs_enforced_launch(self) -> bool {
+        let s = self.sandbox;
+        self.memory_max_bytes.is_some() || self.pids_max.is_some()
+            || [s.filesystem, s.network, s.no_new_privs, s.capabilities, s.resource_limits]
+                .contains(&RequirementLevel::Required)
+    }
+}
+
 /// The typed, serializable Agent IR v2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1290,6 +1378,9 @@ pub struct AgentIr {
     pub binary: Binary,
     /// Rights manifest.
     pub permissions: Permissions,
+    /// Optional authored [requires] table. Explicit null is invalid on the artifact wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_contract: Option<LaunchContract>,
     /// Execution requirements (PL-90); filled by the compiler, the default
     /// (nothing required) after lowering.
     #[serde(default)]
@@ -1303,6 +1394,24 @@ pub struct AgentIr {
 }
 
 impl AgentIr {
+    /// Decode exactly the shape emitted by the compiler. Required nullable
+    /// fields retain explicit null. Optional, omitted fields cannot instead
+    /// contain null. The check applies recursively to nested structures.
+    ///
+    /// # Errors
+    /// Malformed or noncanonical field presence, snapshot or identity.
+    pub fn decode_artifact(value: &serde_json::Value, id: &str) -> Result<Self, serde_json::Error> {
+        use serde::de::Error as _;
+        let ir: Self = serde_json::from_value(value.clone())?;
+        if &serde_json::to_value(&ir)? != value {
+            return Err(serde_json::Error::custom("noncanonical AgentIR field presence"));
+        }
+        if !ir.verify_snapshot() || !ir.has_valid_binding(id) {
+            return Err(serde_json::Error::custom("invalid AgentIR identity, requirements or snapshot"));
+        }
+        Ok(ir)
+    }
+
     /// The form that is hashed: `trace` and `snapshot` removed, set-valued
     /// lists sorted.
     #[must_use]
@@ -1367,6 +1476,66 @@ impl AgentIr {
                 .snapshot
                 .as_ref()
                 .is_some_and(|snapshot| *snapshot == self.compute_snapshot())
+    }
+
+    /// Verify the consumer side of a named spawn edge. A delegation
+    /// filter does not grant an assigned orchestrator its own child role.
+    #[must_use]
+    pub fn admits_child_binding(&self, name: &str, child: &AgentIr) -> bool {
+        if !crate::roles::can_spawn(self.role, child.role) || self.spawn.max_depth == Some(0) {
+            return false;
+        }
+        let exact = self.spawn.child_orchestrators.iter().any(|entry| entry == name);
+        let delegated = self.spawn.delegation_targets.iter().flatten().any(|entry| entry == name);
+        if child.role == AgentRoleId::ChildOrchestrator {
+            if !exact || name == ANY_CHILD_ORCHESTRATOR
+            {
+                return false;
+            }
+        } else if !delegated || exact {
+            return false;
+        }
+        let may_relay = |tool: &String| {
+            GrantDistribution::transferable(tool) && self.spawn.pass_on_tools.contains(tool)
+                && matches!(self.role, AgentRoleId::RootOrchestrator | AgentRoleId::ChildOrchestrator)
+        };
+        // An explicit worker edge plus the parent's admitted surface may
+        // cover execution. Own invocation alone can never cover onward relay.
+        child.spawn.pass_on_tools.iter().all(may_relay)
+            && child.selection.iter().flat_map(|selection| &selection.requires).all(|tool| {
+                may_relay(tool) || (GrantDistribution::transferable(tool)
+                    && self.permissions.tools.contains(tool))
+            })
+    }
+
+    /// Check the versioned identity and effective requirements after all
+    /// compiler passes, including pruning. A fresh hash alone proves neither.
+    #[must_use]
+    pub fn has_valid_binding(&self, id: &str) -> bool {
+        if let Some(contract) = self.launch_contract {
+            let mut required = self.requirements.clone();
+            contract.strengthen(&mut required);
+            if !contract.valid() || required != self.requirements {
+                return false;
+            }
+        }
+        self.id.to_string() == id
+            && self.spawn.pass_on_tools.iter().all(|tool| GrantDistribution::transferable(tool))
+            && self.id.kind == "agent"
+            && u64::from(self.id.major) == self.version.0.major
+            && self.permissions.tools.iter().all(|tool| {
+                self.tools.admitted.contains(tool) && !self.tools.forbidden.contains(tool)
+            })
+            && self.selection.iter().flat_map(|selection| &selection.requires)
+                .all(|tool| {
+                    self.permissions.tools.contains(tool)
+                        && tool.strip_prefix("transfer_to_").is_none_or(|target| {
+                            !target.is_empty() && target != ANY_CHILD_ORCHESTRATOR
+                                && self.spawn.delegation_targets.iter().flatten()
+                                    .chain(&self.spawn.child_orchestrators)
+                                    .any(|name| name == target)
+                        })
+                })
     }
 
     /// The role and persona must also agree at trust boundaries that decode an IR.
@@ -1582,7 +1751,7 @@ pub(crate) fn clamp_pass_on_tools(
         let allowed = limit_admitted.contains(tool)
             || limit_pass_on.contains(tool)
             || extra_pass_on.contains(&tool.as_str());
-        if allowed && !kept.contains(tool) {
+        if allowed && GrantDistribution::transferable(tool) && !kept.contains(tool) {
             kept.push(tool.clone());
         }
     }
@@ -1654,6 +1823,16 @@ mod tests {
             blake3::hash(b"hello").to_hex().to_string()
         );
         assert_ne!(Instructions::none().blake3, instructions.blake3);
+    }
+
+    #[test]
+    fn android_uses_the_os_reported_by_the_runtime() {
+        for triple in ["aarch64-linux-android", "x86_64-linux-android", "arm-linux-androideabi"] {
+            assert_eq!(
+                TargetSpec::from_triple(triple).map(|target| target.os),
+                Some("android".to_owned())
+            );
+        }
     }
 
     #[test]

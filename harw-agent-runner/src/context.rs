@@ -13,9 +13,9 @@ use std::io;
 use std::sync::{Arc, Once};
 
 use harw_agent_artifact::Bundle;
-use harw_agent_dsl::ir_v2::{AgentIr, ChildExecution};
+use harw_agent_dsl::ir_v2::{AgentIr, ChildExecution, Interface};
 use harw_runtime::EmbeddedAgent;
-use harwness_sdk::{Harwness, HarwnessBuilder};
+use harwness_sdk::{EmbeddedIngress, Harwness, HarwnessBuilder};
 
 use crate::args::RunnerArgs;
 use crate::error::RunnerError;
@@ -171,6 +171,31 @@ fn sdk_transport_profile(
     }
 }
 
+fn compiled_ingress(
+    interface: Interface,
+    child: Option<&str>,
+    assignment: &[String],
+    selected: &str,
+) -> Result<EmbeddedIngress, RunnerError> {
+    if assignment.last().map(String::as_str) != Some(selected)
+        || child.is_some_and(|id| id != selected)
+        || (assignment.len() > 1 && child.is_none())
+    {
+        return Err(RunnerError::Usage("invalid selected agent assignment".into()));
+    }
+    // A standalone mounted worker may have a one-entry assignment. Its
+    // validated child handoff still takes precedence over any CLI surface.
+    if child.is_some() {
+        return Ok(EmbeddedIngress::Child);
+    }
+    Ok(match interface {
+        Interface::Cli | Interface::Repl => EmbeddedIngress::Cli,
+        Interface::Mcp => EmbeddedIngress::Mcp,
+        Interface::Http => EmbeddedIngress::Http,
+        Interface::Tui => EmbeddedIngress::Tui,
+    })
+}
+
 impl RunnerContext {
     /// The root agent's IR (the bundle's own copy, same value as
     /// `self.agent.root_ir()`).
@@ -180,7 +205,7 @@ impl RunnerContext {
     }
 
     /// Builds the embedding SDK's entry point for this invocation:
-    /// `Harwness::builder().embedded(self.agent.clone())`, the current
+    /// `Harwness::builder().embedded_at(self.agent.clone(), ingress)`, the current
     /// working directory, and — for a root process whose manifest chose the
     /// job-backed child execution (`[binary] child_execution`, `Job` by
     /// default) — a wired [`JobChildBackend`] (#22 wave 3C), so every child
@@ -203,7 +228,7 @@ impl RunnerContext {
     }
 
     /// The common [`HarwnessBuilder`] every interface starts from:
-    /// `.embedded(self.agent.clone())`, the current working directory, and
+    /// `.embedded_at(self.agent.clone(), ingress)`, the current working directory, and
     /// the same conditional [`JobChildBackend`] wiring [`Self::harwness`]
     /// documents. `crate::iface::approval::build_harwness` uses this instead
     /// of repeating the wiring, then adds `.approval_handler_arc(..)` before
@@ -212,6 +237,7 @@ impl RunnerContext {
     /// # Errors
     /// See [`Self::harwness`].
     pub(crate) fn builder(&self) -> Result<HarwnessBuilder, RunnerError> {
+        crate::require_standalone_role(self.root_ir())?;
         let cwd = std::env::current_dir().map_err(|source| RunnerError::Io {
             context: "read the current working directory",
             source,
@@ -221,8 +247,14 @@ impl RunnerContext {
             .worker_project_root()
             .map_err(RunnerError::Runtime)?
             .unwrap_or(cwd);
+        let ingress = compiled_ingress(
+            self.args.interface.unwrap_or(self.root_ir().binary.default_interface),
+            self.args.child.as_deref(),
+            self.agent.assignment(),
+            self.agent.root_id(),
+        )?;
         let mut builder = Harwness::builder()
-            .embedded(self.agent.clone())
+            .embedded_at(Arc::clone(&self.agent), ingress)
             .embedded_transport(self.configured_transport.map(sdk_transport_profile))
             .cwd(cwd);
         // A single owner-mounted worker cannot delegate, initialize a job
@@ -319,6 +351,7 @@ impl RunnerContext {
         // PL-97 E2b: the execution path of the embedded run's config and
         // the canonical root the parent run works on.
         let backend = JobChildBackend::new(manager, self.args.offline_echo)
+            .with_parent(Arc::clone(&self.agent))
             .with_execution(harw_registry_defaults::profile::compiled_agent_sandbox_execution());
         let backend = match std::env::current_dir()
             .ok()
@@ -365,7 +398,7 @@ fn child_workspace_root(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{child_workspace_root, offline_echo_enabled};
+    use super::{EmbeddedIngress, Interface, child_workspace_root, compiled_ingress, offline_echo_enabled};
 
     /// PL-97 E2b: the job-backed child runs over the canonical working
     /// directory; a path that is no directory gives no root (host
@@ -393,6 +426,27 @@ mod tests {
             harw_registry_defaults::profile::compiled_agent_sandbox_execution(),
             harw_tool_job::launcher::SandboxExecution::Chain
         );
+    }
+
+    #[test]
+    fn compiled_ingress_preserves_transport_and_rejects_relabelled_children() {
+        let root = ["root".to_owned()];
+        for (interface, ingress) in [
+            (Interface::Cli, EmbeddedIngress::Cli),
+            (Interface::Repl, EmbeddedIngress::Cli),
+            (Interface::Mcp, EmbeddedIngress::Mcp),
+            (Interface::Http, EmbeddedIngress::Http),
+            (Interface::Tui, EmbeddedIngress::Tui),
+        ] {
+            assert_eq!(compiled_ingress(interface, None, &root, "root").unwrap(), ingress);
+            assert_eq!(compiled_ingress(interface, Some("root"), &root, "root").unwrap(), EmbeddedIngress::Child);
+        }
+        let path = ["root".to_owned(), "child".to_owned()];
+        assert_eq!(compiled_ingress(Interface::Cli, Some("child"), &path, "child").unwrap(), EmbeddedIngress::Child);
+        assert!(compiled_ingress(Interface::Cli, None, &path, "child").is_err());
+        assert!(compiled_ingress(Interface::Cli, Some("other"), &path, "child").is_err());
+        assert!(compiled_ingress(Interface::Cli, Some("root"), &path, "root").is_err());
+        assert!(compiled_ingress(Interface::Cli, None, &[], "root").is_err());
     }
 
     #[test]

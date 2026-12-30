@@ -261,10 +261,11 @@ impl ExplorerCycleExecutor {
         self
     }
 
-    /// Plans a verification: the target ids bound to the evidence's locator
-    /// that both the step admission and at least one check name.
+    /// A locator alone cannot disambiguate two registered IDs for one path.
+    /// Attribute the verification only to the target of this earlier read.
     fn verify_plan(
         &self,
+        step: &InFlightStep,
         evidence_id: &str,
         admission: &CycleAdmission,
         state: &CycleCheckpoint,
@@ -285,30 +286,16 @@ impl ExplorerCycleExecutor {
                 "the content verifier requires trusted repository observations",
             ));
         }
-        // Only checks whose target resolves to exactly the evidence's file
-        // are evaluated: a verdict about another file can never cover a
-        // criterion through this evidence. The explorer records the
-        // normalised path as locator, so compare normalised paths.
-        let mut checks = Vec::new();
-        let mut bound = false;
-        for target in admission.allowed_read_targets() {
-            let same_file = self
-                .targets
-                .path(target)
-                .is_some_and(|path| normalized(path) == record.locator);
-            if !same_file {
-                continue;
-            }
-            bound = true;
-            for (index, criterion, check) in self.checks.for_target(target) {
-                checks.push((index, criterion.clone(), check.clone()));
-            }
-        }
-        if !bound {
-            return Err(StepFailure::new(
-                "evidence locator is not an admitted read target",
-            ));
-        }
+        let work = step.idempotency_key.strip_suffix(&format!("-{}", step.sequence))
+            .ok_or_else(|| StepFailure::new("invalid verification journal key"))?;
+        let target = read_target_before(work, evidence_id, step.sequence)
+            .filter(|id| admission.allowed_read_targets().contains(*id)
+                && state.ceiling.read.contains(*id)
+                && self.targets.path(id).is_some_and(|path| normalized(path) == record.locator))
+            .ok_or_else(|| StepFailure::new("read outside the verified target or journal"))?;
+        let checks: Vec<_> = self.checks.for_target(target)
+            .map(|(index, criterion, check)| (index, criterion.clone(), check.clone()))
+            .collect();
         if checks.is_empty() {
             return Err(StepFailure::new(
                 "no acceptance check is bound to this evidence",
@@ -340,7 +327,7 @@ impl CycleStepExecutor for ExplorerCycleExecutor {
     ) -> impl Future<Output = Result<CycleObservations, StepFailure>> + Send {
         let verify = match &step.proposal {
             CycleProposal::Verify { evidence_id } => {
-                Some(self.verify_plan(evidence_id, admission, state))
+                Some(self.verify_plan(step, evidence_id, admission, state))
             }
             _ => None,
         };
@@ -421,13 +408,22 @@ fn judge(plan: &VerifyPlan, current: ContentDigest, text: &str) -> CycleObservat
     observations
 }
 
+// Parse only after stripping the entire work ID. Both work and target IDs
+// may themselves contain colons. Zero is the first journal slot.
+fn read_target_before<'a>(work: &str, key: &'a str, exclusive: u64) -> Option<&'a str> {
+    let (step, target) = key.strip_prefix(work)?.strip_prefix('-')?.split_once(':')?;
+    let sequence = step.parse::<u64>().ok()?;
+    (!work.is_empty() && !target.is_empty() && sequence.to_string() == step
+        && sequence < exclusive).then_some(target)
+}
+
 fn is_repository_observation(id: &str, record: &EvidenceRecord) -> bool {
     record.id == id
         && record.source == EvidenceSourceKind::Repository
         && record.trust == EvidenceTrust::Observed
 }
 
-fn verified_check(
+pub(crate) fn verified_check(
     index: usize,
     criterion: &str,
     locator: &str,
@@ -443,6 +439,20 @@ fn verified_check(
 }
 
 impl crate::ReadOnlyCyclePlan {
+    /// Reserve one later slot for Verify and the last for Complete.
+    pub(crate) fn completion_read_target<'a>(
+        &self, checkpoint: &CycleCheckpoint, key: &'a str, row: &EvidenceRecord,
+    ) -> Option<&'a str> {
+        let work = self.admission.intent().id.strip_prefix("intent-")?;
+        let target = read_target_before(work, key, checkpoint.fence.sequence.saturating_sub(2))?;
+        (is_repository_observation(key, row)
+            && self.admission.allowed_read_targets().contains(target)
+            && checkpoint.ceiling.read.contains(target)
+            && normalized(self.targets.path(target)?) == row.locator)
+            .then_some(target)
+    }
+
+
     /// Counts all approved criteria only when the trusted completion checkpoint
     /// preserves their exact deterministic verification records and repository
     /// observations. The caller authenticates the checkpoint's job and attempt.
@@ -453,6 +463,9 @@ impl crate::ReadOnlyCyclePlan {
     ) -> Option<NonZeroU32> {
         let intent = self.admission.intent();
         if checkpoint.schema_version != CYCLE_CHECKPOINT_SCHEMA
+            || checkpoint.fence.sequence != u64::from(checkpoint.transitions_used)
+            || checkpoint.transitions_used > checkpoint.ceiling.limits.max_transitions
+            || checkpoint.transitions_used > self.admission.limits().max_transitions
             || checkpoint.intent_id != intent.id
             || checkpoint.intent_revision != intent.revision
             || checkpoint.intent_digest != intent.digest
@@ -479,8 +492,7 @@ impl crate::ReadOnlyCyclePlan {
             let verified = checkpoint.evidence.get(id)?;
             if id != &verified.id
                 || !checkpoint.evidence.iter().any(|(key, observation)| {
-                    is_repository_observation(key, observation)
-                        && observation.locator == locator
+                    self.completion_read_target(checkpoint, key, observation) == Some(check.target.as_str())
                         && verified_check(index, criterion, &locator, observation.digest)
                             == *verified
                 })
@@ -656,7 +668,7 @@ mod tests {
             ]),
             None,
         );
-        let plan = spec.plan("intent-complete").map_err(ctx("fixture plan"))?;
+        let plan = spec.plan("intent-cycle-v").map_err(ctx("fixture plan"))?;
         let ws = Workspace::new()?;
         let authority = ws.authority(&[Permission::ReadWorkspace])?;
         let mut checkpoint = CycleCheckpoint::initial(&plan.admission, &authority, 1);
@@ -687,6 +699,14 @@ mod tests {
             apply_observations(plan.admission.intent(), state, decision, observations)
                 .map_err(|error| TestError::Unexpected(format!("{error:?}")))
         };
+        let read = checkpoint.evidence.remove("cycle-v-0:lib")
+            .ok_or(TestError::Missing("read observation"))?;
+        let decision = admit(&checkpoint, CycleProposal::Advance {
+            segments: vec![crate::Segment::Read { target: target.into() }],
+        })?;
+        let checkpoint = apply(&checkpoint, &decision, CycleObservations {
+            evidence: vec![read], ..CycleObservations::default()
+        })?;
         let verified = apply(&checkpoint, &admit(&checkpoint, verify())?, observations)?;
         let completed = apply(
             &verified,
@@ -694,6 +714,57 @@ mod tests {
             CycleObservations::default(),
         )?;
         Ok((plan, completed))
+    }
+
+    #[test]
+    fn measured_checkpoint_requires_distinct_bound_causes_and_real_usage() -> TestResult {
+        use crate::cycle_benchmark::{Assessment, assess_checkpoint};
+        let (_, mut checkpoint) = completed_checkpoint()?;
+        let mut spec = crate::ReadOnlyCycleSpec::new(
+            "Verify marker and absence of a placeholder".to_owned(),
+            BTreeMap::from([("lib".to_owned(), "src/lib.rs".to_owned())]),
+            BTreeMap::from([
+                ("has-marker".to_owned(), check("lib", &["marker"], &[])),
+                ("no-placeholder".to_owned(), check("lib", &[], &["todo!"])),
+            ]),
+            None,
+        );
+        spec.execution = crate::cycle_spec::Execution::ScoredAdaptive { token_budget: 10, minimum_sources: 1 };
+        let work = harw_types::WorkId::try_from_str("cycle-v")
+            .map_err(|_| TestError::Missing("work id"))?;
+        let plan = spec.plan("intent-cycle-v").map_err(ctx("measurement"))?;
+        checkpoint.intent_id = plan.admission.intent().id.clone();
+        checkpoint.intent_digest = plan.admission.intent().digest;
+        assert_eq!(checkpoint.fence.sequence, 3);
+        let assess = |state: &CycleCheckpoint, tokens| {
+            let usage = harw_job_core::BudgetUsage { tokens, ..Default::default() };
+            assess_checkpoint(&spec, &plan, state, &work, &usage)
+        };
+        assert!(matches!(assess(&checkpoint, 10), Assessment::Accepted(_)));
+        assert_eq!(assess(&checkpoint, 11), Assessment::Rejected);
+        assert_eq!(assess(&checkpoint, 0), Assessment::Abstained);
+        let mut renamed = checkpoint.clone();
+        let mut read = renamed.evidence.remove("cycle-v-0:lib").ok_or(TestError::Missing("read"))?;
+        read.id = "other-0:lib".into();
+        renamed.evidence.insert(read.id.clone(), read);
+        assert_eq!(assess(&renamed, 5), Assessment::Rejected);
+        let mut duplicate = checkpoint.clone();
+        let other = duplicate.criteria_met.get("has-marker").ok_or(TestError::Missing("check"))?.clone();
+        duplicate.criteria_met.insert("no-placeholder".into(), other);
+        assert_eq!(assess(&duplicate, 5), Assessment::Rejected);
+        let mut stricter = spec.clone();
+        stricter.execution = crate::cycle_spec::Execution::ScoredAdaptive {
+            token_budget: 10, minimum_sources: 2,
+        };
+        let stricter_plan = stricter.plan("intent-cycle-v").map_err(ctx("minimum sources"))?;
+        let mut single = checkpoint.clone();
+        single.intent_digest = stricter.digest();
+        let usage = harw_job_core::BudgetUsage { tokens: 5, ..Default::default() };
+        assert_eq!(assess_checkpoint(&stricter, &stricter_plan, &single, &work, &usage),
+                   Assessment::Abstained);
+        checkpoint.claims.insert("unverified".into(), "extra".into());
+        assert_eq!(assess(&checkpoint, 5), Assessment::Abstained);
+        Ok(())
     }
 
     #[test]
@@ -724,6 +795,46 @@ mod tests {
         changed
             .criteria_met
             .insert("has-marker".to_owned(), other_id.clone());
+        assert!(plan.verified_criteria_at_completion(&changed).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn completion_rejects_foreign_postdated_and_aliased_reads() -> TestResult {
+        let (mut plan, checkpoint) = completed_checkpoint()?;
+        assert_eq!(checkpoint.fence.sequence, 3);
+        for key in ["other-0:lib", "cycle-v-00:lib", "cycle-v-+0:lib",
+                    "cycle-v-1:lib", "cycle-v-2:lib", "cycle-v-3:lib", "cycle-v-0:alias"] {
+            let mut changed = checkpoint.clone();
+            let mut row = changed.evidence.remove("cycle-v-0:lib")
+                .ok_or(TestError::Missing("read observation"))?;
+            row.id = key.into();
+            changed.evidence.insert(row.id.clone(), row);
+            assert!(plan.verified_criteria_at_completion(&changed).is_none());
+        }
+        let mut changed = checkpoint.clone();
+        changed.ceiling.read.clear();
+        assert!(plan.verified_criteria_at_completion(&changed).is_none());
+        let mut changed = checkpoint.clone();
+        changed.transitions_used += 1;
+        assert!(plan.verified_criteria_at_completion(&changed).is_none());
+        assert_eq!(read_target_before("work:id", "work:id-0:a:b", 1), Some("a:b"));
+
+        // Even an admitted alias pointing at the very same normalized path
+        // cannot discharge a check assigned to the original target.
+        let spec = crate::ReadOnlyCycleSpec::new(
+            "alias".into(),
+            BTreeMap::from([("lib".into(), "src/lib.rs".into()), ("alias".into(), "src//lib.rs".into())]),
+            plan.checks.checks.clone(), None,
+        );
+        let mut changed = checkpoint;
+        plan = spec.plan("intent-cycle-v").map_err(ctx("aliased targets"))?;
+        changed.intent_digest = spec.digest();
+        changed.ceiling = plan.admission.ceiling();
+        let mut row = changed.evidence.remove("cycle-v-0:lib")
+            .ok_or(TestError::Missing("read observation"))?;
+        row.id = "cycle-v-0:alias".into();
+        changed.evidence.insert(row.id.clone(), row);
         assert!(plan.verified_criteria_at_completion(&changed).is_none());
         Ok(())
     }

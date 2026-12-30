@@ -86,6 +86,8 @@ fn storage(error: SessionStoreError) -> HostError {
 }
 
 impl DurableApprovals {
+    pub(crate) fn patch_store(&self) -> &ApprovalStore { &self.store }
+
     /// Backend rooted at the session store directory `root`.
     ///
     /// No file is touched until the first call; a missing directory is an
@@ -194,6 +196,13 @@ impl DurableApprovals {
         actor: &ApprovalActor,
         clock: &dyn Clock,
     ) -> Result<ResolveOutcome, HostError> {
+        self.resolve_bound(request, decision, reason, actor, clock, None)
+    }
+
+    fn resolve_bound(
+        &self, request: &ApprovalId, decision: ReviewDecision, reason: Option<String>,
+        actor: &ApprovalActor, clock: &dyn Clock, human: Option<(&harw_types::Principal, &TenantId)>,
+    ) -> Result<ResolveOutcome, HostError> {
         let id = item_id(request)?;
         let Some(session) = self.store.find_session(&id).map_err(storage)? else {
             return Ok(ResolveOutcome::NotFound);
@@ -207,17 +216,16 @@ impl DurableApprovals {
         }
         validate_response(&request, decision, reason.as_deref())?;
         for attempt in 0..=LOCK_RETRIES {
-            match self.store.resolve_hosted_response(
-                &session,
-                &id,
-                decision,
-                reason.clone(),
-                HostedApprovalResponse {
-                    actor,
-                    payload: &payload,
-                },
-                clock,
-            ) {
+            let expected = HostedApprovalResponse { actor, payload: &payload };
+            let result = match human {
+                Some((principal, tenant)) => self.store.resolve_hosted_human(
+                    &session, &id, decision, reason.clone(), expected, clock, principal, tenant,
+                ),
+                None => self.store.resolve_hosted_response(
+                    &session, &id, decision, reason.clone(), expected, clock,
+                ),
+            };
+            match result {
                 Ok(_) => return Ok(ResolveOutcome::Resolved),
                 Err(SessionStoreError::ApprovalAlreadyResolved { .. }) => {
                     return self.already_resolved(&session, &id)?.ok_or_else(|| {
@@ -262,6 +270,9 @@ impl DurableApprovals {
         for record in records {
             let id = &record.request;
             match self.read_payload(session, id) {
+                // Checkout content belongs only on the originating review queue.
+                // Neither observers nor a replacement attachment inherit it.
+                Ok(Some((_, payload))) if payload["kind"]["tool_name"] == "coding.publish-reviewed.v1" => {}
                 Ok(Some((request, _))) if !request.is_expired(now) => replay.requests.push(request),
                 Ok(Some(_)) => {}
                 // The core can issue a pending row before the bridge marks
@@ -297,6 +308,8 @@ impl DurableApprovals {
 }
 
 impl ApprovalBackend for DurableApprovals {
+    fn durable(&self) -> Option<&DurableApprovals> { Some(self) }
+
     fn pending(&self, session: &SessionId) -> Result<Vec<ApprovalRequest>, HostError> {
         Ok(self.read_pending(session, false)?.0.requests)
     }
@@ -369,6 +382,22 @@ impl ApprovalBackend for DurableApprovals {
             started: Instant::now(),
         };
         self.resolve_with_clock(request, decision, reason, actor, &clock)
+    }
+
+    fn resolve_at_ingress(
+        &self, request: &ApprovalId, decision: ReviewDecision, reason: Option<String>,
+        identity: &crate::identity::ClientIdentity, tenant: Option<&TenantId>, now: Timestamp,
+    ) -> Result<ResolveOutcome, HostError> {
+        if identity.agent.is_some() || identity.principal.kind() == harw_types::PrincipalKind::Model {
+            return Err(HostError::Denied("model cannot authorize its own request".into()));
+        }
+        let clock = ResolutionClock { initial: now, started: Instant::now() };
+        // Do not infer a tenant or human from a channel handle or a display label.
+        let human = tenant.filter(|t| identity.tenant.as_ref() == Some(*t)
+            && identity.principal.kind() == harw_types::PrincipalKind::Human
+            && matches!(&identity.actor, ApprovalActor::Operator { id } if id == identity.principal.id()))
+            .map(|t| (&identity.principal, t));
+        self.resolve_bound(request, decision, reason, &identity.actor, &clock, human)
     }
 
     fn expire(

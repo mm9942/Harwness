@@ -59,9 +59,9 @@ const FACT_FILE_MODE: u32 = 0o600;
 /// Teilzustand ab (siehe [`FactStore::decay_with_deadline`]).
 pub const DECAY_DEFAULT_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
-/// Ab dieser Zahl Lieferungen ohne eine einzige Nutzung gilt ein Fakt als
-/// wirkungslos: die Verdrängung halbiert seine `confidence` (siehe
-/// [`FactStore::decay_with_deadline`]).
+/// Ab dieser Zahl Lieferungen ohne erkannten Worttreffer wird ein Fakt als
+/// möglicher Review-Kandidat angezeigt. Das ist keine Widerlegung und
+/// ändert nicht automatisch seine gespeicherte Konfidenz.
 pub const FEEDBACK_MIN_DELIVERIES: u64 = 5;
 
 /// Art eines Fakts — steuert laut Design §3/§4 die Ladepriorität
@@ -1112,13 +1112,13 @@ struct UsageEntry {
     /// Zeitpunkt der letzten Nutzung.
     #[serde(with = "time::serde::rfc3339")]
     last_used: OffsetDateTime,
-    /// Wie oft der gelieferte Fakt tatsächlich genutzt wurde (Antwort oder
-    /// Werkzeugaufruf bezog sich auf ihn). Ältere Dateien kennen das Feld
+    /// Wie oft der gelieferte Fakt heuristisch erwähnt wurde.
+    /// Ältere Dateien kennen das Feld
     /// nicht und lesen `0`.
     #[serde(default)]
     used: u64,
-    /// Wie oft eine Korrektur des Nutzers nach der Lieferung auf den Fakt
-    /// zurückging. Ältere Dateien lesen `0`.
+    /// Wie oft eine Korrekturheuristik nach Lieferung auf den Namen passte.
+    /// Ältere Dateien lesen `0`.
     #[serde(default)]
     corrected: u64,
     /// Werkzeugaufrufe nach der Lieferung, die erfolgreich endeten (nur
@@ -1142,7 +1142,8 @@ pub struct Feedback {
 }
 
 impl Feedback {
-    /// Anteil der genutzten Lieferungen (`None` ohne Lieferung).
+    /// Heuristische Erwähnungsquote (`None` ohne Lieferung), keine
+    /// verifizierte Richtigkeit oder Kausalität.
     #[must_use]
     pub fn precision(&self) -> Option<f64> {
         (self.delivered > 0).then(|| {
@@ -1219,6 +1220,54 @@ fn read_optional_no_symlink(path: &Path, mode: FactRead) -> MemoryResult<Option<
 // FactStore
 // ---------------------------------------------------------------------
 
+pub(crate) const MAX_RECALL_BYTES: usize = 16 * 1024;
+
+/// Unlike explicit legacy reads, automatic selection must never infer a name,
+/// scope, date or classification. Round-tripping also rejects duplicate keys.
+fn decode_auto_recall(
+    scope: FactScope,
+    name: &str,
+    bytes: &[u8],
+    now: OffsetDateTime,
+) -> Option<(Fact, FactTerms)> {
+    if !FactStore::is_valid_name(name) || bytes.len() > MAX_RECALL_BYTES {
+        return None;
+    }
+    let raw = std::str::from_utf8(bytes).ok()?;
+    let (fact, terms) = fact_from_markdown(raw, name, scope).ok()?;
+    if fact.name != name
+        || fact.scope != scope
+        || !terms.auto_recall(now)
+        || !(0.0..=1.0).contains(&fact.confidence)
+        || fact.created > fact.updated
+        || fact.updated > now
+        || to_markdown(&fact, terms).as_bytes() != bytes
+    {
+        return None;
+    }
+    Some((fact, terms))
+}
+
+/// A normal, valid, exact-revision fact from one already-authorized mounted
+/// record. This contains no approval or proof that a source claim is true.
+/// The trusted host must independently bind the record to the current part,
+/// and recheck the digest and permission before using it. Metadata advisors
+/// can consume the digest and bounded fields without copying the fact text.
+pub struct NativeRecallSnapshot {
+    fact: Fact,
+    digest: harw_types::ContentDigest,
+}
+impl NativeRecallSnapshot {
+    #[must_use]
+    pub fn fact(&self) -> &Fact {
+        &self.fact
+    }
+    #[must_use]
+    pub fn digest(&self) -> harw_types::ContentDigest {
+        self.digest
+    }
+}
+
 /// Dateibasierter Speicher für Fakten unter einer Wurzel (Projekt oder
 /// Global), siehe Design §2/§3.
 ///
@@ -1228,7 +1277,8 @@ fn read_optional_no_symlink(path: &Path, mode: FactRead) -> MemoryResult<Option<
 /// <root>/
 ///   facts/<name>.md   ← ein Fakt je Datei
 ///   MEMORY.md         ← generierter Index (write_index)
-///   usage.json        ← Nutzungszähler (record_usage/usage/decay)
+///   usage.json        ← Legacy-Nutzungszähler ohne Revision
+///   revision_feedback.json ← Beobachtungszähler je exakter Fakt-Revision
 /// ```
 pub struct FactStore {
     /// Speicherwurzel (Projekt- oder Global-Verzeichnis).
@@ -1647,6 +1697,33 @@ impl FactStore {
             .then_some(fact)
     }
 
+    /// A native model's automatic recall decoder. The caller must open the
+    /// bytes through its exact current authorized directory descriptor. This
+    /// does not accept a path or scope from model input. The first rollout
+    /// deliberately supports only explicitly labelled own-project records;
+    /// no shared, unclassified, legacy or sensitive records. Scope, origin,
+    /// sensitivity, expiration and content digest all derive from the same
+    /// immutable bounded observation, not a second file read.
+    #[must_use]
+    pub fn decode_mounted_native_recall(
+        name: &str,
+        bytes: &[u8],
+        expected: &OriginLabel,
+        now: OffsetDateTime,
+    ) -> Option<NativeRecallSnapshot> {
+        if !matches!(expected, OriginLabel::Project(_)) {
+            return None;
+        }
+        let (fact, _) = decode_auto_recall(FactScope::Project, name, bytes, now)?;
+        if Origin::from_sources(&fact.sources, |_| false) != Origin::from(expected) {
+            return None;
+        }
+        Some(NativeRecallSnapshot {
+            fact,
+            digest: harw_types::ContentDigest::of(bytes),
+        })
+    }
+
     /// An expired record reads like a missing one.
     pub(crate) fn read_mounted(&self, name: &str, max_bytes: usize) -> MemoryResult<Option<Fact>> {
         Ok(self
@@ -1667,6 +1744,134 @@ impl FactStore {
         fact_from_markdown(&raw, name, self.scope)
             .map(Some)
             .map_err(|reason| MemoryError::FrontmatterInvalid { path, reason })
+    }
+
+    /// Check the exact same canonical, normal, current origin rules used by
+    /// automatic recall. The owner supplies a bounded descriptor snapshot;
+    /// this returns no content or permission.
+    pub(crate) fn recall_revision_from_bytes(&self, name: &str, bytes: &[u8])
+        -> Option<harw_types::ContentDigest>
+    {
+        self.recall_metadata_from_bytes(name, bytes).map(|(revision, _)| revision)
+    }
+
+    pub(crate) fn recall_metadata_from_bytes(&self, name: &str, bytes: &[u8])
+        -> Option<(harw_types::ContentDigest, FactType)>
+    {
+        let (fact, _) = decode_auto_recall(self.scope, name, bytes, OffsetDateTime::now_utc())?;
+        if self.scope == FactScope::Project
+            && let Some(origin) = self.origin_label()
+            && (!matches!(origin, OriginLabel::Project(_))
+                || self.origin_of(&fact, |_| false) != Origin::from(origin))
+        {
+            return None;
+        }
+        Some((harw_types::ContentDigest::of(bytes), fact.fact_type))
+    }
+
+    /// One bounded read per record for automatic context selection, newest
+    /// first. Each revision covers the same bytes as its fact and terms.
+    /// The caller owns authorization of the store and its ancestry,
+    /// including origin filtering for shared stores. A matching scope alone
+    /// grants no read rights. Unclassified or noncanonical facts are omitted.
+    ///
+    /// # Errors
+    /// A mismatched store, unsafe directory or file, or failed read invalidates
+    /// the selection. Callers must not substitute an explicit list or search.
+    #[cfg(unix)]
+    pub fn auto_recall_facts(
+        &self,
+        expected: FactScope,
+    ) -> MemoryResult<Vec<(Fact, harw_types::ContentDigest)>> {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::MetadataExt;
+
+        let failed = |source| MemoryError::Io {
+            path: self.root.join("facts"),
+            source,
+        };
+        let denied = || failed(io::ErrorKind::PermissionDenied.into());
+        if self.scope != expected {
+            return Err(denied());
+        }
+        let root = fs::File::from(harw_fsutil::open_dir_nofollow(&self.root).map_err(failed)?);
+        harw_fsutil::ensure_owned_directory(&root).map_err(failed)?;
+        let facts = Path::new("facts");
+        let dir = harw_fsutil::open_dir_at(root.as_fd(), facts).map_err(failed)?;
+        harw_fsutil::ensure_owned_directory(&dir).map_err(failed)?;
+        let mut selected = Vec::new();
+        let now = OffsetDateTime::now_utc();
+        for entry in harw_fsutil::read_dir_names(dir.as_fd()).map_err(failed)? {
+            let Some(name) = entry.to_str().and_then(|s| s.strip_suffix(".md")) else {
+                continue;
+            };
+            if !Self::is_valid_name(name) {
+                continue;
+            }
+            let path = Path::new(&entry);
+            let record = harw_fsutil::open_beneath(
+                dir.as_fd(),
+                path,
+                harw_fsutil::OpenMode::read_only(),
+            )
+            .map_err(failed)?;
+            harw_fsutil::ensure_private_regular(&record).map_err(failed)?;
+            if record.metadata().map_err(failed)?.nlink() != 1 {
+                return Err(denied());
+            }
+            let mut bytes = Vec::new();
+            (&record)
+                .take(MAX_RECALL_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(failed)?;
+            if !harw_fsutil::same_file_at(dir.as_fd(), path, &record).map_err(failed)?
+                || record.metadata().map_err(failed)?.nlink() != 1
+            {
+                return Err(denied());
+            }
+            let Some((fact, terms)) = decode_auto_recall(expected, name, &bytes, now) else {
+                continue;
+            };
+            if expected == FactScope::Project
+                && let Some(origin) = self.origin_label()
+                && (!matches!(origin, OriginLabel::Project(_))
+                    || self.origin_of(&fact, |_| false) != Origin::from(origin))
+            {
+                continue;
+            }
+            selected.push((fact, terms, harw_types::ContentDigest::of(&bytes)));
+        }
+        let current = fs::File::from(harw_fsutil::open_dir_nofollow(&self.root).map_err(failed)?);
+        let before = root.metadata().map_err(failed)?;
+        let after = current.metadata().map_err(failed)?;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino())
+            || !harw_fsutil::same_file_at(current.as_fd(), facts, &dir).map_err(failed)?
+        {
+            return Err(denied());
+        }
+        let finished = OffsetDateTime::now_utc();
+        let mut facts: Vec<_> = selected
+            .into_iter()
+            .filter(|(fact, terms, _)| fact.updated <= finished && terms.auto_recall(finished))
+            .map(|(fact, _, digest)| (fact, digest))
+            .collect();
+        facts.sort_by(|(a, _), (b, _)| b.updated.cmp(&a.updated).then_with(|| a.name.cmp(&b.name)));
+        Ok(facts)
+    }
+
+    /// Automatic recall requires verified directory and file descriptors.
+    ///
+    /// # Errors
+    /// Unsupported where that confinement is unavailable.
+    #[cfg(not(unix))]
+    pub fn auto_recall_facts(
+        &self,
+        _expected: FactScope,
+    ) -> MemoryResult<Vec<(Fact, harw_types::ContentDigest)>> {
+        Err(MemoryError::Io {
+            path: self.root.join("facts"),
+            source: io::ErrorKind::Unsupported.into(),
+        })
     }
 
     /// Listet alle gültigen Fakten, sortiert nach `updated` absteigend.
@@ -1721,9 +1926,22 @@ impl FactStore {
     /// [`MemoryError::Io`] bei Lösch-/Lesefehlern.
     pub fn delete(&self, name: &str) -> MemoryResult<bool> {
         let path = self.path_for(name)?;
+        let revision_path = self.root.join(crate::revision_feedback::REVISION_FEEDBACK_FILE);
+        let forget_revisions = || {
+            if matches!(fs::symlink_metadata(&revision_path),
+                Err(error) if error.kind() == io::ErrorKind::NotFound) { return Ok(()); }
+            crate::revision_feedback::forget_name(self, name).map_err(|source| MemoryError::Io {
+                path: revision_path.clone(), source,
+            })
+        };
         match fs::symlink_metadata(&path) {
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A failed post-delete accounting cleanup can be retried.
+                self.remove_usage_entry(name)?;
+                forget_revisions()?;
+                return Ok(false);
+            }
             Err(e) => {
                 return Err(MemoryError::Io {
                     path: path.clone(),
@@ -1736,6 +1954,7 @@ impl FactStore {
             source: e,
         })?;
         self.remove_usage_entry(name)?;
+        forget_revisions()?;
         self.write_index()?;
         Ok(true)
     }
@@ -1752,22 +1971,45 @@ impl FactStore {
     /// # Errors
     /// Fehler von [`Self::list`].
     pub fn search(&self, keywords: &[&str], limit: usize) -> MemoryResult<Vec<Fact>> {
-        let facts = self.list()?;
+        Ok(Self::rank_by_keywords(self.list()?, keywords, limit, |fact| fact))
+    }
+
+    /// Rank only the supplied selection, without reopening the store. For
+    /// automatic recall, filter the snapshot by current access before ranking
+    /// so inaccessible records cannot displace visible ones at the cutoff.
+    #[must_use]
+    pub fn rank_recall(
+        facts: Vec<(Fact, harw_types::ContentDigest)>,
+        keywords: &[&str],
+        limit: usize,
+    ) -> Vec<(Fact, harw_types::ContentDigest)> {
+        Self::rank_by_keywords(facts, keywords, limit, |(fact, _)| fact)
+    }
+
+    fn rank_by_keywords<T>(
+        facts: Vec<T>,
+        keywords: &[&str],
+        limit: usize,
+        fact_of: impl Fn(&T) -> &Fact,
+    ) -> Vec<T> {
         let lowered: Vec<String> = keywords
             .iter()
             .map(|k| k.to_lowercase())
             .filter(|k| !k.is_empty())
             .collect();
-        let mut scored: Vec<(i64, Fact)> = facts
+        let mut scored: Vec<(i64, T)> = facts
             .into_iter()
             .filter_map(|fact| {
-                let score = score_fact(&fact, &lowered);
+                let score = score_fact(fact_of(&fact), &lowered);
                 (score > 0).then_some((score, fact))
             })
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.updated.cmp(&a.1.updated)));
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| fact_of(&b.1).updated.cmp(&fact_of(&a.1).updated))
+        });
         scored.truncate(limit);
-        Ok(scored.into_iter().map(|(_, fact)| fact).collect())
+        scored.into_iter().map(|(_, fact)| fact).collect()
     }
 
     /// Regeneriert `MEMORY.md`: eine Überschrift je [`FactType`] (in
@@ -1866,8 +2108,8 @@ impl FactStore {
         self.write_usage_map(&map)
     }
 
-    /// Zeichnet auf, dass gelieferte Fakten **genutzt** wurden (Antwort oder
-    /// Werkzeugaufruf bezog sich auf sie). Unbekannte Namen werden wie bei
+    /// Zeichnet einen beobachteten Erwähnungstreffer auf, keinen Beleg der
+    /// tatsächlichen Nutzung. Unbekannte Namen werden wie bei
     /// [`Self::record_usage`] angelegt; `count` (Lieferungen) bleibt unberührt.
     ///
     /// # Errors
@@ -1876,8 +2118,7 @@ impl FactStore {
         self.update_feedback(names, |entry| entry.used = entry.used.saturating_add(1))
     }
 
-    /// Zeichnet auf, dass der Nutzer nach der Lieferung eines Fakts
-    /// korrigiert hat (der Fakt war wahrscheinlich falsch oder veraltet).
+    /// Zeichnet einen Korrekturhinweis nach Lieferung auf, keine Widerlegung.
     ///
     /// # Errors
     /// Wie [`Self::record_usage`].
@@ -1979,6 +2220,13 @@ impl FactStore {
     /// geloggt — kein Panic, kein Bubble-up für einen reinen Lesehelfer).
     #[must_use]
     pub fn usage(&self, name: &str) -> Option<(u64, OffsetDateTime)> {
+        // Retention uses current revision delivery first; name-only legacy
+        // counters stay separate and are only the compatibility fallback.
+        if fs::symlink_metadata(self.root.join(crate::revision_feedback::REVISION_FEEDBACK_FILE)).is_ok()
+            && let Ok(Some(row)) = crate::revision_feedback::current_for_name(self, name)
+        {
+            return Some((row.delivered, row.last_delivered));
+        }
         match self.read_usage_map() {
             Ok(map) => map.get(name).map(|e| (e.count, e.last_used)),
             Err(err) => {
@@ -1986,6 +2234,25 @@ impl FactStore {
                 None
             }
         }
+    }
+
+    /// Retention-only snapshot. Exact current delivery rows take priority;
+    /// legacy name-only retention counters remain a separate fallback. Read
+    /// the two files once for a maintenance pass, not per fact.
+    pub(crate) fn usage_snapshot(&self) -> MemoryResult<HashMap<String, (u64, OffsetDateTime)>> {
+        let mut usage: HashMap<_, _> = self.read_usage_map()?.into_iter()
+            .map(|(name, entry)| (name, (entry.count, entry.last_used))).collect();
+        let path = self.root.join(crate::revision_feedback::REVISION_FEEDBACK_FILE);
+        if matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+            return Ok(usage);
+        }
+        let current = crate::revision_feedback::current(self).map_err(|source| MemoryError::Io {
+            path, source,
+        })?;
+        for row in current {
+            usage.insert(row.name, (row.delivered, row.last_delivered));
+        }
+        Ok(usage)
     }
 
     /// Verdrängung nach Design §5.4 mit Standardfrist
@@ -2029,28 +2296,20 @@ impl FactStore {
             return Err(expired());
         }
         let facts = self.list()?;
-        let usage_map = self.read_usage_map()?;
+        let usage_map = self.usage_snapshot()?;
         // Phase 1: Plan (Fakt, Pfad, Originalbytes), ohne zu schreiben.
         let mut plan: Vec<(Fact, PathBuf, Vec<u8>)> = Vec::new();
-        let mut demoted_by_feedback: Vec<String> = Vec::new();
         for mut fact in facts {
             if Instant::now() >= deadline {
                 return Err(expired());
             }
-            let (count, last_used, used, corrected) = usage_map
-                .get(&fact.name)
-                .map_or((0, fact.updated, 0, 0), |e| {
-                    (e.count, e.last_used, e.used, e.corrected)
-                });
-            // Rückmeldungsregel: oft geliefert, nie genutzt, oder häufiger
-            // korrigiert als genutzt, dann ist der Fakt wirkungslos oder
-            // schädlich. Ein Zeitfenster braucht es nicht: die Evidenz sind
-            // die Zähler, die danach zurückgesetzt werden.
-            let useless = count >= FEEDBACK_MIN_DELIVERIES && used == 0;
-            let harmful = corrected > 0 && corrected > used;
+            let (count, last_used) = usage_map.get(&fact.name).copied().unwrap_or((0, fact.updated));
+            // The configured age-based retention policy remains separate.
+            // A mention, a missing mention or a correction heuristic is
+            // not a verified outcome of this fact revision.
             let unused_for_too_long =
                 count == 0 && (now - last_used).whole_days() >= max_unused_days;
-            if !(useless || harmful || unused_for_too_long) {
+            if !unused_for_too_long {
                 continue;
             }
             let path = self.path_for(&fact.name)?;
@@ -2058,9 +2317,6 @@ impl FactStore {
                 continue;
             };
             fact.confidence *= 0.5;
-            if useless || harmful {
-                demoted_by_feedback.push(fact.name.clone());
-            }
             plan.push((fact, path, original));
         }
         if Instant::now() >= deadline {
@@ -2082,18 +2338,6 @@ impl FactStore {
             if fact.confidence < 0.2 {
                 fallen_below.push(fact.name.clone());
             }
-        }
-        // Die Zähler der per Rückmeldung herabgestuften Fakten zurücksetzen:
-        // die nächste Herabstufung braucht neue Evidenz.
-        if !demoted_by_feedback.is_empty() {
-            let mut map = self.read_usage_map()?;
-            for name in &demoted_by_feedback {
-                if let Some(entry) = map.get_mut(name) {
-                    entry.count = 0;
-                    entry.corrected = 0;
-                }
-            }
-            self.write_usage_map(&map)?;
         }
         self.write_index()?;
         Ok(fallen_below)
@@ -2713,7 +2957,7 @@ mod tests {
     }
 
     #[test]
-    fn decay_demotes_facts_that_are_delivered_often_but_never_used() -> TestResult {
+    fn decay_keeps_facts_with_no_heuristic_mentions() -> TestResult {
         let root = tmp_root("decay-useless");
         let store = FactStore::open(&root, FactScope::Project).map_err(ctx("FactStore::open"))?;
         for name in ["useless", "useful", "fresh"] {
@@ -2741,18 +2985,19 @@ mod tests {
                 .ok_or(TestError::Missing("fact"))?
                 .confidence)
         };
-        assert!((conf("useless")? - 0.4).abs() < 0.01, "demoted by feedback");
+        assert!((conf("useless")? - 0.8).abs() < 0.01, "no demotion from feedback");
         assert!((conf("useful")? - 0.8).abs() < 0.01, "used facts stay");
         assert!((conf("fresh")? - 0.8).abs() < 0.01, "too few deliveries");
-        // The evidence is spent: a second run does not halve again.
+        // Observation counters remain available for independent review.
         store.decay(90, now).map_err(ctx("decay again"))?;
-        assert!((conf("useless")? - 0.4).abs() < 0.01);
+        assert!((conf("useless")? - 0.8).abs() < 0.01);
+        assert_eq!(store.feedback("useless").map(|f| f.delivered), Some(FEEDBACK_MIN_DELIVERIES));
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 
     #[test]
-    fn decay_demotes_facts_corrected_more_often_than_used() -> TestResult {
+    fn decay_does_not_demote_from_correction_heuristics() -> TestResult {
         let root = tmp_root("decay-corrected");
         let store = FactStore::open(&root, FactScope::Project).map_err(ctx("FactStore::open"))?;
         store.write(&sample_fact("wrong")).map_err(ctx("write"))?;
@@ -2769,7 +3014,8 @@ mod tests {
             .read("wrong")
             .map_err(ctx("read"))?
             .ok_or(TestError::Missing("wrong"))?;
-        assert!((fact.confidence - 0.4).abs() < 0.01);
+        assert!((fact.confidence - 0.8).abs() < 0.01);
+        assert_eq!(store.feedback("wrong").map(|f| f.corrected), Some(1));
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
@@ -3392,6 +3638,221 @@ mod tests {
             later.strictest(terms(Normal, Some(now))),
             terms(Normal, Some(now))
         );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn auto_recall_without_confined_open_is_unsupported() -> TestResult {
+        let root = tmp_root("no-confined-open");
+        let store = FactStore::open(&root, FactScope::Global).map_err(ctx("open"))?;
+        assert!(matches!(
+            store.auto_recall_facts(FactScope::Global),
+            Err(MemoryError::Io { source, .. }) if source.kind() == io::ErrorKind::Unsupported
+        ));
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_recall_binds_terms_origin_and_revision_to_the_same_record() -> TestResult {
+        let root = tmp_root("auto-recall");
+        let own = project_origin('a')?;
+        let other = project_origin('b')?;
+        let store = FactStore::open(&root, FactScope::Project)
+            .map_err(ctx("open"))?
+            .with_origin(own.clone());
+        let normal = FactTerms {
+            sensitivity: Sensitivity::Normal,
+            valid_until: None,
+        };
+        store.write_with_terms(&sample_fact("one"), normal).map_err(ctx("write"))?;
+        let path = store.path_for("one").map_err(ctx("path"))?;
+        let original = fs::read_to_string(&path).map_err(ctx("read"))?;
+        let recall = || store.auto_recall_facts(FactScope::Project).map_err(ctx("recall"));
+        assert!(store.auto_recall_facts(FactScope::Global).is_err());
+        let first = recall()?;
+        let [(fact, revision)] = first.as_slice() else {
+            return Err(TestError::Missing("one eligible fact"));
+        };
+        assert_eq!(*revision, harw_types::ContentDigest::of(original.as_bytes()));
+        let mut future = fact.clone();
+        future.updated += Duration::days(1);
+        let mut inverted = fact.clone();
+        inverted.created = inverted.updated + Duration::seconds(1);
+        let expired = FactTerms {
+            valid_until: Some(OffsetDateTime::UNIX_EPOCH),
+            ..normal
+        };
+        for changed in [
+            original.replace("name: one", "name: two"),
+            original.replace("scope: project", "scope: global"),
+            original.replace("scope: project\n", ""),
+            original.replace("sensitivity: normal", "sensitivity: sensitive"),
+            original.replace("sensitivity: normal\n", ""),
+            original.replace("sensitivity: normal", "sensitivity: sensitive\nsensitivity: normal"),
+            original.replace(&own.as_source(), &other.as_source()),
+            original.replace("confidence: 0.80", "confidence: NaN"),
+            to_markdown(&future, normal),
+            to_markdown(&inverted, normal),
+            to_markdown(fact, expired),
+            format!("{original}{}", "x".repeat(MAX_RECALL_BYTES)),
+        ] {
+            assert_ne!(original, changed);
+            fs::write(&path, changed).map_err(ctx("mutate"))?;
+            assert!(recall()?.is_empty());
+        }
+        let updated_terms = FactTerms {
+            valid_until: Some(OffsetDateTime::now_utc() + Duration::days(1)),
+            ..normal
+        };
+        fs::write(&path, to_markdown(fact, updated_terms)).map_err(ctx("renew terms"))?;
+        let later = recall()?;
+        let [(same, new_revision)] = later.as_slice() else {
+            return Err(TestError::Missing("renewed fact"));
+        };
+        assert_eq!(fact, same);
+        assert_ne!(revision, new_revision);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rank_recall_keeps_selected_revisions_and_never_rereads_or_writes_usage() -> TestResult {
+        let root = tmp_root("rank-recall");
+        let store = FactStore::open(&root, FactScope::Global).map_err(ctx("open"))?;
+        let normal = FactTerms {
+            sensitivity: Sensitivity::Normal,
+            valid_until: None,
+        };
+        for name in ["needle", "other", "private"] {
+            let mut fact = sample_fact(name);
+            fact.scope = FactScope::Global;
+            fact.body = "needle".to_owned();
+            if name == "private" {
+                store.write(&fact).map_err(ctx("unclassified"))?;
+            } else {
+                store.write_with_terms(&fact, normal).map_err(ctx("write"))?;
+            }
+        }
+        assert_eq!(store.search(&["needle"], 10).map_err(ctx("explicit"))?.len(), 3);
+        let selected = store.auto_recall_facts(FactScope::Global).map_err(ctx("snapshot"))?;
+        assert_eq!(selected.len(), 2);
+        let winner = selected.iter().find(|(fact, _)| fact.name == "needle")
+            .ok_or(TestError::Missing("eligible winner"))?.clone();
+        assert!(store.usage("needle").is_none());
+        fs::remove_dir_all(&root).map_err(ctx("remove store"))?;
+        assert!(FactStore::rank_recall(selected.clone(), &["needle"], 0).is_empty());
+        assert!(FactStore::rank_recall(selected.clone(), &["absent"], 10).is_empty());
+        assert_eq!(FactStore::rank_recall(selected, &["NEEDLE"], 1), vec![winner]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_recall_refuses_hardlinks_and_swapped_facts_directory() -> TestResult {
+        let root = tmp_root("recall-links");
+        let store = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
+        store.write_with_terms(
+            &sample_fact("one"),
+            FactTerms { sensitivity: Sensitivity::Normal, valid_until: None },
+        ).map_err(ctx("write"))?;
+        let path = store.path_for("one").map_err(ctx("path"))?;
+        fs::hard_link(&path, root.join("alias")).map_err(ctx("link"))?;
+        assert!(store.auto_recall_facts(FactScope::Project).is_err());
+        fs::remove_file(root.join("alias")).map_err(ctx("unlink"))?;
+        fs::rename(root.join("facts"), root.join("redirect")).map_err(ctx("rename"))?;
+        std::os::unix::fs::symlink("redirect", root.join("facts")).map_err(ctx("redirect"))?;
+        assert!(store.auto_recall_facts(FactScope::Project).is_err());
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn mounted_native_recall_uses_one_exact_normal_origin_snapshot() -> TestResult {
+        let root = tmp_root("mounted-native-recall");
+        let origin = project_origin('a')?;
+        let other = project_origin('b')?;
+        let store = FactStore::open(&root, FactScope::Project)
+            .map_err(ctx("open"))?
+            .with_origin(origin.clone());
+        let mut fact = sample_fact("one");
+        fact.scope = FactScope::Project;
+        store
+            .write_with_terms(
+                &fact,
+                FactTerms {
+                    sensitivity: Sensitivity::Normal,
+                    valid_until: None,
+                },
+            )
+            .map_err(ctx("write normal"))?;
+        let now = OffsetDateTime::now_utc();
+        let bytes = fs::read(store.path_for("one").map_err(ctx("path"))?).map_err(ctx("file"))?;
+        let snapshot = FactStore::decode_mounted_native_recall("one", &bytes, &origin, now)
+            .ok_or(TestError::Missing("native snapshot"))?;
+        assert_eq!(snapshot.digest(), harw_types::ContentDigest::of(&bytes));
+        assert_eq!(snapshot.fact().name, "one");
+        assert!(FactStore::decode_mounted_native_recall("one", &bytes, &other, now).is_none());
+        assert!(FactStore::decode_mounted_native_recall("two", &bytes, &origin, now).is_none());
+        assert!(
+            FactStore::decode_mounted_native_recall("one", &bytes, &OriginLabel::General, now)
+                .is_none()
+        );
+        let sensitive = to_markdown(
+            &fact,
+            FactTerms {
+                sensitivity: Sensitivity::Sensitive,
+                valid_until: None,
+            },
+        );
+        assert!(
+            FactStore::decode_mounted_native_recall("one", sensitive.as_bytes(), &origin, now)
+                .is_none()
+        );
+        let original = String::from_utf8(bytes.clone()).map_err(ctx("utf8"))?;
+        for changed in [
+            original.replace("sensitivity: normal", "sensitivity: sensitive"),
+            original.replace("sensitivity: normal", "sensitivity: unspecified"),
+            original.replace("scope: project", "scope: global"),
+            original.replace("scope: project\n", ""),
+            original.replace(
+                "sensitivity: normal",
+                "sensitivity: sensitive\nsensitivity: normal",
+            ),
+            original.replace(&origin.as_source(), &other.as_source()),
+        ] {
+            assert_ne!(original, changed);
+            assert!(
+                FactStore::decode_mounted_native_recall("one", changed.as_bytes(), &origin, now)
+                    .is_none()
+            );
+        }
+        let expired = original.replace(
+            "sensitivity: normal",
+            &format!("sensitivity: normal\nvalid_until: {}", format_rfc3339(now)),
+        );
+        assert!(
+            FactStore::decode_mounted_native_recall("one", expired.as_bytes(), &origin, now)
+                .is_none()
+        );
+        let mut changed = bytes.clone();
+        changed.extend_from_slice(b"\nchanged\n");
+        let newer = FactStore::decode_mounted_native_recall("one", &changed, &origin, now)
+            .ok_or(TestError::Missing("changed snapshot"))?;
+        assert_ne!(newer.digest(), snapshot.digest());
+        assert!(
+            FactStore::decode_mounted_native_recall(
+                "one",
+                &vec![b'x'; 16 * 1024 + 1],
+                &origin,
+                now
+            )
+            .is_none()
+        );
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]

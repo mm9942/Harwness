@@ -38,8 +38,10 @@ impl RunnerProbe for FullRunner {
             features: harw_registry_defaults::capability_catalog::PROVIDER_FEATURES
                 .iter()
                 .map(|feature| (*feature).to_owned())
-                .collect(),
-            child_protocol: None,
+                .chain([harw_agent_dsl::ir_v2::BOUND_AGENT_IR_CAPABILITY.to_owned(),
+                        harw_agent_dsl::ir_v2::SELECTION_IR_CAPABILITY.to_owned()])
+                    .collect(),
+            child_protocol: Some("harwness.agent-child/v2".to_owned()),
             transport_manifest_versions: Vec::new(),
             transport_profiles: Vec::new(),
         })
@@ -930,4 +932,404 @@ pronouns = ["they", "them"]
         assert_eq!(run(&FullRunner, &legacy).exit_code, 3);
     }
     Ok(())
+}
+
+// Exercise the version store with complete compiler descriptors and inert
+// runner bytes. An arbitrary byte string can no longer stand in for a binary.
+mod bin_dir {
+    use super::*;
+    use harw_agent_artifact::ArtifactDigest;
+    use harw_agent_compiler::bin_dir::{BUILD_RECORD_FILE, CURRENT_MARKER, InstalledVersion};
+    use harw_agent_compiler::{BuildOptions, build};
+
+    fn install(
+        env: &CompilerEnv,
+        version: &str,
+        runner: &[u8],
+        artifact_only: bool,
+    ) -> Result<InstalledVersion, Box<dyn std::error::Error>> {
+        let dir = env.home.join("agents/ec");
+        std::fs::create_dir_all(&dir)?;
+        let text = worker("ec", "[spawn]\nmax_depth = 0\n").replace("1.0.0", version);
+        std::fs::write(dir.join("definition.toml"), text)?;
+        let compiled = compile(env, "ec")?;
+        let path = env.cwd.join("runner");
+        std::fs::write(&path, runner)?;
+        let options = BuildOptions {
+            runner: Some(path),
+            artifact_only,
+            ..BuildOptions::default()
+        };
+        Ok(build(env, &compiled, &options, &FullRunner, &mut |_| {})?.installed)
+    }
+
+    #[test]
+    fn test_install_links_the_current_version() -> TestResult {
+        let (_root, env) = home_with(&[])?;
+        let bin = BinDir::new(env.bin_dir());
+        let first = install(&env, "1.0.0", b"one", false)?;
+        let original = std::fs::read(&first.file)?;
+        assert_eq!(std::fs::read(bin.link("ec"))?, original);
+        let second = install(&env, "1.0.1", b"two", false)?;
+        assert_eq!(std::fs::read(bin.link("ec"))?, std::fs::read(&second.file)?);
+        let versions = bin.versions("ec")?;
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].dir_name, first.dir_name);
+        assert_eq!(versions[1].dir_name, second.dir_name);
+        assert!(versions[1].current && !versions[0].current);
+        assert_eq!(bin.names(), ["ec"]);
+        assert!(bin.use_version("ec", &first.dir_name).is_err());
+        assert!(bin.set_current("ec", &first.dir_name).is_err());
+        assert!(install(&env, "1.0.0", b"one", false).is_err());
+        let output = env.cwd.join("existing");
+        std::fs::write(&output, "unchanged")?;
+        let options = BuildOptions {
+            runner: Some(env.cwd.join("runner")),
+            output: Some(output.clone()),
+            ..BuildOptions::default()
+        };
+        assert!(build(&env, &compile(&env, "ec")?, &options, &FullRunner, &mut |_| {}).is_err());
+        let other = worker("ec", "[spawn]\nmax_depth = 0\n")
+            .replace("acme.agent.ec", "other.agent.ec")
+            .replace("1.0.0", "1.0.2");
+        std::fs::write(env.home.join("agents/ec/definition.toml"), other)?;
+        let other = compile(&env, "ec")?;
+        assert!(build(&env, &other, &options, &FullRunner, &mut |_| {}).is_err());
+        assert_eq!(std::fs::read(output)?, b"unchanged");
+        assert_eq!(bin.current("ec"), Some(second));
+        assert_eq!(std::fs::read(first.file)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn test_use_switches_by_version_digest_or_dir_name() -> TestResult {
+        let (_root, env) = home_with(&[])?;
+        let bin = BinDir::new(env.bin_dir());
+        let first = install(&env, "1.0.0", b"one", false)?;
+        assert_eq!(bin.use_version("ec", "1.0.0")?, first);
+        assert_eq!(bin.use_version("ec", &first.record.artifact_digest[..8])?, first);
+        let second = install(&env, "1.0.0", b"two", false)?;
+        assert_eq!(first.record.artifact_digest, second.record.artifact_digest);
+        assert_ne!(first.record.local, second.record.local);
+        assert_ne!(first.dir, second.dir);
+        assert!(bin.use_version("ec", "1.0.0").is_err());
+        assert!(bin.use_version("ec", "9.9.9").is_err());
+        assert_eq!(bin.use_version("ec", &first.dir_name)?, first);
+        assert_eq!(std::fs::read(bin.link("ec"))?, std::fs::read(&first.file)?);
+        // Both binaries have valid footers and the same embedded artifact.
+        std::fs::copy(&first.file, &second.file)?;
+        assert!(bin.set_current("ec", &second.dir_name).is_err());
+        assert_eq!(bin.current("ec"), Some(first));
+        Ok(())
+    }
+
+    #[test]
+    fn test_prune_keeps_current_and_the_newest_n() -> TestResult {
+        let (_root, env) = home_with(&[])?;
+        let bin = BinDir::new(env.bin_dir());
+        let mut all = Vec::new();
+        for byte in b"abcde" {
+            all.push(install(&env, "1.0.0", &[*byte], false)?);
+        }
+        bin.use_version("ec", &all[0].dir_name)?;
+        let dry = bin.prune_versions("ec", 1, true)?;
+        assert_eq!(dry.len(), 3);
+        assert_eq!(bin.versions("ec")?.len(), 5);
+        let removed = bin.prune_versions("ec", 1, false)?;
+        assert_eq!(removed, dry);
+        assert_eq!(removed[0].dir_name, all[3].dir_name);
+        assert_eq!(removed[1].dir_name, all[2].dir_name);
+        assert_eq!(removed[2].dir_name, all[1].dir_name);
+        assert_eq!(bin.versions("ec")?[1].dir_name, all[4].dir_name);
+        assert_eq!(bin.prune_versions("ec", 0, false)?.len(), 1);
+        assert_eq!(bin.versions("ec")?, [all[0].clone()]);
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_only_never_replaces_the_active_record() -> TestResult {
+        let (_root, env) = home_with(&[])?;
+        let bin = BinDir::new(env.bin_dir());
+        let active = install(&env, "1.0.0", b"runner", false)?;
+        let receipt = active.dir.join(BUILD_RECORD_FILE);
+        let json = std::fs::read(&receipt)?;
+        let binary = std::fs::read(bin.link("ec"))?;
+        let stage = install(&env, "1.0.0", b"runner", true)?;
+        assert_eq!(stage.record.artifact_digest, active.record.artifact_digest);
+        assert!(!stage.current);
+        assert_ne!(stage.dir, active.dir);
+        assert_eq!(std::fs::read(&receipt)?, json);
+        assert_eq!(std::fs::read(bin.link("ec"))?, binary);
+        assert_eq!(bin.current("ec"), Some(active.clone()));
+        assert_eq!(bin.use_version("ec", "1.0.0")?, active);
+        assert!(bin.use_version("ec", &stage.dir_name).is_err());
+        assert!(bin.set_current("ec", &stage.dir_name).is_err());
+        let raw: serde_json::Value = serde_json::from_slice(&json)?;
+        assert_eq!(raw["local"]["file_blake3"], ArtifactDigest::of(&binary).to_hex());
+        for field in ["source_revision", "runtime_proof", "remote_identity"] {
+            assert_eq!(raw["local"].get(field), Some(&serde_json::Value::Null));
+        }
+        let compiled = compile(&env, "ec")?;
+        for output in [bin.link("ec"), active.file.clone(), receipt] {
+            let options = BuildOptions {
+                artifact_only: true,
+                output: Some(output),
+                ..BuildOptions::default()
+            };
+            assert!(build(&env, &compiled, &options, &FullRunner, &mut |_| {}).is_err());
+        }
+        assert_eq!(bin.current("ec"), Some(active));
+        assert_eq!(bin.prune_versions("ec", 0, false)?[0].dir_name, stage.dir_name);
+        Ok(())
+    }
+
+    // Materialize the exact on-disk interruption states, without killing a
+    // process or introducing a production fault flag. Replay must work even
+    // if the installer's temporary directory is gone.
+    fn image(v: &InstalledVersion, symlink: bool) -> std::io::Result<serde_json::Value> {
+        let receipt = std::fs::read(v.dir.join(BUILD_RECORD_FILE))?;
+        let file = std::fs::read(&v.file)?;
+        Ok(serde_json::json!({
+            "dir": v.dir_name,
+            "receipt": ArtifactDigest::of(&receipt).to_hex(),
+            "file": ArtifactDigest::of(&file).to_hex(),
+            "symlink": symlink,
+        }))
+    }
+
+    fn journal(
+        bin: &BinDir,
+        old: Option<&InstalledVersion>,
+        new: &InstalledVersion,
+        symlink: bool,
+    ) -> std::io::Result<PathBuf> {
+        let path = bin.versions_dir("ec").join(".switch-v1.json");
+        let intent = serde_json::json!({
+            "schema": "harwness.agent-switch/v1",
+            "name": "ec",
+            "before": old.map(|v| image(v, symlink)).transpose()?,
+            "after": image(new, symlink)?,
+        });
+        std::fs::write(&path, intent.to_string())?;
+        Ok(path)
+    }
+
+    fn as_copy(bin: &BinDir, v: &InstalledVersion) -> TestResult {
+        let link = bin.link("ec");
+        std::fs::remove_file(&link)?;
+        harw_agent_artifact::write_executable(&link, &std::fs::read(&v.file)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_copy_switch_reconciles_only_the_observed_side() -> TestResult {
+        for (switched, mirrored) in [(false, false), (true, false), (true, true)] {
+            let (_root, env) = home_with(&[])?;
+            let bin = BinDir::new(env.bin_dir());
+            let old = install(&env, "1.0.0", b"old", false)?;
+            let new = install(&env, "1.0.0", b"new", false)?;
+            let expected = if switched { &new } else { &old };
+            as_copy(&bin, expected)?;
+            let marker = bin.versions_dir("ec").join(CURRENT_MARKER);
+            let witness = if mirrored { &new } else { &old };
+            std::fs::write(&marker, &witness.dir_name)?;
+            let pending = journal(&bin, Some(&old), &new, false)?;
+            let prior_bytes = std::fs::read(&old.file)?;
+            assert_eq!(bin.current("ec").as_ref(), Some(expected));
+            assert_eq!(std::fs::read_to_string(&marker)?, witness.dir_name);
+            assert!(pending.is_file(), "readers must not retire the journal");
+            for _ in 0..2 {
+                assert!(bin.prune_versions("ec", 2, false)?.is_empty());
+                assert!(!pending.exists());
+                assert_eq!(std::fs::read_to_string(&marker)?.trim(), expected.dir_name);
+                assert_eq!(bin.current("ec").as_ref(), Some(expected));
+                assert_eq!(std::fs::read(bin.link("ec"))?, std::fs::read(&expected.file)?);
+                assert_eq!(std::fs::read(&old.file)?, prior_bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_install_replay_never_activates_a_prepared_file() -> TestResult {
+        for switched in [false, true] {
+            let (_root, env) = home_with(&[])?;
+            let bin = BinDir::new(env.bin_dir());
+            let new = install(&env, "1.0.0", b"new", false)?;
+            let marker = bin.versions_dir("ec").join(CURRENT_MARKER);
+            std::fs::remove_file(&marker)?;
+            if switched {
+                as_copy(&bin, &new)?;
+            } else {
+                std::fs::remove_file(bin.link("ec"))?;
+            }
+            let pending = journal(&bin, None, &new, false)?;
+            assert_eq!(bin.current("ec").as_ref(), switched.then_some(&new));
+            assert!(bin.prune_versions("ec", 1, false)?.is_empty());
+            assert_eq!(marker.exists(), switched);
+            assert_eq!(bin.link("ec").exists(), switched);
+            assert_eq!(bin.current("ec").as_ref(), switched.then_some(&new));
+            assert!(!pending.exists());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_commit_is_visible_before_marker_repair() -> TestResult {
+        let (_root, env) = home_with(&[])?;
+        let bin = BinDir::new(env.bin_dir());
+        let old = install(&env, "1.0.0", b"old", false)?;
+        let new = install(&env, "1.0.1", b"new", false)?;
+        let link = bin.link("ec");
+        let target = new.file.strip_prefix(bin.root())?;
+        std::fs::remove_file(&link)?;
+        std::os::unix::fs::symlink(target, &link)?;
+        let marker = bin.versions_dir("ec").join(CURRENT_MARKER);
+        std::fs::write(&marker, &old.dir_name)?;
+        let pending = journal(&bin, Some(&old), &new, true)?;
+        assert_eq!(bin.current("ec").as_ref(), Some(&new));
+        assert!(bin.set_current("ec", &old.dir_name).is_err(), "downgrade");
+        assert!(!pending.exists());
+        assert_eq!(std::fs::read_to_string(marker)?.trim(), new.dir_name);
+        assert_eq!(std::fs::read_link(link)?, target);
+        assert_eq!(bin.current("ec"), Some(new));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_cannot_guess_between_identical_copies() -> TestResult {
+        let (_root, env) = home_with(&[])?;
+        let bin = BinDir::new(env.bin_dir());
+        let old = install(&env, "1.0.0", b"runner", false)?;
+        let mut other = old.record.clone();
+        other.source_snapshot = "ab".repeat(32);
+        let new = bin.install(&other, &std::fs::read(&old.file)?, true, false)?;
+        assert_ne!(new.dir_name, old.dir_name);
+        as_copy(&bin, &old)?;
+        let pending = journal(&bin, Some(&old), &new, false)?;
+        assert!(bin.current("ec").is_none());
+        assert!(bin.set_current("ec", &new.dir_name).is_err());
+        assert!(pending.is_file());
+        let marker = bin.versions_dir("ec").join(CURRENT_MARKER);
+        assert_eq!(std::fs::read_to_string(marker)?.trim(), old.dir_name);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_unexplained_state_and_preserves_evidence() -> TestResult {
+        for fault in ["copy", "marker", "receipt", "journal", "downgrade", "artifact"] {
+            let (_root, env) = home_with(&[])?;
+            let bin = BinDir::new(env.bin_dir());
+            let old = install(&env, "1.0.0", b"old", false)?;
+            let new = install(&env, "1.0.1", b"new", false)?;
+            let marker = bin.versions_dir("ec").join(CURRENT_MARKER);
+            as_copy(&bin, &new)?;
+            std::fs::write(&marker, &old.dir_name)?;
+            let pending = journal(&bin, Some(&old), &new, false)?;
+            match fault {
+                "copy" => std::fs::write(bin.link("ec"), b"third file")?,
+                "marker" => {
+                    as_copy(&bin, &old)?;
+                    std::fs::write(&marker, &new.dir_name)?;
+                }
+                "receipt" => {
+                    let mut changed = old.record.clone();
+                    changed.sequence += 1;
+                    std::fs::write(old.dir.join(BUILD_RECORD_FILE), serde_json::to_vec(&changed)?)?;
+                }
+                "journal" => std::fs::write(&pending, b"{")?,
+                "downgrade" => {
+                    std::fs::write(&marker, &new.dir_name)?;
+                    journal(&bin, Some(&new), &old, false)?;
+                }
+                _ => {
+                    std::fs::remove_file(&pending)?;
+                    std::fs::write(&marker, &new.dir_name)?;
+                    let staged = install(&env, "1.0.1", b"new", true)?;
+                    journal(&bin, Some(&new), &staged, false)?;
+                }
+            }
+            let evidence = std::fs::read(&pending)?;
+            let selection = std::fs::read(&marker)?;
+            let binary = std::fs::read(bin.link("ec"))?;
+            assert!(bin.current("ec").is_none(), "{fault}");
+            assert!(bin.prune_versions("ec", 0, false).is_err(), "{fault}");
+            assert_eq!(std::fs::read(&pending)?, evidence);
+            assert_eq!(std::fs::read(&marker)?, selection);
+            assert_eq!(std::fs::read(bin.link("ec"))?, binary);
+            assert!(old.file.is_file() && new.file.is_file());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_current_is_checked_but_cannot_replace_a_bound_receipt() -> TestResult {
+        let (_root, env) = home_with(&[])?;
+        let bin = BinDir::new(env.bin_dir());
+        let active = install(&env, "1.0.0", b"one", false)?;
+        let mut record = active.record.clone();
+        record.schema = "harwness.agent-build/v1".into();
+        record.local = None;
+        record.executable_digest = None;
+        let id = BinDir::version_dir_name(&record.version, &record.artifact_digest);
+        let root = bin.versions_dir("ec");
+        let legacy = root.join(&id);
+        std::fs::create_dir(&legacy)?;
+        let bytes = harw_agent_artifact::append_to_executable(
+            b"legacy runner",
+            &compile(&env, "ec")?.artifact,
+        );
+        harw_agent_artifact::write_executable(&legacy.join("ec"), &bytes)?;
+        std::fs::write(legacy.join(BUILD_RECORD_FILE), serde_json::to_vec(&record)?)?;
+        // Simulate the original copy fallback, with no v2 evidence.
+        std::fs::remove_file(bin.link("ec"))?;
+        harw_agent_artifact::write_executable(&bin.link("ec"), &bytes)?;
+        std::fs::write(root.join(CURRENT_MARKER), &id)?;
+        let prior = bin.current("ec").ok_or("legacy copy")?;
+        assert_eq!(prior.record, record);
+        let pending = journal(&bin, Some(&prior), &active, false)?;
+        assert!(bin.prune_versions("ec", 2, false)?.is_empty());
+        assert!(!pending.exists());
+        assert_eq!(bin.current("ec"), Some(prior));
+        assert_eq!(bin.use_version("ec", "1.0.0")?, active);
+        assert!(bin.set_current("ec", &id).is_err());
+        assert_eq!(bin.current("ec"), Some(active));
+        Ok(())
+    }
+
+    #[test]
+    fn staged_first_and_interrupted_switch_fail_closed() -> TestResult {
+        let (_root, env) = home_with(&[])?;
+        let bin = BinDir::new(env.bin_dir());
+        let stage = install(&env, "1.0.0", b"runner", true)?;
+        assert!(bin.current("ec").is_none());
+        assert!(!bin.link("ec").exists());
+        let bytes = std::fs::read(&stage.file)?;
+        assert!(bin.install(&stage.record, &bytes, false, true).is_err());
+        let active = install(&env, "1.0.0", b"runner", false)?;
+        let binary = std::fs::read(&active.file)?;
+        let mut missing_pin = active.record.clone();
+        missing_pin.executable_digest = None;
+        assert!(bin.install(&missing_pin, &binary, true, true).is_err());
+        let mut stale_pin = active.record.clone();
+        stale_pin.executable_digest = Some(ArtifactDigest::of(b"wrong").to_hex());
+        assert!(bin.install(&stale_pin, &binary, true, true).is_err());
+        let mut forged = active.record.clone();
+        forged.definition_id = "other.agent.ec@1".into();
+        assert!(bin.install(&forged, &binary, true, true).is_err());
+        let mut older = active.record.clone();
+        older.harw_version = "0.0.1".into();
+        assert!(bin.install(&older, &binary, true, true).is_err());
+        assert_eq!(bin.current("ec"), Some(active.clone()));
+        let marker = bin.versions_dir("ec").join(CURRENT_MARKER);
+        std::fs::write(&marker, &stage.dir_name)?;
+        assert!(bin.current("ec").is_none());
+        assert!(bin.prune_versions("ec", 0, false).is_err());
+        assert!(bin.set_current("ec", &active.dir_name).is_err());
+        assert_eq!(std::fs::read(bin.link("ec"))?, binary);
+        std::fs::write(marker, &active.dir_name)?;
+        assert_eq!(bin.current("ec"), Some(active));
+        Ok(())
+    }
 }

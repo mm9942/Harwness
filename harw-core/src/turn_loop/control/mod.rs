@@ -216,12 +216,18 @@ pub struct TurnControl {
     tool_call_meter: Option<Arc<dyn ToolCallMeter>>,
     // The host receives a signal only after the complete rewind frame is durable.
     history_replaced: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(super) work_turn: Option<Arc<super::work_turn::WorkTurn>>,
     work_audit: Option<harw_tools::executor::WorkAudit>,
+    tool_suggestion_port: Option<Arc<super::capabilities::tool_suggestion::port::SuggestionPort>>,
+    accepted_context_port: Option<Arc<super::accepted_context::AcceptedContextPort>>,
     rewind_media: Option<Arc<RewindMediaCheck>>,
     rewrite_replacement_id: Option<harw_types::ItemId>,
     // Only the trusted hosted driver sets source provenance; not model metadata.
     title_seed_human: Option<bool>,
     title_seed_pending: bool,
+    // Local observation only: the exact freshly persisted user item for
+    // this turn, never a historical message or a copied raw prompt.
+    feedback_user: Option<(harw_types::TurnId, crate::turn_feedback::FeedbackAnchor)>,
     // PL-100 Phase 4 (B22): DoD-Taint dieses Turns (siehe
     // `crate::dod_taint`); Klone teilen denselben Zustand.
     dod_taint: crate::dod_taint::DodTaint,
@@ -296,6 +302,16 @@ impl TurnControl {
         self.title_seed_pending = pending;
     }
 
+    pub(super) fn set_feedback_user(
+        &mut self, user: Option<(harw_types::TurnId, crate::turn_feedback::FeedbackAnchor)>,
+    ) {
+        self.feedback_user = user;
+    }
+
+    pub(super) fn feedback_user(&self, turn: &harw_types::TurnId) -> Option<&crate::turn_feedback::FeedbackAnchor> {
+        self.feedback_user.as_ref().and_then(|(owner, item)| (owner == turn).then_some(item))
+    }
+
     pub(super) fn tool_call_meter(&self) -> Option<&Arc<dyn ToolCallMeter>> {
         self.tool_call_meter.as_ref()
     }
@@ -318,12 +334,94 @@ impl TurnControl {
             delegated_usage: None,
             tool_call_meter: None,
             history_replaced: None,
+            work_turn: None,
             work_audit: None,
+            tool_suggestion_port: None,
+            accepted_context_port: None,
             rewind_media: None,
             rewrite_replacement_id: None,
             title_seed_human: None,
             title_seed_pending: false,
+            feedback_user: None,
             dod_taint: crate::dod_taint::DodTaint::new(),
+        }
+    }
+
+    /// Install a bounded, independently admitted local advisory owner for
+    /// this turn. Clones retain the same one-slot mailbox and budget.
+    #[must_use]
+    pub fn with_tool_suggestion_port(mut self,port:Arc<super::capabilities::tool_suggestion::port::SuggestionPort>)->Self {
+        self.tool_suggestion_port=Some(port);
+        self
+    }
+
+    pub(crate) fn retire_tool_suggestion(&self) {
+        if let Some(port) = &self.tool_suggestion_port {
+            port.retire();
+        }
+    }
+
+    pub(super) fn try_offer_tool_suggestion(&self,session:&AgentSession,tools:&[ToolSpec],round_number:u32) {
+        if let Some(port)=self.tool_suggestion_port.as_ref() {
+            let status=port.try_offer(session,tools,round_number,self.cancel_token());
+            tracing::debug!(?status,"turn_loop.tool_suggestion_offer");
+        }
+    }
+
+    /// Optional response observation mailbox for an independently admitted
+    /// local host. The turn never awaits the receiver. No authority follows.
+    #[must_use]
+    pub fn with_accepted_context_port(mut self,port:Arc<super::accepted_context::AcceptedContextPort>)->Self {
+        if let Some(previous)=&self.accepted_context_port
+            && !Arc::ptr_eq(previous,&port) { previous.retire(); }
+        self.accepted_context_port=Some(port);
+        self
+    }
+
+    pub(crate) fn invalidate_accepted_context(&self) {
+        if let Some(port)=&self.accepted_context_port { let _=port.invalidate(); }
+    }
+
+    pub(crate) fn retire_work_turn(&self) {
+        if let Some(work)=&self.work_turn {work.retire();}
+    }
+
+    pub(crate) fn retire_captured_work_turn(&self) {
+        if let Some(work)=&self.work_turn {work.retire_if_captured();}
+    }
+
+    pub(crate) fn retire_replaced_work_turn(&self,replacement:&Self) {
+        if let Some(work)=&self.work_turn
+            && (!Arc::ptr_eq(&self.meter,&replacement.meter)
+                || replacement.work_turn.as_ref().is_none_or(|next|!Arc::ptr_eq(work,next))) {
+            work.retire();
+        }
+    }
+
+    pub(crate) fn retire_accepted_context(&self) {
+        if let Some(port)=&self.accepted_context_port { port.retire(); }
+    }
+    /// Replacing the actual active control, rather than cloning it, must not
+    /// leave an old response mailbox alive under the same TurnId.
+    pub(crate) fn retire_replaced_accepted_context(&self,replacement:&Self) {
+        if let Some(port)=&self.accepted_context_port
+            && (!Arc::ptr_eq(&self.meter,&replacement.meter)
+                || replacement.accepted_context_port.as_ref().is_none_or(|next|!Arc::ptr_eq(port,next))) {
+            port.retire();
+        }
+    }
+
+    pub(super) fn begin_accepted_context_round(&self,session:&AgentSession,handle:&crate::TurnHandle)->Option<u64> {
+        self.accepted_context_port.as_ref()?.begin(session,handle,self.cancel_token())
+    }
+
+    pub(super) fn offer_accepted_context_round(&self,session:&AgentSession,handle:&crate::TurnHandle,
+        round:&harw_types::ItemId,epoch:u64) {
+        let started=std::time::Instant::now();
+        if let Some(port)=&self.accepted_context_port
+            && let Some(remaining)=self.native_work_remaining_wall() {
+            let status=port.try_offer(session,handle,round,epoch,self.cancel_token(),started,remaining);
+            tracing::debug!(?status,"turn_loop.accepted_context_offer");
         }
     }
 
@@ -779,6 +877,9 @@ impl TurnControl {
 
     // Zählt eine begonnene Modellrunde.
     pub(super) fn record_model_round(&self) {
+        // The approved observation belongs only to its original completed
+        // tool round, not to a subsequent model dispatch.
+        self.retire_captured_work_turn();
         let mut meter = self.meter();
         meter.model_rounds = meter.model_rounds.saturating_add(1);
     }
@@ -797,6 +898,17 @@ impl TurnControl {
     pub fn with_tool_call_budget(self, limit: u32, used_before: u32) -> Self {
         self.meter().tool_call_budget = Some((limit, used_before));
         self
+    }
+
+    /// Snapshot of the two counters enforced by tool_checkpoint and
+    /// split_over_tool_budget. No reservation or charge is made here.
+    pub(super) fn remaining_tool_calls(&self) -> u32 {
+        let meter = self.meter();
+        let turn = self.limits.max_tool_calls.saturating_sub(meter.tool_calls);
+        match meter.tool_call_budget {
+            Some((limit, before)) => turn.min(limit.saturating_sub(before.saturating_add(meter.tool_calls))),
+            None => turn,
+        }
     }
 
     /// Anzahl der wegen des Werkzeug-Budgets nicht ausgeführten Aufrufe.
@@ -849,6 +961,36 @@ impl TurnControl {
         meter
             .started
             .is_some_and(|started| started.elapsed() >= self.limits.wall_time)
+    }
+
+    // Read-only. Optional advice must never change the deterministic stop reason.
+    pub(super) fn work_live(&self) -> bool {
+        if self.personal_turn.is_some()
+            || self.cancel.reason().is_some()
+            || self.token_budget_exhausted()
+        {
+            return false;
+        }
+        let Ok(meter) = self.meter.try_lock() else {
+            return false;
+        };
+        meter.started.is_some()
+            && meter.stop_detail.is_none()
+            && meter.model_rounds < self.limits.max_model_rounds
+            && meter.usage.output_tokens < self.limits.max_output_tokens_total
+            && !self.wall_time_exceeded(&meter)
+    }
+
+    /// Read the original hosted turn's remaining wall budget without
+    /// stopping it or resetting its clock. A busy meter or stopped turn
+    /// cannot reserve optional native model work.
+    pub fn native_work_remaining_wall(&self)->Option<Duration> {
+        if !self.work_live() { return None; }
+        let remaining={
+            let meter=self.meter.try_lock().ok()?;
+            self.limits.wall_time.saturating_sub(meter.started?.elapsed())
+        };
+        (!remaining.is_zero() && self.work_live()).then_some(remaining)
     }
 
     // Prüfpunkt vor einem Modellaufruf: Abbruch, Runden, Ausgabe-Tokens, Wanduhr.

@@ -203,9 +203,53 @@ impl fmt::Display for CommandExit {
     }
 }
 
+/// Normal exit observed live and checked against the coordinator's fenced
+/// completion. This identifies the verifier process only, never its parent job.
+/// No wire constructor: captured output is not recoverable from the sidecar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandTerminal {
+    /// Submitted verifier job.
+    pub job: harw_types::WorkId,
+    /// Exact initial claim, excluding retries and recovered attempts.
+    pub attempt: harw_job_runtime::AttemptId,
+    /// Observed exit, independent of the step's expectation.
+    pub code: i32,
+    completion: ContentDigest,
+    original: (harw_types::WorkId, harw_job_runtime::AttemptId, i32),
+    workspace: PathBuf,
+    step: Option<(usize, i32)>,
+    material: ContentDigest,
+    sandbox: SandboxReport,
+    truncated: bool,
+}
+
+impl CommandTerminal {
+    /// Domain-separated fingerprint of the checked process job and exact attempt.
+    pub fn completion_digest(&self) -> ContentDigest { self.completion }
+
+    /// Checks the public identity against the original coordinator observation.
+    /// Use [`StepReport::verified_command_terminal`] to check the report as well.
+    #[must_use]
+    pub fn is_intact(&self) -> bool {
+        self.job == self.original.0 && self.attempt == self.original.1 && self.code == self.original.2
+    }
+
+    fn matches(&self, trace: &CommandTrace, evidence: &EvidenceRef) -> bool {
+        self.is_intact()
+            && evidence.locator == format!("job:{}", self.job)
+            && trace.exit == CommandExit::Exited(self.code)
+            && trace.sandbox == self.sandbox
+            && trace.truncated == self.truncated
+            && evidence.digest == Some(self.material)
+            && ContentDigest::of(&trace.material) == self.material
+    }
+}
+
 /// Was ein Runner über einen ausgeführten Befehl meldet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandRun {
+    /// Fenced process observation, absent for synthetic runners and abnormal exits.
+    pub terminal: Option<CommandTerminal>,
     /// Wie der Befehl endete.
     pub exit: CommandExit,
     /// Erfasste Standardausgabe (der Executor behält nur das Ende).
@@ -338,6 +382,8 @@ impl VerifyRunner for NoSandboxRunner {
 /// einem Tokio-Runtime laufen (Vorgabe von `Coordinator::submit`).
 pub struct CoordinatorVerifyRunner<S, E> {
     coordinator: Coordinator<S, E>,
+    #[cfg(unix)]
+    retained_source_retired:std::sync::atomic::AtomicBool,
     profile: SandboxProfileName,
     resources: ResourceRequest,
     env: Vec<(String, String)>,
@@ -363,6 +409,8 @@ impl<S, E> CoordinatorVerifyRunner<S, E> {
     pub fn new(coordinator: Coordinator<S, E>) -> Self {
         Self {
             coordinator,
+            #[cfg(unix)]
+            retained_source_retired:std::sync::atomic::AtomicBool::new(false),
             profile: SandboxProfileName::WorkspaceBuild,
             resources: ResourceRequest::default(),
             env: Vec::new(),
@@ -416,17 +464,365 @@ impl<S, E> CoordinatorVerifyRunner<S, E> {
     }
 }
 
+/// A read-only view borrowed from the actual verifier coordinator, not
+/// a store locator, reusable grant, executable runner or model input.
+/// It cannot be constructed from a persisted receipt or a raw filesystem
+/// path. The current directory check is metadata only; payload I/O is
+/// always through the already opened coordinator-owned descriptor.
+#[cfg(unix)]
+#[must_use]
+pub struct RetainedVerifierSource<'a> {
+    store:&'a harw_job_store::RecordStore<harw_job_runtime::StoredJob>,
+    config:&'a harw_job_runtime::CoordinatorConfig,
+    root:PathBuf,
+    retired:&'a std::sync::atomic::AtomicBool,
+}
+#[cfg(unix)]
+fn verifier_root_current(root:&Path,store:&harw_job_store::RecordStore<harw_job_runtime::StoredJob>)->bool {
+    use std::os::unix::fs::MetadataExt;
+    let opened=store.root_dir().try_clone().ok().and_then(|d|d.into_std_file().metadata().ok());
+    std::fs::symlink_metadata(root).ok().zip(opened).is_some_and(|(path,fd)|
+        path.is_dir() && fd.is_dir() && (path.dev(),path.ino())==(fd.dev(),fd.ino()))
+}
+#[cfg(unix)]
+impl<E:Executor> CoordinatorVerifyRunner<harw_job_store::FsJobRecordStore,E> {
+    /// The concrete composition owner may revoke its retained source when
+    /// the already configured physical mount is detected as unavailable.
+    /// This is irreversible for this coordinator and grants no authority.
+    pub fn retire_retained_source(&self){
+        self.retained_source_retired.store(true,std::sync::atomic::Ordering::Release);
+    }
+
+    /// Only the dedicated normal WorkDriver verifier with the exact current
+    /// configured workspace and physical profile store can lend this view.
+    /// No generic store or nonmatching configuration is silently mounted.
+    pub fn retained_source(&self,home:&Path,workspace:&Path)->Option<RetainedVerifierSource<'_>> {
+        use std::sync::atomic::Ordering;
+        let config=self.coordinator.config();
+        if self.retained_source_retired.load(Ordering::Acquire)
+            || config.runner_id.as_str()!="work-driver-verify"
+            || config.workspace_root.as_path()!=workspace || !workspace.is_absolute()
+        {return None;}
+        let expected=harw_job_runtime::CoordinatorConfig::new(config.runner_id.clone(),workspace);
+        if config.scope!=expected.scope || config.retry!=expected.retry{return None;}
+        let root=home.join("jobs").join("verify").join("records");
+        let store=self.coordinator.store().records();
+        if !root.is_absolute() || !verifier_root_current(&root,store){return None;}
+        Some(RetainedVerifierSource{store,config,root,retired:&self.retained_source_retired})
+    }
+}
+#[cfg(unix)]
+impl RetainedVerifierSource<'_> {
+    fn current(&self)->bool {
+        use std::sync::atomic::Ordering;
+        if self.retired.load(Ordering::Acquire) || !verifier_root_current(&self.root,self.store){
+            self.retired.store(true,Ordering::Release);
+            return false;
+        }
+        true
+    }
+    /// Both views must borrow the identical original coordinator allocation,
+    /// not just equivalent scope, path, inode or serialized receipt. A
+    /// separately opened coordinator at the same path cannot satisfy this.
+    pub fn same_owner(&self,other:&RetainedVerifierSource<'_>)->bool{
+        std::ptr::eq(self.store,other.store)
+            && std::ptr::eq(self.config,other.config)
+            && std::ptr::eq(self.retired,other.retired)
+            && self.root==other.root && self.current() && other.current()
+    }
+
+    /// Independently match the caller's already admitted profile and
+    /// workspace before reading any retained process receipt.
+    pub fn matches_scope(&self,home:&Path,workspace:&Path)->bool {
+        self.root==home.join("jobs").join("verify").join("records")
+            && self.config.workspace_root.as_path()==workspace && self.current()
+    }
+    /// Retained normal disposition under this exact coordinator descriptor.
+    /// Budget/lifetime/read failures remain errors rather than unavailable
+    /// observations. No model or process is invoked here.
+    pub fn disposition(&self,raw:&str,job:&harw_types::WorkId,attempt:&harw_job_runtime::AttemptId,
+        code:i32,expected:ContentDigest,budget:&harw_job_store::bounded_source::SourceReadBudget,
+        live:&mut dyn FnMut()->bool)
+        ->Result<Option<RetainedProcessDisposition>,harw_job_store::bounded_source::SourceReadRefusal> {
+        let mut gate=|| self.current() && live();
+        retained_command_disposition_bounded_config(self.store,self.config,raw,job,attempt,code,expected,
+            budget,&mut gate)
+    }
+}
+
 impl<S: CoordinatorStore, E: Executor> VerifyRunner for CoordinatorVerifyRunner<S, E> {
     async fn run(&self, request: &CommandRequest) -> Result<CommandRun, RunnerError> {
+        let words = split_command(&request.raw).map_err(|reason| RunnerError::Backend { reason })?;
+        if words.first() != Some(&request.program) || words.get(1..) != Some(request.args.as_slice()) {
+            return Err(inconsistent_result());
+        }
         let envelope = self.envelope(request)?;
         let handle = self
             .coordinator
-            .submit(envelope)
+            .submit(envelope.clone())
             .await
             .map_err(runner_error)?;
+        let job = handle.id().clone();
+        let attempt = handle.attempt_id().clone();
         let result = handle.wait().await.map_err(runner_error)?;
-        command_run_from(result)
+        if result.job_id != job || result.attempt_id != attempt {
+            return Err(inconsistent_result());
+        }
+        let coordinator = self.coordinator.clone();
+        let request = request.clone();
+        tokio::task::spawn_blocking(move || {
+            // Read the same sidecar used by Coordinator::finalized_attempt.
+            // Check the exact input and spawn history on these same snapshots.
+            let store = coordinator.store();
+            let stored = store.load_job(&job).map_err(|_| inconsistent_result())?;
+            let bytes = store.read_attempt(attempt.as_str())
+                .map_err(|_| inconsistent_result())?
+                .ok_or_else(inconsistent_result)?;
+            let record = harw_job_runtime::coordinator::AttemptRecord::<E::Identity>::from_bytes(
+                attempt.as_str(), &bytes,
+            ).map_err(runner_error)?;
+            checked_command_run(coordinator.config(), &request, &envelope, &stored, &record, result)
+        })
+        .await
+        .map_err(|_| inconsistent_result())?
     }
+}
+
+fn inconsistent_result() -> RunnerError {
+    RunnerError::Backend {
+        reason: "verifier result has no matching live, fenced process attempt".to_owned(),
+    }
+}
+
+fn completion_binding<I>(
+    config: &harw_job_runtime::CoordinatorConfig, raw: &str,
+    stored: &harw_job_runtime::StoredJob,
+    record: &harw_job_runtime::coordinator::AttemptRecord<I>, code: i32,
+) -> Option<ContentDigest> {
+    Some(ContentDigest::of(&serde_json::to_vec(&(
+        "harw.verifier.completion/v2", &config.workspace_root, raw, stored,
+        &record.attempt_id, &record.runner_id, record.updated_at, code,
+    )).ok()?))
+}
+
+/// Operational disposition of an independently reread normal verifier exit.
+/// This is distinct from whether the declared verification expectation was
+/// met. A normal exit of 7 can be `Failed` here and pass an expected-7 step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetainedProcessDisposition { Succeeded, Failed }
+
+/// Recheck one retained verifier result without constructing a coordinator,
+/// reading command output, starting a job or touching the workspace.
+/// The caller has already checked the journal, owner, project and task.
+#[must_use]
+pub fn retained_command_matches(
+    home: &Path, workspace: &Path, raw: &str, job: &harw_types::WorkId,
+    attempt: &harw_job_runtime::AttemptId, code: i32, expected: ContentDigest,
+) -> bool {
+    retained_command_disposition(home, workspace, raw, job, attempt, code, expected).is_some()
+}
+
+/// Return the actual terminal attempt disposition only after the same exact
+/// store, input, completion, normal-exit and sidecar checks. Missing or
+/// unverifiable receipts have no disposition; they are not failed criteria.
+#[must_use]
+pub fn retained_command_disposition(
+    home: &Path, workspace: &Path, raw: &str, job: &harw_types::WorkId,
+    attempt: &harw_job_runtime::AttemptId, code: i32, expected: ContentDigest,
+) -> Option<RetainedProcessDisposition> {
+    use harw_job_runtime::coordinator::{ATTEMPTS_SIDECAR, AttemptRecord, attempt_id_for};
+    use harw_job_runtime::{CoordinatorConfig, RunnerId, StoredJob};
+    use harw_job_store::RecordStore;
+    let read = || -> Option<RetainedProcessDisposition> {
+        if attempt_id_for(job, 1).ok()?.ne(attempt) { return None; }
+        let store = RecordStore::<StoredJob>::open_existing_ambient(
+            &home.join("jobs").join("verify").join("records"),
+        ).ok()??;
+        let stored = store.load(job.as_str()).ok()?;
+        let bytes = store.read_sidecar(ATTEMPTS_SIDECAR, attempt.as_str()).ok()??;
+        let record = AttemptRecord::<serde_json::Value>::from_bytes(attempt.as_str(), &bytes).ok()?;
+        let config = CoordinatorConfig::new(RunnerId::new("work-driver-verify").ok()?, workspace);
+        if &stored.job.id != job || &record.attempt_id != attempt
+            || !retained_exit(&config, raw, &stored, &record, code, expected)
+            || store.load(job.as_str()).ok()? != stored
+            || store.read_sidecar(ATTEMPTS_SIDECAR, attempt.as_str()).ok()?? != bytes
+        { return None; }
+        match record.state {
+            LifecycleState::Succeeded => Some(RetainedProcessDisposition::Succeeded),
+            LifecycleState::Failed => Some(RetainedProcessDisposition::Failed),
+            _ => None,
+        }
+    };
+    read()
+}
+
+/// A distinct bounded observation path for an already admitted verifier
+/// store. The caller must own the physical store and exact workspace; this
+/// function cannot acquire that authority by opening a caller-provided path.
+/// Missing/unmatched receipts remain unavailable, never a failed criterion.
+/// Read exhaustion, cancellation, malformed storage and changes are errors,
+/// which must invalidate the entire enclosing observation, not become None.
+/// The same cumulative budget must be shared with the other source reads.
+#[cfg(unix)]
+pub fn retained_command_disposition_bounded(
+    store:&harw_job_store::RecordStore<harw_job_runtime::StoredJob>,
+    workspace:&Path,raw:&str,job:&harw_types::WorkId,
+    attempt:&harw_job_runtime::AttemptId,code:i32,expected:ContentDigest,
+    budget:&harw_job_store::bounded_source::SourceReadBudget,
+    live:&mut dyn FnMut()->bool,
+)->Result<Option<RetainedProcessDisposition>,harw_job_store::bounded_source::SourceReadRefusal> {
+    use harw_job_runtime::{CoordinatorConfig,RunnerId};
+    use harw_job_store::bounded_source::SourceReadRefusal as E;
+    let runner=RunnerId::new("work-driver-verify").map_err(|_|{budget.retire();E::Invalid})?;
+    let config=CoordinatorConfig::new(runner,workspace);
+    retained_command_disposition_bounded_config(store,&config,raw,job,attempt,code,expected,budget,live)
+}
+
+#[cfg(unix)]
+fn retained_command_disposition_bounded_config(
+    store:&harw_job_store::RecordStore<harw_job_runtime::StoredJob>,
+    config:&harw_job_runtime::CoordinatorConfig,raw:&str,job:&harw_types::WorkId,
+    attempt:&harw_job_runtime::AttemptId,code:i32,expected:ContentDigest,
+    budget:&harw_job_store::bounded_source::SourceReadBudget,
+    live:&mut dyn FnMut()->bool,
+)->Result<Option<RetainedProcessDisposition>,harw_job_store::bounded_source::SourceReadRefusal> {
+    use harw_job_runtime::coordinator::{ATTEMPTS_SIDECAR,AttemptRecord,attempt_id_for};
+    use harw_job_store::bounded_source::SourceReadRefusal as E;
+    const MAX_RECEIPT_BYTES:u64=1024*1024;
+    let read=(||{
+        budget.check(live)?;
+        if attempt_id_for(job,1).ok().as_ref()!=Some(attempt){return Ok(None);}
+        let Some(stored)=store.read_bounded_record(job.as_str(),MAX_RECEIPT_BYTES,budget,live)?
+            else {return Ok(None);};
+        let Some(bytes)=store.read_bounded_sidecar(ATTEMPTS_SIDECAR,attempt.as_str(),MAX_RECEIPT_BYTES,budget,live)?
+            else {return Ok(None);};
+        let record=AttemptRecord::<serde_json::Value>::from_bytes(attempt.as_str(),&bytes)
+            .map_err(|_|E::Invalid)?;
+        budget.check(live)?;
+        if &stored.job.id!=job || &record.attempt_id!=attempt
+            || !retained_exit(config,raw,&stored,&record,code,expected) {
+            budget.check(live)?;
+            return Ok(None);
+        }
+        if store.read_bounded_record(job.as_str(),MAX_RECEIPT_BYTES,budget,live)?.as_ref()!=Some(&stored)
+            || store.read_bounded_sidecar(ATTEMPTS_SIDECAR,attempt.as_str(),MAX_RECEIPT_BYTES,budget,live)?.as_ref()!=Some(&bytes) {
+            return Err(E::Changed);
+        }
+        budget.check(live)?;
+        Ok(match record.state {
+            LifecycleState::Succeeded=>Some(RetainedProcessDisposition::Succeeded),
+            LifecycleState::Failed=>Some(RetainedProcessDisposition::Failed),
+            _=>None,
+        })
+    })();
+    if read.is_err(){budget.retire();}
+    read
+}
+
+fn retained_exit<I>(
+    config: &harw_job_runtime::CoordinatorConfig, raw: &str,
+    stored: &harw_job_runtime::StoredJob,
+    record: &harw_job_runtime::coordinator::AttemptRecord<I>, code: i32, expected: ContentDigest,
+) -> bool {
+    use harw_job_runtime::{JobKind, LifecycleEvent};
+    let (Some(start), Some(deadline), Some(completed)) =
+        (record.started_at, record.deadline, stored.completion.as_ref()) else { return false };
+    let Ok(envelope) = serde_json::from_value::<JobSpecEnvelope>(stored.input.clone()) else { return false };
+    let Ok(words) = split_command(raw) else { return false };
+    let end = if code == 0 { LifecycleEvent::Succeed } else { LifecycleEvent::Fail };
+    let state = if code == 0 { LifecycleState::Succeeded } else { LifecycleState::Failed };
+    stored.job.kind == JobKind::Custom("process".into()) && stored.cancellation.is_none()
+        && stored.lease_epoch == 1 && stored.job.attempts == 0
+        && envelope.version == JobSpecEnvelope::CURRENT_VERSION
+        && envelope.spec.sandbox == SandboxRequirement::Required
+        && envelope.spec.working_dir == WorkspacePath::root()
+        && words.first() == Some(&envelope.spec.program)
+        && words.get(1..) == Some(envelope.spec.args.as_slice())
+        && record.matches_completion(stored, &config.scope, &config.runner_id, &record.attempt_id)
+        && record.state == state && record.exit == Some(ExitOutcome::Exited(code))
+        && record.cancellation.is_none() && !record.recovered
+        && record.sandbox.is_some_and(|s| s.satisfies(SandboxRequirement::Required))
+        && start >= stored.submitted_at && start <= record.updated_at
+        && record.updated_at <= completed.completed_at && stored.job.updated_at == completed.completed_at
+        && !deadline.is_expired(completed.completed_at)
+        && record.transitions.iter().map(|t| t.event()).eq([
+            LifecycleEvent::Claim, LifecycleEvent::Start, LifecycleEvent::Spawned, end,
+        ])
+        && completion_binding(config, raw, stored, record, code) == Some(expected)
+}
+
+fn checked_command_run<I>(
+    config: &harw_job_runtime::CoordinatorConfig,
+    request: &CommandRequest,
+    envelope: &JobSpecEnvelope,
+    stored: &harw_job_runtime::StoredJob,
+    record: &harw_job_runtime::coordinator::AttemptRecord<I>,
+    result: JobResult,
+) -> Result<CommandRun, RunnerError> {
+    use harw_job_runtime::{JobKind, LifecycleEvent};
+    let attempt = &result.attempt_id;
+    if envelope.spec.program != request.program
+        || envelope.spec.args != request.args
+        || envelope.spec.sandbox != SandboxRequirement::Required
+        || envelope.spec.working_dir != WorkspacePath::root()
+        || envelope.spec.resources.wall_timeout != Some(
+            SignedDuration::try_from(request.timeout).map_err(|_| inconsistent_result())?,
+        )
+        || stored.job.id != result.job_id
+        || stored.job.kind != JobKind::Custom("process".into())
+        || stored.cancellation.is_some()
+        || stored.lease_epoch != 1
+        || stored.job.attempts != 0
+        || &harw_job_runtime::coordinator::attempt_id_for(&result.job_id, 1)
+            .map_err(runner_error)? != attempt
+        || stored.input != serde_json::to_value(envelope).map_err(|_| inconsistent_result())?
+        || !record.matches_completion(stored, &config.scope, &config.runner_id, attempt)
+        || record.state != result.state
+        || record.exit != result.exit
+        || record.sandbox != result.sandbox
+        || record.cancellation != result.cancellation
+        || record.reason != result.reason
+        || record.recovered != result.recovered
+    {
+        return Err(inconsistent_result());
+    }
+    let mut run = command_run_from(result)?;
+    let CommandExit::Exited(code) = run.exit else {
+        return Ok(run);
+    };
+    let (Some(start), Some(deadline), Some(completed)) =
+        (record.started_at, record.deadline, stored.completion.as_ref())
+    else {
+        return Err(inconsistent_result());
+    };
+    let end = if code == 0 { LifecycleEvent::Succeed } else { LifecycleEvent::Fail };
+    if start < stored.submitted_at || start > record.updated_at
+        || record.updated_at > completed.completed_at
+        || stored.job.updated_at != completed.completed_at
+        || deadline.is_expired(completed.completed_at)
+        || !record.transitions.iter().map(|t| t.event()).eq([
+            LifecycleEvent::Claim, LifecycleEvent::Start, LifecycleEvent::Spawned, end,
+        ])
+    {
+        return Err(inconsistent_result());
+    }
+    let (stdout, cut_out) = keep_tail(&run.stdout, request.output_tail_bytes);
+    let (stderr, cut_err) = keep_tail(&run.stderr, request.output_tail_bytes);
+    run.terminal = Some(CommandTerminal {
+        job: record.job_id.clone(),
+        attempt: record.attempt_id.clone(),
+        code,
+        completion: completion_binding(config, &request.raw, stored, record, code)
+            .ok_or_else(inconsistent_result)?,
+        original: (record.job_id.clone(), record.attempt_id.clone(), code),
+        workspace: config.workspace_root.clone(),
+        step: None,
+        material: ContentDigest::of(&command_material(&request.raw, run.exit, stdout, stderr)),
+        sandbox: run.sandbox,
+        truncated: run.upstream_truncated || cut_out || cut_err,
+    });
+    Ok(run)
 }
 
 /// Ordnet einen Coordinator-Fehler ein: alles, was die Sandbox betrifft,
@@ -446,11 +842,29 @@ fn runner_error(error: RuntimeError) -> RunnerError {
 
 /// Übersetzt ein [`JobResult`] in einen [`CommandRun`].
 fn command_run_from(result: JobResult) -> Result<CommandRun, RunnerError> {
+    if result.recovered
+        || result.output_truncated != (result.stdout_omitted > 0 || result.stderr_omitted > 0)
+        || (result.cancellation.is_some()
+            && !(result.state == LifecycleState::TimedOut
+                && result.cancellation == Some(harw_job_runtime::CancellationCause::Deadline)))
+    {
+        return Err(inconsistent_result());
+    }
     let exit = match (result.state, result.exit) {
         (LifecycleState::TimedOut, _) => CommandExit::TimedOut,
-        (_, Some(ExitOutcome::Exited(code))) => CommandExit::Exited(code),
-        (_, Some(ExitOutcome::Signaled { signal, .. })) => CommandExit::Signaled { signal },
-        (_, Some(ExitOutcome::Unknown)) => CommandExit::Unknown,
+        (LifecycleState::Succeeded, Some(ExitOutcome::Exited(0))) if result.reason.is_none() => {
+            CommandExit::Exited(0)
+        }
+        (LifecycleState::Failed, Some(exit @ ExitOutcome::Exited(code)))
+            if code != 0 && result.reason.as_ref() == Some(&exit.to_string()) =>
+        {
+            CommandExit::Exited(code)
+        }
+        (LifecycleState::Failed, Some(ExitOutcome::Signaled { signal, .. })) => {
+            CommandExit::Signaled { signal }
+        }
+        (LifecycleState::Lost, Some(ExitOutcome::Unknown)) => CommandExit::Unknown,
+        (_, Some(_)) => return Err(inconsistent_result()),
         (state, None) => {
             // Der Job-Körper lief nicht (Start verweigert oder gescheitert).
             let reason = result
@@ -465,10 +879,10 @@ fn command_run_from(result: JobResult) -> Result<CommandRun, RunnerError> {
             });
         }
     };
-    let Some(sandbox) = result.sandbox else {
+    let Some(sandbox) = result.sandbox.filter(|s| s.satisfies(SandboxRequirement::Required)) else {
         return Err(RunnerError::NoSandbox {
             reason: format!(
-                "job {} reported no sandbox enforcement; result discarded",
+                "job {} reported insufficient sandbox enforcement; result discarded",
                 result.job_id
             ),
         });
@@ -477,6 +891,7 @@ fn command_run_from(result: JobResult) -> Result<CommandRun, RunnerError> {
     // Ende (Testfehler und Zusammenfassungen stehen hinten). Ohne Lücke ist
     // `*_tail` die vollständige Ausgabe.
     Ok(CommandRun {
+        terminal: None,
         exit,
         stdout: result.stdout_tail().to_vec(),
         stderr: result.stderr_tail().to_vec(),
@@ -699,6 +1114,8 @@ impl VerifyOutcome {
 /// Spur eines ausgeführten Befehls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandTrace {
+    /// Fenced process observation, absent for synthetic runners and abnormal exits.
+    pub terminal: Option<CommandTerminal>,
     /// Wie der Befehl endete.
     pub exit: CommandExit,
     /// Ende der Standardausgabe (höchstens `output_tail_bytes`).
@@ -724,6 +1141,114 @@ pub struct StepReport {
     pub outcome: VerifyOutcome,
     /// Spur, falls ein Befehl tatsächlich lief.
     pub trace: Option<CommandTrace>,
+}
+
+/// Exact outcome of one executed verification command, for native learning.
+/// A failed expectation does not by itself establish the cause of the failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeExpectation {
+    Met,
+    Violated,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCommandObservation {
+    pub step_index: usize,
+    pub evidence: ContentDigest,
+    /// Identity of the approved command and expected exit, separate from the observed result.
+    pub step: ContentDigest,
+    pub expectation: NativeExpectation,
+    pub expected_exit: i32,
+    pub actual_exit: i32,
+    pub output_truncated: bool,
+}
+/// Stable identity for a host-approved command expectation before a run.
+/// No execution or permission; the exact scope and receipt are independent.
+#[must_use]
+pub fn native_command_step_digest(step: &VerificationStep) -> Option<ContentDigest> {
+    let VerificationStep::Command { cmd, expect_exit } = step else {
+        return None;
+    };
+    if cmd.is_empty() || cmd.len() > 16 * 1024 {
+        return None;
+    }
+    let mut bytes = b"harw.native-command-step/v1\0".to_vec();
+    bytes.extend_from_slice(&(cmd.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(cmd.as_bytes());
+    bytes.extend_from_slice(&expect_exit.to_be_bytes());
+    Some(ContentDigest::of(&bytes))
+}
+
+impl StepReport {
+    /// Returns only an intact, coordinator-backed normal exit for this report.
+    /// The caller still owns expectation, plan, parent lease and freshness checks.
+    #[must_use]
+    pub fn verified_command_terminal(&self) -> Option<&CommandTerminal> {
+        self.native_command_observation()?;
+        self.trace.as_ref()?.terminal.as_ref()
+    }
+
+    /// Projects an actual trusted verifier report into an observation the
+    /// native experience engine may consume. No command, output bytes or
+    /// locator are copied to the model. Timeout/signal/no sandbox/unknown
+    /// and malformed reports are not causally verified failed expectations.
+    /// A caller must still check the report's independently admitted scope
+    /// and freshness; this is consistency, not a new verification authority.
+    pub fn native_command_observation(&self) -> Option<NativeCommandObservation> {
+        let VerificationStep::Command { cmd, expect_exit } = &self.step else {
+            return None;
+        };
+        let trace = self.trace.as_ref()?;
+        if !trace.sandbox.satisfies(SandboxRequirement::Required) {
+            return None;
+        }
+        let CommandExit::Exited(actual) = trace.exit else {
+            return None;
+        };
+        // Bound the advisory projection even when a caller configured a much
+        // larger verifier trace. Never load logs or rerun a command here.
+        if cmd.len() > 16 * 1024
+            || trace.stdout_tail.len() > 256 * 1024
+            || trace.stderr_tail.len() > 256 * 1024
+        {
+            return None;
+        }
+        let (evidence, expectation) = match &self.outcome {
+            VerifyOutcome::Passed { evidence } if actual == *expect_exit => {
+                (evidence, NativeExpectation::Met)
+            }
+            VerifyOutcome::Failed {
+                failure:
+                    StepFailure::ExitMismatch {
+                        expected,
+                        actual: failed,
+                    },
+                evidence: Some(evidence),
+            } if *expected == *expect_exit && *failed == actual && actual != *expect_exit => {
+                (evidence, NativeExpectation::Violated)
+            }
+            _ => return None,
+        };
+        let material = command_material(cmd, trace.exit, &trace.stdout_tail, &trace.stderr_tail);
+        let digest = ContentDigest::of(&material);
+        if material != trace.material
+            || evidence.digest != Some(digest)
+            || evidence.kind != infer_evidence_kind(cmd)
+            || trace.terminal.as_ref().is_some_and(|t| {
+                t.step != Some((self.index, *expect_exit)) || !t.matches(trace, evidence)
+            })
+        {
+            return None;
+        }
+        Some(NativeCommandObservation {
+            step_index: self.index,
+            evidence: digest,
+            step: native_command_step_digest(&self.step)?,
+            expectation,
+            expected_exit: *expect_exit,
+            actual_exit: actual,
+            output_truncated: trace.truncated,
+        })
+    }
 }
 
 /// Gesamturteil eines Laufs.
@@ -1131,6 +1656,9 @@ fn capture_error(relative: &Path, error: &io::Error) -> String {
 /// weil Aufrufer Gründe am Ende kürzen.
 fn discard_outcomes(mut run: VerifyRun, reason: &str) -> VerifyRun {
     for report in &mut run.steps {
+        if let Some(trace) = &mut report.trace {
+            trace.terminal = None;
+        }
         let earlier = match &report.outcome {
             VerifyOutcome::Passed { .. } => None,
             VerifyOutcome::Failed { failure, .. } => Some(failure.to_string()),
@@ -1201,6 +1729,11 @@ pub struct VerificationExecutor<R> {
     config: VerifyConfig,
 }
 
+/// Receives one historical normal exit under the workspace lock before
+/// the next step. False stops verification. Never sufficient for acceptance.
+pub type CommandObserver = dyn Fn(StepReport) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>>
+    + Send + Sync;
+
 impl<R: VerifyRunner> VerificationExecutor<R> {
     /// Executor über `runner` mit `config`.
     #[must_use]
@@ -1238,6 +1771,15 @@ impl<R: VerifyRunner> VerificationExecutor<R> {
     /// und [`VerifyConfig::service_dirs`] geändert, ist jeder Schritt
     /// Unverifiable.
     pub async fn run(&self, steps: &[VerificationStep], now: OffsetDateTime) -> VerifyRunOutcome {
+        self.run_observed(steps, now, None).await
+    }
+
+    /// Like run, with a durable prefix checkpoint for the WorkDriver.
+    /// A later workspace change still invalidates the aggregate. It cannot
+    /// turn an earlier observed exit into evidence about the new workspace.
+    pub async fn run_observed(&self, steps: &[VerificationStep], now: OffsetDateTime,
+        observer: Option<&CommandObserver>) -> VerifyRunOutcome
+    {
         let lock_path = self
             .config
             .workspace_root
@@ -1262,7 +1804,7 @@ impl<R: VerifyRunner> VerificationExecutor<R> {
                 ));
             }
         };
-        let run = self.run_compared(steps, now).await;
+        let run = self.run_compared(steps, now, observer).await;
         drop(guard);
         VerifyRunOutcome::Completed(run)
     }
@@ -1274,12 +1816,13 @@ impl<R: VerifyRunner> VerificationExecutor<R> {
     /// früheren Nachweis entwerten oder das Artefakt erst anlegen, das ein
     /// `Artifact`-Schritt dann findet. Nachher wird immer erfasst, auch nach
     /// einem Runner-Fehler, denn der Prozess kann trotzdem gelaufen sein.
-    async fn run_compared(&self, steps: &[VerificationStep], now: OffsetDateTime) -> VerifyRun {
+    async fn run_compared(&self, steps: &[VerificationStep], now: OffsetDateTime,
+        observer: Option<&CommandObserver>) -> VerifyRun {
         if !steps
             .iter()
             .any(|step| matches!(step, VerificationStep::Command { .. }))
         {
-            return self.run_locked(steps, now).await;
+            return self.run_locked(steps, now, None).await;
         }
         let before = match self.capture().await {
             Ok(before) => before,
@@ -1290,7 +1833,7 @@ impl<R: VerifyRunner> VerificationExecutor<R> {
                 );
             }
         };
-        let run = self.run_locked(steps, now).await;
+        let run = self.run_locked(steps, now, observer.map(|o| (&before, o))).await;
         let after = match self.capture().await {
             Ok(after) => after,
             Err(error) => {
@@ -1340,22 +1883,35 @@ impl<R: VerifyRunner> VerificationExecutor<R> {
 
     /// Der eigentliche sequentielle Lauf über `steps`, unter der bereits
     /// genommenen Workspace-Sperre.
-    async fn run_locked(&self, steps: &[VerificationStep], now: OffsetDateTime) -> VerifyRun {
+    async fn run_locked(&self, steps: &[VerificationStep], now: OffsetDateTime,
+        checkpoint: Option<(&WorkspaceState, &CommandObserver)>) -> VerifyRun {
         let mut reports = Vec::with_capacity(steps.len());
         let mut skipped = 0;
         for (index, step) in steps.iter().enumerate() {
-            let (outcome, trace) = self.run_step(step, now).await;
+            let (outcome, mut trace) = self.run_step(step, now).await;
+            if let VerificationStep::Command { expect_exit, .. } = step
+                && let Some(terminal) = trace.as_mut().and_then(|t| t.terminal.as_mut())
+            {
+                terminal.step = Some((index, *expect_exit));
+            }
             let stop = match self.config.stop {
                 StopPolicy::RunAll => false,
                 StopPolicy::OnFailure => matches!(outcome, VerifyOutcome::Failed { .. }),
                 StopPolicy::OnFirstNonPass => !outcome.is_passed(),
             };
-            reports.push(StepReport {
-                index,
-                step: step.clone(),
-                outcome,
-                trace,
-            });
+            let report = StepReport { index, step: step.clone(), outcome, trace };
+            if let Some((before, observe)) = checkpoint
+                && report.verified_command_terminal().is_some()
+                && (!self.capture().await.is_ok_and(|after| changed_paths(before, &after).is_empty())
+                    || !observe(report.clone()).await)
+            {
+                reports.push(report);
+                return discard_outcomes(
+                    VerifyRun { steps: reports, skipped: steps.len() - index - 1 },
+                    "unconfirmed verifier workspace or command checkpoint",
+                );
+            }
+            reports.push(report);
             if stop {
                 skipped = steps.len() - index - 1;
                 break;
@@ -1433,6 +1989,7 @@ impl<R: VerifyRunner> VerificationExecutor<R> {
         let (stderr_tail, stderr_cut) = keep_tail(&run.stderr, cap);
         let material = command_material(cmd, run.exit, stdout_tail, stderr_tail);
         let trace = CommandTrace {
+            terminal: run.terminal,
             exit: run.exit,
             stdout_tail: stdout_tail.to_vec(),
             stderr_tail: stderr_tail.to_vec(),
@@ -1461,6 +2018,11 @@ impl<R: VerifyRunner> VerificationExecutor<R> {
             actor: self.config.actor.clone(),
             digest: Some(ContentDigest::of(&trace.material)),
         };
+        if trace.terminal.as_ref().is_some_and(|t| {
+            t.step.is_some() || t.workspace != self.config.workspace_root || !t.matches(&trace, &evidence)
+        }) {
+            return (VerifyOutcome::unverifiable(inconsistent_result().to_string()), None);
+        }
         let outcome = match run.exit {
             CommandExit::Exited(code) if code == expect_exit => VerifyOutcome::Passed { evidence },
             CommandExit::Exited(code) => VerifyOutcome::Failed {
@@ -1858,6 +2420,7 @@ mod tests {
     /// Ein voll sandboxed Lauf mit Exit `code`.
     fn ran(code: i32, stdout: &[u8]) -> CommandRun {
         CommandRun {
+            terminal: None,
             exit: CommandExit::Exited(code),
             stdout: stdout.to_vec(),
             stderr: Vec::new(),
@@ -1987,6 +2550,85 @@ mod tests {
             } if *after == Duration::from_secs(5)
         ));
         assert_eq!(exec.runner().seen()?[0].timeout, Duration::from_secs(5));
+        Ok(())
+    }
+
+    #[test]
+    fn native_command_observation_requires_consistent_execution_and_digest() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("dir"))?;
+        let runner = FakeRunner::with(vec![Ok(ran(0, b"verified")), Ok(ran(2, b"failed"))]);
+        let exec = executor(runner, dir.path());
+        let good = run_completed(&exec, &[command("cargo test", 0)])?;
+        let failed = run_completed(&exec, &[command("cargo test", 0)])?;
+        let g = good.steps[0]
+            .native_command_observation()
+            .ok_or(TestError::Missing("good evidence"))?;
+        let f = failed.steps[0]
+            .native_command_observation()
+            .ok_or(TestError::Missing("failed evidence"))?;
+        assert_eq!(g.expectation, NativeExpectation::Met);
+        assert_eq!(f.expectation, NativeExpectation::Violated);
+        assert_eq!((f.expected_exit, f.actual_exit), (0, 2));
+        assert_ne!(g.evidence, f.evidence);
+        assert_eq!(g.step, f.step);
+        assert_eq!(
+            Some(g.step),
+            native_command_step_digest(&command("cargo test", 0))
+        );
+        assert_ne!(
+            Some(g.step),
+            native_command_step_digest(&command("cargo test", 2))
+        );
+        assert_eq!(
+            g.evidence,
+            ContentDigest::of(
+                &good.steps[0]
+                    .trace
+                    .as_ref()
+                    .ok_or(TestError::Missing("trace"))?
+                    .material
+            )
+        );
+        let mut corrupt = good.steps[0].clone();
+        corrupt.step = command("cargo test", 2);
+        assert!(corrupt.native_command_observation().is_none());
+        let mut corrupt = good.steps[0].clone();
+        corrupt.trace.as_mut().ok_or(TestError::Missing("trace"))?
+            .sandbox.filesystem = EnforcementState::NotEnforced;
+        assert!(corrupt.native_command_observation().is_none());
+        let mut corrupt = good.steps[0].clone();
+        corrupt
+            .trace
+            .as_mut()
+            .ok_or(TestError::Missing("trace"))?
+            .material
+            .push(0);
+        assert!(corrupt.native_command_observation().is_none());
+        let mut corrupt = good.steps[0].clone();
+        corrupt
+            .trace
+            .as_mut()
+            .ok_or(TestError::Missing("trace"))?
+            .stdout_tail
+            .push(0);
+        assert!(corrupt.native_command_observation().is_none());
+        let mut corrupt = failed.steps[0].clone();
+        corrupt.outcome = VerifyOutcome::Unverifiable {
+            reason: "fixture".into(),
+        };
+        assert!(corrupt.native_command_observation().is_none());
+        let mut corrupt = failed.steps[0].clone();
+        corrupt
+            .trace
+            .as_mut()
+            .ok_or(TestError::Missing("trace"))?
+            .exit = CommandExit::TimedOut;
+        assert!(corrupt.native_command_observation().is_none());
+        let mut corrupt = failed.steps[0].clone();
+        corrupt.step = command("cargo test", 2);
+        assert!(corrupt.native_command_observation().is_none());
+        let debug = format!("{g:?} {f:?}");
+        assert!(!debug.contains("verified") && !debug.contains("cargo test"));
         Ok(())
     }
 
@@ -2318,14 +2960,13 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn coordinator_results_map_honestly() -> TestResult {
+    fn sample_result() -> TestResult<JobResult> {
         use harw_job_runtime::coordinator::OutputCapture;
         use harw_job_runtime::{AttemptId, WorkId};
 
         let job_id = WorkId::try_from_str("verify-1").map_err(ctx("work id"))?;
         let attempt_id = AttemptId::new("verify-1-a1").map_err(ctx("attempt id"))?;
-        let base = JobResult {
+        Ok(JobResult {
             job_id,
             attempt_id,
             state: LifecycleState::Succeeded,
@@ -2340,7 +2981,307 @@ mod tests {
             stderr_omitted: 0,
             output_truncated: false,
             output_capture: OutputCapture::default(),
+        })
+    }
+
+    #[test]
+    fn cancelled_recovered_or_ambiguous_exit_cannot_be_a_normal_observation() -> TestResult {
+        let base = sample_result()?;
+        for state in [
+            LifecycleState::Cancelled, LifecycleState::Lost, LifecycleState::Running,
+            LifecycleState::Failed, LifecycleState::Starting, LifecycleState::Claimed,
+        ] {
+            assert!(command_run_from(JobResult { state, ..base.clone() }).is_err());
+        }
+        for bad in [
+            JobResult { recovered: true, ..base.clone() },
+            JobResult { stdout_omitted: 5, ..base.clone() },
+            JobResult { cancellation: Some(harw_job_runtime::CancellationCause::User), ..base.clone() },
+            JobResult { exit: Some(ExitOutcome::Exited(7)), ..base.clone() },
+            JobResult { reason: Some("supervision error".into()), ..base.clone() },
+            JobResult { sandbox: Some(SandboxReport::uniform(EnforcementState::NotEnforced)), ..base.clone() },
+        ] {
+            assert!(command_run_from(bad).is_err());
+        }
+        assert!(command_run_from(base).map_err(ctx("raw exit"))?.terminal.is_none());
+        Ok(())
+    }
+
+    // A real Coordinator owns the receipt descriptor. Its fixture executor
+    // refuses every execution/probe/reattach; no command is run by this test.
+    struct ReceiptOnlyExecutor;
+    impl Executor for ReceiptOnlyExecutor {
+        type Identity=();
+        fn start(&self,_:&JobSpec,_:&harw_job_runtime::coordinator::AttemptContext)
+            ->Result<harw_job_runtime::coordinator::StartedAttempt<Self::Identity>,RuntimeError>{
+            Err(RuntimeError::Unsupported{operation:"fixture start",detail:"receipt-only".into()})
+        }
+        fn probe(&self,_:&Self::Identity)->Result<harw_job_runtime::coordinator::Probe,RuntimeError>{
+            Err(RuntimeError::Unsupported{operation:"fixture probe",detail:"receipt-only".into()})
+        }
+        fn reattach(&self,_:&Self::Identity,_:&harw_job_runtime::coordinator::AttemptContext)
+            ->Result<harw_job_runtime::coordinator::AttemptRun,RuntimeError>{
+            Err(RuntimeError::Unsupported{operation:"fixture reattach",detail:"receipt-only".into()})
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_verifier_owner_identity_is_not_the_path()->TestResult{
+        use harw_job_runtime::{CoordinatorConfig,RunnerId};
+        let home=tempfile::tempdir().map_err(ctx("home"))?;
+        let workspace=tempfile::tempdir().map_err(ctx("workspace"))?;
+        let root=home.path().join("jobs/verify/records");
+        let config=CoordinatorConfig::new(RunnerId::new("work-driver-verify").map_err(ctx("runner"))?,workspace.path());
+        let build=||->TestResult<_>{
+            let store=harw_job_store::FsJobRecordStore::create_ambient(&root).map_err(ctx("store"))?;
+            Ok(CoordinatorVerifyRunner::new(Coordinator::new(store,ReceiptOnlyExecutor,config.clone())
+                .map_err(ctx("coordinator"))?))
         };
+        let original=build()?;
+        let reopened=build()?;
+        let first=original.retained_source(home.path(),workspace.path()).ok_or(TestError::Missing("first"))?;
+        let again=original.retained_source(home.path(),workspace.path()).ok_or(TestError::Missing("again"))?;
+        let foreign=reopened.retained_source(home.path(),workspace.path()).ok_or(TestError::Missing("foreign"))?;
+        assert!(first.matches_scope(home.path(),workspace.path()));
+        assert!(foreign.matches_scope(home.path(),workspace.path()));
+        assert!(first.same_owner(&again));
+        assert!(!first.same_owner(&foreign));
+        assert!(!foreign.same_owner(&first));
+        original.retire_retained_source();
+        assert!(!first.same_owner(&again));
+        assert!(original.retained_source(home.path(),workspace.path()).is_none());
+        assert!(foreign.matches_scope(home.path(),workspace.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn fenced_process_exit_binds_input_attempt_and_step_for_both_verdicts() -> TestResult {
+        use harw_job_runtime::{
+            Budget, CoordinatorConfig, Deadline, Job, JobCompletion, JobKind, JobOutcome, JobState,
+            LifecycleEvent, RunnerId, StoredJob,
+            coordinator::{AttemptRecord, attempt_id_for},
+        };
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let owner = RunnerId::new("work-driver-verify").map_err(ctx("owner"))?;
+        let config = CoordinatorConfig::new(owner.clone(), dir.path());
+        let at = jiff::Timestamp::UNIX_EPOCH;
+        let timeout = SignedDuration::from_secs(60);
+        let request = CommandRequest {
+            program: "check".into(), raw: "check".into(), args: vec![],
+            timeout: Duration::from_secs(60), output_tail_bytes: DEFAULT_OUTPUT_TAIL_BYTES,
+        };
+        let spec = JobSpec::command("check")
+            .workspace(WorkspacePath::root())
+            .timeout(timeout)
+            .sandbox(SandboxProfileName::WorkspaceBuild)
+            .sandbox_requirement(SandboxRequirement::Required)
+            .build().map_err(ctx("spec"))?;
+        let envelope = JobSpecEnvelope::new(spec).map_err(ctx("envelope"))?;
+        for (expected, code) in [(0, 0), (0, 7), (7, 7)] {
+            let mut live = sample_result()?;
+            // Every declaration has its own process identity/fixture receipt.
+            live.job_id = harw_types::WorkId::new();
+            live.attempt_id = attempt_id_for(&live.job_id, 1).map_err(ctx("attempt"))?;
+            let mut rec = AttemptRecord::<()>::claimed(
+                live.job_id.clone(), live.attempt_id.clone(), owner.clone(), 1, at,
+            ).map_err(ctx("claim"))?;
+            let mut job = Job::new(
+                live.job_id.clone(), JobKind::Custom("process".into()),
+                Budget::unbounded(), config.retry.clone(), at,
+            );
+            let exit = ExitOutcome::Exited(code);
+            let (last, outcome) = if code == 0 {
+                job.state = JobState::Completed;
+                (LifecycleEvent::Succeed, JobOutcome::Succeeded {
+                    result: serde_json::json!({"attempt_id": live.attempt_id.to_string(), "exit": exit.to_string()}),
+                })
+            } else {
+                job.state = JobState::Failed;
+                rec.reason = Some(exit.to_string());
+                (LifecycleEvent::Fail, JobOutcome::Failed { reason: format!("failed: {exit}") })
+            };
+            for event in [LifecycleEvent::Start, LifecycleEvent::Spawned, last] {
+                rec.apply(event, at).map_err(ctx("event"))?;
+            }
+            rec.started_at = Some(at);
+            rec.deadline = Some(Deadline::after(at, timeout).map_err(ctx("deadline"))?);
+            rec.exit = Some(exit);
+            rec.sandbox = live.sandbox;
+            live.state = rec.state;
+            live.exit = rec.exit;
+            live.reason.clone_from(&rec.reason);
+            let row = StoredJob {
+                job, scope: config.scope.clone(),
+                input: serde_json::to_value(&envelope).map_err(ctx("input"))?,
+                submitted_at: at, not_before: at, lease: None, lease_epoch: 1,
+                completion: Some(JobCompletion { completed_at: at, outcome }),
+                cancellation: None, revision: 2, trace: None,
+            };
+            let check = |row: &StoredJob, rec: &AttemptRecord<()>, live: &JobResult| {
+                checked_command_run(&config, &request, &envelope, row, rec, live.clone())
+            };
+            let runner = FakeRunner::with(vec![check(&row, &rec, &live)]);
+            let run = run_completed(&executor(runner, dir.path()), &[command("check", expected)])?;
+            let mut report = run.steps[0].clone();
+            assert_eq!(report.outcome.is_passed(), code == expected);
+            let expected_disposition = if code == 0 { RetainedProcessDisposition::Succeeded }
+                else { RetainedProcessDisposition::Failed };
+            let terminal = report.verified_command_terminal().ok_or(TestError::Missing("terminal"))?;
+            assert_eq!(terminal.job, live.job_id);
+            assert_eq!(terminal.attempt, live.attempt_id);
+            assert_eq!(terminal.code, code);
+            let digest = terminal.completion_digest();
+            let home = tempfile::tempdir().map_err(ctx("verifier store"))?;
+            let verifier_root=home.path().join("jobs").join("verify").join("records");
+            let store=harw_job_store::FsJobRecordStore::create_ambient(&verifier_root).map_err(ctx("records"))?;
+            let runner=CoordinatorVerifyRunner::new(
+                Coordinator::new(store,ReceiptOnlyExecutor,config.clone()).map_err(ctx("coordinator"))?);
+            let records=runner.coordinator.store().records();
+            records.create(&row).map_err(ctx("completed job"))?;
+            let retained = || retained_command_matches(home.path(), dir.path(), "check",
+                &terminal.job, &terminal.attempt, code, digest);
+            let disposition = || retained_command_disposition(home.path(), dir.path(), "check",
+                &terminal.job, &terminal.attempt, code, digest);
+            assert!(!retained());
+            assert_eq!(disposition(), None);
+            records.write_sidecar(harw_job_runtime::coordinator::ATTEMPTS_SIDECAR,
+                terminal.attempt.as_str(), &rec.to_bytes().map_err(ctx("encode attempt"))?)
+                .map_err(ctx("write attempt"))?;
+            assert!(retained());
+            assert_eq!(disposition(), Some(expected_disposition));
+            #[cfg(unix)]
+            {
+                use harw_job_store::bounded_source::{SourceReadBudget,SourceReadRefusal as E};
+                let row_len=std::fs::metadata(home.path().join("jobs/verify/records/records")
+                    .join(format!("{}.json",terminal.job))).map_err(ctx("row bytes"))?.len();
+                let attempt_len=rec.to_bytes().map_err(ctx("attempt bytes"))?.len() as u64;
+                let bytes=2*(row_len+attempt_len);
+                let mut live=||true;
+                let new=|n| SourceReadBudget::new(n).ok_or(TestError::Missing("source budget"));
+                let budget=new(2*bytes+1)?;
+                for _ in 0..2 {
+                    assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
+                        &terminal.job,&terminal.attempt,code,digest,&budget,&mut live),
+                        Ok(Some(expected_disposition)));
+                }
+                assert_eq!(budget.used_bytes(),2*bytes);
+                assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
+                    &terminal.job,&terminal.attempt,code,digest,&budget,&mut live),Err(E::Budget));
+                assert!(!budget.available());
+                let short=new(bytes)?;
+                assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
+                    &terminal.job,&terminal.attempt,code,digest,&short,&mut live),Err(E::Budget));
+                assert!(short.used_bytes()<bytes);
+                let wrong=new(bytes+1)?;
+                assert_eq!(retained_command_disposition_bounded(records,dir.path(),"other",
+                    &terminal.job,&terminal.attempt,code,digest,&wrong,&mut live),Ok(None));
+                assert_eq!(wrong.used_bytes(),row_len+attempt_len);
+                let revoked=new(bytes+1)?;
+                assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
+                    &terminal.job,&terminal.attempt,code,digest,&revoked,&mut ||false),Err(E::Denied));
+                assert_eq!(revoked.used_bytes(),0);
+                let source=runner.retained_source(home.path(),dir.path())
+                    .ok_or(TestError::Missing("actual coordinator source"))?;
+                assert!(source.matches_scope(home.path(),dir.path()));
+                assert!(!source.matches_scope(home.path().join("other").as_path(),dir.path()));
+                assert!(runner.retained_source(home.path(),&dir.path().join("other")).is_none());
+                let bounded=new(bytes+1)?;
+                assert_eq!(source.disposition("check",&terminal.job,&terminal.attempt,code,digest,
+                    &bounded,&mut ||true),Ok(Some(expected_disposition)));
+                assert_eq!(bounded.used_bytes(),bytes);
+                // Replace the pathname with byte-equivalent retained data.
+                // The old capability is never redirected to that copy.
+                let moved=home.path().join("old-verifier");
+                std::fs::rename(&verifier_root,&moved).map_err(ctx("move actual verifier"))?;
+                let replacement=harw_job_store::RecordStore::<StoredJob>::create_ambient(&verifier_root)
+                    .map_err(ctx("replacement"))?;
+                replacement.create(&row).map_err(ctx("copy row"))?;
+                replacement.write_sidecar(harw_job_runtime::coordinator::ATTEMPTS_SIDECAR,
+                    terminal.attempt.as_str(),&rec.to_bytes().map_err(ctx("copy attempt"))?)
+                    .map_err(ctx("write copy"))?;
+                let replaced=new(bytes+1)?;
+                assert_eq!(source.disposition("check",&terminal.job,&terminal.attempt,code,digest,
+                    &replaced,&mut ||true),Err(E::Denied));
+                assert_eq!(replaced.used_bytes(),0);
+                assert!(!replaced.available());
+                std::fs::rename(&verifier_root,home.path().join("copy-verifier")).map_err(ctx("move copy"))?;
+                std::fs::rename(&moved,&verifier_root).map_err(ctx("restore actual verifier"))?;
+                assert!(runner.retained_source(home.path(),dir.path()).is_none());
+                assert!(!source.matches_scope(home.path(),dir.path()));
+
+            }
+
+            records.write_sidecar(harw_job_runtime::coordinator::ATTEMPTS_SIDECAR,
+                terminal.attempt.as_str(), b"{}").map_err(ctx("corrupt attempt"))?;
+            assert!(!retained());
+            assert_eq!(disposition(), None);
+            #[cfg(unix)]
+            {
+                use harw_job_store::bounded_source::{SourceReadBudget,SourceReadRefusal as E};
+                let budget=SourceReadBudget::new(1024*1024).ok_or(TestError::Missing("source budget"))?;
+                assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
+                    &terminal.job,&terminal.attempt,code,digest,&budget,&mut ||true),Err(E::Invalid));
+                assert!(!budget.available());
+            }
+            assert!(retained_exit(&config, "check", &row, &rec, code, digest));
+            assert!(!retained_exit(&config, "other", &row, &rec, code, digest));
+            assert!(!retained_exit(&config, "check", &row, &rec, code, ContentDigest::of(b"synthetic")));
+            let elsewhere = CoordinatorConfig::new(owner.clone(), dir.path().join("elsewhere"));
+            assert!(!retained_exit(&elsewhere, "check", &row, &rec, code, digest));
+            if let VerifyOutcome::Failed { evidence: Some(evidence), .. } = &report.outcome {
+                // Relabelling the same observed exit as expected would otherwise
+                // preserve the output digest, locator and coordinator identity.
+                let mut relabelled = report.clone();
+                relabelled.step = command("check", code);
+                relabelled.outcome = VerifyOutcome::Passed { evidence: evidence.clone() };
+                assert!(relabelled.verified_command_terminal().is_none());
+            }
+            report.index += 1;
+            assert!(report.verified_command_terminal().is_none());
+            report.index -= 1;
+            let terminal = report.trace.as_mut().and_then(|t| t.terminal.as_mut())
+                .ok_or(TestError::Missing("mutable terminal"))?;
+            terminal.code += 1;
+            assert!(!terminal.is_intact());
+            assert!(report.verified_command_terminal().is_none());
+            let discarded = discard_outcomes(run, "workspace changed");
+            assert!(discarded.steps[0].trace.as_ref().and_then(|t| t.terminal.as_ref()).is_none());
+
+            // Refusal at the durable boundary must prevent the next command,
+            // including when the first exit would normally count as a pass.
+            let prefix = executor(FakeRunner::with(vec![check(&row, &rec, &live)]), dir.path());
+            let refuse: Box<CommandObserver> = Box::new(move |step| Box::pin(async move {
+                assert_eq!(step.verified_command_terminal().map(|t| t.code), Some(code));
+                false
+            }));
+            let VerifyRunOutcome::Completed(stopped) = block_on(prefix.run_observed(
+                &[command("check", expected), command("remaining", 0)], now(), Some(refuse.as_ref()),
+            ))? else { return Err(TestError::Missing("prefix")) };
+            assert_eq!(prefix.runner().seen()?.len(), 1);
+            assert_eq!(stopped.skipped, 1);
+            assert!(matches!(only_outcome(&stopped)?, VerifyOutcome::Unverifiable { .. }));
+
+            let wrong_input = StoredJob { input: serde_json::Value::Null, ..row.clone() };
+            assert!(check(&wrong_input, &rec, &live).is_err());
+            assert!(check(&StoredJob { lease_epoch: 2, ..row.clone() }, &rec, &live).is_err());
+            assert!(check(&StoredJob { completion: None, ..row.clone() }, &rec, &live).is_err());
+            let mut wrong = rec.clone();
+            wrong.transitions.remove(2);
+            assert!(check(&row, &wrong, &live).is_err());
+            let mut late = rec.clone();
+            late.deadline = Some(Deadline::at(at));
+            assert!(check(&row, &late, &live).is_err());
+            let mut foreign = live.clone();
+            foreign.attempt_id = attempt_id_for(&live.job_id, 2).map_err(ctx("other attempt"))?;
+            assert!(check(&row, &rec, &foreign).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn coordinator_results_map_honestly() -> TestResult {
+        let base = sample_result()?;
         let run = command_run_from(base.clone()).map_err(ctx("success"))?;
         assert_eq!(run.exit, CommandExit::Exited(0));
         assert!(!run.upstream_truncated);

@@ -2,6 +2,7 @@
 resolver = "2"
 # Independently built SDK targets keep their own feature sets and lockfiles.
 exclude = [
+    "harw-frontend-ir",
     "harw-app-adapter/ffi",
     "harw-app-adapter/harw-host",
     "harw-app-adapter/paired-ffi",
@@ -41,6 +42,9 @@ members = [
     "harw-step-list",
     # Pure plan model for structured Python work: IR, validation, plan digest (S8, package R).
     "harw-python-core",
+    # Host-side review only. No provider or execution feature is enabled.
+    "harw-tool-python",
+    "harw-tool-frontend",
     "harw-types",
     # Leaf-Crate für ContentDigest (nur blake3 + serde), re-exportiert von harw-types.
     "harw-digest",
@@ -67,6 +71,10 @@ members = [
     "harw-provider",
     "harw-provider-http",
     "harw-model-catalog",
+    # Compiled model lifecycle: no scheduler, storage or provider authority.
+    "harw-native-model",
+    # Native model program links the existing host memory/evidence interfaces.
+    "harw-native-model-bridge",
     "harw-install",
     # Phase 1 — new crates (dependency-ordered):
     "harw-secrets",

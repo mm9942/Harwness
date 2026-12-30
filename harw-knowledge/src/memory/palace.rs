@@ -10,6 +10,7 @@
 use crate::artifact::{ArtifactId, ArtifactKind, Frontmatter, KnowledgeArtifact};
 use crate::error::{KnowledgeError, KnowledgeResult};
 use crate::visibility::VisibilityScope;
+use crate::{KnowledgeIndex, KnowledgeStore, OriginFilter, OriginProjectId, OriginProjects};
 
 /// Frontmatter-`extra`-Schlüssel für den Titel eines Knotens bzw. Themas.
 pub const TITLE_KEY: &str = "title";
@@ -194,25 +195,198 @@ pub fn is_agent_readable(artifact: &KnowledgeArtifact) -> bool {
 /// with duplicates preserved (callers dedupe if needed).
 #[must_use]
 pub fn scan_wikilinks(body: &str) -> Vec<String> {
-    let bytes = body.as_bytes();
     let mut out = Vec::new();
+    visit_links(body, |_, target, _| {
+        if !target.is_empty() { out.push(target.to_owned()); }
+    });
+    out
+}
+
+fn visit_links(body: &str, mut visit: impl FnMut(std::ops::Range<usize>, &str, Option<&str>)) {
+    let bytes = body.as_bytes();
     let mut i = 0usize;
     while i + 1 < bytes.len() {
-        if bytes[i] == b'['
-            && bytes[i + 1] == b'['
+        if bytes[i] == b'[' && bytes[i + 1] == b'['
             && let Some(close) = find_closing(body, i + 2)
         {
             let inner = &body[i + 2..close];
-            let target = inner.split('|').next().unwrap_or(inner).trim();
-            if !target.is_empty() {
-                out.push(target.to_owned());
-            }
+            let (target, alias) = inner.split_once('|')
+                .map_or((inner, None), |(target, label)| (target, Some(label.trim())));
+            visit(i..close + 2, target.trim(), alias);
             i = close + 2;
             continue;
         }
         i += 1;
     }
-    out
+}
+
+/// Maximum number of distinct outbound references per projected node.
+pub const MAX_DIRECT_LINKS: usize = 8;
+
+/// Keep only navigation edges whose two endpoints belong to this reviewed
+/// view. A prose mention alone never supplies a link or an alias.
+pub fn visible_navigation(view: &crate::KnowledgeIndex) -> crate::KnowledgeIndex {
+    let mut nodes: Vec<_> = view.iter().filter(|n| navigation_revision(n).is_some()).collect();
+    nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    let valid: std::collections::BTreeSet<_> = nodes.iter().map(|n| n.id.clone()).collect();
+    let mut visible = crate::KnowledgeIndex::new();
+    for original in nodes {
+        let mut node = original.clone();
+        let links = &mut node.frontmatter.links;
+        links.retain(|id| id != &original.id && valid.contains(id) && view.get(id).is_some_and(|target| {
+            is_agent_readable(target)
+                && target.frontmatter.origin() == original.frontmatter.origin()
+        }));
+        links.sort();
+        links.dedup();
+        let mut start = 0;
+        let mut body = String::new();
+        visit_links(&original.body, |range, name, _| {
+            body.push_str(&original.body[start..range.start]);
+            if links.binary_search(&ArtifactId::new(name)).is_ok_and(|i| i < MAX_DIRECT_LINKS) {
+                body.push_str(&original.body[range.clone()]);
+            } else {
+                body.push_str("[…]");
+            }
+            start = range.end;
+        });
+        body.push_str(&original.body[start..]);
+        node.body = body;
+        visible.insert(node);
+    }
+    visible
+}
+
+/// A label is local to the reviewed referring node. Multiple witnesses
+/// may identify distinct targets. Never use a display label as an ID.
+#[must_use]
+pub fn alias_targets(source: &KnowledgeArtifact, label: &str) -> Vec<ArtifactId> {
+    let mut matched = Vec::new();
+    if is_agent_readable(source) && !label.is_empty() {
+        visit_links(&source.body, |_, name, alias| {
+            if alias == Some(label) {
+                let id = ArtifactId::new(name);
+                if source.frontmatter.links.contains(&id) { matched.push(id); }
+            }
+        });
+    }
+    matched
+}
+
+/// Digest the selected, filtered node version. Never expose source session
+/// IDs, author IDs or private frontmatter fields as model features.
+#[must_use]
+pub fn navigation_revision(node: &KnowledgeArtifact) -> Option<String> {
+    let fm = &node.frontmatter;
+    let version = fm.extra.get(REVISION_KEY);
+    if !is_agent_readable(node) || version.is_some_and(|v| !v.is_u64()) {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&(
+        "harw.palace.navigation/v1", &node.id, fm.created_at, fm.updated_at,
+        version, fm.extra.get(TITLE_KEY), &fm.tags, &fm.links, &node.body,
+    )).ok()?;
+    Some(harw_types::ContentDigest::of(&bytes).to_string())
+}
+
+/// Failure to establish the complete direct relation. No error carries an
+/// endpoint identifier, path, title, body or unfiltered store diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationReadError {
+    /// Missing and non-visible records cannot be distinguished.
+    Unknown,
+    /// A readable record contradicts its lifecycle, revision or edge rules.
+    Conflicting,
+    /// The reviewed source pin or a re-read endpoint changed.
+    Stale,
+    /// Invalid selection or a mismatch with the bound store origin.
+    Denied,
+    /// The reviewed surface could not be inspected.
+    Unavailable,
+    /// The complete visible set would exceed the direct-link limit.
+    Overflow,
+}
+
+fn exact_palace_id(id: &ArtifactId) -> bool {
+    id.as_str().strip_prefix("palace/").is_some_and(|suffix| {
+        suffix.split('/').all(|segment| {
+            !matches!(segment, "" | "." | "..")
+                && segment.trim() == segment
+                && !segment.contains('\\')
+                && !segment.chars().any(char::is_control)
+        })
+    })
+}
+
+/// Resolve a selected node's complete, sorted set of distinct direct links.
+/// The caller supplies the authorized project and the source's
+/// [`navigation_revision`] from [`visible_navigation`]. A store's write
+/// origin can narrow that selection, never grant it. Only explicit links
+/// count. An empty result requires a readable node with no declared links.
+///
+/// Two fresh reads check stability, without locking the graph for subsequent
+/// use. Consumers must revalidate their retained pairs at the use boundary.
+///
+/// # Errors
+/// Returns [`RelationReadError`] without partial results on any unresolved
+/// source, endpoint, scope, revision or capacity check.
+pub fn reviewed_direct_links(
+    store: &KnowledgeStore,
+    project: &OriginProjectId,
+    id: &ArtifactId,
+    expected_revision: &str,
+) -> Result<Vec<(ArtifactId, String)>, RelationReadError> {
+    use RelationReadError::{Conflicting, Denied, Overflow, Stale, Unavailable, Unknown};
+    let origins = OriginFilter {
+        general: false,
+        projects: OriginProjects::Only([project.clone()].into()),
+        unknown: false,
+    };
+    if !exact_palace_id(id)
+        || expected_revision.trim().is_empty()
+        || (!store.write_origin().is_unknown() && !origins.allows(store.write_origin()))
+    {
+        return Err(Denied);
+    }
+    let read = || -> Result<Vec<(ArtifactId, String)>, RelationReadError> {
+        let view = KnowledgeIndex::readable_palace(store, &origins).map_err(|_| Unavailable)?;
+        let visible = visible_navigation(&view);
+        let revision = |key: &ArtifactId| {
+            let raw = view.get(key).ok_or(Unknown)?;
+            if !origins.allows(&raw.frontmatter.origin()) {
+                return Err(Unknown);
+            }
+            if raw.frontmatter.extra.contains_key(SUPERSEDED_BY_KEY) {
+                return Err(Conflicting);
+            }
+            visible.get(key).and_then(navigation_revision).ok_or(Conflicting)
+        };
+        if revision(id)? != expected_revision {
+            return Err(Stale);
+        }
+        let declared = &view.get(id).ok_or(Unknown)?.frontmatter.links;
+        let links = &visible.get(id).ok_or(Conflicting)?.frontmatter.links;
+        // Navigation filters hidden and dangling links. Never let a filtered
+        // list appear complete, even if it is now empty.
+        for target in declared {
+            if target == id || !exact_palace_id(target) {
+                return Err(Conflicting);
+            }
+            if links.binary_search(target).is_err() {
+                revision(target)?;
+                return Err(Conflicting);
+            }
+        }
+        if links.len() > MAX_DIRECT_LINKS {
+            return Err(Overflow);
+        }
+        links.iter().map(|key| Ok((key.clone(), revision(key)?))).collect()
+    };
+    let first = read()?;
+    if first != read()? {
+        return Err(Stale);
+    }
+    Ok(first)
 }
 
 /// Find the byte index of the `]]` that closes a wikilink opened at `start`.
@@ -302,6 +476,140 @@ mod tests {
             frontmatter,
             "body",
         )
+    }
+
+    mod direct_links {
+        use super::{ArtifactId, KnowledgeArtifact, PalaceStatus, TestError, TestResult, VisibilityScope, node};
+        use crate::memory::palace::{
+            MAX_DIRECT_LINKS, REVISION_KEY, RelationReadError, SUPERSEDED_BY_KEY, navigation_revision,
+            reviewed_direct_links, visible_navigation,
+        };
+        use crate::{KnowledgeIndex, KnowledgeOrigin, KnowledgeStore, OriginFilter, OriginProjectId};
+
+        fn fixture(label: &str) -> TestResult<(KnowledgeStore, OriginProjectId)> {
+            let project = OriginProjectId::parse(&"a".repeat(32)).ok_or(TestError::Missing("project"))?;
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(crate::test_support::ctx("system clock"))?
+                .as_nanos();
+            let root = std::env::temp_dir()
+                .join(format!("palace-links-{label}-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&root)?;
+            let store = KnowledgeStore::new(&root)
+                .with_write_origin(KnowledgeOrigin::Project(project.clone()));
+            Ok((store, project))
+        }
+
+        fn save(store: &KnowledgeStore, slug: &str, value: &KnowledgeArtifact) -> TestResult<ArtifactId> {
+            let mut artifact = value.clone();
+            artifact.id = ArtifactId::new(format!("palace/{slug}"));
+            store.write_artifact(&store.palace_path(&ArtifactId::new(slug)), &artifact)?;
+            Ok(artifact.id)
+        }
+
+        fn pin(store: &KnowledgeStore, id: &ArtifactId) -> TestResult<String> {
+            let view = KnowledgeIndex::readable_palace(store, &OriginFilter::any())?;
+            visible_navigation(&view).get(id).and_then(navigation_revision)
+                .ok_or(TestError::Missing("selected navigation revision"))
+        }
+
+        #[test]
+        fn reviewed_links_pin_visible_source_and_each_distinct_endpoint() -> TestResult {
+            let (store, project) = fixture("pins")?;
+            let reader = KnowledgeStore::new(store.root());
+            let mut source = node(Some(PalaceStatus::Established), VisibilityScope::OperatorOnly);
+            source.body = "[[palace/a|display]]".into();
+            let id = save(&store, "source", &source)?;
+            let old = pin(&reader, &id)?;
+            assert_eq!(reviewed_direct_links(&reader, &project, &id, &old), Ok(vec![]));
+            let mut target = node(Some(PalaceStatus::Established), VisibilityScope::OperatorOnly);
+            let a = save(&store, "a", &target)?;
+            let b = save(&store, "b", &target)?;
+            source.frontmatter.links = vec![b.clone(), a.clone(), b.clone()];
+            save(&store, "source", &source)?;
+            let current = pin(&reader, &id)?;
+            assert_eq!(reviewed_direct_links(&reader, &project, &id, &old), Err(RelationReadError::Stale));
+            let prior = pin(&reader, &a)?;
+            let read = || reviewed_direct_links(&reader, &project, &id, &current);
+            assert_eq!(read(), Ok(vec![(a.clone(), prior.clone()), (b.clone(), pin(&reader, &b)?)]));
+            target.body = "changed".into();
+            save(&store, "a", &target)?;
+            let changed = pin(&reader, &a)?;
+            assert_ne!(prior, changed);
+            assert_eq!(read(), Ok(vec![(a, changed), (b.clone(), pin(&reader, &b)?)]));
+            std::fs::remove_dir_all(store.root())?;
+            Ok(())
+        }
+
+        #[test]
+        fn filtered_links_are_neither_known_empty_nor_partial() -> TestResult {
+            let (store, project) = fixture("unknown")?;
+            let other = OriginProjectId::parse(&"b".repeat(32)).ok_or(TestError::Missing("project"))?;
+            let foreign = KnowledgeStore::new(store.root())
+                .with_write_origin(KnowledgeOrigin::Project(other.clone()));
+            let mut source = node(Some(PalaceStatus::Established), VisibilityScope::OperatorOnly);
+            let visible = save(&store, "visible", &source)?;
+            let hidden = node(Some(PalaceStatus::Established), VisibilityScope::SelfOnly);
+            for unresolved in [
+                ArtifactId::new("palace/missing"),
+                save(&store, "private", &hidden)?,
+                save(&foreign, "foreign", &source)?,
+                save(&KnowledgeStore::new(store.root()), "unlabelled", &source)?,
+            ] {
+                for links in [vec![unresolved.clone()], vec![visible.clone(), unresolved]] {
+                    source.frontmatter.links = links;
+                    let id = save(&store, "source", &source)?;
+                    let revision = pin(&store, &id)?;
+                    assert_eq!(reviewed_direct_links(&store, &project, &id, &revision), Err(RelationReadError::Unknown));
+                    assert_eq!(reviewed_direct_links(&store, &other, &id, &revision), Err(RelationReadError::Denied));
+                }
+            }
+            std::fs::remove_dir_all(store.root())?;
+            Ok(())
+        }
+
+        #[test]
+        fn source_selection_denies_aliases_and_distinguishes_unavailable_surface() -> TestResult {
+            let (store, project) = fixture("surface")?;
+            let revision = harw_types::ContentDigest::of(b"pin").to_string();
+            let read = |key: &str| reviewed_direct_links(&store, &project, &ArtifactId::new(key), &revision);
+            assert_eq!(read("source"), Err(RelationReadError::Denied));
+            assert_eq!(read("palace/../source"), Err(RelationReadError::Denied));
+            assert_eq!(read("palace/source"), Err(RelationReadError::Unknown));
+            std::fs::write(store.root().join("palace"), b"not a directory")?;
+            assert_eq!(read("palace/source"), Err(RelationReadError::Unavailable));
+            std::fs::remove_dir_all(store.root())?;
+            Ok(())
+        }
+
+        #[test]
+        fn contradictory_links_and_overflow_never_return_a_prefix() -> TestResult {
+            let (store, project) = fixture("conflicts")?;
+            let target = node(Some(PalaceStatus::Established), VisibilityScope::OperatorOnly);
+            let mut source = target.clone();
+            let id = ArtifactId::new("palace/source");
+            let check = |value: &KnowledgeArtifact, failure: RelationReadError| -> TestResult {
+                save(&store, "source", value)?;
+                let revision = pin(&store, &id)?;
+                assert_eq!(reviewed_direct_links(&store, &project, &id, &revision), Err(failure));
+                Ok(())
+            };
+            source.frontmatter.links = vec![id.clone()];
+            check(&source, RelationReadError::Conflicting)?;
+            for key in [REVISION_KEY, SUPERSEDED_BY_KEY] {
+                let mut broken = target.clone();
+                broken.frontmatter.extra.insert(key.into(), serde_json::json!("invalid"));
+                source.frontmatter.links = vec![save(&store, "broken", &broken)?];
+                check(&source, RelationReadError::Conflicting)?;
+            }
+            source.frontmatter.links.clear();
+            for i in 0..=MAX_DIRECT_LINKS {
+                source.frontmatter.links.push(save(&store, &format!("node-{i}"), &target)?);
+            }
+            check(&source, RelationReadError::Overflow)?;
+            std::fs::remove_dir_all(store.root())?;
+            Ok(())
+        }
     }
 
     #[test]

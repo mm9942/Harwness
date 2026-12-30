@@ -212,6 +212,7 @@ pub mod providers {
     provider!(GIT, "git", "harw-tool-gitread", "tool-gitread");
     provider!(SYS, "sys", "harw-tool-sys", "tool-sys");
     provider!(PLAN, "plan", "harw-tool-plan", "tool-plan");
+    provider!(PYTHON_PLAN, "python-plan", "harw-tool-python", "tool-python-plan");
     provider!(TUNNEL, "tunnel", "harw-tool-tunnel", "tool-tunnel");
     provider!(
         CONTAINER,
@@ -271,6 +272,7 @@ pub const PROVIDER_FEATURES: &[&str] = &[
     "tool-obsidian",
     "tool-plan",
     "tool-process",
+    "tool-python-plan",
     "tool-shell",
     "tool-sudo",
     "tool-sys",
@@ -337,6 +339,7 @@ macro_rules! row {
 /// The catalog rows. Exact rows come first; prefix rows are consulted only
 /// when no exact row matches.
 pub const CATALOG: &[CapabilityEntry] = &[
+    row!("py3.plan", PYTHON_PLAN, Read),
     // fs
     row!("fs.read", FS, Read),
     row!("fs.view_image", FS, Read),
@@ -615,6 +618,51 @@ pub const SPAWN_TOOLS: &[&str] = &[
     "agent.revoke_grant",
 ];
 
+/// An unlinked family must not become a provider row. These observations
+/// are about this product binary, never a probe of installed host programs.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fact { Yes, No, Unknown }
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
+pub struct RuntimeGap {
+    pub family: harw_tools::discovery::RuntimeFamily,
+    pub missing: &'static str,
+    pub compiled_executor: Fact,
+    pub installed: Fact,
+    pub configured: Fact,
+    pub reachable: Fact,
+    pub granted: Fact,
+    pub executable: Fact,
+}
+
+/// Inventory is not delegated authority. Keep installation, reachability
+/// and grants unknown even when the absence of a compiled owner is proven.
+#[must_use]
+pub fn runtime_gap(name: &str) -> Option<RuntimeGap> {
+    use harw_tools::discovery::{RuntimeFamily, unbound_family};
+    let family = unbound_family(name)?;
+    let missing = match family {
+        RuntimeFamily::Python => "supervised Python job consumer and atomic review release",
+        RuntimeFamily::Frontend => "authenticated FrontendOwner, projection worker registration and independent delivery evidence",
+        RuntimeFamily::NodeJs => "registered Node.js execution owner",
+    };
+    Some(RuntimeGap {
+        family, missing, compiled_executor: Fact::No, installed: Fact::Unknown,
+        configured: Fact::Unknown, reachable: Fact::No, granted: Fact::Unknown,
+        executable: Fact::No,
+    })
+}
+
+/// Enumerate unlinked surfaces separately from the list of callable tools.
+/// Each frontend operation corresponds to a source descriptor. A family
+/// label without an operation does not claim an executable command.
+pub const UNBOUND_SURFACES: &[&str] = &[
+    "py3", "nodejs", "frontend.project", "frontend.parse", "frontend.build",
+    "frontend.render", "frontend.preview", "frontend.inspect", "frontend.diagnostics",
+    "frontend.style", "frontend.patch", "frontend.compare",
+];
+
 /// Looks up a tool: exact rows first, then prefix rows.
 #[must_use]
 pub fn lookup(tool: &str) -> Option<&'static CapabilityEntry> {
@@ -879,6 +927,19 @@ mod tests {
         assert!(is_handoff_tool("transfer_to_executor"));
         assert!(!is_handoff_tool("fs.read"));
         assert!(lookup("fs.unknown").is_none());
+    }
+
+    #[test]
+    fn planning_is_an_exact_read_capability_without_execution_siblings() {
+        let entry = lookup("py3.plan").unwrap();
+        assert_eq!(entry.provider.crate_name, "harw-tool-python");
+        assert_eq!(entry.feature(), "tool-python-plan");
+        assert_eq!(entry.class, CapabilityClass::Read);
+        assert!(!entry.always_available);
+        assert_eq!(crate::tool_permission("py3.plan"), Some(harw_authority::Permission::ReadWorkspace));
+        for name in ["py3.exec", "py3.exec.intrp", "py3.source", "py3.venv", "py3.pip", "py3.result"] {
+            assert!(lookup(name).is_none());
+        }
     }
 
     #[test]

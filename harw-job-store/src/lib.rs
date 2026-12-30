@@ -35,6 +35,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+pub mod attempt_observation;
+#[cfg(unix)]
+pub mod bounded_source;
 pub mod capacity;
 pub mod error;
 mod fsops;
@@ -51,7 +55,8 @@ pub use job_record_store::{
 };
 pub use mechanics::{Cancelled, Reclaimed};
 pub use record_store::{
-    LOCKS_DIR, MAX_PAGE, Page, RECORDS_DIR, RecordLock, RecordStore, StoreRecord,
+    CheckedCreateFailure, CheckedCreateStage, LOCKS_DIR, MAX_PAGE, Page, RECORDS_DIR,
+    RecordLock, RecordStore, StoreRecord,
 };
 
 // Test error type (Bible R087/R165/R182), tests only.

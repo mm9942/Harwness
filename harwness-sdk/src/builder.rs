@@ -25,6 +25,42 @@ use crate::tool::{ContextSource, Tool};
 /// fehlt.
 pub const DEFAULT_PRINCIPAL_ID: &str = "sdk:local";
 
+/// Transport at the compiled-agent boundary. Only the local, non-embedded
+/// SDK session may derive an approval actor from the SDK caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbeddedIngress {
+    /// Local one-shot or REPL session.
+    Cli,
+    /// Dedicated fixed-agent terminal.
+    Tui,
+    /// Model Context Protocol.
+    Mcp,
+    /// HTTP API.
+    Http,
+    /// A selected child or owner-mounted worker.
+    Child,
+}
+
+impl EmbeddedIngress {
+    /// The selected bundle entry carries the checked assignment. Keep the
+    /// operations tier minimal. Tool rights come from the separate sandbox.
+    #[must_use]
+    pub fn principal(self, agent: &harw_runtime::EmbeddedAgent) -> harw_types::Principal {
+        use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
+        let surface = match self {
+            _ if agent.assignment().len() > 1 => IngressSurface::Child,
+            Self::Cli => IngressSurface::Cli,
+            Self::Tui => IngressSurface::Tui,
+            Self::Mcp => IngressSurface::Mcp,
+            Self::Http => IngressSurface::Web,
+            Self::Child => IngressSurface::Child,
+        };
+        Principal::trusted_ingress(
+            PrincipalKind::Model, agent.root_id(), surface, PermissionTier::Observer,
+        )
+    }
+}
+
 /// Interaktionsmodus der Wurzelsitzung.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -118,7 +154,8 @@ pub struct HarwnessBuilder {
     cwd: Option<PathBuf>,
     scaffold_home: bool,
     ephemeral: bool,
-    principal_id: String,
+    principal_id: Option<String>,
+    embedded_ingress: EmbeddedIngress,
     model: ModelChoice,
     model_id: Option<String>,
     provider_id: Option<String>,
@@ -146,7 +183,8 @@ impl Default for HarwnessBuilder {
             cwd: None,
             scaffold_home: true,
             ephemeral: false,
-            principal_id: DEFAULT_PRINCIPAL_ID.to_owned(),
+            principal_id: None,
+            embedded_ingress: EmbeddedIngress::Cli,
             model: ModelChoice::Configured,
             model_id: None,
             provider_id: None,
@@ -268,10 +306,11 @@ impl HarwnessBuilder {
     }
 
     /// Kennung des einbettenden Aufrufers für Protokoll und Audit
-    /// (Vorgabe: [`DEFAULT_PRINCIPAL_ID`]).
+    /// (Vorgabe: [`DEFAULT_PRINCIPAL_ID`]). Ein eingebetteter Agent trägt
+    /// zwingend seine verifizierte Kennung. Ein abweichender Wert scheitert.
     #[must_use]
     pub fn principal_id(mut self, id: impl Into<String>) -> Self {
-        self.principal_id = id.into();
+        self.principal_id = Some(id.into());
         self
     }
 
@@ -390,8 +429,23 @@ impl HarwnessBuilder {
     /// bleibt dabei ausdrücklich nutzbar: nur für Sitzungen und Protokolle,
     /// nie für Agenten, Skills oder Profil.
     #[must_use]
-    pub fn embedded(mut self, agent: Arc<harw_runtime::EmbeddedAgent>) -> Self {
+    pub fn embedded(self, agent: Arc<harw_runtime::EmbeddedAgent>) -> Self {
+        let surface = if agent.assignment().len() > 1 {
+            EmbeddedIngress::Child
+        } else {
+            EmbeddedIngress::Cli
+        };
+        self.embedded_at(agent, surface)
+    }
+
+    /// The host identifies the actual transport. Neither a surface nor a
+    /// handler can confer an operator identity on a compiled agent.
+    #[must_use]
+    pub fn embedded_at(
+        mut self, agent: Arc<harw_runtime::EmbeddedAgent>, ingress: EmbeddedIngress,
+    ) -> Self {
         self.embedded = Some(agent);
+        self.embedded_ingress = ingress;
         self
     }
 
@@ -482,7 +536,22 @@ impl HarwnessBuilder {
             }
             None => None,
         };
-        non_blank("principal_id", Some(&self.principal_id))?;
+        non_blank("principal_id", self.principal_id.as_ref())?;
+        if let Some(agent) = &self.embedded {
+            if agent.assignment().last().map(String::as_str) != Some(agent.root_id())
+                || agent.root_ir().id.to_string() != agent.root_id()
+                || agent.assignment().len() > 1 && self.embedded_ingress != EmbeddedIngress::Child
+                || self.agent.as_deref().is_some_and(|id| id != agent.root_id())
+            {
+                return Err(SdkError::invalid("agent", "conflicting compiled assignment"));
+            }
+            if self.principal_id.as_deref().is_some_and(|id| id != agent.root_id()) {
+                return Err(SdkError::invalid("principal_id", "compiled identity is fixed"));
+            }
+            if self.approval_policy == Some(ApprovalPolicy::FullAccess) && !agent.rights().full_access {
+                return Err(SdkError::invalid("approval_policy", "automatic approval not granted"));
+            }
+        }
         non_blank("model", self.model_id.as_ref())?;
         non_blank("provider", self.provider_id.as_ref())?;
         non_blank("agent", self.agent.as_ref())?;
@@ -551,20 +620,14 @@ impl HarwnessBuilder {
         #[cfg(not(feature = "unstable-internals"))]
         let model = self.model;
 
-        // #22 Welle 3A: ein eingebettetes Artefakt bestimmt seinen
-        // Wurzel-Agenten selbst (dieselbe Rolle wie `--agent`); ein
-        // ausdrücklich gesetzter `agent()` behält Vorrang.
-        let agent = self.agent.or_else(|| {
-            self.embedded
-                .as_ref()
-                .map(|agent| agent.root_id().to_owned())
-        });
+        let agent = self.embedded.as_ref().map(|e| e.root_id().to_owned()).or(self.agent);
         let spec_inputs = SpecInputs {
             deployment_profile: self.deployment_profile,
             embedded_transport: self.embedded_transport,
             home,
             cwd: validated.cwd,
             principal_id: self.principal_id,
+            embedded_ingress: self.embedded_ingress,
             mode: self.mode,
             reasoning_effort: self.reasoning_effort,
             agent,

@@ -115,6 +115,7 @@ targets = [
   "coding-orchestrator",
   "research-orchestrator",
   "analysis-orchestrator",
+  "assigned-read-supervisor",
   "explorer",
   "researcher",
   "researcher-deps",
@@ -127,13 +128,13 @@ targets = [
   "intel-scout",
   "context-steward",
 ]
-# Nur zur Weitergabe an Kinder: der Orchestrator selbst kann diese Werkzeuge nie
-# aufrufen (für seine eigenen Aufrufe gelten nur `admitted` und `forbidden`).
+# Obergrenze für die Weitergabe an Kinder, unabhängig vom eigenen Werkzeugzugriff.
 # Die Delegationsmenge eines Kindes ist immer auch durch diese Liste begrenzt:
 # der Root muss deshalb alles nennen, was seine Sub-Orchestratoren weitergeben
 # (`cargo.test_one` reichen `debug-` und `implementation-orchestrator` an den
 # `test-engineer`).
 pass_on_tools = [
+  "fs.read",
   "fsread.ls", "fsread.stat", "fsread.find", "fsread.du",
   "fsread.df", "fsread.wc", "fsread.head", "fsread.tail",
   "fsread.cat", "fsread.file", "fsread.tree", "fsread.readlink",
@@ -153,14 +154,17 @@ pass_on_tools = [
   "cargo.test_one",
 ]
 
-# `child_orchestrators = ["*"]` meint jeden Child-Orchestrator, den der Roster
-# zulässt; die Laufzeit löst es in exakte Namen auf. Nur Root und UIA dürfen
-# `"*"` verwenden. Die eingebauten Child-Orchestratoren tragen selbst
-# `max_depth = 1` und eine leere eigene Freigabeliste — unter ihnen entstehen
-# ausschließlich Worker.
+# Exakte Namen der eingebauten und mitgelieferten Child-Orchestratoren.
+# Neue Rollen brauchen eine eigene Freigabe. Der Reader ist kein direktes Ziel.
 [spawn]
 max_depth = 2
-child_orchestrators = ["*"]
+child_orchestrators = [
+  "coding-orchestrator", "research-orchestrator", "analysis-orchestrator",
+  "assigned-read-supervisor",
+  "debug-orchestrator", "dependency-research-orchestrator", "implementation-orchestrator",
+  "security-inspection-orchestrator", "intel-analysis-orchestrator",
+  "wargaming-orchestrator", "evidence-review-orchestrator",
+]
 
 # Plan R9, Teil C: der Verbrauch aller Nachkommen wird dem Orchestrator
 # angerechnet (`ManagedAgentSpawner::charge_run_usage`, Wanduhr summiert über

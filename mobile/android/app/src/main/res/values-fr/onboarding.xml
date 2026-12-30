@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="onboarding_title">Bienvenue dans %1$s</string>
+    <string name="onboarding_intro_locale">fr</string>
     <string name="onboarding_intro">Choisissez comment démarrer. Vous pouvez passer cette étape et reprendre la configuration plus tard dans les paramètres.</string>
     <string name="onboarding_connect_title">Se connecter à votre ordinateur ou serveur</string>
     <string name="onboarding_connect_detail">Utilisez un code QR ou un profil pour associer l’application à %1$s sur votre ordinateur ou serveur. Les agents, les tâches, Codex et Claude s’y exécutent.</string>

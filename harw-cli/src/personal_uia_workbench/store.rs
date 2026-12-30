@@ -26,7 +26,7 @@ use harw_knowledge::workbench::{
 use harw_ops::workbench::{
     agenda::{
         Action, Agenda, Binding, Entry, MAX_ACTIVE, MAX_SCHEDULES, MAX_SURVEY_BYTES,
-        MAX_WAKE_BYTES, Notification, Status,
+        MAX_WAKE_BYTES, Notification, Observation, ResearchUpdate, Reservation, Status,
     },
     watch::Watch,
 };
@@ -52,7 +52,12 @@ use crate::{
 
 use super::unavailable;
 
+// Keep the original path and lock. A parallel file would let old programs
+// create a second, apparently empty notebook. The authenticated routing
+// version is the reader gate, including for due-device and watch sweeps.
 const DATA: &str = "personal-notebook.v1";
+const LEGACY: u8 = 1;
+const WITH_SURVEYS: u8 = 2;
 const LOCK: &str = ".personal-notebook.lock";
 const PURPOSE: &str = "workbench";
 const MAX_ROUTING: usize = 8192;
@@ -78,6 +83,19 @@ struct Header {
     /// Devices whose watches need the next pass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     watching: Vec<DeviceId>,
+}
+
+/// Of the migration metadata, only the schema version is in the routing
+/// prefix. The first revision with survey bindings stays sealed even after
+/// the last binding disappears. V1 readers refuse the entire V2 notebook.
+/// Deploy compatible readers before enabling surveys. No automatic
+/// downgrade or inference of origins for historical suggestions.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotebookV2<T> {
+    first_revision: NonZeroU64,
+    binding_count: usize,
+    state: T,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -111,7 +129,125 @@ pub(super) struct Sharing {
     pub(super) writable: bool,
 }
 
+/// Pin immutable occurrence data and the exact accepted update, including
+/// its page digests. Bind the surveyed plan approval and enrollment, never
+/// the mutable schedule revision, publication status or notification text.
+pub(super) fn survey_source(
+    scope: ContentDigest,
+    entry: &Entry,
+    reservation: Reservation,
+    completed: Timestamp,
+    work: &WorkId,
+    update_index: usize,
+    update: &ResearchUpdate,
+) -> Result<ContentDigest, HostError> {
+    let Action::Survey { topic, .. } = &entry.plan.action else {
+        return Err(unavailable());
+    };
+    super::digest(&(
+        "harw.personal-uia.accepted-survey-update/v1",
+        scope,
+        &entry.binding,
+        entry.approval,
+        entry.approved_at,
+        &entry.plan.id,
+        reservation,
+        completed,
+        work,
+        topic,
+        update_index,
+        update,
+    ))
+}
+
 impl State {
+    fn binding_count(&self) -> usize {
+        self.notes
+            .topics()
+            .iter()
+            .map(|topic| topic.survey_binding_count())
+            .sum()
+    }
+
+    fn decode(
+        header: &Header,
+        bytes: &[u8],
+    ) -> Result<(Self, Option<NonZeroU64>), HostError> {
+        match header.version {
+            LEGACY => {
+                let state: Self = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
+                if state.binding_count() != 0 {
+                    return Err(unavailable());
+                }
+                Ok((state, None))
+            }
+            WITH_SURVEYS => {
+                let body: NotebookV2<Self> =
+                    serde_json::from_slice(bytes).map_err(|_| unavailable())?;
+                if body.first_revision.get() > header.revision
+                    || body.binding_count != body.state.binding_count()
+                    || (body.first_revision.get() == header.revision && body.binding_count == 0)
+                {
+                    return Err(unavailable());
+                }
+                Ok((body.state, Some(body.first_revision)))
+            }
+            _ => Err(unavailable()),
+        }
+    }
+
+    /// Capture only the original accepted updates still matching a pending
+    /// suggestion. No research text is retained in the session witness.
+    fn survey_sources(&self, scope: ContentDigest) -> Result<BTreeSet<ContentDigest>, HostError> {
+        let mut sources = BTreeSet::new();
+        for entry in &self.agenda.entries {
+            let Action::Survey { topic, .. } = &entry.plan.action else {
+                continue;
+            };
+            let Some(topic) = self.notes.topics().get(topic) else {
+                continue;
+            };
+            for run in &entry.runs {
+                let Observation::Research(result) = &run.observation else {
+                    continue;
+                };
+                // A suppressed notice (including quiet-hour replacement)
+                // says nothing about the continued presence of its source.
+                if run.inbox == Notification::Withdrawn || !result.memories.is_empty() {
+                    continue;
+                }
+                for (index, update) in result.hypothesis_updates.iter().enumerate() {
+                    if update.refused {
+                        continue;
+                    }
+                    if !topic.hypotheses.iter().any(|row| {
+                        row.id == update.hypothesis
+                            && row.proposal.as_ref().is_some_and(|p| {
+                                p.source_work == run.work_id
+                                    && p.status == update.status
+                                    && p.reason == update.reason
+                            })
+                    }) {
+                        continue;
+                    }
+                    let pin = survey_source(
+                        scope,
+                        entry,
+                        run.reservation,
+                        run.completed_at,
+                        &run.work_id,
+                        index,
+                        update,
+                    )?;
+                    if topic.matches_survey(&update.hypothesis, pin) && !sources.insert(pin) {
+                        return Err(unavailable());
+                    }
+                }
+            }
+        }
+        Ok(sources)
+    }
+
     fn valid_sharing(&self, revision: u64) -> bool {
         super::scheduling::valid(self, revision)
             && super::planning::valid(&self.planning, &self.enrolled, revision)
@@ -161,12 +297,17 @@ impl State {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn settle_topics(&mut self, now: Timestamp) {
+        self.settle_sources(now, &BTreeSet::new());
+    }
+
     /// Follow withdrawn and removed runs in the research topics. Running in
     /// every save, it puts the mark into the same commit as its cause. A
     /// revoked schedule or an ended grant does not withdraw a measurement.
-    pub(super) fn settle_topics(&mut self, now: Timestamp) {
+    fn settle_sources(&mut self, now: Timestamp, lost: &BTreeSet<ContentDigest>) {
         let Self { notes, agenda, .. } = self;
-        notes.settle_topic_evidence(now, |schedule, run| {
+        let availability = |schedule: &WorkId, run: &WorkId| {
             let inbox = agenda
                 .find(schedule)
                 .and_then(|entry| entry.runs.iter().find(|row| &row.work_id == run))
@@ -176,7 +317,8 @@ impl State {
                 Some(Notification::Withdrawn) => Availability::Withdrawn,
                 Some(_) => Availability::Available,
             }
-        });
+        };
+        notes.settle_topic_sources(now, availability, lost);
     }
 
     /// Keep room for results and tombstones on already admitted work. An
@@ -299,7 +441,7 @@ fn routing(file: &mut File) -> Result<(Header, Vec<u8>), HostError> {
     let mut bytes = vec![0; len];
     file.read_exact(&mut bytes)?;
     let header: Header = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-    if header.version != 1
+    if !matches!(header.version, LEGACY | WITH_SURVEYS)
         || header.revision == 0
         || header.wake.len() > MAX_DEVICES
         || header.watching.len() > MAX_DEVICES
@@ -356,7 +498,12 @@ pub(super) struct Session<'a> {
     lock: File,
     scope: ContentDigest,
     revision: u64,
+    first_revision: Option<NonZeroU64>,
+    reopen_required: bool,
     pub(super) state: State,
+    // Captured under the notebook lock before forget(), retention or expiry.
+    // Advance only with a committed snapshot, including multiple saves.
+    pub(super) survey_sources: BTreeSet<ContentDigest>,
 }
 
 /// Identity of one encrypted snapshot. Pin the descriptor across a delayed
@@ -394,13 +541,13 @@ impl Snapshot {
     }
 }
 
-fn context(scope: ContentDigest, prefix: &[u8]) -> Result<Vec<u8>, HostError> {
-    serde_json::to_vec(&(
-        "harw.personal-uia.notebook/v1",
-        scope,
-        ContentDigest::of(prefix),
-    ))
-    .map_err(|_| unavailable())
+fn context(scope: ContentDigest, version: u8, prefix: &[u8]) -> Result<Vec<u8>, HostError> {
+    let domain = match version {
+        LEGACY => "harw.personal-uia.notebook/v1",
+        WITH_SURVEYS => "harw.personal-uia.notebook/v2",
+        _ => return Err(unavailable()),
+    };
+    serde_json::to_vec(&(domain, scope, ContentDigest::of(prefix))).map_err(|_| unavailable())
 }
 
 impl<'a> Session<'a> {
@@ -446,6 +593,9 @@ impl<'a> Session<'a> {
                 lock,
                 scope,
                 revision: 0,
+                first_revision: None,
+                reopen_required: false,
+                survey_sources: BTreeSet::new(),
                 state: State {
                     notes: Notebook::new(binding),
                     setup_proposal: None,
@@ -470,11 +620,12 @@ impl<'a> Session<'a> {
         {
             return Err(unavailable());
         }
-        let bytes = custody::open(dir, PURPOSE, &context(scope, &prefix)?, &sealed)?;
+        let aad = context(scope, header.version, &prefix)?;
+        let bytes = custody::open(dir, PURPOSE, &aad, &sealed)?;
         if bytes.len() > MAX_BODY {
             return Err(unavailable());
         }
-        let state: State = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+        let (state, first_revision) = State::decode(&header, &bytes)?;
         if !state.notes.belongs_to(binding)
             || state.enrolled.len() > MAX_DEVICES
             || !state.valid_sharing(header.revision)
@@ -488,11 +639,20 @@ impl<'a> Session<'a> {
         {
             return Err(unavailable());
         }
+        let survey_sources = state.survey_sources(scope)?;
+        // A missing, duplicated or substituted association at rest is an
+        // inconsistent snapshot. Only a witnessed transition can retire it.
+        if survey_sources.len() != state.binding_count() {
+            return Err(unavailable());
+        }
         Ok(Self {
             dir,
             lock,
             scope,
             revision: header.revision,
+            first_revision,
+            reopen_required: false,
+            survey_sources,
             state,
         })
     }
@@ -519,9 +679,14 @@ impl<'a> Session<'a> {
         live: Option<std::time::Instant>,
         current: impl Fn() -> bool,
     ) -> Result<(), HostError> {
+        if self.reopen_required {
+            return Err(unavailable());
+        }
         let now = Timestamp::now();
         self.state.diagnosis.prune(now);
-        self.state.settle_topics(now);
+        let retained = self.state.survey_sources(self.scope)?;
+        let lost = self.survey_sources.difference(&retained).copied().collect();
+        self.state.settle_sources(now, &lost);
         if self
             .state
             .setup_proposal
@@ -541,20 +706,42 @@ impl<'a> Session<'a> {
         if !self.state.valid_sharing(revision) {
             return Err(unavailable());
         }
+        let binding_count = self.state.binding_count();
+        if binding_count != retained.len() {
+            return Err(unavailable());
+        }
+        let first_revision = match self.first_revision {
+            None if binding_count != 0 => Some(NonZeroU64::new(revision).ok_or_else(unavailable)?),
+            prior => prior,
+        };
+        let version = if first_revision.is_some() {
+            WITH_SURVEYS
+        } else {
+            LEGACY
+        };
         let prefix = serde_json::to_vec(&Header {
-            version: 1,
+            version,
             revision,
             wake: self.state.wake(),
             watching: self.state.watching(),
         })
         .map_err(|_| unavailable())?;
-        let bytes = Zeroizing::new(serde_json::to_vec(&self.state).map_err(|_| unavailable())?);
+        let encoded = match first_revision {
+            None => serde_json::to_vec(&self.state),
+            Some(first_revision) => serde_json::to_vec(&NotebookV2 {
+                first_revision,
+                binding_count,
+                state: &self.state,
+            }),
+        };
+        let bytes = Zeroizing::new(encoded.map_err(|_| unavailable())?);
         if prefix.len() > MAX_ROUTING || bytes.len() > self.state.remaining_space() {
             return Err(HostError::Busy(
                 "Das Notizbuch hat seine Speichergrenze erreicht.".into(),
             ));
         }
-        let sealed = custody::seal(self.dir, PURPOSE, &context(self.scope, &prefix)?, &bytes)?;
+        let aad = context(self.scope, version, &prefix)?;
+        let sealed = custody::seal(self.dir, PURPOSE, &aad, &bytes)?;
         let mut file = Vec::with_capacity(4 + prefix.len() + sealed.len());
         file.extend_from_slice(&(prefix.len() as u32).to_be_bytes());
         file.extend_from_slice(&prefix);
@@ -582,12 +769,19 @@ impl<'a> Session<'a> {
         match outcome {
             AtomicWriteOutcome::Committed => {
                 self.revision = revision;
+                self.first_revision = first_revision;
+                self.survey_sources = retained;
                 Ok(())
             }
-            AtomicWriteOutcome::DurabilityUncertain(_) => Err(HostError::Storage(
-                "Speicherbestätigung unklar. Dieselbe Notizrevision oder Termin-ID erneut prüfen."
-                    .into(),
-            )),
+            AtomicWriteOutcome::DurabilityUncertain(_) => {
+                // The new format may already be visible. Do not let this
+                // session write again using its earlier revision or schema.
+                self.reopen_required = true;
+                Err(HostError::Storage(
+                    "Speicherbestätigung unklar. Dieselbe Notizrevision oder Termin-ID erneut prüfen."
+                        .into(),
+                ))
+            }
         }
     }
 }
@@ -919,7 +1113,7 @@ mod watch_tests {
             watching: Vec::new(),
         })?;
         let body = serde_json::to_vec(&store.state)?;
-        let sealed = custody::seal(&dir, PURPOSE, &context(scope(), &prefix)?, &body)?;
+        let sealed = custody::seal(&dir, PURPOSE, &context(scope(), LEGACY, &prefix)?, &body)?;
         drop(store);
         let mut file = u32::try_from(prefix.len())?.to_be_bytes().to_vec();
         file.extend_from_slice(&prefix);

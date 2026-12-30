@@ -74,6 +74,25 @@ pub const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 /// Die reservierte Autor-Id des Operators (`harw_ops::knowledge_common`).
 const OPERATOR_ID: &str = "operator";
 
+/// Recent own-project diary records, at most MAX_ENTRIES from one day.
+/// These are trigger counts, not assertions about completed work, validated
+/// facts, or causes. No entry text, date, origin or identity is included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NativeDiaryActivity {
+    pub end_session: u16,
+    pub compaction: u16,
+    pub dream_reflection: u16,
+    pub manual: u16,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeDiaryRefusal {
+    Denied,
+    InvalidDate,
+    Unreadable,
+}
+
 /// Das Diary-Lese-Werkzeug über einem geteilten Wissensspeicher, gebunden an
 /// einen Agenten.
 #[derive(Debug, Clone)]
@@ -107,6 +126,60 @@ impl DiaryToolProvider {
     pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
         self.memory = memory;
         self
+    }
+
+    /// Observe the real mounted diary's own explicitly labelled project
+    /// entries. The host must authenticate the owning session and current
+    /// ReadWorkspace permission for this actual provider in `current`;
+    /// an agent label alone is not authorization. No new tool is registered.
+    /// No generic visibility rule is changed: like diary.read only the
+    /// mounted agent's own diary is eligible. Shared/released entries and
+    /// legacy unknown origins are deliberately not included.
+    pub fn native_diary_activity(
+        &self,
+        date: &str,
+        mut current: impl FnMut(&AgentId) -> bool,
+    ) -> Result<Option<NativeDiaryActivity>, NativeDiaryRefusal> {
+        if parse_day(date).is_none() {
+            return Err(NativeDiaryRefusal::InvalidDate);
+        }
+        if self.agent.as_str() == OPERATOR_ID
+            || diary::validate_agent_id(&self.agent).is_err()
+            || !current(&self.agent)
+        {
+            return Err(NativeDiaryRefusal::Denied);
+        }
+        let memory = self.memory.as_ref().ok_or(NativeDiaryRefusal::Denied)?;
+        let filter = memory.native_diary_filter(&self.store)
+            .map_err(|_| NativeDiaryRefusal::Denied)?;
+        let day = diary::read_day_entries_from_origins(
+            &self.store, &self.agent, date, &filter,
+        ).map_err(|_| NativeDiaryRefusal::Unreadable)?;
+        // Recheck even on absence, and never attach foreign knowledge.
+        if !current(&self.agent)
+            || memory.native_diary_filter(&self.store).ok().as_ref() != Some(&filter)
+        {
+            return Err(NativeDiaryRefusal::Denied);
+        }
+        let Some(day) = day else { return Ok(None); };
+        // Do not infer a trigger category from the legacy Markdown fallback
+        // (unknown triggers can be represented as Manual there).
+        if day.agent_id != self.agent || day.date != date || !day.structured {
+            return Ok(None);
+        }
+        let mut activity = NativeDiaryActivity {
+            truncated: day.entries.len() > MAX_ENTRIES,
+            ..Default::default()
+        };
+        for entry in day.entries.into_iter().rev().take(MAX_ENTRIES) {
+            match entry.trigger {
+                DiaryTrigger::EndOfSession => activity.end_session += 1,
+                DiaryTrigger::Compaction => activity.compaction += 1,
+                DiaryTrigger::DreamReflection => activity.dream_reflection += 1,
+                DiaryTrigger::Manual => activity.manual += 1,
+            }
+        }
+        Ok(Some(activity))
     }
 }
 
@@ -613,6 +686,58 @@ mod tests {
                 "{arguments} → {output:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_diary_activity_is_bound_to_own_agent_and_current_project() -> TestResult {
+        use crate::memory_tools::fixture::{Reads, World};
+        use harw_knowledge::OriginProjectId;
+        let world = World::new()?;
+        let project = world.isolate("native-diary", Reads { general: true, unknown: true, projects: true }, false)?;
+        let own_origin = KnowledgeOrigin::Project(OriginProjectId::parse(project.id.as_str())
+            .ok_or(TestError::Missing("own project"))?);
+        let other_origin = KnowledgeOrigin::Project(OriginProjectId::parse(&"a".repeat(32))
+            .ok_or(TestError::Missing("other project"))?);
+        let own = Arc::new(KnowledgeStore::new(&PartLayout::at(world.part_dir(&project)?).knowledge)
+            .with_write_origin(own_origin));
+        let agent = AgentId::new("explorer");
+        let foreign = AgentId::new("foreign");
+        let now = noon()?;
+        let date = now.strftime("%Y-%m-%d").to_string();
+        diary::record(&own, &agent, DiaryTrigger::Compaction, "own synthetic", now).map_err(ctx("own compaction"))?;
+        diary::record(&own, &agent, DiaryTrigger::DreamReflection, "own reflection", now).map_err(ctx("own reflection"))?;
+        diary::record(&own, &foreign, DiaryTrigger::Manual, "other agent", now).map_err(ctx("foreign agent"))?;
+        diary::record(&own.as_ref().clone().with_write_origin(other_origin), &agent, DiaryTrigger::Manual, "other project", now).map_err(ctx("other project"))?;
+        diary::record(&own.as_ref().clone().with_write_origin(KnowledgeOrigin::Unknown), &agent, DiaryTrigger::Manual, "unknown origin", now).map_err(ctx("unknown origin"))?;
+        diary::record(&world.shared_knowledge(), &agent, DiaryTrigger::Manual, "shared", now).map_err(ctx("shared entry"))?;
+        let provider = DiaryToolProvider::new(own.clone(), agent.clone()).with_project_memory(Some(world.memory("native-diary")?));
+        let expected = NativeDiaryActivity { end_session: 0, compaction: 1, dream_reflection: 1, manual: 0, truncated: false };
+        assert_eq!(provider.native_diary_activity(&date, |bound| bound == &agent), Ok(Some(expected)));
+        assert_eq!(provider.native_diary_activity("2025-01-01", |_| true), Ok(None));
+        for _ in 0..=MAX_ENTRIES {
+            diary::record(&own, &agent, DiaryTrigger::Manual, "new own record", now)
+                .map_err(ctx("bounded activity record"))?;
+        }
+        assert_eq!(
+            provider.native_diary_activity(&date, |_| true),
+            Ok(Some(NativeDiaryActivity {
+                manual: u16::try_from(MAX_ENTRIES).map_err(ctx("bounded count"))?,
+                truncated: true,
+                ..Default::default()
+            }))
+        );
+
+        assert_eq!(provider.native_diary_activity(&date, |_| false), Err(NativeDiaryRefusal::Denied));
+        let mut checks = 0;
+        assert_eq!(provider.native_diary_activity(&date, |_| { checks += 1; checks == 1 }), Err(NativeDiaryRefusal::Denied));
+        assert_eq!(provider.native_diary_activity("2025-02-30", |_| true), Err(NativeDiaryRefusal::InvalidDate));
+        let unbound = DiaryToolProvider::new(own.clone(), agent.clone());
+        assert_eq!(unbound.native_diary_activity(&date, |_| true), Err(NativeDiaryRefusal::Denied));
+        let wrong = DiaryToolProvider::new(Arc::new(world.shared_knowledge()), agent.clone()).with_project_memory(Some(world.memory("native-diary")?));
+        assert_eq!(wrong.native_diary_activity(&date, |_| true), Err(NativeDiaryRefusal::Denied));
+        let operator = DiaryToolProvider::new(own, AgentId::new("operator")).with_project_memory(Some(world.memory("native-diary")?));
+        assert_eq!(operator.native_diary_activity(&date, |_| true), Err(NativeDiaryRefusal::Denied));
         Ok(())
     }
 

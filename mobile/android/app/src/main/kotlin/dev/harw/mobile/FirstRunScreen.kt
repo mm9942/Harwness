@@ -22,6 +22,8 @@ import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import uniffi.harw_mobile_ffi.IntroAdmission
+import uniffi.harw_mobile_ffi.checkOnboardingIntro
 
 private const val FIRST_RUN_PREFS = "harw_first_run"
 private const val FIRST_RUN_KEY = "done"
@@ -66,7 +68,22 @@ internal fun FirstRunScreen(
                 Modifier.semantics { heading() },
                 style = MaterialTheme.typography.headlineSmall,
             )
-            Text(stringResource(R.string.onboarding_intro), style = MaterialTheme.typography.bodyMedium)
+            // This public, static slot is the only scope of the offline release.
+            // Check the exact immutable value at the final Compose write.
+            val intro = stringResource(R.string.onboarding_intro)
+            val locale = stringResource(R.string.onboarding_intro_locale)
+            val pin = BuildConfig.ONBOARDING_RELEASE
+            val admission = try {
+                checkOnboardingIntro(pin, locale, intro)
+            } catch (_: LinkageError) {
+                IntroAdmission.UNAVAILABLE
+            }
+            val allowed = when (admission) {
+                IntroAdmission.NOT_INSTALLED -> pin.isEmpty()
+                IntroAdmission.UNAVAILABLE -> false
+                IntroAdmission.VERIFIED -> pin.isNotEmpty()
+            }
+            if (allowed) Text(intro, style = MaterialTheme.typography.bodyMedium)
             if (onSetUpWithAssistant != null) FirstRunOption(
                 title = stringResource(R.string.system_setup_uia_title),
                 detail = stringResource(R.string.system_setup_uia_detail),

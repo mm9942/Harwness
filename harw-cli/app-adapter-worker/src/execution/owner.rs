@@ -15,10 +15,11 @@ use zeroize::Zeroizing;
 mod store;
 mod commit;
 pub mod managed;
+pub mod series;
 pub use commit::{CommittedAdvance, OwnerConnection, Write};
 mod result;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Supplied by the owner checkpoint service. Never discover these from SQLite.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

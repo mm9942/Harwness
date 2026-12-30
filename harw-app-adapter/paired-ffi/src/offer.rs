@@ -28,6 +28,27 @@ pub struct BrowserOfferAttachment {
     pub installation_public:Vec<u8>,
     pub recipient:Arc<PublicHpkeDekWrapper>,
 }
+impl BrowserOfferAttachment {
+    /// Reconstructs public-only custody from the authenticated owner-channel
+    /// descriptor. `decision` and `installation_public` must already be
+    /// independently pinned by the protected foreground review, not parsed
+    /// from this descriptor. This does not create an approval or a signer.
+    pub fn from_reviewed_descriptor(decision:BrowserOfferDecision, installation_public:Vec<u8>, descriptor:&[u8])->Result<Self,PortError> {
+        let remaining=decision.expires.duration_since(SystemTime::now()).map_err(|_|PortError::Revoked)?;
+        if remaining.is_zero()||remaining>Duration::from_secs(90){return Err(PortError::Revoked)}
+        let recipient=Arc::new(PublicHpkeDekWrapper::decode_pinned_descriptor(descriptor,decision.recipient_pin).map_err(|_|PortError::Revoked)?);
+        let attachment=Self{decision,installation_public,recipient};
+        let d=&attachment.decision;
+        if !attachment_matches(&attachment,&d.association,d.visit,d.source){return Err(PortError::Revoked)}
+        Ok(attachment)
+    }
+    /// A native owner may check the exact independently enrolled recipient,
+    /// installation and source before consuming its protected action. This
+    /// is validation only, not a claim, signing capability or grant.
+    pub fn matches_review(&self, association:&Association, visit:[u8;32], source:[u8;32])->bool {
+        attachment_matches(self,association,visit,source)
+    }
+}
 /// Implemented only by the protected native owner. Current must revalidate
 /// OS caller/foreground/owner registry and cancellation, not caller extras.
 /// Claim atomically consumes the exact local source approval before any
@@ -173,7 +194,13 @@ mod tests {
         let recipient=Arc::new(PublicHpkeDekWrapper::from_pinned(owner.key_id(),owner.key_generation(),owner.policy(),owner.public_key_bytes().to_vec(),pin).unwrap());
         let source=BrowserSourceOffer::capture(7,4,"de",[(77,"Café"),(18,"Yes")]).unwrap();
         let decision=BrowserOfferDecision{association:association.clone(),visit:[4;32],source:source.commitment(),recipient_identity:crate::node::recipient(&owner).unwrap(),recipient_pin:pin,expires:SystemTime::now()+Duration::from_secs(30)};
-        let service=Arc::new(Service{decision:decision.clone(),public,recipient,key,used:AtomicBool::new(false),revoked:AtomicBool::new(false)});
+        let descriptor=recipient.encode_public_descriptor().unwrap();
+        let received=BrowserOfferAttachment::from_reviewed_descriptor(decision.clone(),public.clone(),&descriptor).unwrap();
+        assert!(received.matches_review(&association,decision.visit,source.commitment()));
+        let mut wrong=decision.clone();wrong.recipient_pin=[1;32];
+        assert!(BrowserOfferAttachment::from_reviewed_descriptor(wrong,public.clone(),&descriptor).is_err());
+        assert!(BrowserOfferAttachment::from_reviewed_descriptor(decision.clone(),vec![1;12],&descriptor).is_err());
+        let service=Arc::new(Service{decision:decision.clone(),public,recipient:received.recipient,key,used:AtomicBool::new(false),revoked:AtomicBool::new(false)});
         let challenge=OfferChallenge{association:association.companion_commitment().unwrap(),visit:decision.visit,recipient:pin,nonce:[3;32]};
         let foreign=BrowserSourceOffer::capture(7,4,"de",[(77,"different"),(18,"Yes")]).unwrap();
         assert!(OfferPermit::pin(&association,decision.visit,&foreign,service.clone()).is_err());

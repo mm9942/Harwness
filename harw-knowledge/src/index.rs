@@ -183,6 +183,47 @@ impl KnowledgeIndex {
         })
     }
 
+    /// Rebuild only the Palace surface for an agent read. A cached file
+    /// stamp is insufficient to revalidate an earlier review or visibility.
+    /// Apply origin and review policy before constructing either direction
+    /// of the navigation graph. No diary, workbench or other surface is read.
+    ///
+    /// # Errors
+    /// Returns an error when the root or surface cannot be inspected.
+    pub fn readable_palace(
+        store: &KnowledgeStore,
+        origins: &crate::artifact::OriginFilter,
+    ) -> KnowledgeResult<Self> {
+        use crate::memory::palace::is_agent_readable;
+        let mut index = Self::new();
+        let root = store.root();
+        let dir = root.join("palace");
+        match std::fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(index),
+            Err(error) => return Err(error.into()),
+            Ok(meta) if !meta.is_dir() => {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
+            }
+            Ok(_) => {}
+        }
+        let mut files = markdown_files(&dir, &std::fs::canonicalize(root)?)?;
+        files.sort();
+        for path in files {
+            let Some(id) = path.strip_prefix(&dir).ok()
+                .and_then(|path| artifact_id_from_relative("palace", path))
+            else { continue };
+            let Ok(node) = store.read_artifact(&path, id, ArtifactKind::PalaceNode) else {
+                continue;
+            };
+            if is_agent_readable(&node) && origins.allows(&node.frontmatter.origin())
+                && node.frontmatter.created_at <= node.frontmatter.updated_at
+            {
+                index.insert(node);
+            }
+        }
+        Ok(index)
+    }
+
     /// Serialize the index contents to a JSON cache blob.
     ///
     /// # Errors

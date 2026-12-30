@@ -94,6 +94,7 @@ struct Approval {
     checks: AtomicUsize,
     selected: PersonalFactNamespace,
     wrong_selector: AtomicBool,
+    expiry: Mutex<jiff::Timestamp>,
     live: Arc<AtomicBool>,
     route: String,
     digest: ContentDigest,
@@ -157,7 +158,7 @@ impl PersonalRecallAuthority for Approval {
             }
             append()
         });
-        Some((gate, jiff::Timestamp::MAX))
+        Some((gate, *self.expiry.lock().ok()?))
     }
 }
 
@@ -511,6 +512,7 @@ fn recall_fixture(listener: &TcpListener) -> Result<super::BuildFixture> {
 
 fn approval_for(composer: &crate::PersonalUiaComposer, text: &str) -> Result<Arc<Approval>> {
     Ok(Arc::new(Approval {
+        expiry: Mutex::new(jiff::Timestamp::MAX),
         live: Arc::new(AtomicBool::new(true)),
         route: composer
             .recall_processor_route()
@@ -544,6 +546,53 @@ fn fact_store(
         body: text.to_owned(),
     })?;
     Ok(store)
+}
+
+#[tokio::test]
+async fn wrong_purpose_or_replaced_disclosure_never_enters_history_or_dispatch() -> Result {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fixture = recall_fixture(&listener)?;
+    let (assembly, binding) = configured_personal_assembly(&fixture, "fixture-model")?;
+    let mut composer = assembly.new_personal_composer(binding)?;
+    let approval = approval_for(&composer, PERMITTED)?;
+    let store = fact_store(&fixture, &composer.binding().instance.key, PERMITTED)?;
+    let input = || PersonalRecallInput {
+        fact_name: FACT.into(), store: Arc::clone(&store), authority: approval.clone(),
+    };
+    let head = Cursor::start(1);
+    let purpose = PersonalTurnPurpose::Converse;
+    let message = || PersonalTurnMessage {
+        id: ItemId::new(), text: "/recall selected Which marker?".into(),
+    };
+    assert!(composer.prepare_recall(head, PersonalTurnPurpose::Plan, &message(), input()).await.is_err());
+    assert_eq!(approval.checks.load(Ordering::Acquire), 0);
+    *approval.expiry.lock().map_err(|_| "fixture expiry")? = jiff::Timestamp::UNIX_EPOCH;
+    assert!(composer.prepare_recall(head, purpose, &message(), input()).await.is_err());
+    for replace in [false, true] {
+        let transcript = Transcript::default();
+        approval.live.store(true, Ordering::Release);
+        *approval.expiry.lock().map_err(|_| "fixture expiry")? = jiff::Timestamp::MAX;
+        let request = message();
+        let prepared = composer.prepare_recall(head, purpose, &request, input()).await?;
+        if replace {
+            // Identical fact bytes and a positive send callback. Only the
+            // independently supplied expiry differs from the original.
+            *approval.expiry.lock().map_err(|_| "fixture expiry")? =
+                jiff::Timestamp::MAX.checked_sub(jiff::SignedDuration::from_secs(60))?;
+        } else {
+            approval.live.store(false, Ordering::Release);
+        }
+        let result = composer.compose_with_recall(
+            &transcript, head, purpose, request, CancelToken::new(), prepared,
+        );
+        tokio::select! {
+            _ = listener.accept() => return Err("unapproved recall reached transport".into()),
+            outcome = result => assert!(matches!(outcome, Err(CoreError::TurnRejected(_)))),
+        }
+        assert_eq!(transcript.send_checks.load(Ordering::Acquire), 0);
+        assert!(transcript.rows.lock().map_err(|_| "fixture history")?.is_empty());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

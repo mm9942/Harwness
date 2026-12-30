@@ -380,7 +380,7 @@ impl DelegateWaveRequest {
         }
 
         let join = match object.get("join") {
-            None | Some(Value::Null) => WaveJoin::All,
+            None => WaveJoin::All,
             Some(Value::String(label)) => WaveJoin::parse(label)
                 .ok_or_else(|| invalid("`join` must be one of \"all\", \"any\", \"collect\""))?,
             Some(_) => return Err(invalid("`join` must be a string")),
@@ -389,12 +389,13 @@ impl DelegateWaveRequest {
         let max_parallel = match object.get("max_parallel") {
             // Without an explicit `max_parallel` all targets run at once: a
             // wave never queues targets behind a smaller pool.
-            None | Some(Value::Null) => targets.len(),
+            None => targets.len(),
             Some(value) => match value.as_u64() {
                 Some(0) | None => {
                     return Err(invalid("`max_parallel` must be a positive integer"));
                 }
-                Some(requested) => usize::try_from(requested).unwrap_or(usize::MAX),
+                Some(requested) => usize::try_from(requested)
+                    .map_err(|_| invalid("max_parallel exceeds platform limit"))?,
             },
         };
 
@@ -415,7 +416,7 @@ fn parse_target(raw: &Value, index: usize) -> Result<WaveTarget, OpError> {
     let role = required_text(object, "role", index)?;
     // Runde 5, Teil J: eine Fortsetzung darf ohne eigenen Auftrag kommen.
     let continue_from = match object.get("continue_from") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(Value::String(id)) if !id.trim().is_empty() => Some(id.trim().to_owned()),
         Some(_) => {
             return Err(invalid(&format!(
@@ -424,7 +425,7 @@ fn parse_target(raw: &Value, index: usize) -> Result<WaveTarget, OpError> {
         }
     };
     let task = match (&continue_from, object.get("task")) {
-        (Some(_), None | Some(Value::Null)) => String::new(),
+        (Some(_), None) => String::new(),
         (Some(_), Some(Value::String(text))) => text.trim().to_owned(),
         _ => required_text(object, "task", index)?,
     };
@@ -436,7 +437,7 @@ fn parse_target(raw: &Value, index: usize) -> Result<WaveTarget, OpError> {
     )
     .unwrap_or_default();
     let id = match object.get("id") {
-        None | Some(Value::Null) => format!("t{}", index + 1),
+        None => format!("t{}", index + 1),
         Some(Value::String(id)) => {
             let id = id.trim();
             if id.is_empty() || id.chars().count() > MAX_TARGET_ID_CHARS {
@@ -449,7 +450,7 @@ fn parse_target(raw: &Value, index: usize) -> Result<WaveTarget, OpError> {
         Some(_) => return Err(invalid(&format!("`targets[{index}].id` must be a string"))),
     };
     let complexity = match object.get("complexity") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(Value::String(label)) if label == "simple" => Some(WaveComplexity::Simple),
         Some(Value::String(label)) if label == "complex" => Some(WaveComplexity::Complex),
         Some(_) => {
@@ -535,6 +536,10 @@ pub struct DelegateWavePolicy {
 }
 
 impl DelegateWavePolicy {
+    /// Private fan-out routing label. No generic agent-tool reducer recognizes
+    /// it. The registered factory must supply an independent execution ceiling.
+    pub const ROSTER_REDUCER: &'static str = "registered_wave_profile";
+
     /// Baut die Politik.
     ///
     /// # Argumente
@@ -613,7 +618,7 @@ impl DeclaredTargets {
             Self::Unrestricted => true,
             Self::Only(roles) => {
                 roles.contains(role)
-                    || ((policy.is_custom_target)(role)
+                    || (!roles.is_empty() && (policy.is_custom_target)(role)
                         && !roles
                             .iter()
                             .any(|named| (policy.is_custom_target)(named.as_str())))
@@ -863,10 +868,12 @@ impl DelegateWaveReport {
     /// # Returns
     /// - `all`: jedes Ziel abgeschlossen.
     /// - `any`: mindestens ein Ziel abgeschlossen.
-    /// - `collect`: jedes zugelassene Ziel lief bis zum Ende (kein
-    ///   `cancelled`); `unavailable` zählt als terminal.
+    /// - `collect`: für jedes Ziel liegt ein Abschluss oder ein Fehler vor.
     #[must_use]
     pub fn is_satisfied(&self) -> bool {
+        if self.targets.is_empty() {
+            return false;
+        }
         let completed = |report: &TargetReport| matches!(report.status, TargetStatus::Completed(_));
         match self.join {
             WaveJoin::All => self.targets.iter().all(completed),
@@ -874,7 +881,7 @@ impl DelegateWaveReport {
             WaveJoin::Collect => self
                 .targets
                 .iter()
-                .all(|report| !matches!(report.status, TargetStatus::Cancelled)),
+                .all(|report| matches!(report.status, TargetStatus::Completed(_) | TargetStatus::Failed(_))),
         }
     }
 
@@ -970,6 +977,22 @@ pub async fn delegate_wave(
     request: &DelegateWaveRequest,
     policy: &DelegateWavePolicy,
 ) -> Result<DelegateWaveReport, OpError> {
+    let mut ids = BTreeSet::new();
+    if request.targets.is_empty() || request.targets.len() > MAX_WAVE_TARGETS
+        || request.max_parallel == 0
+        || request.targets.iter().any(|target| {
+            target.id.trim().is_empty() || target.id.trim() != target.id
+                || target.id.chars().count() > MAX_TARGET_ID_CHARS
+                || !ids.insert(target.id.as_str())
+                || target.role.trim().is_empty() || target.role.trim() != target.role
+                || (target.role == "assigned-reader" && (request.targets.len() != 1
+                    || request.max_parallel != 1 || request.join != WaveJoin::All
+                    || target.continue_from.is_some() || target.complexity.is_some()))
+                || (target.task.trim().is_empty() && target.continue_from.is_none())
+        })
+    {
+        return Err(invalid("invalid or duplicate wave assignment"));
+    }
     let spawner = ctx.managed_spawner().ok_or_else(|| {
         OpError::NotAvailable("kein Agent-Spawner in diesem Kontext konfiguriert".to_owned())
     })?;
@@ -1035,8 +1058,21 @@ pub async fn delegate_wave(
         let Some(reducer) = (policy.reducer_for_role)(target.name.as_str()) else {
             continue;
         };
-        let reduced = resolve_authority_reducer(reducer)(ctx.sandbox());
-        if let Some(message) = wave_permission_refusal(target, reduced.permissions()) {
+        // delegation_targets has already checked this exact parent's live
+        // rights, including the preview of a temporary grant. A roster target
+        // additionally needs its own declared execution permissions. Checking
+        // the caller's execution sandbox here would discard relay-only rights
+        // before the controller can reserve the grant.
+        let ceiling = if reducer == DelegateWavePolicy::ROSTER_REDUCER {
+            let Some(ceiling) = spawner.wave_execution_ceiling(&target.name) else {
+                unsuitable.insert(target.name.clone(), "missing registered wave profile".into());
+                continue;
+            };
+            ceiling
+        } else {
+            resolve_authority_reducer(reducer)(ctx.sandbox()).permissions().clone()
+        };
+        if let Some(message) = wave_permission_refusal(target, &ceiling) {
             unsuitable.insert(target.name.clone(), message);
         }
     }
@@ -1117,7 +1153,18 @@ pub async fn delegate_wave(
     let contract_results: Vec<Result<ChildReturnContract, String>> = request
         .targets
         .iter()
-        .map(|target| child_contract(ctx, &target.role))
+        .zip(&admission)
+        .map(|(target, route)| {
+            if matches!(route, Ok(name) if *name == DelegateWavePolicy::ROSTER_REDUCER) {
+                let pipeline = spawner.wave_return_pipeline(&target.role)
+                    .ok_or_else(|| "missing registered wave return pipeline".to_owned())?;
+                return match pipeline.contract() {
+                    Some(label) => ChildReturnContract::parse(label).map_err(|error| error.to_string()),
+                    None => Ok(ChildReturnContract::Text),
+                };
+            }
+            child_contract(ctx, &target.role)
+        })
         .collect();
     let contracts: Vec<ChildReturnContract> = contract_results
         .iter()
@@ -1141,6 +1188,10 @@ pub async fn delegate_wave(
         match reducer {
             // Eine abgelehnte Fortsetzung steht schon als `failed` fest.
             Ok(_) if statuses[position].is_some() => {}
+            Ok(_) if request.targets[position].verdict_binding.is_some()
+                && verdict_waves[position].is_none() => {
+                statuses[position] = Some(TargetStatus::Failed("required verdict sink unavailable".into()));
+            }
             Ok(_) if contract_results[position].is_err() => {
                 let message = contract_results[position].clone().err().unwrap_or_default();
                 statuses[position] = Some(TargetStatus::Failed(message));
@@ -1167,6 +1218,9 @@ pub async fn delegate_wave(
     }
     // Fail-fast, all-or-nothing admission: no target is queued behind a free
     // slot. If not every runnable target can start right now, nothing starts.
+    if request.join == WaveJoin::All && !queue.is_empty() && queue.len() != size {
+        return Err(OpError::NotAvailable("required wave target not admitted".into()));
+    }
     if queue.len() > request.max_parallel {
         return Err(OpError::NotAvailable(format!(
             "delegate_wave: {} {} targets are runnable but max_parallel is {}; targets are \
@@ -1214,7 +1268,11 @@ pub async fn delegate_wave(
                 ctx,
                 &target.role,
                 std::slice::from_ref(&payloads[position]),
-                reducer,
+                if reducer == DelegateWavePolicy::ROSTER_REDUCER {
+                    crate::agent_tool::FanoutAuthority::Roster
+                } else {
+                    crate::agent_tool::FanoutAuthority::Reduced(reducer)
+                },
                 budgets[position],
                 1,
                 JoinSemantics::AllTerminal,
@@ -1323,7 +1381,7 @@ fn verdict_wave_for(
         tracing::warn!(
             position,
             "delegate_wave.verdict_sink_missing: Ziel mit Verdict-Bindung, aber keine \
-             VerdictSink im Kontext; das Verdict bleibt ungebunden"
+             VerdictSink im Kontext; das Ziel wird abgelehnt"
         );
         return None;
     };
@@ -2078,6 +2136,8 @@ mod tests {
         .with_custom_targets(move |role| custom.contains(&role));
         let visible = set(&["evidence-critic", "explorer", "synthesis-writer"]);
 
+        let absent = DeclaredTargets::for_caller(&policy, Some("unknown-worker"));
+        assert!(delegable_roles(&visible, &BTreeSet::new(), &absent, &policy).is_empty());
         let root = DeclaredTargets::for_caller(&policy, Some("root-orchestrator"));
         assert_eq!(
             delegable_roles(&visible, &BTreeSet::new(), &root, &policy),
@@ -2145,6 +2205,24 @@ mod tests {
         assert_eq!(WaveJoin::parse(""), None);
         assert_eq!(WaveComplexity::Simple.as_str(), "simple");
         assert_eq!(WaveComplexity::Complex.to_string(), "complex");
+    }
+
+    #[test]
+    fn null_input_and_unassigned_results_cannot_satisfy_wave() {
+        for key in ["join", "max_parallel", "id", "complexity", "continue_from", "task"] {
+            let mut input = json!({"targets":[{"role":"explorer", "task":"check"}]});
+            if matches!(key, "join" | "max_parallel") {
+                input[key] = Value::Null;
+            } else {
+                input["targets"][0][key] = Value::Null;
+            }
+            assert!(DelegateWaveRequest::parse(&input).is_err(), "{key}");
+        }
+        for join in [WaveJoin::All, WaveJoin::Any, WaveJoin::Collect] {
+            assert!(!report(join, vec![]).is_satisfied());
+            assert!(!report(join, vec![TargetStatus::Unavailable("no grant".into())]).is_satisfied());
+            assert!(!report(join, vec![TargetStatus::Paused(json!({}))]).is_satisfied());
+        }
     }
 
     #[test]
@@ -2652,6 +2730,25 @@ mod tests {
             }
             assert!(without.requests().is_empty());
             assert!(with.requests().is_empty());
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn roster_wave_marker_cannot_replace_a_registered_profile() -> TestResult {
+            let tree = tree(true, &[Permission::WriteWorkspace]).await?;
+            let policy = DelegateWavePolicy::new(
+                |_| Some(DelegateWavePolicy::ROSTER_REDUCER),
+                |_| Some(vec!["explorer".to_owned()]),
+            );
+            let request = parse(json!({
+                "targets": [{"role":"explorer", "task":"Auftrag"}], "join":"collect"
+            }))?;
+            let rendered = delegate_wave(&tree.orchestrator, &request, &policy).await
+                .map_err(ctx("refused slot"))?.to_json();
+            let entry = &rendered["results"][0];
+            assert!(entry["error"].as_str().is_some_and(|error|
+                error.contains("missing registered wave profile")), "{rendered}");
+            assert!(tree.requests().is_empty());
             Ok(())
         }
 

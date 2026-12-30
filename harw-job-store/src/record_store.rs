@@ -26,6 +26,7 @@
 //! [`RecordStore::list`] skips (and quarantines) such records instead of
 //! failing the whole page.
 
+use std::cell::Cell;
 use std::io;
 use std::marker::PhantomData;
 use std::path::Path;
@@ -70,6 +71,32 @@ pub struct Page<R> {
     pub records: Vec<R>,
     /// Id to pass as `cursor` for the next page; `None` when done.
     pub next_cursor: Option<String>,
+}
+
+/// Last publication boundary reached by a failed checked create. This is
+/// local effect evidence, never authority to retry or a worker claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckedCreateStage {
+    /// This invocation did not reach a link. An older row may still exist.
+    BeforeLink,
+    /// The final predicate returned an error; no link was attempted.
+    PredicateRefused,
+    /// A link was attempted but its effect was not confirmed.
+    LinkOutcomeUnknown,
+    /// The final name was successfully linked; directory sync failed.
+    LinkedNotSynced,
+    /// Directory sync succeeded; releasing the record lock failed.
+    Synced,
+}
+
+/// The original error and its publication boundary. Retain the error for
+/// diagnostics; a status alone cannot prove the identity of an existing row.
+#[derive(Debug)]
+pub struct CheckedCreateFailure<E> {
+    /// Last completed or attempted publication boundary.
+    pub stage: CheckedCreateStage,
+    /// Original error without losing its concrete type.
+    pub error: E,
 }
 
 /// A held record lock. Dropping it also releases the lock (the
@@ -354,7 +381,7 @@ impl<R: StoreRecord> RecordStore<R> {
     /// [`StoreError::Contended`], [`StoreError::Encode`], [`StoreError::Io`]
     /// (including a symlinked record or lock), [`StoreError::Unsupported`].
     pub fn create(&self, record: &R) -> StoreResult<()> {
-        self.create_record(record, false)
+        self.create_record(record, false, || Ok(()))
     }
 
     /// Like [`Self::create`], but also refuses an ID whose record was moved
@@ -369,27 +396,78 @@ impl<R: StoreRecord> RecordStore<R> {
     /// As [`Self::create`], including [`StoreError::AlreadyExists`] when a
     /// matching quarantine entry remains, and I/O errors scanning the directory.
     pub fn create_once(&self, record: &R) -> StoreResult<()> {
-        self.create_record(record, true)
+        self.create_once_checked(record, || Ok(()))
     }
 
-    fn create_record(&self, record: &R, once: bool) -> StoreResult<()> {
-        let id = validate_id(record.record_id())?;
-        self.ensure_layout()?;
-        let lock = self.lock_valid(id)?;
-        let result = self.create_under_lock(id, record, once);
-        lock.finish(result)
+    /// One-shot creation with a final authority predicate after temp-file sync
+    /// under the same ID lock and immediately before no-clobber publication.
+    /// A refusal leaves no visible record; collisions and quarantined IDs
+    /// are refused before the predicate. The predicate must not re-enter
+    /// this record's lock or perform an external effect. As with creation,
+    /// a subsequent directory-sync or unlock error can follow publication.
+    /// # Errors
+    /// The predicate's own error or any error of [`Self::create_once`].
+    pub fn create_once_checked<E: From<StoreError>>(
+        &self, record: &R, commit_ok: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.create_record(record, true, commit_ok)
     }
 
-    fn create_under_lock(&self, id: &str, record: &R, once: bool) -> StoreResult<()> {
+    /// Like checked creation, preserving whether the atomic link and final
+    /// directory sync were reached. Never use an ambiguous failure as a
+    /// successful receipt or authorization to perform the effect again.
+    /// # Errors
+    /// The original error plus its actual publication stage.
+    pub fn create_once_checked_report<E: From<StoreError>>(
+        &self, record: &R, commit_ok: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), CheckedCreateFailure<E>> {
+        self.create_record_report(record, true, commit_ok, fsops::sync_dir)
+    }
+
+    // Only the isolated fixture can substitute the post-link sync. The
+    // production API always invokes the real capability-relative fsync.
+    #[cfg(test)]
+    pub(crate) fn create_once_checked_report_with_sync<E: From<StoreError>>(
+        &self, record: &R, commit_ok: impl FnOnce() -> Result<(), E>,
+        sync: impl FnOnce(&Dir) -> io::Result<()>,
+    ) -> Result<(), CheckedCreateFailure<E>> {
+        self.create_record_report(record, true, commit_ok, sync)
+    }
+
+    fn create_record<E: From<StoreError>>(&self, record: &R, once: bool,
+        commit_ok: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        self.create_record_report(record, once, commit_ok, fsops::sync_dir)
+            .map_err(|failure| failure.error)
+    }
+
+    fn create_record_report<E: From<StoreError>>(
+        &self, record: &R, once: bool, commit_ok: impl FnOnce() -> Result<(), E>,
+        sync: impl FnOnce(&Dir) -> io::Result<()>,
+    ) -> Result<(), CheckedCreateFailure<E>> {
+        let stage = Cell::new(CheckedCreateStage::BeforeLink);
+        let result: Result<(), E> = (|| {
+            let id = validate_id(record.record_id())?;
+            self.ensure_layout()?;
+            let lock = self.lock_valid(id)?;
+            let result = self.create_under_lock(id, record, once, commit_ok, &stage, sync);
+            lock.finish(result)
+        })();
+        result.map_err(|error| CheckedCreateFailure { stage: stage.get(), error })
+    }
+
+    fn create_under_lock<E: From<StoreError>>(
+        &self, id: &str, record: &R, once: bool, commit_ok: impl FnOnce() -> Result<(), E>,
+        stage: &Cell<CheckedCreateStage>, sync: impl FnOnce(&Dir) -> io::Result<()>,
+    ) -> Result<(), E> {
         let records = self.records_dir()?;
         let name = record_name(id);
-        if fsops::exists_no_symlink(&records, &name, "record")?
-            || (once && fsops::has_quarantine(&records, &name)?)
+        if fsops::exists_no_symlink(&records, &name, "record").map_err(StoreError::Io)?
+            || (once && fsops::has_quarantine(&records, &name).map_err(StoreError::Io)?)
         {
-            return Err(StoreError::AlreadyExists { id: id.to_owned() });
+            return Err(StoreError::AlreadyExists { id: id.to_owned() }.into());
         }
         let bytes = encode(id, record)?;
-        fsops::create_noclobber(&records, &name, id, &bytes)
+        fsops::create_noclobber_checked(&records, &name, id, &bytes, commit_ok, stage, sync)
     }
 
     /// Loads one record without locking.

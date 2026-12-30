@@ -10,21 +10,16 @@
 //! | Requirement | Admitted when | Unmet |
 //! |---|---|---|
 //! | `targets` | empty (any), or one entry matches the host's OS (and arch, if named) | refused |
-//! | sandbox level `required` | host state `enforced` or `partial` | refused, never overridable (`--allow-degraded` does not help) |
+//! | sandbox level `required` | host state `enforced` | refused, never overridable (`--allow-degraded` does not help) |
 //! | sandbox level `best_effort` | host state `enforced` or `partial` | refused, or degraded with `--allow-degraded` |
 //! | sandbox level `not_needed` | always | — |
 //! | `kernel.landlock` | Landlock usable (ABI >= 1) | refused, never overridable |
-//! | `kernel.cgroup_v2` | cgroup v2 root delegated | refused, or degraded with `--allow-degraded` |
-//! | `kernel.user_namespaces` | unprivileged user namespaces known available | refused, or degraded with `--allow-degraded` |
+//! | `kernel.cgroup_v2` | cgroup v2 root delegated | refused, never overridable |
+//! | `kernel.user_namespaces` | unprivileged user namespaces known available | refused, never overridable |
 //! | `dod_ebpf` | never (the runner has no DoD eBPF monitor) | refused, never overridable |
 //!
-//! `required` means the dimension must actually be enforced by some backend
-//! — fully or partially (e.g. bwrap's mount isolation, which cannot separate
-//! read from execute and so reports the filesystem as `partial`). A host
-//! state of `not_enforced` or `unsupported` refuses it, fail-closed. The
-//! difference to `best_effort` is only the override: a `best_effort` gap may
-//! be accepted degraded, a `required` one never. A stricter "Strict =
-//! `enforced` only" level may come later.
+//! Partial enforcement only satisfies best-effort dimensions. Explicit
+//! kernel requirements remain mandatory even with degraded startup enabled.
 //!
 //! The host side is the strongest state *any* backend reaches
 //! ([`HostReport::best_report`]): an upper bound, which is exactly what a
@@ -196,6 +191,37 @@ fn findings(req: &ExecutionRequirements, host: &HostReport) -> Vec<AdmissionFind
         }
     }
 
+    // A per-dimension maximum may describe different backends. Check that
+    // one Linux candidate can cover all mandatory dimensions together.
+    // This remains a prediction. The launcher must enforce its own route.
+    if host.target_os == "linux"
+        && dimensions.iter().any(|(_, level, _)| *level == RequirementLevel::Required)
+        && dimensions.iter().all(|(_, level, state)| *level != RequirementLevel::Required
+            || *state == EnforcementState::Enforced)
+    {
+        use harw_job_runtime::{BackendKind, predicted_dimensions};
+        let candidates = [
+            (BackendKind::LandlockTrampoline, host.landlock.usable_abi().is_some()),
+            (BackendKind::BwrapTrampoline, host.bwrap_available && host.user_namespaces == Some(true)),
+        ];
+        let complete = candidates.into_iter().any(|(kind, available)| {
+            let prediction = predicted_dimensions(kind, host, host.cgroup_v2_delegated);
+            available && dimensions.iter().all(|(name, level, _)| {
+                *level != RequirementLevel::Required
+                    || prediction.contains(&(*name, EnforcementState::Enforced))
+            })
+        });
+        if !complete {
+            out.push(AdmissionFinding {
+                item: "sandbox.backend".into(),
+                required: "one backend for all mandatory dimensions".into(),
+                available: "unproven".into(),
+                overridable: false,
+                message: "no single backend covers all mandatory sandbox dimensions".into(),
+            });
+        }
+    }
+
     if req.kernel.landlock && host.landlock.usable_abi().is_none() {
         let available = format!(
             "abi {}, lsm {}",
@@ -218,14 +244,13 @@ fn findings(req: &ExecutionRequirements, host: &HostReport) -> Vec<AdmissionFind
             overridable: false,
         });
     }
-    if req.kernel.cgroup_v2 && !host.cgroup_v2_delegated {
+    if (req.kernel.cgroup_v2 || req.resources.needs_cgroup()) && !host.cgroup_v2_delegated {
         out.push(AdmissionFinding {
             item: "kernel.cgroup_v2".to_owned(),
             required: "true".to_owned(),
             available: "not delegated".to_owned(),
-            overridable: true,
-            message: "kernel cgroup_v2: memory/pids limits need a delegated cgroup v2 root, \
-                      this host has none (limits fall back to rlimits)"
+            overridable: false,
+            message: "kernel cgroup_v2: no delegated cgroup v2 root"
                 .to_owned(),
         });
     }
@@ -238,7 +263,7 @@ fn findings(req: &ExecutionRequirements, host: &HostReport) -> Vec<AdmissionFind
             item: "kernel.user_namespaces".to_owned(),
             required: "true".to_owned(),
             available: available.to_owned(),
-            overridable: true,
+            overridable: false,
             message: format!(
                 "kernel user_namespaces: unprivileged user namespaces are {available} on this host"
             ),
@@ -274,7 +299,7 @@ fn sandbox_finding(
 ) -> Option<AdmissionFinding> {
     let (met, needs, overridable) = match level {
         RequirementLevel::NotNeeded => return None,
-        RequirementLevel::Required => (enforced_at_all(state), "enforced or partial", false),
+        RequirementLevel::Required => (matches!(state, EnforcementState::Enforced), "enforced", false),
         RequirementLevel::BestEffort => (enforced_at_all(state), "enforced or partial", true),
     };
     if met {
@@ -471,9 +496,18 @@ pub fn run_requirements(
     let (artifact, bundle) = load()?;
     let agent = harw_runtime::EmbeddedAgent::from_bundle(bundle, &artifact)
         .map_err(RunnerError::Runtime)?;
+    crate::verify::check_linked_tools(&agent)?;
     let ir = agent.root_ir();
     let host = HostReport::probe();
     let mut verdict = Verdict::evaluate(&ir.requirements, &host, allow_degraded);
+    if ir.launch_contract.is_some_and(|policy| policy.needs_enforced_launch()) {
+        verdict.admitted = false;
+        verdict.missing.push(AdmissionFinding {
+            item: "launch_contract".into(), required: "enforced".into(),
+            available: "unverified".into(), overridable: false,
+            message: "no attested process launch owner".into(),
+        });
+    }
     let transport = agent.transport();
     if let Err(error) = harw_runtime::deployment::admit_deployed_local_transport(transport) {
         verdict.admitted = false;
@@ -605,12 +639,27 @@ mod tests {
     }
 
     #[test]
-    fn test_required_vs_partial_is_admitted() -> TestResult {
-        // bwrap reports the filesystem `partial` (no read/execute split):
-        // that is still enforcement, so `required` is met, not degraded.
+    fn aggregate_report_cannot_substitute_for_one_backend() -> TestResult {
+        let mut host = host_with(SandboxReport::uniform(EnforcementState::Enforced));
+        let mut req = sandbox(RequirementLevel::Required);
+        req.sandbox.network = RequirementLevel::Required;
+        for state in [None, Some(false)] {
+            host.bwrap_available = true;
+            host.user_namespaces = state;
+            let result = refused(check(&req, &host, true))?;
+            assert_eq!(result.missing[0].item, "sandbox.backend");
+        }
+        host.user_namespaces = Some(true);
+        assert!(check(&req, &host, false).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_required_vs_partial_is_refused() -> TestResult {
         let host = host_with(SandboxReport::uniform(EnforcementState::Partial));
-        let report = check(&sandbox(RequirementLevel::Required), &host, false)?;
-        assert!(!report.is_degraded());
+        for allow in [true, false] {
+            refused(check(&sandbox(RequirementLevel::Required), &host, allow))?;
+        }
         Ok(())
     }
 
@@ -691,6 +740,22 @@ mod tests {
     }
 
     #[test]
+    fn android_target_survives_ir_and_requires_an_android_host() -> TestResult {
+        let req = ExecutionRequirements {
+            targets: vec![TargetSpec::from_triple("aarch64-linux-android").ok_or("target")?],
+            ..ExecutionRequirements::default()
+        };
+        let mut host = empty_host();
+        host.target_os = "android".to_owned();
+        host.target_arch = "aarch64".to_owned();
+        check(&req, &host, false)?;
+        host.target_os = "linux".to_owned();
+        let refusal = refused(check(&req, &host, true))?;
+        assert!(refusal.missing.iter().any(|f| f.item == "target" && !f.overridable));
+        Ok(())
+    }
+
+    #[test]
     fn test_target_mismatch_is_refused() -> TestResult {
         let host = host_with(SandboxReport::uniform(EnforcementState::Enforced));
         let req = ExecutionRequirements {
@@ -744,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_landlock_is_hard_and_cgroup_is_soft() -> TestResult {
+    fn test_kernel_demands_cannot_be_overridden() -> TestResult {
         let mut host = host_with(SandboxReport::uniform(EnforcementState::Enforced));
         host.landlock = HostLandlock {
             lsm_active: Some(false),
@@ -771,9 +836,14 @@ mod tests {
             ..ExecutionRequirements::default()
         };
         refused(check(&cgroup, &host, false))?;
-        let report = check(&cgroup, &host, true)?;
-        let finding = report.degraded.first().ok_or("one degraded item")?;
-        assert_eq!(finding.item, "kernel.cgroup_v2");
+        let refusal = refused(check(&cgroup, &host, true))?;
+        assert_eq!(refusal.missing[0].item, "kernel.cgroup_v2");
+        for state in [None, Some(false)] {
+            host.user_namespaces = state;
+            let mut required = ExecutionRequirements::default();
+            required.kernel.user_namespaces = true;
+            refused(check(&required, &host, true))?;
+        }
         Ok(())
     }
 

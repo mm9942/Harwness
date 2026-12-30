@@ -3255,6 +3255,7 @@ dependencies = [
  "harw-completions",
  "harw-config",
  "harw-context",
+ "harw-context-ledger",
  "harw-core",
  "harw-dod-client",
  "harw-dod-encrypt",
@@ -3279,6 +3280,8 @@ dependencies = [
  "harw-mcp-server",
  "harw-memory",
  "harw-model-catalog",
+ "harw-native-model",
+ "harw-native-model-bridge",
  "harw-node-listener",
  "harw-node-transport",
  "harw-oauth",
@@ -3309,8 +3312,10 @@ dependencies = [
  "harw-tailscale",
  "harw-terminal",
  "harw-tool-doc",
+ "harw-tool-frontend",
  "harw-tool-hosts",
  "harw-tool-lens",
+ "harw-tool-python",
  "harw-tool-remote",
  "harw-tool-web",
  "harw-tools",
@@ -4204,6 +4209,7 @@ name = "harw-explorer"
 version = "0.11.0"
 dependencies = [
  "globset",
+ "harw-digest",
  "harw-fsutil",
  "ignore",
  "infer",
@@ -4231,6 +4237,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "harw-frontend-ir"
+version = "0.0.0"
 
 [[package]]
 name = "harw-fsutil"
@@ -4450,6 +4460,7 @@ version = "0.11.0"
 dependencies = [
  "cap-std",
  "fs4",
+ "harw-fsutil",
  "harw-job-core",
  "harw-types",
  "jiff 0.2.37",
@@ -4852,6 +4863,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-native-model"
+version = "0.11.0"
+dependencies = [
+ "harw-digest",
+]
+
+[[package]]
+name = "harw-native-model-bridge"
+version = "0.11.0"
+dependencies = [
+ "harw-context-ledger",
+ "harw-core",
+ "harw-digest",
+ "harw-extension-api",
+ "harw-job-runtime",
+ "harw-memory",
+ "harw-native-model",
+ "harw-plan",
+ "harw-plan-bridge",
+ "harw-types",
+ "tempfile",
+ "time",
+ "tokio",
+]
+
+[[package]]
 name = "harw-netsec"
 version = "0.11.0"
 dependencies = [
@@ -5112,8 +5149,10 @@ name = "harw-plan"
 version = "0.11.0"
 dependencies = [
  "fs4",
+ "harw-fsutil",
  "harw-macros",
  "harw-types",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "tempfile",
@@ -5445,6 +5484,7 @@ dependencies = [
  "harw-tool-fs",
  "harw-tool-job",
  "harw-tool-plan",
+ "harw-tool-python",
  "harw-tool-remote",
  "harw-tool-shell",
  "harw-tools",
@@ -5945,6 +5985,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-tool-frontend"
+version = "0.11.0"
+dependencies = [
+ "harw-browser",
+ "harw-extension-api",
+ "harw-frontend-ir",
+ "harw-job-core",
+ "harw-job-runtime",
+ "harw-job-store",
+ "harw-knowledge",
+ "harw-protocol",
+ "harw-session-store",
+ "harw-tools",
+ "harw-types",
+ "jiff 0.2.37",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harw-tool-fs"
 version = "0.11.0"
 dependencies = [
@@ -6127,6 +6187,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-tool-python"
+version = "0.11.0"
+dependencies = [
+ "harw-authority",
+ "harw-extension-api",
+ "harw-job-core",
+ "harw-job-runtime",
+ "harw-job-store",
+ "harw-knowledge",
+ "harw-protocol",
+ "harw-python-core",
+ "harw-session-store",
+ "harw-tools",
+ "harw-types",
+ "jiff 0.2.37",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "harw-tool-remote"
 version = "0.11.0"
 dependencies = [
@@ -6263,6 +6343,7 @@ dependencies = [
  "harw-extension-api",
  "harw-fsutil",
  "harw-home",
+ "harw-job-core",
  "harw-lens-types",
  "harw-macros",
  "harw-media",
@@ -6271,6 +6352,7 @@ dependencies = [
  "harw-operations",
  "harw-ops",
  "harw-plan",
+ "harw-plan-bridge",
  "harw-protocol",
  "harw-provider",
  "harw-registry-defaults",

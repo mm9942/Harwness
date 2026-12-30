@@ -936,3 +936,126 @@ fn test_driver_005_invalid_verify_command() -> TestResult {
     assert_eq!(diagnostic.path.as_deref(), Some("work_driver.verify[0]"));
     Ok(())
 }
+
+#[test]
+fn context_alias_binds_program_and_preserves_inline_values() -> TestResult {
+    let library = ContextProgramLibrary::from_builtin_sources(&[("p", PROGRAM)])?;
+    for name in ["context", "context_program"] {
+        let files = [target_file(&agent("", &format!(
+            "[{name}]\nprogram = 'p'\ncontext_policy = 'tight'\nmust_include = ['history.tail']\nexclude = ['other']"
+        )))];
+        let ir = compile_agent(
+            &DefinitionId::parse(TARGET)?,
+            &LowerSources::new(&files).with_context_programs(&library),
+            OffsetDateTime::UNIX_EPOCH,
+        ).map_err(ctx("lower aliased context"))?;
+        assert_eq!(ir.context.program.as_deref(), Some("p"));
+        assert_eq!(ir.context.program_id.as_deref(), Some("harwness.context.p@1"));
+        assert_eq!(ir.context.policy.as_deref(), Some("tight"));
+        assert_eq!(ir.context.must_include, ["history.tail"]);
+        assert_eq!(ir.context.exclude, ["other"]);
+        assert_eq!(ir.context.deferred, ["plan.current"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn context_alias_rejects_missing_library_and_unknown_binding() -> TestResult {
+    let library = ContextProgramLibrary::from_builtin_sources(&[("p", PROGRAM)])?;
+    let files = [target_file(&agent("", "[context_program]\nprogram = 'missing'"))];
+    for available in [None, Some(&library)] {
+        let diagnostics = run_with(&files, available, None)?;
+        let error = expect(&diagnostics, "HARW-CTX-001")?;
+        assert_eq!(error.path.as_deref(), Some("context_program.program"));
+        assert!(diagnostics.has_errors());
+    }
+    Ok(())
+}
+
+#[test]
+fn context_binding_rejects_malformed_values_before_rewrite() -> TestResult {
+    let library = ContextProgramLibrary::from_builtin_sources(&[("p", PROGRAM)])?;
+    for name in ["context", "context_program"] {
+        for (invalid, field) in [
+            ("policy = 2", "policy"),
+            ("context_policy = false", "context_policy"),
+            ("must_include = 'all'", "must_include"),
+            ("must_include = ['ok', 2]", "must_include[1]"),
+            ("exclude = 42", "exclude"),
+            ("exclude = [false]", "exclude[0]"),
+        ] {
+            let text = agent("", &format!("[{name}]\nprogram = 'p'\n{invalid}"));
+            let diagnostics = run_with(&[target_file(&text)], Some(&library), None)?;
+            let error = expect(&diagnostics, "HARW-PARSE-003")?;
+            assert_eq!(error.path, Some(format!("{name}.{field}")));
+            assert!(diagnostics.has_errors());
+        }
+        let text = agent("", &format!("[{name}]\nprogram = 9"));
+        expect_one(&[target_file(&text)], "HARW-PARSE-003")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn context_binding_rejects_conflicting_aliases() -> TestResult {
+    for body in [
+        "[context]\nprogram = 'p'\n[context_program]\nprogram = 'p'",
+        "[context_program]\npolicy = 'one'\ncontext_policy = 'two'",
+    ] {
+        expect_one(&[target_file(&agent("", body))], "HARW-SCHEMA-005")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn launch_contract_is_typed_and_cannot_reduce_inferred_limits() -> TestResult {
+    use harw_agent_dsl::ir_v2::{ExecutionRequirements, RequirementLevel};
+    for dimension in ["filesystem", "network", "no_new_privs", "capabilities", "resource_limits"] {
+        for value in ["required", "best_effort"] {
+            let body = format!("[requires]\n{dimension} = '{value}'");
+            let files = [target_file(&agent("", &body))];
+            let ir = compile_agent(&DefinitionId::parse(TARGET)?, &LowerSources::new(&files),
+                OffsetDateTime::UNIX_EPOCH).map_err(ctx("launch contract"))?;
+            let policy = ir.launch_contract.ok_or(TestError::Missing("launch contract"))?;
+            assert_eq!(policy.needs_enforced_launch(), value == "required");
+            assert!(ir.verify_snapshot());
+        }
+    }
+    for bad in ["", "network = true", "network = 'unknown'", "filesystem = 'not_needed'",
+                "memory_max_bytes = 0", "pids_max = -1", "pids_max = '10'", "unknown = 3"] {
+        let files = [target_file(&agent("", &format!("[requires]\n{bad}")))];
+        assert!(run(&files)?.has_errors(), "{bad}");
+    }
+    let files = [target_file(&agent("", "[requires]\nnetwork = 'best_effort'\npids_max = 4\nmemory_max_bytes = 8192"))];
+    let ir = compile_agent(&DefinitionId::parse(TARGET)?, &LowerSources::new(&files),
+        OffsetDateTime::UNIX_EPOCH).map_err(ctx("limits"))?;
+    let policy = ir.launch_contract.ok_or(TestError::Missing("limits"))?;
+    let mut derived = ExecutionRequirements::default();
+    derived.sandbox.network = RequirementLevel::Required;
+    derived.resources.pids_max = Some(2);
+    policy.strengthen(&mut derived);
+    assert_eq!(derived.sandbox.network, RequirementLevel::Required);
+    assert_eq!(derived.resources.pids_max, Some(2));
+    assert_eq!(derived.resources.memory_max_bytes, Some(8192));
+    assert!(derived.kernel.cgroup_v2);
+    assert_eq!(derived.sandbox.resource_limits, RequirementLevel::Required);
+    let mut weakened = ir;
+    weakened.requirements.resources.pids_max = None;
+    assert!(!weakened.with_snapshot().has_valid_binding(TARGET));
+    Ok(())
+}
+
+#[test]
+fn derived_grants_cannot_hide_inside_pass_on_tools() -> TestResult {
+    for body in [
+        "grant_distribution = 'issue_derived'", "grant_distribution = 'distribute_derived'",
+        "grant_distribution = 'appoint_supervisor'", "grant_distribution = true",
+        "pass_on_tools = ['agent.grant']", "pass_on_tools = ['*']",
+    ] {
+        let files = [target_file(&agent("", &format!("[delegation]\n{body}")))];
+        assert!(run(&files)?.has_errors(), "{body}");
+    }
+    let files = [target_file(&agent("", "[delegation]\ngrant_distribution = 'worker_execution'"))];
+    assert!(!run(&files)?.has_errors());
+    Ok(())
+}

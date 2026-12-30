@@ -69,6 +69,8 @@ use harw_tools::{FunctionToolSpec, Permission};
 use serde::Deserialize;
 
 use crate::memory_tools::{ToolMemory, guarded};
+mod density_delivery;
+pub use density_delivery::{WorkbenchDensityDelivery,WorkbenchDensityDeliveryTracker};
 
 /// Name des Notiz-Werkzeugs.
 pub const WORKBENCH_NOTE: &str = "workbench.note";
@@ -555,6 +557,7 @@ fn execute_show(
 pub struct WorkbenchContextProvider {
     store: Arc<KnowledgeStore>,
     memory: Option<ToolMemory>,
+    density_delivery: Option<Arc<WorkbenchDensityDeliveryTracker>>,
 }
 
 impl WorkbenchContextProvider {
@@ -564,6 +567,7 @@ impl WorkbenchContextProvider {
         Self {
             store,
             memory: None,
+            density_delivery: None,
         }
     }
 
@@ -573,6 +577,27 @@ impl WorkbenchContextProvider {
     pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
         self.memory = memory;
         self
+    }
+
+    /// Installed only by an explicitly selected original-session owner.
+    /// The mailbox records the accepted context revision, not source access
+    /// permission, raw Workbench content, or a model decision.
+    pub fn with_density_delivery_tracker(mut self, tracker:Arc<WorkbenchDensityDeliveryTracker>)->Self {
+        self.density_delivery=Some(tracker);
+        self
+    }
+
+    /// Return only the guarded session projection identity. This stricter
+    /// entry point always requires an explicitly bound project memory.
+    pub fn checked_session_revision(
+        &self, session: &harw_types::SessionId,
+    ) -> Option<harw_types::ContentDigest> {
+        let memory = self.memory.as_ref()?;
+        memory.check_knowledge_read(&self.store).ok()?;
+        let scope = WorkbenchScope::Session(session.as_str().to_owned());
+        let snapshot = workbench::read_context_snapshot(&self.store, &scope).ok()?;
+        memory.check_knowledge_read(&self.store).ok()?;
+        Some(snapshot.revision())
     }
 
     /// Ob die Workbench der Sitzung jetzt gelesen werden darf.
@@ -624,6 +649,28 @@ impl ContextProvider for WorkbenchContextProvider {
         }
     }
 
+    fn observes_context_response(&self)->bool { self.density_delivery.as_ref().is_some_and(|tracker|tracker.is_active()) }
+
+    fn begin_context_response(&self,session:&harw_types::SessionId,turn:&harw_types::TurnId,
+        round:&harw_types::ItemId) {
+        if let Some(tracker)=&self.density_delivery {
+            tracker.begin(session,turn,round);
+        }
+    }
+
+    fn observe_context_response(&self,request:&ContextReadRequest<'_>,round:&harw_types::ItemId,
+        revision:harw_types::ContentDigest,admitted:&[ContextOutput]) {
+        let Some(tracker)=&self.density_delivery else { return; };
+        let Some(memory)=&self.memory else { return; };
+        // Core already matched the unique actually selected output and
+        // checked the source revision. Bind its witness to this exact
+        // isolated project. The local worker must independently hold a
+        // live ticket and verify the full strict source before consuming it.
+        let Ok(project)=memory.native_workbench_origin(&self.store) else { return; };
+        if !tracker.project_matches(&project) { return; }
+        tracker.observe(&request.input.session_id,&request.input.turn_id,round,revision,admitted);
+    }
+
     fn context_reusable_across_turns(&self) -> bool {
         true
     }
@@ -671,7 +718,8 @@ impl ContextProvider for WorkbenchContextProvider {
 /// Kern von [`WorkbenchContextProvider`] (testbar ohne Laufzeit).
 fn workbench_context_fragment(store: &KnowledgeStore, session_id: &str) -> Option<ContextFragment> {
     let scope = WorkbenchScope::Session(session_id.to_owned());
-    let bench = match workbench::load(store, &scope) {
+    let bench = match workbench::read_context_snapshot(store, &scope)
+        .and_then(|snapshot|snapshot.into_workbench(scope)) {
         Ok(bench) => bench,
         Err(error) => {
             tracing::debug!(%error, "workbench.context.load_failed");
@@ -1164,6 +1212,9 @@ mod tests {
         let count = || calls.lock().map(|calls| *calls).unwrap_or(usize::MAX);
 
         let garden = world.memory("garden")?;
+        let session = harw_types::SessionId::from_str("s");
+        let unbound = WorkbenchContextProvider::new(Arc::clone(&own));
+        assert!(unbound.checked_session_revision(&session).is_none());
         let wrong = error_of(note(&shared, garden.clone()))?;
         assert!(wrong.contains("gehört nicht"), "{wrong}");
         assert_eq!(count(), 0);
@@ -1180,6 +1231,7 @@ mod tests {
             let provider = WorkbenchContextProvider::new(Arc::clone(store))
                 .with_project_memory(Some(garden.clone()));
             assert_eq!(provider.readable(), !refused);
+            assert_eq!(provider.checked_session_revision(&session).is_some(), !refused);
         }
 
         write_fact(

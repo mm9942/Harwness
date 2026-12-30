@@ -5,7 +5,7 @@
 //! - [`FsWriteExecutor`]: implementiert [`ToolExecutor`]; schreibt eine Datei in
 //!   den Workspace. Prüft `WriteWorkspace`-Permission, lehnt geschützte Pfade
 //!   ab, öffnet das Elternverzeichnis symlinkfrei unterhalb der
-//!   Workspace-Wurzel und schreibt atomar über [`harw_fsutil::write_atomic`].
+//!   Workspace-Wurzel und schreibt atomar über [`harw_fsutil::write_atomic_at_checked`].
 //!
 //! # Sicherheitsregeln (W1-02)
 //! - **Geschützte Pfade:** jede Pfadkomponente `.git` oder `.harw`
@@ -13,15 +13,10 @@
 //!   `.git/config` führen sonst Code auf dem Host aus, `.harw/` ist die
 //!   repo-lokale Konfigurationsebene.
 //! - **Elternverzeichnis:** wird mit `open_beneath` geöffnet (kein Pfadglied
-//!   darf ein Symlink sein) und `write_atomic` über `/proc/self/fd/<fd>`
-//!   übergeben, sodass ein nachträglicher Tausch eines Verzeichnisses gegen
-//!   einen Symlink den Schreibort nicht mehr umlenkt (Rückfall ohne `/proc`:
-//!   Pfad unter der Wurzel mit dokumentiertem Restfenster, siehe
-//!   `tree`-Modul).
-//! - **Zielname:** ein Symlink am Ziel wird ersetzt, nie gefolgt. Rechte-Bits
-//!   werden nur von einer vorhandenen **regulären** Datei übernommen
-//!   (`lstat`, `& 0o777`), nie vom Ziel eines Symlinks; neue Dateien erhalten
-//!   `0644`.
+//!   darf ein Symlink sein). Tempdatei, Rename und Sync verwenden genau
+//!   diesen Deskriptor. Abbruch und Zielzustand werden vor dem Rename geprüft.
+//! - **Zielname:** bereits aufgelöste reguläre Datei oder fehlender Eintrag.
+//!   Die Rechte einer ersetzten Datei bleiben erhalten, neue erhalten `0644`.
 //! - Elternverzeichnisse werden nicht angelegt.
 //!
 //! # Schlüsseltypen
@@ -38,18 +33,77 @@ use crate::error::FsToolError;
 use crate::symlink::resolve_for_write;
 use crate::tree::{Workspace, normalize_relative};
 use harw_authority::Permission;
-use harw_fsutil::{AtomicWriteOptions, write_atomic};
+use harw_fsutil::{
+    AtomicWriteOptions, AtomicWriteOutcome, EntryType, entry_type_at, write_atomic_at_checked,
+};
 use harw_tools::{
     ToolCall, ToolOutput,
     error::ToolsError,
     executor::{ToolExecutionContext, ToolExecutor, ToolExecutorFuture},
 };
 use serde::Deserialize;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path};
 
 /// Rechte-Bits neu angelegter Dateien (unabhängig vom `umask`).
 const NEW_FILE_MODE: u32 = 0o644;
+
+/// A local preimage check for legacy workspace-wide writes. This cannot make
+/// concurrent topology changes impossible, so exact ceilings remain refused.
+pub(crate) fn publish_workspace_file(
+    ctx: &ToolExecutionContext,
+    relative: &Path,
+    parent: &std::fs::File,
+    expected: Option<&std::fs::Metadata>,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use harw_tools::sandbox_guard::check_file_publication;
+    use std::io::{Error, ErrorKind};
+
+    let Some((name, parent_rel)) = relative.file_name().zip(relative.parent()) else {
+        return Err(Error::new(ErrorKind::InvalidInput, "missing target"));
+    };
+    let changed = || Error::new(ErrorKind::PermissionDenied, "write target changed");
+    let authorize = || {
+        check_file_publication(ctx, relative)
+            .map_err(|reason| Error::new(ErrorKind::PermissionDenied, reason))
+    };
+    let verify = || {
+        let workspace = Workspace::open_strict(ctx.sandbox().workspace().canonical_root())?;
+        let live = workspace.open_dir(parent_rel)?.metadata()?;
+        let held = parent.metadata()?;
+        if (live.dev(), live.ino()) != (held.dev(), held.ino()) {
+            return Err(changed());
+        }
+        match (expected, entry_type_at(parent.as_fd(), Path::new(name))?) {
+            (None, None) => {}
+            (Some(old), Some(EntryType::File)) if old.is_file() => {
+                let path = workspace.dir_path(parent, parent_rel).join(name);
+                let now = std::fs::symlink_metadata(path)?;
+                let identity = |m: &std::fs::Metadata| (
+                    m.dev(), m.ino(), m.mode(), m.len(), m.ctime(), m.ctime_nsec(),
+                    m.mtime(), m.mtime_nsec(),
+                );
+                if identity(old) != identity(&now) {
+                    return Err(changed());
+                }
+            }
+            _ => return Err(changed()),
+        }
+        authorize()
+    };
+    authorize()?;
+    verify()?;
+    let mode = expected.map_or(NEW_FILE_MODE, |old| old.permissions().mode() & 0o777);
+    match write_atomic_at_checked(
+        parent.as_fd(), name, bytes, AtomicWriteOptions::with_mode(mode), verify,
+    )? {
+        AtomicWriteOutcome::Committed => Ok(()),
+        AtomicWriteOutcome::DurabilityUncertain(error) =>
+            Err(Error::other(format!("replacement visible, durability uncertain: {error}"))),
+    }
+}
 
 /// R18 F7: Lenkungssatz für die Modellbeschreibung von `fs.write`.
 ///
@@ -212,7 +266,7 @@ impl FsWriteExecutor {
         };
 
         // Elternverzeichnis symlinkfrei öffnen (legt nichts an).
-        let workspace = match Workspace::open(ctx.sandbox().workspace().canonical_root()) {
+        let workspace = match Workspace::open_strict(ctx.sandbox().workspace().canonical_root()) {
             Ok(workspace) => workspace,
             Err(err) => return Ok(ToolOutput::error(FsToolError::Io(err).to_string())),
         };
@@ -226,22 +280,15 @@ impl FsWriteExecutor {
                 )));
             }
         };
-        // Solange `parent` offen ist, bezeichnet dieser Pfad genau das geöffnete
-        // Verzeichnis (`/proc/self/fd/<fd>`).
         let target = workspace.dir_path(&parent, parent_rel).join(name);
-
-        // Rechte nur von einer vorhandenen regulären Datei übernehmen (lstat).
-        let mode = match std::fs::symlink_metadata(&target) {
-            Ok(meta) if meta.file_type().is_file() => meta.permissions().mode() & 0o777,
-            _ => NEW_FILE_MODE,
+        let expected = match std::fs::symlink_metadata(target) {
+            Ok(meta) => Some(meta),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Ok(ToolOutput::error(FsToolError::Io(error).to_string())),
         };
-
-        // Atomar über Tempdatei + rename; ein Ziel-Symlink wird ersetzt.
         let byte_count = args.content.len();
-        match write_atomic(
-            &target,
-            args.content.as_bytes(),
-            AtomicWriteOptions::with_mode(mode),
+        match publish_workspace_file(
+            ctx, &relative, &parent, expected.as_ref(), args.content.as_bytes(),
         ) {
             Ok(()) => Ok(ToolOutput::text(format!(
                 "wrote {byte_count} bytes to {}",
@@ -389,6 +436,36 @@ mod tests {
             name: harw_tools::spec::ToolName::new("fs.write"),
             arguments: args,
         }
+    }
+
+    #[test]
+    fn publication_rejects_stop_and_replaced_parent_or_target() -> TestResult {
+        use harw_types::cancel::{CancelReason, CancelToken};
+
+        let fixture = Fixture::new()?;
+        let stop = CancelToken::new();
+        let active = fixture.ctx(vec![Permission::WriteWorkspace])?.with_cancel(stop.clone());
+        let relative = Path::new("out/file");
+        fs::create_dir(fixture.ws.join("out"))?;
+        let workspace = Workspace::open(&fixture.ws)?;
+        let parent = workspace.open_dir(Path::new("out"))?;
+        let path = fixture.ws.join(relative);
+        fs::write(&path, "before")?;
+        let before = fs::metadata(&path)?;
+        fs::write(&path, "changed")?;
+        assert!(publish_workspace_file(&active, relative, &parent, Some(&before), b"x").is_err());
+        assert!(publish_workspace_file(&active, relative, &parent, None, b"x").is_err());
+        assert_eq!(fs::read_to_string(&path)?, "changed");
+        let current = fs::metadata(&path)?;
+        stop.cancel(CancelReason::LeaseLost);
+        assert!(publish_workspace_file(&active, relative, &parent, Some(&current), b"x").is_err());
+        let restarted = fixture.ctx(vec![Permission::WriteWorkspace])?;
+        fs::rename(fixture.ws.join("out"), fixture.ws.join("moved"))?;
+        fs::create_dir(fixture.ws.join("out"))?;
+        assert!(publish_workspace_file(&restarted, relative, &parent, Some(&current), b"x").is_err());
+        assert_eq!(fs::read_to_string(fixture.ws.join("moved/file"))?, "changed");
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]

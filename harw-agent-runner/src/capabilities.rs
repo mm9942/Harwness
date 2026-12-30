@@ -23,7 +23,7 @@ use serde::Serialize;
 use harw_agent_artifact::{FORMAT_VERSION, TRANSPORT_MANIFEST_VERSION};
 use harw_agent_dsl::AGENT_IR_SCHEMA;
 use harw_agent_dsl::ir_v2::{
-    PERSONA_FIELDS_IR_CAPABILITY, PERSONA_IR_CAPABILITY, SELECTION_IR_CAPABILITY,
+    BOUND_AGENT_IR_CAPABILITY, PERSONA_FIELDS_IR_CAPABILITY, PERSONA_IR_CAPABILITY, SELECTION_IR_CAPABILITY,
 };
 use harw_job_runtime::{HostReport, SandboxReport};
 
@@ -33,7 +33,7 @@ pub const CAPABILITIES_SCHEMA: &str = "harwness.agent-runner.capabilities/v1";
 
 /// The child-process protocol this runner speaks (mirrors
 /// `harw_agent_compiler::backend::runner::CHILD_PROTOCOL`).
-pub const CHILD_PROTOCOL: &str = "harwness.agent-child/v1";
+pub const CHILD_PROTOCOL: &str = crate::child_protocol::PROTOCOL_VERSION;
 
 /// This crate's version (`CARGO_PKG_VERSION`), reported as `runner_version`.
 pub const RUNNER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -94,6 +94,7 @@ fn enabled(feature: &str) -> bool {
         "tool-obsidian" => cfg!(feature = "tool-obsidian"),
         "tool-plan" => cfg!(feature = "tool-plan"),
         "tool-process" => cfg!(feature = "tool-process"),
+        "tool-python-plan" => cfg!(feature = "tool-python-plan"),
         "tool-shell" => cfg!(feature = "tool-shell"),
         "tool-sudo" => cfg!(feature = "tool-sudo"),
         "tool-sys" => cfg!(feature = "tool-sys"),
@@ -113,8 +114,12 @@ fn enabled(feature: &str) -> bool {
 /// the host at run time from `std::env::consts` instead.
 #[must_use]
 pub fn host_target() -> String {
-    let arch = std::env::consts::ARCH;
-    match std::env::consts::OS {
+    target_triple(std::env::consts::ARCH, std::env::consts::OS)
+}
+
+fn target_triple(arch: &str, os: &str) -> String {
+    match os {
+        "android" => format!("{arch}-linux-android"),
         "linux" => format!("{arch}-unknown-linux-gnu"),
         "macos" => format!("{arch}-apple-darwin"),
         "windows" => format!("{arch}-pc-windows-msvc"),
@@ -156,6 +161,7 @@ fn capabilities() -> Capabilities {
                 PERSONA_IR_CAPABILITY,
                 PERSONA_FIELDS_IR_CAPABILITY,
                 SELECTION_IR_CAPABILITY,
+                BOUND_AGENT_IR_CAPABILITY,
             ])
             .collect(),
         child_protocol: Some(CHILD_PROTOCOL),
@@ -182,6 +188,12 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn android_uses_the_compilers_runner_directory_spelling() {
+        assert_eq!(target_triple("aarch64", "android"), "aarch64-linux-android");
+        assert_eq!(target_triple("aarch64", "linux"), "aarch64-unknown-linux-gnu");
+    }
 
     #[test]
     fn test_renders_valid_json_with_the_expected_schema() -> TestResult {
@@ -246,6 +258,7 @@ mod tests {
             PERSONA_IR_CAPABILITY,
             PERSONA_FIELDS_IR_CAPABILITY,
             SELECTION_IR_CAPABILITY,
+            BOUND_AGENT_IR_CAPABILITY,
         ] {
             let announced = parsed
                 .features
@@ -289,6 +302,7 @@ mod tests {
                         | "tool-obsidian"
                         | "tool-plan"
                         | "tool-process"
+                        | "tool-python-plan"
                         | "tool-shell"
                         | "tool-sudo"
                         | "tool-sys"

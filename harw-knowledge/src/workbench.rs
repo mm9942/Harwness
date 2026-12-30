@@ -71,6 +71,8 @@ use harw_types::ContentDigest;
 pub mod assistant;
 /// Research topics kept inside the same private notebook.
 pub mod topic;
+/// Strict local session density projection; not a new source grant.
+pub mod density_projection;
 
 /// Serialisiert die Read-Modify-Write-Zyklen dieses Moduls prozessweit.
 static WORKBENCH_LOCK: Mutex<()> = Mutex::new(());

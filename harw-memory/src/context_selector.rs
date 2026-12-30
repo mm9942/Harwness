@@ -11,7 +11,7 @@
 //! (`short_term::ShortTermMemory`) und epistemische Signals
 //! (`epistemic::EpistemicSignal`) zu einem einzigen, rollen-gewichteten
 //! `SelectionResult` pro Turn. Es delegiert das eigentliche Rendering an
-//! `context_policy::render_turn_context` und führt selbst nur die
+//! `context_policy::render_turn_context_with_stm` und führt selbst nur die
 //! Signals-Filterung und das rollen-spezifische Capping durch.
 //!
 //! # Schlüsseltypen
@@ -235,7 +235,7 @@ pub struct SelectionResult {
 ///
 /// 1. STM auf `salience >= min_stm_salience` filtern und den gefilterten STM
 ///    mit dem Policy-Budget rendern; HOT und WARM via
-///    `context_policy::render_turn_context` laden → `base`.
+///    `context_policy::render_turn_context_with_stm` laden → `base`.
 /// 2. `signals` nach `promotion_score().total() >= min_promotion_score` filtern
 ///    (nur wenn `min_promotion_score` gesetzt ist).
 /// 3. `signals` nach `!is_expired(now)` und
@@ -257,7 +257,7 @@ pub struct SelectionResult {
 /// `Ok(SelectionResult)` mit gefülltem `base` und nach Score sortierten Signals.
 ///
 /// # Fehler
-/// - [`crate::error::MemoryError::Io`]: Lesefehler in HOT oder WARM (aus `render_turn_context`).
+/// - [`crate::error::MemoryError::Io`]: Lesefehler in HOT oder WARM (aus `render_turn_context_with_stm`).
 /// - [`crate::error::MemoryError::TierOverflow`]: HOT-Datei ist korrupt (aus Store).
 ///
 /// # Nebenläufigkeit
@@ -292,23 +292,15 @@ pub fn select_for_turn<M: crate::store::Memory>(
     request: SelectionRequest<'_>,
     now: time::OffsetDateTime,
 ) -> crate::error::MemoryResult<SelectionResult> {
-    // Schritt 1: Basis-Rendering via context_policy. Für STM wird dieselbe
-    // Auswahl- und Budgetlogik wie in `ShortTermMemory::render` verwendet,
-    // aber erst nach dem Salience-Filter.
-    let mut base = crate::context_policy::render_turn_context(
+    // Die Salience-Schwelle greift vor der Auswahl. Rollen, Trenner und
+    // Inhalt teilen sich das STM-Budget derselben Momentaufnahme.
+    let base = crate::context_policy::render_turn_context_with_stm(
         store,
-        stm,
         request.policy,
         request.namespace,
         request.keywords,
+        |max_tokens| stm.render_above_salience(max_tokens, request.min_stm_salience),
     )?;
-    if request.min_stm_salience > 0 {
-        base.stm = render_stm_above_salience(stm, request.policy, request.min_stm_salience);
-        let hot_estimate = base.hot.len() / 4;
-        let stm_estimate = base.stm.len() / 4;
-        let warm_estimate: usize = base.warm.iter().map(|slice| slice.content.len() / 4).sum();
-        base.token_estimate = hot_estimate + stm_estimate + warm_estimate;
-    }
 
     let scanned_signals = signals.len();
 
@@ -354,46 +346,6 @@ pub fn select_for_turn<M: crate::store::Memory>(
         selected_signals,
         scanned_signals,
     })
-}
-
-/// Rendert STM-Einträge oberhalb der angeforderten Salience-Schwelle.
-///
-/// Die Reihenfolge und das Token-Budget entsprechen exakt
-/// [`crate::short_term::ShortTermMemory::render`]: jüngste Einträge zuerst,
-/// stabile Sortierung bei gleichen Zeitstempeln und gierige Budgetauswahl.
-fn render_stm_above_salience(
-    stm: &crate::short_term::ShortTermMemory,
-    policy: crate::context_policy::ContextPolicy,
-    min_salience: u8,
-) -> String {
-    let budget = crate::context_policy::ContextBudget::for_policy(policy);
-    let max_tokens = budget.max_total_tokens * (budget.stm_percent as usize) / 100;
-    let mut sorted: Vec<crate::short_term::StmEntry> = stm
-        .snapshot()
-        .into_iter()
-        .filter(|entry| entry.salience >= min_salience)
-        .collect();
-    sorted.sort_by_key(|entry| std::cmp::Reverse(entry.at));
-
-    let mut selected = Vec::new();
-    let mut used_tokens = 0;
-    for entry in &sorted {
-        let tokens = (entry.content.len() / 4).max(1);
-        if used_tokens + tokens <= max_tokens {
-            selected.push(entry);
-            used_tokens += tokens;
-        }
-    }
-
-    let mut rendered = String::with_capacity(max_tokens * 4);
-    for entry in selected {
-        rendered.push('[');
-        rendered.push_str(entry.role.as_kebab());
-        rendered.push_str("] ");
-        rendered.push_str(&entry.content);
-        rendered.push('\n');
-    }
-    rendered
 }
 
 // ── select_for_turn_no_signals ────────────────────────────────────────────────
@@ -890,6 +842,34 @@ mod tests {
         );
         assert!(!result.base.stm.contains("low-salience"));
         assert_eq!(result.base.token_estimate, result.base.stm.len() / 4);
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn selector_charges_role_and_newline_at_exact_filtered_byte_boundary() -> TestResult {
+        let (store, root) = open_store("stm-exact-bytes")?;
+        let budget = crate::context_policy::ContextBudget::tight();
+        let byte_limit = budget.max_total_tokens * usize::from(budget.stm_percent) / 100 * 4;
+        let payload = byte_limit - "[user] \n".len();
+        for excess in [0, 1] {
+            let stm = ShortTermMemory::new("s-budget", 4, 4096);
+            let text = "a".repeat(payload + excess);
+            stm.push(StmRole::User, 50, text.clone());
+            stm.push(StmRole::Tool, 49, "excluded");
+            let mut request = default_request(SelectionRole::Scout);
+            request.policy = ContextPolicy::TightSelect;
+            request.min_stm_salience = 50;
+            let result = select_for_turn_no_signals(&store, &stm, request, OffsetDateTime::now_utc())
+                .map_err(ctx("select budget"))?;
+            if excess == 0 {
+                assert_eq!(result.base.stm, format!("[user] {text}\n"));
+                assert_eq!(result.base.token_estimate, byte_limit / 4);
+            } else {
+                assert!(result.base.stm.is_empty());
+                assert_eq!(result.base.token_estimate, 0);
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }

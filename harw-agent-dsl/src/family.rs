@@ -316,6 +316,17 @@ pub fn admit_family_member(
     family: &ResolvedFamily,
     membership: &RawFamilyMembership,
 ) -> DslResult<()> {
+    if membership.schema != "harwness.family-membership/v1"
+        || family.id.kind != "family"
+        || membership.family.id != family.id
+        || membership.family.version.as_ref().is_some_and(|v| v != &family.version)
+        || membership.role.id.kind != "agent"
+        || membership.role.version.as_ref().is_some_and(|v| {
+            v.0.major != u64::from(membership.role.id.major)
+        })
+    {
+        return Err(DslError::Parse("invalid family membership identity or version".into()));
+    }
     if membership.capabilities.is_reduction_of(&family.universe) {
         Ok(())
     } else {
@@ -356,9 +367,7 @@ pub fn admit_family_member(
 /// - [`crate::error::DslError::AuthorityElevation`]: mindestens eine passende
 ///   Mitgliedschaft beansprucht Capabilities außerhalb von `resolved.universe`
 ///   (siehe [`admit_family_member`]). Die Verarbeitung bricht bei der ersten
-///   Ablehnung ab; bereits angewandte frühere Mitgliedschaften in `resolved`
-///   bleiben stehen — der Aufrufer verwirft in diesem Fall die gesamte
-///   Auflösung, statt mit einem teilweise gemischten Ergebnis weiterzumachen.
+///   Ablehnung ab. Die beiden Roster werden gemeinsam veröffentlicht.
 ///
 /// # Nebenläufigkeit
 /// Zustandslos außer der `&mut`-Ausleihe von `resolved`; thread-sicher, wenn
@@ -367,20 +376,29 @@ pub fn merge_memberships_into(
     resolved: &mut ResolvedFamily,
     memberships: &[RawFamilyMembership],
 ) -> DslResult<()> {
+    let mut workers = resolved.workers.clone();
+    let mut orchestrators = resolved.orchestrators.clone();
     for membership in memberships {
         if membership.family.id != resolved.id {
             continue;
         }
         admit_family_member(resolved, membership)?;
-        let roster = if membership.as_orchestrator {
-            &mut resolved.orchestrators
+        let (roster, opposite) = if membership.as_orchestrator {
+            (&mut orchestrators, &workers)
         } else {
-            &mut resolved.workers
+            (&mut workers, &orchestrators)
         };
+        if opposite.iter().any(|r| r.id == membership.role.id)
+            || roster.iter().any(|r| r.id == membership.role.id && r != &membership.role)
+        {
+            return Err(DslError::Parse("conflicting family assignment".into()));
+        }
         if !roster.contains(&membership.role) {
             roster.push(membership.role.clone());
         }
     }
+    resolved.workers = workers;
+    resolved.orchestrators = orchestrators;
     Ok(())
 }
 
@@ -535,6 +553,23 @@ pub fn resolve_family(
     layers: &[(DefinitionLayer, RawFamilyDefinition)],
     now: OffsetDateTime,
 ) -> DslResult<ResolvedFamily> {
+    resolve_family_path(target_id, layers, now, &mut std::collections::HashSet::new())
+}
+
+fn resolve_family_path(
+    target_id: &DefinitionId,
+    layers: &[(DefinitionLayer, RawFamilyDefinition)],
+    now: OffsetDateTime,
+    path: &mut std::collections::HashSet<DefinitionId>,
+) -> DslResult<ResolvedFamily> {
+    if !path.insert(target_id.clone()) || target_id.kind != "family" {
+        return Err(DslError::Parse("invalid or cyclic family inheritance".into()));
+    }
+    for (_, def) in layers.iter().filter(|(_, def)| &def.id == target_id) {
+        if def.schema != "harwness.family/v1" || def.version.0.major != u64::from(target_id.major) {
+            return Err(DslError::Parse("invalid family schema or version".into()));
+        }
+    }
     // Sortiere Layer aufsteigend (niedrigste Priorität zuerst).
     let mut sorted: Vec<&(DefinitionLayer, RawFamilyDefinition)> = layers.iter().collect();
     sorted.sort_by_key(|(layer, _)| *layer);
@@ -566,7 +601,10 @@ pub fn resolve_family(
 
     if let Some(extends_ref) = &base_def.extends {
         // Rekursiv die Basis auflösen.
-        let parent = resolve_family(&extends_ref.id, layers, now)?;
+        let parent = resolve_family_path(&extends_ref.id, layers, now, path)?;
+        if extends_ref.version.as_ref().is_some_and(|v| v != &parent.version) {
+            return Err(DslError::Parse("family parent revision mismatch".into()));
+        }
         // Name und Version kommen aus der direkten Definition (überschreibt die Basis).
         resolved_name = base_def.name.clone();
         resolved_version = base_def.version.clone();
@@ -1967,6 +2005,27 @@ role = "harwness.agent.security-triage-1@1"
         merge_memberships_into(&mut second, &memberships)?;
 
         assert_eq!(first.workers, second.workers);
+        Ok(())
+    }
+
+    #[test]
+    fn membership_is_pinned_and_assignment_is_atomic() -> TestResult {
+        let id = "harwness.family.security@1";
+        let mut family = resolved_with_universe(id, &[])?;
+        let worker = membership(id, "harwness.agent.observer@1", false, &[])?;
+        let mut leader = worker.clone();
+        leader.as_orchestrator = true;
+        assert!(merge_memberships_into(&mut family, &[worker.clone(), leader]).is_err());
+        assert!(family.workers.is_empty() && family.orchestrators.is_empty());
+        let mut other = worker.clone();
+        other.family.id.name = "foreign".into();
+        assert!(admit_family_member(&family, &other).is_err());
+        other = worker;
+        other.family.version = Some(Version(semver::Version::new(1, 0, 1)));
+        assert!(admit_family_member(&family, &other).is_err());
+        let mut raw = make_raw(id, "cycle")?;
+        raw.extends = Some(def_ref(id)?);
+        assert!(resolve_family(&family.id, &[(DefinitionLayer::BuiltIn, raw)], now()).is_err());
         Ok(())
     }
 }

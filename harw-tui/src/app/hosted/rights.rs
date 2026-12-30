@@ -69,7 +69,7 @@ struct ShownRight {
     permissions: Vec<String>,
     hosts: Vec<String>,
     targets: Vec<String>,
-    /// Empty: any worker the receiver may start.
+    /// Empty: no verified worker scope.
     workers: Vec<String>,
     uses_left: Option<u64>,
     seconds_left: Option<u64>,
@@ -304,7 +304,7 @@ impl ShownRight {
     }
 
     /// What the right covers. Empty lists are left out, except for the workers:
-    /// there it means any worker the receiver may start.
+    /// there it means no verified worker scope.
     fn details(&self, language: UiLanguage) -> String {
         let workers = named(
             language,
@@ -315,8 +315,8 @@ impl ShownRight {
         .unwrap_or_else(|| {
             tr_for(
                 language,
-                "agents.grant_any_worker",
-                "any worker it may start",
+                "agents.grant_no_worker",
+                "no verified workers",
             )
             .to_owned()
         });
@@ -664,7 +664,7 @@ mod tests {
             [
                 "Temporary rights: 1",
                 "Temporary right right-1: 2 min left, starts left: 3 · for lead (child-1)",
-                "  any worker it may start · tools: fs.write · permissions: WriteWorkspace",
+                "  no verified workers · tools: fs.write · permissions: WriteWorkspace",
                 "Open requests: 1",
                 "Asks for a temporary right (request-2): coder · from lead (child-2) · permissions: ExecuteProcess",
                 "Take back or refuse: /agent revoke <id> [reason]",

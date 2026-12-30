@@ -238,3 +238,6 @@ fn wrong_scope_cannot_erase_and_expired_permissions_do_not_disclose() {
     assert_eq!(Memory::new(&mut wrong, &key, other).unwrap().forget(h), Err(Error::Stale));
     assert_eq!(store.load(&s).unwrap().0, h);
 }
+
+#[path = "scoped/series.rs"]
+mod series;

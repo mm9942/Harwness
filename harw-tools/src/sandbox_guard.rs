@@ -17,7 +17,7 @@
 //! Pure functions; `Send + Sync` at all call sites.
 //!
 //! # Error types
-//! Produces [`crate::ToolOutput::Error`] values; never panics and never returns `Err`.
+//! Produces [`crate::ToolOutput::Error`] values or typed file-write refusals.
 //!
 //! # Examples
 //! ```rust,no_run
@@ -97,6 +97,12 @@ pub fn require_permission(
         Some(ToolOutput::error(format!(
             "{tool_name} denied: exact-file write scope requires target-aware enforcement"
         )))
+    } else if required == Permission::ReadWorkspace
+        && exact_view_excludes_read(ctx.sandbox(), tool_name)
+    {
+        // These backends walk directories or follow an independent resolution
+        // policy. They cannot substitute for the exact-file reader.
+        Some(ToolOutput::error(format!("{tool_name} denied: exact-file worker view")))
     } else if ctx.sandbox().permissions().contains(required) {
         None
     } else if required == Permission::NetworkAccess {
@@ -110,48 +116,124 @@ pub fn require_permission(
     }
 }
 
-/// Checks write permission AND the exact workspace-relative target.
+/// An exact assignment can further narrow reads, never grant them. The
+/// empty write set of a normal read-only explorer is not a file assignment.
+#[must_use]
+pub fn exact_worker_view(ctx: &ToolExecutionContext) -> bool {
+    exact_sandbox_view(ctx.sandbox())
+}
+
+fn exact_sandbox_view(sandbox: &harw_authority::SandboxSpec) -> bool {
+    let scope = sandbox.write_scope();
+    !scope.is_workspace() && (sandbox.permissions().contains(Permission::WriteWorkspace)
+        || harw_authority::FileWriteScope::exact_files(Vec::<String>::new())
+            .is_ok_and(|empty| scope != &empty))
+}
+
+/// Shared by discovery and the ReadWorkspace guard. A false result still
+/// requires the live permission and, for fs.read, the exact target check.
+#[must_use]
+pub fn exact_view_excludes_read(sandbox: &harw_authority::SandboxSpec, tool_name: &str) -> bool {
+    exact_sandbox_view(sandbox)
+        && tool_name != "fs.read"
+        && ["fs.", "doc.", "explore.", "deps."].iter().any(|prefix| tool_name.starts_with(*prefix))
+}
+
+/// The coding broker exposes a separate, read-only view of its assigned
+/// exact files. Even an otherwise more powerful context cannot stand in for
+/// this particular turn. This check grants no workspace write authority.
 ///
-/// The caller must resolve workspace-contained symlinks first and perform the
-/// actual write beneath the same workspace using no-follow directory handles.
-/// Exact-file mutations currently fail closed even for an allowed path: the
-/// existing backend does not exclude concurrent parent-directory topology changes.
-/// Workspace-wide legacy writes retain their existing behavior.
-/// This is not a lease, approval, or preimage check; it cannot replace those
-/// independent gates. Generic writers must keep using [`require_permission`],
-/// which refuses file-scoped authority rather than treating it as full access.
+/// # Errors
+/// Rejects a stopped, unmetered or foreign session and non-exact targets.
+pub fn check_review_read(
+    ctx: &ToolExecutionContext,
+    assigned_session: &harw_types::SessionId,
+    view: &harw_authority::SandboxSpec,
+    path: &std::path::Path,
+) -> Result<(), &'static str> {
+    if ctx.session_id() != assigned_session || ctx.sandbox() != view
+        || ctx.lifetime_guard().is_none()
+        || ctx.cancel().is_some_and(|stop| stop.is_cancelled())
+        || !view.permissions().iter().eq([Permission::ReadWorkspace])
+        || view.write_scope().is_workspace()
+        || !view.write_scope().allows_path(path)
+    {
+        return Err("unavailable exact review target or inactive worker");
+    }
+    Ok(())
+}
+
+/// Why the local filesystem writer cannot publish a target. In particular,
+/// an authorized target and an installed isolated writer are separate facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileWriteRefusal {
+    /// The originating turn or its parent stopped.
+    Cancelled,
+    /// The caller lacks its own write permission.
+    PermissionMissing,
+    /// The target is outside the caller's resolved scope.
+    OutsideScope,
+    /// This backend cannot exclude concurrent changes to the directory tree.
+    IsolatedWriterUnavailable,
+}
+
+impl std::fmt::Display for FileWriteRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cancelled => "write cancelled",
+            Self::PermissionMissing => "WriteWorkspace permission missing",
+            Self::OutsideScope => "target outside the exact-file write scope",
+            Self::IsolatedWriterUnavailable =>
+                "exact-file mutation requires an isolated writer backend",
+        })
+    }
+}
+
+impl std::error::Error for FileWriteRefusal {}
+
+/// Check the resolved workspace-relative destination on the live tool context.
+/// Call before staging and again at publication. This does not replace opening
+/// the destination beneath the bound workspace using no-follow handles.
+///
+/// # Errors
+/// A stopped turn, missing permission, out-of-scope target or unsupported
+/// isolation blocks the mutation. There is no fallback to a wider scope.
+pub fn check_file_publication(
+    ctx: &ToolExecutionContext,
+    relative_path: &std::path::Path,
+) -> Result<(), FileWriteRefusal> {
+    if ctx.cancel().is_some_and(|stop| stop.is_cancelled()) {
+        return Err(FileWriteRefusal::Cancelled);
+    }
+    let sandbox = ctx.sandbox();
+    if !sandbox.permissions().contains(Permission::WriteWorkspace) {
+        return Err(FileWriteRefusal::PermissionMissing);
+    }
+    let scope = sandbox.write_scope();
+    if relative_path.as_os_str().is_empty()
+        || relative_path.components().any(|part| !matches!(part, std::path::Component::Normal(_)))
+        || (!scope.is_workspace() && !scope.allows_path(relative_path))
+    {
+        return Err(FileWriteRefusal::OutsideScope);
+    }
+    if !scope.is_workspace() {
+        // A pinned directory can still be moved outside its approved location.
+        // No topology-isolated provider is installed for the filesystem tools.
+        return Err(FileWriteRefusal::IsolatedWriterUnavailable);
+    }
+    Ok(())
+}
+
+/// Tool-facing denial for the exact same boundary used at publication.
 #[must_use]
 pub fn require_file_write(
     ctx: &ToolExecutionContext,
     relative_path: &std::path::Path,
     tool_name: &str,
 ) -> Option<ToolOutput> {
-    if !ctx
-        .sandbox()
-        .permissions()
-        .contains(Permission::WriteWorkspace)
-    {
-        return Some(ToolOutput::error(format!(
-            "{tool_name} denied: WriteWorkspace permission missing"
-        )));
-    }
-    let scope = ctx.sandbox().write_scope();
-    if !scope.is_workspace() {
-        if !scope.allows_path(relative_path) {
-            return Some(ToolOutput::error(format!(
-                "{tool_name} denied: target outside the exact-file write scope"
-            )));
-        }
-        // A lexical file ceiling alone is not mutation isolation. Existing
-        // writers may fall back to path-based parent reopening without /proc;
-        // even a pinned parent can be moved by a concurrent topology writer.
-        // Until an isolated writer owns that topology, do not expose scoped
-        // mutation merely because the permission/path checks succeeded.
-        return Some(ToolOutput::error(format!(
-            "{tool_name} denied: exact-file mutation requires an isolated writer backend"
-        )));
-    }
-    None
+    check_file_publication(ctx, relative_path)
+        .err()
+        .map(|reason| ToolOutput::error(format!("{tool_name} denied: {reason}")))
 }
 
 /// Prüft Netzzugriff auf genau einen Host: `Permission::NetworkAccess` UND
@@ -358,6 +440,57 @@ mod tests {
     }
 
     #[test]
+    fn review_read_requires_exact_metered_session_and_read_only_view() -> TestResult {
+        use std::path::Path;
+        let (_base, sandbox) = make_sandbox("review_read",
+            vec![Permission::ReadWorkspace, Permission::WriteWorkspace])?;
+        let scope = harw_authority::FileWriteScope::exact_files(["owned.rs"])
+            .map_err(ctx("review scope"))?;
+        let view = sandbox.restrict(&harw_authority::PermissionRequest::from_permissions(
+            [Permission::ReadWorkspace]).with_write_scope(scope));
+        let path = Path::new("owned.rs");
+        let context = make_ctx(view.clone());
+        let session = context.session_id().clone();
+        assert!(check_review_read(&context, &session, &view, path).is_err());
+        let context = context.with_lifetime_guard(Some(
+            crate::ToolLifetimeGuard::new(Box::new(()))));
+        assert!(check_review_read(&context, &session, &view, path).is_ok());
+        for name in ["fs.list", "fs.view_image", "fs.search", "fs.grep", "fs.glob",
+                     "doc.read_pdf", "explore.tree", "deps.graph"] {
+            assert!(require_permission(&context, Permission::ReadWorkspace, name).is_some());
+        }
+        assert!(check_review_read(&context, &SessionId::new(), &view, path).is_err());
+        assert!(check_review_read(&context, &session, &sandbox, path).is_err());
+        for other in ["other.rs", "./owned.rs", "dir/../owned.rs"] {
+            assert!(check_review_read(&context, &session, &view, Path::new(other)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_read_projection_agrees_with_the_live_permission_guard() -> TestResult {
+        let (_base, sandbox) =
+            make_sandbox("reader_projection", vec![Permission::ReadWorkspace])?;
+        for files in [vec![], vec!["owned.rs"]] {
+            let scope = harw_authority::FileWriteScope::exact_files(files.clone())
+                .map_err(ctx("reader scope"))?;
+            let request = harw_authority::PermissionRequest::from_permissions(
+                [Permission::ReadWorkspace],
+            ).with_write_scope(scope);
+            let context = make_ctx(sandbox.restrict(&request));
+            for name in ["fs.read", "fs.glob", "doc.read", "explore.list", "deps.list"] {
+                let excluded = !files.is_empty() && name != "fs.read";
+                assert_eq!(exact_view_excludes_read(context.sandbox(), name), excluded);
+                assert_eq!(
+                    require_permission(&context, Permission::ReadWorkspace, name).is_some(),
+                    excluded
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn scoped_writer_cannot_use_a_generic_workspace_write_guard() -> TestResult {
         let (_base, sandbox) =
             make_sandbox("file_scoped_writer", vec![Permission::WriteWorkspace])?;
@@ -374,6 +507,39 @@ mod tests {
         assert!(
             require_file_write(&context, std::path::Path::new("neighbor.rs"), "fs.edit").is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn publication_distinguishes_denial_unavailable_isolation_and_stop() -> TestResult {
+        use harw_types::cancel::{CancelReason, CancelToken};
+        use std::path::Path;
+
+        let (_base, sandbox) =
+            make_sandbox("publication_scope", vec![Permission::WriteWorkspace])?;
+        let scope = harw_authority::FileWriteScope::exact_files(["owned.rs"])
+            .map_err(ctx("exact scope"))?;
+        let request =
+            harw_authority::PermissionRequest::from_permissions([Permission::WriteWorkspace])
+                .with_write_scope(scope);
+        let scoped = make_ctx(sandbox.restrict(&request));
+        let owned = Path::new("owned.rs");
+        assert_eq!(check_file_publication(&scoped, owned),
+            Err(FileWriteRefusal::IsolatedWriterUnavailable));
+        assert_eq!(check_file_publication(&scoped, Path::new("sibling.rs")),
+            Err(FileWriteRefusal::OutsideScope));
+        let revoked = make_ctx(sandbox.restrict(&harw_authority::PermissionRequest::default()));
+        assert_eq!(check_file_publication(&revoked, owned), Err(FileWriteRefusal::PermissionMissing));
+        let stop = CancelToken::new();
+        let active = make_ctx(sandbox).with_cancel(stop.child());
+        assert_eq!(check_file_publication(&active, owned), Ok(()));
+        for bad in ["", "/absolute", "dir/../owned.rs"] {
+            assert_eq!(check_file_publication(&active, Path::new(bad)),
+                Err(FileWriteRefusal::OutsideScope));
+        }
+        stop.cancel(CancelReason::User);
+        assert_eq!(check_file_publication(&active, owned), Err(FileWriteRefusal::Cancelled));
+        assert!(require_file_write(&active, owned, "fs.write").is_some());
         Ok(())
     }
 

@@ -2,7 +2,10 @@
 //! nothing of it enters the transcript, export, command runner or model
 //! context, and it stops no agent.
 
+mod assignment;
+
 use std::rc::Rc;
+use harw_runtime::task_selection::Receipt;
 
 use harw_protocol::agent_tree::{AgentActivity, AgentGraph, AgentTreeNode};
 use harw_protocol::session_wire::{JobRow as WireJob, RunningAgent};
@@ -44,10 +47,21 @@ enum Shown {
     Refused,
 }
 
+struct AssignedDisplay {
+    worker: String,
+    parent: String,
+    plan_attempt: u32,
+    claim_attempt: u32,
+    expires: jiff::Timestamp,
+}
+
 struct Read {
+    assigned: Option<AssignedDisplay>,
     shown: Shown,
     stale: bool,
     asked: Option<Instant>,
+    /// Only the latest queued read for this attachment may update the graph.
+    pending: Option<(AttachmentRef, Arc<()>)>,
     /// Earliest next read; none: at once.
     due: Option<Instant>,
 }
@@ -61,6 +75,19 @@ impl Read {
             && self.due.is_none_or(|due| now >= due)
     }
 
+    /// Clear sensitive samples on a failed read, an attachment switch or
+    /// timeout. Never re-use a revision that referred to the removed rows.
+    fn drop_leases(&mut self) -> bool {
+        if let Shown::Graph(graph) = &self.shown
+            && graph.jobs.iter().flatten().any(|row| row.lease.is_some())
+        {
+            self.shown = Shown::Loading;
+            self.assigned = None;
+            return true;
+        }
+        false
+    }
+
     fn revision(&self) -> Option<String> {
         match &self.shown {
             Shown::Graph(graph) => Some(graph.revision.clone()),
@@ -70,6 +97,8 @@ impl Read {
 
     fn take(&mut self, answer: AgentsAnswer) {
         self.asked = None;
+        self.pending = None;
+        self.assigned = None;
         self.stale = false;
         match answer {
             AgentsAnswer::Graph(graph) if graph.unchanged => match &mut self.shown {
@@ -84,11 +113,27 @@ impl Read {
             AgentsAnswer::Refused => self.shown = Shown::Refused,
             AgentsAnswer::Failed => self.stale = true,
         }
+        if self.stale {
+            self.drop_leases();
+        }
     }
 
     fn rows(&self) -> Vec<AgentRow> {
         match &self.shown {
-            Shown::Graph(graph) => graph_rows(graph),
+            Shown::Graph(graph) => {
+                let mut rows = graph_rows(graph);
+                if let Some(link) = &self.assigned
+                    && !self.stale && jiff::Timestamp::now() < link.expires
+                    && let Some(worker) = rows.iter_mut().find(|r| {
+                        r.id == link.worker && r.parent.as_ref() == Some(&link.parent)
+                    })
+                {
+                    worker.status.push_str(&format!(" · {} {} · {} {}",
+                        tr("agents.plan_attempt", "plan attempt"), link.plan_attempt,
+                        tr("agents.job_attempt", "job attempt"), link.claim_attempt));
+                }
+                rows
+            }
             Shown::Flat(agents) => agents.iter().map(flat_row).collect(),
             Shown::Loading | Shown::Unsupported | Shown::Refused => Vec::new(),
         }
@@ -111,7 +156,7 @@ impl Read {
     }
 
     /// The notes and jobs under the tree. Jobs take at most `room` lines.
-    fn below(&self, width: u16, room: usize, theme: style::Theme) -> Vec<Line<'static>> {
+    fn below(&self, root: &str, width: u16, room: usize, theme: style::Theme) -> Vec<Line<'static>> {
         let mut notes = Vec::new();
         if self.stale {
             notes.push(
@@ -125,6 +170,14 @@ impl Read {
         let mut jobs = Vec::new();
         match &self.shown {
             Shown::Graph(graph) => {
+                if graph.tree.as_ref().is_some_and(|t| t.nodes.iter().any(|n|
+                    n.job_work_id.is_some() && !n.activity.is_terminal()
+                        && (self.stale || !self.assigned.as_ref().is_some_and(|a|
+                            a.worker == n.id && jiff::Timestamp::now() < a.expires))))
+                {
+                    notes.push(tr("agents.unverified_grants",
+                        "Assignment rights unknown for jobs without a current receipt.").to_owned());
+                }
                 let omitted = graph
                     .tree
                     .as_ref()
@@ -139,7 +192,8 @@ impl Read {
                 }
                 match &graph.jobs {
                     Some(rows) => {
-                        jobs = job_lines(rows, graph.checked_at, width, room, theme);
+                        jobs = job_lines(rows, (!self.stale).then_some(root),
+                            graph.checked_at, width, room, theme);
                         if graph.jobs_truncated {
                             notes.push(
                                 tr(
@@ -284,7 +338,26 @@ fn flat_row(agent: &RunningAgent) -> AgentRow {
     }
 }
 
-fn job_row(job: &WireJob, checked_at: jiff::Timestamp) -> jobs_panel::JobRow {
+/// A chat-scoped display, never an assignment or a permission. Suppress
+/// samples once two normal poll periods have passed without confirmation.
+fn current_lease<'a>(
+    job: &'a WireJob,
+    root: &str,
+    checked_at: jiff::Timestamp,
+    now: jiff::Timestamp,
+) -> Option<&'a harw_protocol::session_wire::JobLeaseObservation> {
+    let claim = job.lease.as_ref()?;
+    let checked = u64::try_from(checked_at.as_millisecond()).ok()?;
+    let wall = u64::try_from(now.as_millisecond()).ok()?;
+    (job.session_id.as_deref() == Some(root)
+        && job.state == "running" && job.finished_ms.is_none()
+        && u128::from(wall.checked_sub(checked)?) <= 2 * POLL.as_millis()
+        && claim.current_at(&job.work_id, job.attempts, job.started_ms?, checked, wall))
+        .then_some(claim)
+}
+
+fn job_row(job: &WireJob, root: Option<&str>, checked_at: jiff::Timestamp) -> jobs_panel::JobRow {
+    let lease = root.and_then(|id| current_lease(job, id, checked_at, jiff::Timestamp::now()));
     let state = match job.state.as_str() {
         "queued" | "blocked" => JobState::Queued,
         "running" => JobState::Running,
@@ -296,6 +369,7 @@ fn job_row(job: &WireJob, checked_at: jiff::Timestamp) -> jobs_panel::JobRow {
     let failed = state == JobState::Failed;
     // An unchanged answer does not repeat how long the job runs.
     let duration_ms = match (job.finished_ms, job.started_ms) {
+        (None, _) if job.duration_ms.is_none() || (job.lease.is_some() && lease.is_none()) => None,
         (None, Some(start)) => i64::try_from(start)
             .ok()
             .and_then(|start| jiff::Timestamp::from_millisecond(start).ok())
@@ -308,7 +382,9 @@ fn job_row(job: &WireJob, checked_at: jiff::Timestamp) -> jobs_panel::JobRow {
         state,
         suspended: false,
         suspension_unresolved: false,
-        progress: if job.state == "blocked" {
+        progress: if let Some(claim) = lease {
+            format!("lease #{} · worker {}", claim.job_attempt, claim.worker_id)
+        } else if job.state == "blocked" {
             job.state.clone()
         } else {
             "—".to_owned()
@@ -335,6 +411,7 @@ fn job_row(job: &WireJob, checked_at: jiff::Timestamp) -> jobs_panel::JobRow {
 
 fn job_lines(
     jobs: &[WireJob],
+    root: Option<&str>,
     checked_at: jiff::Timestamp,
     width: u16,
     room: usize,
@@ -345,7 +422,10 @@ fn job_lines(
         return vec![Line::from(tr("mission.no_jobs", "No jobs.")).style(dim)];
     }
     let width = usize::from(width);
-    let rows: Vec<_> = jobs.iter().map(|job| job_row(job, checked_at)).collect();
+    let rows: Vec<_> = jobs.iter().map(|job| {
+        let unique = root.filter(|_| jobs.iter().filter(|j| j.work_id == job.work_id).count() == 1);
+        job_row(job, unique, checked_at)
+    }).collect();
     let active = rows.iter().filter(|row| row.active).count();
     let space = room.saturating_sub(1);
     let shown = if rows.len() > space {
@@ -372,8 +452,6 @@ fn job_lines(
 
 pub(super) struct Panel {
     session: SessionRef,
-    /// Marks the answers that belong to this view.
-    ticket: Arc<()>,
     read: RefCell<Read>,
     tree: RefCell<AgentTree>,
 }
@@ -388,8 +466,9 @@ impl Panel {
     fn new(session: SessionRef) -> Rc<Self> {
         Rc::new(Self {
             session,
-            ticket: Arc::new(()),
             read: RefCell::new(Read {
+                assigned: None,
+                pending: None,
                 shown: Shown::Loading,
                 stale: false,
                 asked: None,
@@ -403,7 +482,7 @@ impl Panel {
 impl OverlayView for Rc<Panel> {
     fn render(&self, area: Rect, buf: &mut Buffer, theme: style::Theme) {
         let read = self.read.borrow();
-        let below = read.below(area.width, usize::from(area.height / 3), theme);
+        let below = read.below(self.session.id.as_str(), area.width, usize::from(area.height / 3), theme);
         let foot = u16::try_from(below.len())
             .unwrap_or(u16::MAX)
             .min(area.height.saturating_sub(TREE_ROWS));
@@ -485,11 +564,45 @@ impl View {
     }
 
     pub(super) fn receive_agents(&self, ticket: &std::sync::Weak<()>, answer: AgentsAnswer) {
-        // Only the open view owns the ticket, so a late answer is dropped.
-        if let Some(panel) = self.agents.upgrade()
-            && ticket.ptr_eq(&Arc::downgrade(&panel.ticket))
+        // A legacy graph carries no trusted selection or fresh claim.
+        self.receive_scoped_agents(ticket, answer, None, None);
+    }
+
+    /// Optional local host seam. Do not synthesize receipts from the wire.
+    pub(super) fn receive_scoped_agents(
+        &self,
+        ticket: &std::sync::Weak<()>,
+        answer: AgentsAnswer,
+        issued_selection: Option<(&str, &Receipt)>,
+        fresh: Option<&Receipt>,
+    ) {
+        let Some(panel) = self.agents.upgrade() else {
+            return;
+        };
+        let mut read = panel.read.borrow_mut();
+        if let Some(target) = self.agents_target(&panel.session)
+            && let Some((issued, active)) = &read.pending
+            && target.same(issued)
+            && ticket.ptr_eq(&Arc::downgrade(active))
         {
-            panel.read.borrow_mut().take(answer);
+            let link = match (&answer, issued_selection) {
+                (AgentsAnswer::Graph(graph), Some((revision, receipt))) => {
+                    let issued = assignment::Issued {
+                        attachment: issued, ticket, revision, receipt,
+                    };
+                    assignment::project(&issued, &target, active, fresh, graph,
+                        jiff::Timestamp::now()).and_then(|rows| Some(AssignedDisplay {
+                            worker: rows.worker.id.clone(),
+                            parent: rows.leader.id.clone(),
+                            plan_attempt: receipt.route().attempt,
+                            claim_attempt: rows.job.attempts.checked_add(1)?,
+                            expires: receipt.expires().min(rows.expires),
+                        }))
+                }
+                _ => None,
+            };
+            read.take(answer);
+            read.assigned = link;
         }
     }
 
@@ -502,14 +615,17 @@ impl View {
         };
         let mut read = panel.read.borrow_mut();
         read.asked = None;
+        read.pending = None;
+        read.assigned = None;
         read.due = None;
         if attached && matches!(read.shown, Shown::Unsupported | Shown::Refused) {
             read.shown = Shown::Loading;
         }
-        if self.connection != "connected"
-            && !matches!(read.shown, Shown::Unsupported | Shown::Refused)
+        if (self.connection != "connected" || attached)
+            && matches!(read.shown, Shown::Graph(_) | Shown::Flat(_))
         {
             read.stale = true;
+            read.drop_leases();
         }
     }
 
@@ -534,18 +650,27 @@ impl View {
         };
         let now = Instant::now();
         let mut read = panel.read.borrow_mut();
+        let expired = if let Shown::Graph(graph) = &read.shown {
+            let wall = jiff::Timestamp::now();
+            graph.jobs.iter().flatten().any(|row| row.lease.is_some()
+                && current_lease(row, panel.session.id.as_str(), graph.checked_at, wall).is_none())
+        } else {
+            false
+        };
+        let redraw = expired && read.drop_leases();
         if let Some(target) = self.agents_target(&panel.session)
             && read.wants(now)
         {
-            let ticket = Arc::downgrade(&panel.ticket);
-            let action = Action::AgentGraph(target, read.revision(), ticket);
+            let ticket = Arc::new(());
+            let action = Action::AgentGraph(target.clone(), read.revision(), Arc::downgrade(&ticket));
             // A full queue is no reason for a notice: the next tick asks again.
             if driver.send(&self.visit, action).is_ok() {
+                read.pending = Some((target, ticket));
                 read.asked = Some(now);
                 read.due = Some(now + POLL);
             }
         }
-        closed
+        closed || redraw
     }
 }
 
@@ -592,6 +717,14 @@ mod tests {
         display_buffer_text(&buffer)
     }
 
+    // Simulate a successful enqueue, without a driver or connection.
+    fn issue(panel: &Panel, target: &AttachmentRef) -> std::sync::Weak<()> {
+        let ticket = Arc::new(());
+        let weak = Arc::downgrade(&ticket);
+        panel.read.borrow_mut().pending = Some((target.clone(), ticket));
+        weak
+    }
+
     /// A view on a connected chat with the open panel.
     fn opened() -> (View, ChatApp, AttachmentRef, std::sync::Weak<()>) {
         let visit = Visit::new();
@@ -604,7 +737,7 @@ mod tests {
         );
         view.apply(&mut app, DriverEvent::Connection("connected"));
         let panel = Panel::new(target.session.clone());
-        let ticket = Arc::downgrade(&panel.ticket);
+        let ticket = issue(&panel, &target);
         view.agents = Rc::downgrade(&panel);
         app.open_overlay_view(Box::new(panel));
         (view, app, target, ticket)
@@ -659,6 +792,43 @@ mod tests {
     }
 
     #[test]
+    fn lease_display_requires_the_current_chat_read_and_live_incarnation() -> TestResult {
+        let (view, _app, target, ticket) = opened();
+        let now = jiff::Timestamp::now();
+        let at = u64::try_from(now.as_millisecond()).map_err(ctx("time"))?;
+        let mut job = WireJob {
+            work_id: "job".into(), kind: "worker".into(), state: "running".into(),
+            title: "Work".into(), summary: None, session_id: Some("chat".into()),
+            submitted_ms: at, started_ms: Some(at), finished_ms: None, duration_ms: Some(0),
+            attempts: 2, can_cancel: true, can_retry: false,
+            lease: Some(harw_protocol::session_wire::JobLeaseObservation {
+                work_id: "job".into(), worker_id: "executor-7".into(), job_attempt: 3,
+                lease_epoch: 7, record_revision: 10, heartbeat_ms: at, expires_ms: at + 60_000,
+            }),
+        };
+        let late = now.checked_add(jiff::SignedDuration::from_secs(7)).map_err(ctx("late"))?;
+        assert!(current_lease(&job, "chat", now, late).is_none());
+        assert!(current_lease(&job, "other", now, now).is_none());
+        job.attempts = 1;
+        assert!(current_lease(&job, "chat", now, now).is_none());
+        job.attempts = 2;
+        let built = Box::new(AgentGraph::build(now, agent("chat", None), Vec::new(),
+            Some((vec![job], false))).map_err(ctx("graph"))?);
+        view.receive_agents(&ticket, AgentsAnswer::Graph(built.clone()));
+        let panel = panel(&view)?;
+        let text = shown(&panel);
+        assert!(text.contains("lease #3") && text.contains("executor-7"), "{text}");
+        assert!(panel.read.borrow().assigned.is_none());
+        view.receive_agents(&issue(&panel, &target), AgentsAnswer::Failed);
+        assert!(!shown(&panel).contains("executor-7"));
+        assert!(panel.read.borrow().revision().is_none());
+        view.receive_agents(&issue(&panel, &target), AgentsAnswer::Graph(built));
+        view.renew_agents(true);
+        assert!(!shown(&panel).contains("executor-7"));
+        Ok(())
+    }
+
+    #[test]
     fn jobs_keep_to_a_third_and_none_is_not_unknown() -> TestResult {
         let job = |id: usize| WireJob {
             work_id: format!("job-{id}"),
@@ -673,9 +843,10 @@ mod tests {
             duration_ms: Some(1),
             attempts: 1,
             can_cancel: true,
+            lease: None,
             can_retry: false,
         };
-        let (view, _app, _, ticket) = opened();
+        let (view, _app, target, ticket) = opened();
         let jobs = (0..20).map(job).collect();
         let built = graph("chat", Vec::new(), Some((jobs, false)))?;
         view.receive_agents(&ticket, AgentsAnswer::Graph(built));
@@ -685,6 +856,7 @@ mod tests {
         assert!(text.contains("1m00s"), "{text}");
 
         let built = graph("chat", Vec::new(), Some((Vec::new(), false)))?;
+        let ticket = issue(panel(&view)?.as_ref(), &target);
         view.receive_agents(&ticket, AgentsAnswer::Graph(built));
         assert!(shown(&panel(&view)?).contains("No jobs."));
         Ok(())
@@ -697,14 +869,14 @@ mod tests {
         let mut unchanged = built.clone().since(Some(&built.revision));
         unchanged.checked_at = jiff::Timestamp::from_second(2_000).map_err(ctx("time"))?;
         view.receive_agents(&ticket, AgentsAnswer::Graph(built));
-        view.receive_agents(&ticket, AgentsAnswer::Failed);
         let panel = panel(&view)?;
+        view.receive_agents(&issue(&panel, &target), AgentsAnswer::Failed);
         assert!(panel.read.borrow().stale);
-        view.receive_agents(&ticket, AgentsAnswer::Graph(Box::new(unchanged)));
+        view.receive_agents(&issue(&panel, &target), AgentsAnswer::Graph(Box::new(unchanged)));
         assert!(!panel.read.borrow().stale);
         assert_eq!(panel.read.borrow().rows().len(), 2);
 
-        view.receive_agents(&ticket, AgentsAnswer::Refused);
+        view.receive_agents(&issue(&panel, &target), AgentsAnswer::Refused);
         assert!(panel.read.borrow().rows().is_empty());
         assert!(!panel.read.borrow().wants(Instant::now()));
         let text = shown(&panel);
@@ -716,6 +888,27 @@ mod tests {
         assert!(view.agents_target(&target.session).is_some());
         view.renew_agents(true);
         assert!(panel.read.borrow().wants(Instant::now()));
+        Ok(())
+    }
+
+    #[test]
+    fn graph_answers_are_specific_to_the_request_and_attachment() -> TestResult {
+        let (mut view, _app, target, first) = opened();
+        let panel = panel(&view)?;
+        let latest = issue(&panel, &target);
+        view.receive_agents(&first, AgentsAnswer::Refused);
+        assert!(matches!(panel.read.borrow().shown, Shown::Loading));
+        view.receive_agents(&latest, AgentsAnswer::Graph(graph("chat", Vec::new(), None)?));
+        view.receive_agents(&latest, AgentsAnswer::Refused);
+        assert_eq!(panel.read.borrow().rows().len(), 1);
+
+        let late = issue(&panel, &target);
+        view.target = Some(AttachmentRef::for_test(view.visit.clone(), target.session.id.clone()));
+        view.receive_agents(&late, AgentsAnswer::Refused);
+        assert_eq!(panel.read.borrow().rows().len(), 1);
+        view.renew_agents(true);
+        assert!(panel.read.borrow().stale);
+        assert_eq!(late.strong_count(), 0);
         Ok(())
     }
 
@@ -732,7 +925,8 @@ mod tests {
             &mut app,
             DriverEvent::AgentGraph(ticket.clone(), AgentsAnswer::Graph(built.clone())),
         );
-        assert_eq!(panel(&view)?.read.borrow().rows().len(), 2);
+        assert!(panel(&view)?.read.borrow().rows().is_empty());
+        assert_eq!(ticket.strong_count(), 0);
 
         view.apply(&mut app, DriverEvent::Connection("access revoked"));
         assert!(app.session_ui.overlay.is_none());

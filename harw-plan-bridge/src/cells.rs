@@ -51,8 +51,8 @@
 //! [`resolve_wave`] verallgemeinert die Wellenauflösung von `/analyze`
 //! (`harw-ops/src/analyze.rs`, `plan_wave`/`cell_plan_for_wave`/
 //! `wave_batches`) auf beliebige Elementtypen: Zelle auflösen, Batches auf die
-//! Elemente zurückbilden und bei fehlender Zelle, leerer Auswahl oder
-//! unvollständiger Abdeckung auf die ungeteilte Welle zurückfallen.
+//! Elemente zurückbilden. Nur ohne deklarierte Zelle ist die Welle ungeteilt.
+//! Leere oder unvollständige Bindungen liefern keine ausführbaren Batches.
 //!
 //! # Exportierte Typen
 //! [`CellPlan`], [`CellSchedule`], [`CellStage`], [`CellRun`],
@@ -68,7 +68,7 @@
 //! oder nur aus Leerzeichen besteht — ein Muster, das nichts aussagt, darf
 //! nicht stillschweigend "alles" oder "nichts" bedeuten.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use harw_agent_dsl::organization::{
@@ -185,9 +185,22 @@ impl CellPlan {
             });
         }
 
-        let clan_scope = clan
-            .map(|clan| clan.plan_scope.trim())
-            .filter(|scope| !scope.is_empty());
+        let clan_scope = match clan {
+            Some(owner) if !owner.id.trim().is_empty()
+                && owner.id == cell.clan
+                && owner.child_depth_cost > 0
+                && !owner.plan_scope.trim().is_empty()
+                && owner.leader.id.kind == "agent"
+                && owner.family.id.kind == "family" => Some(owner.plan_scope.trim()),
+            None if cell.clan.is_empty() => None,
+            _ => return Err(PlanBridgeError::NoReadyNodes),
+        };
+        let mut ids = HashSet::new();
+        if cell.id.trim().is_empty()
+            || nodes.iter().any(|node| node.id.as_str().trim().is_empty() || !ids.insert(&node.id))
+        {
+            return Err(PlanBridgeError::NoReadyNodes);
+        }
 
         let members: Vec<&PlanNode> = nodes
             .iter()
@@ -239,8 +252,8 @@ impl CellPlan {
     ///
     /// Die Reihenfolge folgt den [`Self::batches`], nicht der übergebenen
     /// Zuordnung: die Ausgabe ist damit deterministisch, auch wenn `resolved`
-    /// eine `HashMap` ist. Mitglieder ohne Eintrag in `resolved` werden
-    /// übersprungen und protokolliert.
+    /// eine `HashMap` ist. Bei unvollständiger oder mehrdeutiger Zuordnung
+    /// startet die gesamte Zelle keine Kinder.
     ///
     /// # Arguments
     /// - `resolved` (`&HashMap<TaskId, (SessionId, TurnInput)>`): die
@@ -258,26 +271,25 @@ impl CellPlan {
         resolved: &HashMap<TaskId, (SessionId, TurnInput)>,
         budget: AgentBudget,
     ) -> Vec<FanoutRequest> {
-        self.batches
-            .iter()
-            .flatten()
-            .filter_map(|task| match resolved.get(task) {
-                Some(entry) => Some(entry),
-                None => {
-                    tracing::warn!(
-                        cell = self.cell_id.as_str(),
-                        task = %task,
-                        "Zell-Mitglied ohne admittiertes Kind — übersprungen"
-                    );
-                    None
-                }
+        let mut children = HashSet::new();
+        if !self.exact_partition() || resolved.len() != self.members.len()
+            || resolved.values().any(|(child, _)| !children.insert(child.as_str()))
+        {
+            return Vec::new();
+        }
+        self.batches.iter().flatten().map(|task| {
+            let (child, input) = resolved.get(task)?;
+            Some(FanoutRequest { child: child.clone(), input: input.clone(), budget })
+        }).collect::<Option<Vec<_>>>().unwrap_or_default()
+    }
+
+    fn exact_partition(&self) -> bool {
+        let mut remaining: HashSet<_> = self.members.iter().collect();
+        !remaining.is_empty() && remaining.len() == self.members.len()
+            && self.batches.iter().all(|batch| {
+                !batch.is_empty() && batch.iter().all(|task| remaining.remove(task))
             })
-            .map(|(child, input)| FanoutRequest {
-                child: child.clone(),
-                input: input.clone(),
-                budget,
-            })
-            .collect()
+            && remaining.is_empty()
     }
 }
 
@@ -305,7 +317,7 @@ impl CellPlan {
             self.cell_id.clone(),
             kind,
             self.join,
-            self.batches.clone(),
+            if self.exact_partition() { self.batches.clone() } else { Vec::new() },
             max_parallel,
         )
     }
@@ -468,6 +480,11 @@ impl<T, V> CellRun<T, V> {
     ///   Ende, gleich mit welchem Ausgang).
     #[must_use]
     pub fn is_satisfied(&self) -> bool {
+        if self.results.is_empty() || self.results.iter().any(|(_, outcome)| {
+            matches!(outcome, MemberOutcome::Failed(reason) if reason == MISSING_STAGE_RESULT)
+        }) {
+            return false;
+        }
         match self.join {
             JoinSemantics::AllTerminal => self
                 .results
@@ -579,6 +596,13 @@ where
         let mut outcomes = run_stage(stage, join).await.into_iter();
         let mut stage_completed = 0_usize;
         let stage_size = members.len();
+        if outcomes.len() != stage_size {
+            results.extend(members.into_iter().map(|member| {
+                (member, MemberOutcome::Failed(MISSING_STAGE_RESULT.to_owned()))
+            }));
+            skip = Some(SkipReason::BarrierNotReached);
+            continue;
+        }
         for member in members {
             let outcome = match outcomes.next() {
                 Some(Ok(value)) => {
@@ -673,10 +697,9 @@ impl<'a, T> ResolvedWave<'a, T> {
 /// `harw-ops/src/analyze.rs`: `node_for` bildet jedes Element auf einen
 /// flüchtigen [`PlanNode`] ab (nur `id` und `write_scope` zählen), die Zelle
 /// wird über [`CellPlan::from_cell_nodes`] aufgelöst und ihre Batches über
-/// [`batches_for_items`] auf die Elemente zurückgebildet. Jede Stufe fällt
-/// einzeln auf die ungeteilte Welle zurück — ohne Zelle, bei einem
-/// Auflösungsfehler, bei leerer Auswahl oder wenn die Zelle nicht **jedes**
-/// Element abdeckt (eine zu enge Zelle darf nie still Arbeit verschlucken).
+/// [`batches_for_items`] auf die Elemente zurückgebildet. Nur ohne deklarierte
+/// Zelle ist die Welle ungeteilt. Eine unvollständige Zuordnung verweigert
+/// die gesamte Welle.
 ///
 /// # Arguments
 /// - `cell` (`Option<(&RawClanSpec, &RawCellSpec)>`): Clan und Zelle aus der
@@ -708,6 +731,12 @@ pub fn resolve_wave<'a, T>(
     let Some((clan, spec)) = cell else {
         return fallback();
     };
+    let refused = || ResolvedWave {
+        batches: Vec::new(),
+        join: join_semantics(spec.barrier),
+        kind: spec.kind,
+        cell_id: Some(spec.id.clone()),
+    };
     let nodes: Vec<PlanNode> = items.iter().map(|item| node_for(*item)).collect();
     let resolved = match CellPlan::from_cell_nodes(spec, Some(clan), &nodes) {
         Ok(resolved) if !resolved.members.is_empty() => resolved,
@@ -718,7 +747,7 @@ pub fn resolve_wave<'a, T>(
                 items = items.len(),
                 "cell.wave.no_members"
             );
-            return fallback();
+            return refused();
         }
         Err(error) => {
             tracing::warn!(
@@ -727,7 +756,7 @@ pub fn resolve_wave<'a, T>(
                 error = %error,
                 "cell.wave.unresolved"
             );
-            return fallback();
+            return refused();
         }
     };
     let keyed: Vec<(TaskId, &'a T)> = nodes
@@ -736,7 +765,7 @@ pub fn resolve_wave<'a, T>(
         .map(|(node, item)| (node.id, item))
         .collect();
     let Some(batches) = batches_for_keyed(&resolved, &keyed) else {
-        return fallback();
+        return refused();
     };
     ResolvedWave {
         batches,
@@ -757,9 +786,8 @@ pub fn resolve_wave<'a, T>(
 ///   der Zelle steht.
 ///
 /// # Returns
-/// Die Batches in Ausführungsreihenfolge; deckt die Zelle nicht **jedes**
-/// Element ab (oder gibt es keine Zelle), genau ein Batch mit allen
-/// Elementen — bzw. keiner, wenn `items` leer ist.
+/// Die Batches in Ausführungsreihenfolge. Eine deklarierte Zelle muss
+/// jedes Element genau einmal enthalten, sonst bleiben die Batches leer.
 ///
 /// # Concurrency
 /// Rein funktional.
@@ -779,43 +807,22 @@ pub fn batches_for_items<'a, T>(
         return undivided();
     };
     let keyed: Vec<(TaskId, &'a T)> = items.iter().map(|item| (task_of(*item), *item)).collect();
-    batches_for_keyed(cell, &keyed).unwrap_or_else(undivided)
+    batches_for_keyed(cell, &keyed).unwrap_or_default()
 }
 
 /// Kern von [`batches_for_items`]/[`resolve_wave`]: `None` bei
 /// unvollständiger Abdeckung oder ohne ein einziges zugeordnetes Element.
 fn batches_for_keyed<'a, T>(cell: &CellPlan, keyed: &[(TaskId, &'a T)]) -> Option<Vec<Vec<&'a T>>> {
-    let mut batches: Vec<Vec<&'a T>> = Vec::with_capacity(cell.batches.len());
-    let mut covered = 0_usize;
-    for batch in &cell.batches {
-        let mut members: Vec<&'a T> = Vec::with_capacity(batch.len());
-        for task in batch {
-            match keyed.iter().find(|(id, _)| id == task) {
-                Some((_, item)) => {
-                    members.push(*item);
-                    covered += 1;
-                }
-                None => tracing::warn!(
-                    cell = cell.cell_id.as_str(),
-                    task = task.as_str(),
-                    "cell.batch.member_without_item"
-                ),
-            }
-        }
-        if !members.is_empty() {
-            batches.push(members);
-        }
-    }
-    if batches.is_empty() || covered != keyed.len() {
-        tracing::warn!(
-            cell = cell.cell_id.as_str(),
-            covered,
-            expected = keyed.len(),
-            "cell.batch.partial_cover — Rückfall auf die ungeteilte Welle"
-        );
+    if !cell.exact_partition() || cell.members.len() != keyed.len() {
         return None;
     }
-    Some(batches)
+    let items: HashMap<_, _> = keyed.iter().map(|(id, item)| (id, *item)).collect();
+    if items.len() != keyed.len() {
+        return None;
+    }
+    cell.batches.iter().map(|batch| {
+        batch.iter().map(|id| items.get(id).copied()).collect()
+    }).collect()
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -861,7 +868,7 @@ mod tests {
     ) -> RawCellSpec {
         RawCellSpec {
             id: "cell-1".to_owned(),
-            clan: "clan-1".to_owned(),
+            clan: String::new(),
             kind: CellKind::Fanout,
             barrier,
             write_partition,
@@ -880,6 +887,12 @@ mod tests {
             },
             version: None,
         }
+    }
+
+    fn family_ref() -> harw_agent_dsl::ids::DefinitionRef {
+        let mut family = definition_ref("research");
+        family.id.kind = "family".into();
+        family
     }
 
     fn node_writing(id: &str, paths: &[&str]) -> PlanNode {
@@ -944,13 +957,15 @@ mod tests {
             id: "clan-tui".to_owned(),
             name: "TUI".to_owned(),
             leader: definition_ref("leader"),
-            family: definition_ref("family"),
+            family: family_ref(),
             plan_scope: "harw-tui/**".to_owned(),
             child_depth_cost: 1,
         };
 
+        let mut spec = cell("t-*", CellWritePartition::None, CellBarrier::AllTerminal);
+        spec.clan = clan.id.clone();
         let resolved = CellPlan::from_cell(
-            &cell("t-*", CellWritePartition::None, CellBarrier::AllTerminal),
+            &spec,
             Some(&clan),
             &plan,
         )
@@ -1082,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fanout_requests_follow_batch_order_and_skip_unresolved_members() -> TestResult {
+    fn test_fanout_requests_refuse_unresolved_or_duplicate_members() -> TestResult {
         let plan = plan_with(vec![
             node_writing("t-1", &["src/a.rs"]),
             node_writing("t-2", &["src/b.rs"]),
@@ -1104,12 +1119,9 @@ mod tests {
 
         let requests = resolved_cell.fanout_requests(&children, AgentBudget::default());
 
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].child, child);
-        assert_eq!(
-            requests[0].input.user_text.as_deref(),
-            Some("arbeite an t-1")
-        );
+        assert!(requests.is_empty());
+        children.insert(TaskId::new("t-2"), (child, TurnInput::user("t-2")));
+        assert!(resolved_cell.fanout_requests(&children, AgentBudget::default()).is_empty());
         Ok(())
     }
 
@@ -1381,7 +1393,8 @@ mod tests {
         let run = block_on(run_cell(schedule, |_stage, _join| async {
             vec![Ok::<u8, String>(1)]
         }))?;
-        assert_eq!(run.results[0].1, MemberOutcome::Completed(1));
+        assert!(!run.is_satisfied());
+        assert!(matches!(run.results[0].1, MemberOutcome::Failed(_)));
         assert!(matches!(run.results[1].1, MemberOutcome::Failed(_)));
         Ok(())
     }
@@ -1402,7 +1415,7 @@ mod tests {
             id: "research".to_owned(),
             name: "Research".to_owned(),
             leader: definition_ref("research-orchestrator"),
-            family: definition_ref("research"),
+            family: family_ref(),
             plan_scope: "research-*".to_owned(),
             child_depth_cost: 1,
         }
@@ -1429,6 +1442,7 @@ mod tests {
             CellWritePartition::Required,
             CellBarrier::AnyTerminal,
         );
+        spec.clan = clan.id.clone();
         spec.kind = CellKind::Sequential;
         let wave = resolve_wave(Some((&clan, &spec)), &items, unit_node);
         assert_eq!(wave.cell_id.as_deref(), Some("cell-1"));
@@ -1446,7 +1460,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_wave_falls_back_without_cell_or_on_partial_cover() {
+    fn test_resolve_wave_rejects_partial_cover_and_mismatched_clans() {
         let a = Unit {
             name: "research-a",
             writes: &[],
@@ -1462,25 +1476,22 @@ mod tests {
         assert_eq!(without.join, JoinSemantics::AllTerminal);
         assert_eq!(without.cell_id, None);
 
-        // Die Zelle wählt nur `research-*` — `coding-x` bliebe ungedeckt,
-        // also Rückfall auf die ungeteilte Welle statt stiller Verlust.
-        let clan = research_clan();
-        let spec = cell(
-            "research-*",
-            CellWritePartition::None,
-            CellBarrier::AnyTerminal,
-        );
-        let partial = resolve_wave(Some((&clan, &spec)), &items, unit_node);
-        assert_eq!(partial.batches, vec![vec![&a, &outsider]]);
-        assert_eq!(partial.join, JoinSemantics::AllTerminal);
-        assert_eq!(partial.cell_id, None);
+        let mut clan = research_clan();
+        let mut spec = cell("research-*", CellWritePartition::None, CellBarrier::AnyTerminal);
+        assert!(resolve_wave(Some((&clan, &spec)), &[&a], unit_node).batches.is_empty());
+        spec.clan = clan.id.clone();
+        assert!(CellPlan::from_cell_nodes(&spec, None, &[unit_node(&a)]).is_err());
+        assert!(resolve_wave(Some((&clan, &spec)), &items, unit_node).batches.is_empty());
+        assert!(resolve_wave(Some((&clan, &spec)), &[&a, &a], unit_node).batches.is_empty());
+        clan.plan_scope = "   ".into();
+        assert!(resolve_wave(Some((&clan, &spec)), &[&a], unit_node).batches.is_empty());
 
         let empty: [&Unit; 0] = [];
         assert!(resolve_wave(None, &empty, unit_node).batches.is_empty());
     }
 
     #[test]
-    fn test_batches_for_items_maps_tasks_back_and_falls_back_on_partial_cover() -> TestResult {
+    fn test_batches_for_items_maps_tasks_back_and_rejects_partial_cover() -> TestResult {
         let plan = plan_with(vec![
             node_writing("t-1", &["src/shared.rs"]),
             node_writing("t-2", &["src/shared.rs"]),
@@ -1505,7 +1516,7 @@ mod tests {
         let three = "t-3";
         let uncovered = [&one, &two, &three];
         let fallback = batches_for_items(Some(&resolved), &uncovered, |item| TaskId::new(*item));
-        assert_eq!(fallback, vec![vec![&one, &two, &three]]);
+        assert!(fallback.is_empty());
         assert_eq!(
             batches_for_items(None, &items, |item| TaskId::new(*item)),
             vec![vec![&one, &two]]

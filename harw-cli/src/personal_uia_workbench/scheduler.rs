@@ -58,7 +58,7 @@ use super::{
         records_stand,
     },
     scheduling,
-    store::due_devices,
+    store::{due_devices, survey_source},
     unavailable, wake, with_owner,
 };
 
@@ -1233,7 +1233,17 @@ fn conclude(
         if answered {
             run.memories = records;
         }
-        suggest(&mut state.notes, &topic, run, &work_id, now);
+        let entry = state.agenda.find(id).ok_or(HostError::NotFound)?;
+        // Also track proposals issued since the last committed snapshot.
+        // Even a final validation failure below can erase the run's updates.
+        session.survey_sources.extend(suggest(
+            &mut state.notes,
+            entry,
+            run,
+            &work_id,
+            now,
+            owner.scope,
+        )?);
         let title = state
             .notes
             .topics()
@@ -1261,32 +1271,47 @@ fn conclude(
 /// carry the release of a memory, so a run with memories suggests nothing.
 fn suggest(
     notes: &mut Notebook,
-    topic: &WorkId,
+    entry: &Entry,
     run: &mut ResearchRun,
     work: &WorkId,
     now: Timestamp,
-) {
-    if !run.memories.is_empty() {
+    scope: ContentDigest,
+) -> Result<Vec<ContentDigest>, HostError> {
+    let Action::Survey { topic, .. } = &entry.plan.action else {
+        return Err(HostError::Revoked);
+    };
+    let reservation = entry.reservation.ok_or_else(unavailable)?;
+    let mut accepted = Vec::new();
+    if !run.memories.is_empty() || !run.valid() {
         for row in &mut run.hypothesis_updates {
             row.refused = true;
         }
-        return;
+        return Ok(accepted);
     }
     let mut revision = notes.topic_for_run(topic).map(|topic| topic.revision);
-    for row in &mut run.hypothesis_updates {
+    for (index, row) in run.hypothesis_updates.iter_mut().enumerate() {
+        if row.refused {
+            continue;
+        }
+        let source = survey_source(scope, entry, reservation, now, work, index, row)?;
         let update = HypothesisUpdate {
             hypothesis: row.hypothesis.clone(),
             status: row.status,
             reason: row.reason.clone(),
             source_work: work.clone(),
         };
-        let receipt =
-            revision.and_then(|expected| notes.propose_update(topic, expected, update, now).ok());
+        let receipt = revision.and_then(|expected| {
+            notes.propose_survey_update(topic, expected, update, source, now).ok()
+        });
         match receipt {
-            Some(receipt) => revision = Some(receipt.current_revision),
+            Some(receipt) => {
+                accepted.push(source);
+                revision = Some(receipt.current_revision);
+            }
             None => row.refused = true,
         }
     }
+    Ok(accepted)
 }
 
 /// Note the question about these hosts in the progress. False if the next date
@@ -1952,7 +1977,7 @@ fn expired_check(row: &Entry, before: Timestamp, now: Timestamp) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use harw_knowledge::workbench::assistant::{AssistantScope, NoteRef};
     use harw_ops::workbench::agenda::{Plan, Question};
     use harw_protocol::uia::AssistantPolicyStatus;
@@ -2167,14 +2192,12 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_research_with_memories_suggests_nothing_in_its_topic() -> TestResult {
+    pub(in super::super) fn survey_fixture(now: Timestamp) -> TestResult<(Notebook, ResearchRun)> {
         use harw_knowledge::workbench::topic::{
             HypothesisStatus, HypothesisText, TopicChange, TopicContent,
         };
         use harw_ops::workbench::agenda::{ResearchState, ResearchUpdate};
 
-        let now = Timestamp::now();
         let topic = WorkId::try_from_str("offers")?;
         let hypothesis = WorkId::try_from_str("cheap")?;
         let mut notes = Notebook::new(AssistantScope::from_catalog_digest(ContentDigest::of(
@@ -2223,17 +2246,45 @@ mod tests {
             }],
             state: ResearchState::Complete,
         };
+        run.observations.push(harw_ops::workbench::agenda::ResearchSource {
+            term: "price".into(),
+            measurement: harw_ops::workbench::agenda::measure(
+                "https://example.org/page",
+                "price",
+                now,
+                "text/plain",
+                None,
+                ContentDigest::of(b"page"),
+                "The price is 5",
+            )
+            .map_err(|_| "measurement")?,
+        });
+        Ok((notes, run))
+    }
+
+    #[test]
+    fn a_research_with_memories_suggests_nothing_in_its_topic() -> TestResult {
+        let now = Timestamp::now();
+        let topic = WorkId::try_from_str("offers")?;
+        let (mut notes, mut run) = survey_fixture(now)?;
         let work = WorkId::try_from_str("work")?;
         let revision = |notes: &Notebook| notes.topics().get(&topic).map(|topic| topic.revision);
         let before = revision(&notes);
 
+        let mut entry = ended(survey()?, now, now)?;
+        entry.reservation = Some(entry.runs.pop().ok_or("slot")?.reservation);
+        let scope = ContentDigest::of(b"scope");
         let mut released = run.clone();
-        suggest(&mut notes, &topic, &mut released, &work, now);
+        assert!(suggest(&mut notes, &entry, &mut released, &work, now, scope)?.is_empty());
         assert_eq!(revision(&notes), before);
         assert!(released.hypothesis_updates.iter().all(|row| row.refused));
 
         run.memories.clear();
-        suggest(&mut notes, &topic, &mut run, &work, now);
+        let mut refused = run.clone();
+        refused.hypothesis_updates[0].refused = true;
+        assert!(suggest(&mut notes, &entry, &mut refused, &work, now, scope)?.is_empty());
+        assert_eq!(revision(&notes), before);
+        assert_eq!(suggest(&mut notes, &entry, &mut run, &work, now, scope)?.len(), 1);
         assert_ne!(revision(&notes), before);
         assert!(run.hypothesis_updates.iter().all(|row| !row.refused));
         let stored = notes.topics().get(&topic).ok_or("missing topic")?;
@@ -2247,6 +2298,187 @@ mod tests {
         assert!(pending_records(&row).is_empty());
         row.runs[0].inbox = Notification::Pending;
         assert_eq!(pending_records(&row), memories.as_slice());
+        Ok(())
+    }
+
+    pub(in super::super) fn attach_survey(
+        session: &mut Session<'_>,
+        name: &str,
+        now: Timestamp,
+        mut result: ResearchRun,
+    ) -> TestResult {
+        let mut row = ended(survey()?, now.checked_add(SignedDuration::from_hours(1))?, now)?;
+        row.plan.id = WorkId::try_from_str(name)?;
+        let slot = row.runs.pop().ok_or("slot")?.reservation;
+        row.status = Status::Scheduled;
+        row.next_due = Some(slot.due_at);
+        row.reservation = Some(slot);
+        let work = WorkId::try_from_str("shared-work")?;
+        result.memories.clear();
+        let pins = suggest(
+            &mut session.state.notes,
+            &row,
+            &mut result,
+            &work,
+            now,
+            ContentDigest::of(b"scope"),
+        )?;
+        assert_eq!(pins.len(), 1);
+        session.survey_sources.extend(pins);
+        result.message = Some("Prices checked".into());
+        row.finish(slot, work, now, Observation::Research(Box::new(result)), now)?;
+        if session.state.enrolled.is_empty() {
+            session.state.enrolled.push(row.binding.clone());
+        }
+        session.state.agenda.entries.push(row);
+        Ok(())
+    }
+
+    fn survey_topic(
+        session: &Session<'_>,
+    ) -> TestResult<harw_knowledge::workbench::topic::ResearchTopic> {
+        Ok(session
+            .state
+            .notes
+            .topics()
+            .get(&WorkId::try_from_str("offers")?)
+            .ok_or("missing topic")?
+            .clone())
+    }
+
+    #[test]
+    fn survey_loss_paths_retire_the_exact_pending_update_once_across_restart() -> TestResult {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+        use harw_ops::workbench::agenda::MAX_SCHEDULES;
+        use harw_knowledge::workbench::topic::{HypothesisStatus, TopicChange};
+
+        let now = Timestamp::now();
+        let then = now.checked_sub(SignedDuration::from_hours(72))?;
+        let scope = ContentDigest::of(b"scope");
+        for loss in ["withdraw", "expire", "capacity", "revoked", "changed"] {
+            let root = tempfile::tempdir()?;
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+            let dir = File::open(root.path())?;
+            let mut session = Session::open(&dir, scope)?;
+            let (mut notes, run) = survey_fixture(then)?;
+            let decision = TopicChange::Review {
+                hypothesis: WorkId::try_from_str("cheap")?,
+                status: HypothesisStatus::Rejected,
+                reason: "Owner checked".into(),
+            };
+            notes.change_topic(&WorkId::try_from_str("offers")?, 1, decision, then)?;
+            session.state.notes = notes;
+            attach_survey(&mut session, "check", then, run)?;
+            let before = survey_topic(&session)?;
+            assert!(before.hypotheses[0].proposal.is_some());
+            session.save(Timestamp::MAX)?;
+            drop(session);
+
+            let mut session = Session::open(&dir, scope)?;
+            assert_eq!(session.survey_sources.len(), 1);
+            if loss != "withdraw" {
+                session.state.agenda.entries[0].suppress_pending();
+                session.save(Timestamp::MAX)?;
+            }
+            assert_eq!(survey_topic(&session)?, before);
+            let state = &mut session.state;
+            match loss {
+                "withdraw" => {
+                    let run = &mut state.agenda.entries[0].runs[0];
+                    run.inbox = Notification::Withdrawn;
+                    let Observation::Research(result) = &mut run.observation else {
+                        return Err("missing survey".into());
+                    };
+                    result.forget();
+                }
+                "expire" => {
+                    state.agenda.entries.retain(|row| !expired_check(row, now, now));
+                    assert!(state.agenda.entries.is_empty());
+                }
+                "capacity" => {
+                    for n in 1..MAX_SCHEDULES {
+                        let mut other = ended(Action::Reminder, then, then)?;
+                        other.plan.id = WorkId::try_from_str(format!("old-{n}"))?;
+                        state.agenda.entries.push(other);
+                    }
+                    state.make_room(1, now);
+                    assert!(state.agenda.find(&WorkId::try_from_str("check")?).is_none());
+                }
+                "revoked" => state.agenda.entries[0].stop(Status::Revoked),
+                _ => state.agenda.entries[0].stop(Status::SourceChanged),
+            }
+            session.save(Timestamp::MAX)?;
+            drop(session);
+            let mut session = Session::open(&dir, scope)?;
+            let after = survey_topic(&session)?;
+            let mut expected = before.hypotheses.clone();
+            expected[0].proposal = None;
+            assert_eq!(after.hypotheses, expected, "{loss}");
+            assert_eq!(after.revision, before.revision + 1);
+            assert!(session.survey_sources.is_empty());
+            session.save(Timestamp::MAX)?;
+            assert_eq!(survey_topic(&session)?, after);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn survey_replacement_survives_loss_of_same_work_on_another_schedule() -> TestResult {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        let dir = File::open(root.path())?;
+        let scope = ContentDigest::of(b"scope");
+        let mut session = Session::open(&dir, scope)?;
+        let now = Timestamp::now();
+        let (notes, run) = survey_fixture(now)?;
+        session.state.notes = notes;
+        attach_survey(&mut session, "first", now, run.clone())?;
+        session.save(Timestamp::MAX)?;
+        let original = survey_topic(&session)?;
+        attach_survey(&mut session, "second", now, run)?;
+        let replacement = survey_topic(&session)?;
+        assert_eq!(original.hypotheses, replacement.hypotheses);
+        assert_eq!(session.survey_sources.len(), 2);
+        session.state.agenda.entries[0].stop(Status::Revoked);
+        session.save(Timestamp::MAX)?;
+        assert_eq!(survey_topic(&session)?, replacement);
+        assert_eq!(session.survey_sources.len(), 1);
+        session.state.agenda.entries[1].stop(Status::Revoked);
+        assert!(session.save_guarded(Timestamp::MAX, None, || false).is_err());
+        drop(session);
+        let mut session = Session::open(&dir, scope)?;
+        assert_eq!(survey_topic(&session)?, replacement);
+        session.state.agenda.entries[1].stop(Status::Revoked);
+        session.save(Timestamp::MAX)?;
+        assert!(survey_topic(&session)?.hypotheses[0].proposal.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn forgotten_before_first_save_never_publishes_a_pending_survey_proposal() -> TestResult {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        let dir = File::open(root.path())?;
+        let scope = ContentDigest::of(b"scope");
+        let mut session = Session::open(&dir, scope)?;
+        let now = Timestamp::now();
+        let (notes, run) = survey_fixture(now)?;
+        session.state.notes = notes;
+        attach_survey(&mut session, "first", now, run)?;
+        assert!(survey_topic(&session)?.hypotheses[0].proposal.is_some());
+        let entry = &mut session.state.agenda.entries[0];
+        let Observation::Research(result) = &mut entry.runs[0].observation else {
+            return Err("missing survey".into());
+        };
+        result.forget();
+        session.save(Timestamp::MAX)?;
+        drop(session);
+        let session = Session::open(&dir, scope)?;
+        assert!(survey_topic(&session)?.hypotheses[0].proposal.is_none());
         Ok(())
     }
 

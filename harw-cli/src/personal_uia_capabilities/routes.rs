@@ -23,10 +23,12 @@ pub(super) struct WorkPolicy {
     egress: &'static str,
     /// Absent permission metadata never grants unrestricted access.
     registry_permission: BTreeMap<String, Option<Permission>>,
+    /// Complete policy. The legacy single field above cannot authorize use.
+    requirements: BTreeMap<String, harw_registry_defaults::authority::ToolNeeds>,
 }
 
 pub(super) fn work_policy(capabilities: &[Capability]) -> WorkPolicy {
-    let registry_permission = capabilities
+    let registry_permission: BTreeMap<String, Option<Permission>> = capabilities
         .iter()
         .filter_map(|row| match row {
             Capability::Direct { tool } | Capability::Delegated { tool } => Some((
@@ -36,7 +38,12 @@ pub(super) fn work_policy(capabilities: &[Capability]) -> WorkPolicy {
             _ => None,
         })
         .collect();
+    let requirements = registry_permission.keys().map(String::as_str)
+        .chain(harw_registry_defaults::capability_catalog::UNBOUND_SURFACES.iter().copied())
+        .map(|name| (name.to_owned(), harw_registry_defaults::authority::tool_needs(name)))
+        .collect();
     WorkPolicy {
+        requirements,
         approval: "always_ask",
         egress: "executor_and_current_sandbox",
         registry_permission,

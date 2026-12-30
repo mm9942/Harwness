@@ -1651,6 +1651,42 @@ impl ChildComms {
             .map(|journal| journal.parent.clone())
     }
 
+    /// Snapshot the whole live ownership chain under one journal lock.
+    /// A missing edge, stale journal, cycle, foreign root or truncated chain
+    /// confers no ancestor control rights. The creator remains the owner.
+    #[must_use]
+    pub fn verified_job_ancestors(
+        &self,
+        child: &SessionId,
+        root: &SessionId,
+        max_hops: usize,
+    ) -> Vec<String> {
+        if child == root || child.as_str().trim().is_empty() || root.as_str().trim().is_empty() {
+            return Vec::new();
+        }
+        let state = self.state();
+        let mut chain = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut cursor = child;
+        for _ in 0..max_hops {
+            if !seen.insert(cursor.as_str()) {
+                break;
+            }
+            let Some(journal) = state.journals.get(cursor.as_str()) else {
+                break;
+            };
+            if !journal.running || &journal.child != cursor || journal.parent.as_str().trim().is_empty() {
+                break;
+            }
+            chain.push(journal.parent.as_str().to_owned());
+            if &journal.parent == root {
+                return chain;
+            }
+            cursor = &journal.parent;
+        }
+        Vec::new()
+    }
+
     /// Entnimmt die wartenden Nachrichten von `child` (Runden-Grenze).
     #[must_use]
     pub fn take_inbound(&self, child: &SessionId) -> Vec<String> {

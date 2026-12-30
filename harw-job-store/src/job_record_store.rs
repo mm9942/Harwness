@@ -139,6 +139,31 @@ impl FsJobRecordStore {
         &self.records
     }
 
+    /// Claim only the exact, initial reviewed projection. The trusted owner
+    /// re-reads approval and authority under this lock before publication.
+    /// The callback must not re-enter this job's mutation lock.
+    ///
+    /// # Errors
+    /// Refuses changed records, stale terms, unsupported kinds and failed review.
+    pub fn claim_reviewed_projection(
+        &self, expected: &StoredJob, runner: &RunnerId, terms: ClaimTerms,
+        review: impl FnOnce(&StoredJob) -> StoreResult<()>,
+    ) -> StoreResult<JobClaim> {
+        self.records.update_locked_checked(
+            expected.job.id.as_str(),
+            |row| {
+                if &*row != expected {
+                    return Err(StoreError::conflict(expected.job.id.as_str(), Conflict::Rejected {
+                        detail: "projection changed before claim".to_owned(),
+                    }));
+                }
+                mechanics::claim_projection(row, runner.as_str(), terms.lease_ttl,
+                    terms.now, WorkId::new().as_str().to_owned())
+            },
+            || review(expected),
+        )
+    }
+
     /// Loads one job.
     ///
     /// # Errors

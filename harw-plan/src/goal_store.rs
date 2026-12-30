@@ -126,6 +126,59 @@ struct MemoryInner {
     next_revision: u64,
 }
 
+// Called under the same lock as the transition. Old evidence remains visible
+// for audit, but cannot cross Set/Refine/BindPlan or an uncommitted event.
+fn verify_current_receipts(goal: &Goal, events: &[GoalEvent]) -> PlanResult<()> {
+    let mut revision = goal.revision;
+    let mut count = 0;
+    for (event, item) in events.iter().rev().zip(goal.evidence.iter().rev()) {
+        let GoalAction::AttachEvidence { evidence } = &event.action else { break };
+        if event.revision != revision || revision == 0
+            || event.actor != evidence.actor || evidence.actor != item.actor
+            || evidence.locator != item.locator || evidence.kind != item.kind
+            || evidence.digest != item.digest || evidence.attached_at != item.attached_at
+        {
+            return Err(PlanError::StoreContended);
+        }
+        count += 1;
+        revision -= 1;
+    }
+    let suffix = &goal.evidence[goal.evidence.len() - count..];
+    let mut proven = Vec::new();
+    let mut cursor = suffix.len();
+    let mut batch_seen = false;
+    while cursor > 0 {
+        cursor -= 1;
+        let item = &suffix[cursor];
+        if item.kind == crate::EvidenceKind::Manual && item.actor.starts_with("human:") {
+            proven.push(item.clone());
+            continue;
+        }
+        if batch_seen {
+            break; // An earlier run never fills gaps in a later one.
+        }
+        let payload = item.locator.strip_prefix("verification/v1/").ok_or(PlanError::StoreContended)?;
+        let observation: crate::goal::Observation = serde_json::from_str(payload)?;
+        let start = cursor.checked_sub(observation.count).ok_or(PlanError::StoreContended)?;
+        let items = &suffix[start..cursor];
+        let expected = observation.marker(goal, items)?;
+        if observation.revision != revision.checked_add(start as u64).ok_or(PlanError::StoreContended)?
+            || item.kind != expected.kind || item.actor != expected.actor
+            || item.digest != expected.digest || item.locator != expected.locator
+            || item.attached_at != expected.attached_at
+        {
+            return Err(PlanError::StoreContended);
+        }
+        proven.extend_from_slice(items);
+        cursor = start;
+        batch_seen = true;
+    }
+    if !crate::goal::completion_supported(goal, &proven) {
+        return Err(PlanError::GoalTransitionReserved { status: "Evidence predates the current goal definition".into() });
+    }
+    Ok(())
+}
+
 /// Interner Zustand des Datei-Goal-Stores.
 #[derive(Debug)]
 struct FileInner {
@@ -320,6 +373,9 @@ impl GoalStore for InMemoryGoalStore {
 
         // Erste Amtshandlung: die Regeln. Alles danach ist bereits Mutation.
         validate_goal_action(inner.goal.as_ref(), &action, actor)?;
+        if matches!(&action, GoalAction::SetStatus { status: crate::GoalStatus::Achieved, .. }) {
+            verify_current_receipts(inner.goal.as_ref().ok_or(PlanError::GoalNotFound)?, &inner.history)?;
+        }
 
         let now = OffsetDateTime::now_utc();
         let revision = inner.next_revision;
@@ -425,6 +481,8 @@ impl GoalStore for InMemoryGoalStore {
 /// ```
 #[derive(Debug)]
 pub struct FileGoalStore {
+    #[cfg(unix)]
+    history_anchor:Option<crate::history_source::HistoryAnchor>,
     inner: RwLock<FileInner>,
     live_reads: bool,
 }
@@ -493,6 +551,18 @@ impl FileGoalStore {
         self.refresh(&mut inner, state)?;
         guard(inner.goal.as_ref(), inner.next_revision)?;
         validate_goal_action(inner.goal.as_ref(), &action, actor)?;
+        if matches!(&action, GoalAction::SetStatus { status: crate::GoalStatus::Achieved, .. }) {
+            let goal = inner.goal.as_ref().ok_or(PlanError::GoalNotFound)?;
+            let file = std::fs::File::open(Self::history_path(&inner.root))?;
+            let mut events = Vec::new();
+            for line in BufReader::new(file).lines() {
+                let line = line?;
+                if !line.trim().is_empty() {
+                    events.push(serde_json::from_str::<GoalEvent>(&line)?);
+                }
+            }
+            verify_current_receipts(goal, &events)?;
+        }
 
         let now = OffsetDateTime::now_utc();
         let revision = inner.next_revision;
@@ -622,9 +692,13 @@ impl FileGoalStore {
     }
 
     fn open_inner(root: PathBuf) -> PlanResult<Self> {
+        #[cfg(unix)]
+        let history_anchor=crate::history_source::HistoryAnchor::capture(&root);
         let _lock = Self::read_lock(&root)?;
         let (goal, next_revision, seal) = Self::load(&root)?;
         Ok(Self {
+            #[cfg(unix)]
+            history_anchor:history_anchor.filter(|anchor|anchor.current()),
             live_reads: false,
             inner: RwLock::new(FileInner {
                 goal,
@@ -767,10 +841,14 @@ impl FileGoalStore {
             .unwrap_or_default();
         let tmp_path = path.with_extension(format!("tmp-{}-{}", std::process::id(), nonce));
         let write_result = (|| -> PlanResult<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp_path)?;
             file.write_all(content)?;
             file.flush()?;
             file.sync_all()?;
@@ -806,10 +884,14 @@ impl FileGoalStore {
             std::fs::create_dir_all(parent)?;
         }
         let line = serde_json::to_string(event)?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
         let original_len = file.metadata()?.len();
         let append_result = (|| -> PlanResult<()> {
             writeln!(file, "{line}")?;
@@ -837,6 +919,69 @@ impl FileGoalStore {
 /// [`apply_goal_action`]; dieser Block verantwortet Persistenz, Reload, Lock,
 /// Revisionsvergabe und Zeitstempel.
 impl GoalStore for FileGoalStore {
+    #[cfg(unix)]
+    fn observe_local_history(&self,selection:crate::goal_history_density::GoalHistorySelection<'_>,
+        limits:crate::goal_history_density::GoalHistoryLimits,live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalHistoryObservation,crate::goal_history_density::GoalHistoryRefusal> {
+        use crate::goal_history_density::GoalHistoryRefusal as E;
+        if !live() { return Err(E::Denied); }
+        let anchor=self.history_anchor.as_ref().ok_or(E::Unavailable)?;
+        if !anchor.current() { return Err(E::Stale); }
+        // The descriptor-bound reader takes the original physical store
+        // lock. Do not call the ordinary current()/history() from inside it.
+        let observed=crate::goal_history_density::observe_goal_history(anchor.root(),selection,limits,
+            ||live() && anchor.current())?;
+        if !anchor.current() { return Err(E::Stale); }
+        if !live() { return Err(E::Denied); }
+        Ok(observed)
+    }
+
+    #[cfg(unix)]
+    fn observe_local_history_with_budget(&self,selection:crate::goal_history_density::GoalHistorySelection<'_>,
+        limits:crate::goal_history_density::GoalHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalHistoryObservation,crate::goal_history_density::GoalHistoryRefusal> {
+        use crate::goal_history_density::GoalHistoryRefusal as E;
+        let result=(||{
+        budget.check(live).map_err(|_|E::Denied)?;
+        if !live() { return Err(E::Denied); }
+        let anchor=self.history_anchor.as_ref().ok_or(E::Unavailable)?;
+        if !anchor.current() { return Err(E::Stale); }
+        // The descriptor-bound reader takes the original physical store
+        // lock. Do not call the ordinary current()/history() from inside it.
+        let observed=crate::goal_history_density::observe_goal_history_with_budget(anchor.root(),selection,limits,budget,
+            ||live() && anchor.current())?;
+        if !anchor.current() { return Err(E::Stale); }
+        budget.check(live).map_err(|_|E::Denied)?;
+        Ok(observed)
+        })();
+        if result.is_err(){budget.retire();}
+        result
+    }
+
+    /// Read the actual current object and its validated source commitment
+    /// under the same retained store owner and original byte allowance.
+    #[cfg(unix)]
+    fn observe_current_with_budget(&self,selection:crate::goal_history_density::GoalCurrentSelection<'_>,
+        limits:crate::goal_history_density::GoalHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalCurrentSource,crate::goal_history_density::GoalHistoryRefusal> {
+        use crate::goal_history_density::GoalHistoryRefusal as E;
+        let result=(||{
+        budget.check(live).map_err(|_|E::Denied)?;
+        if !live() { return Err(E::Denied); }
+        let anchor=self.history_anchor.as_ref().ok_or(E::Unavailable)?;
+        if !anchor.current() { return Err(E::Stale); }
+        // The descriptor-bound reader takes the original physical store
+        // lock. Do not call the ordinary current()/history() from inside it.
+        let observed=crate::goal_history_density::observe_goal_current_with_budget(anchor.root(),selection,limits,budget,
+            ||live() && anchor.current())?;
+        if !anchor.current() { return Err(E::Stale); }
+        budget.check(live).map_err(|_|E::Denied)?;
+        Ok(observed)
+        })();
+        if result.is_err(){budget.retire();}
+        result
+    }
+
     /// Interactive callers read the most recently committed sealed goal.
     fn current(&self) -> PlanResult<Goal> {
         if self.live_reads {
@@ -964,7 +1109,7 @@ impl GoalStore for FileGoalStore {
 mod tests {
     use super::*;
     use crate::goal::{GoalId, GoalPatch, GoalStatus, Invariant};
-    use crate::test_support::TestResult;
+    use crate::test_support::{TestError, TestResult};
     use crate::types::{Criterion, VerificationStep};
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -1179,19 +1324,69 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_human_actor_may_declare_achieved() -> TestResult {
-        let store = seeded_memory_store()?;
-
-        let event = apply_ok(
-            &store,
-            GoalAction::SetStatus {
-                status: GoalStatus::Achieved,
-                reason: None,
+    fn achievement_requires_contiguous_actor_bound_events() -> TestResult {
+        let store = InMemoryGoalStore::default();
+        let mut goal = make_goal(GoalStatus::Active);
+        goal.open_questions.clear();
+        let achieve = GoalAction::SetStatus { status: GoalStatus::Achieved, reason: None };
+        apply_ok(&store, GoalAction::Set { goal }, "human:alice")?;
+        assert!(store.apply(achieve.clone(), "human:alice").is_err());
+        let attach = |kind, locator: &str, actor: &str| GoalAction::AttachEvidence {
+            evidence: crate::EvidenceRef {
+                kind, locator: locator.to_owned(), actor: actor.to_owned(),
+                attached_at: OffsetDateTime::UNIX_EPOCH,
+                digest: Some(harw_types::ContentDigest::of(locator.as_bytes())),
             },
-            "human:alice",
+        };
+        let command = attach(
+            crate::EvidenceKind::CargoTest, &crate::goal::command_receipt_locator("cargo test", 0),
+            "runtime:work-driver",
+        );
+        let review = attach(crate::EvidenceKind::Manual, "review", "human:alice");
+        apply_ok(&store, command.clone(), "runtime:work-driver")?;
+        apply_ok(&store, review.clone(), "model:spoof")?;
+        assert!(store.apply(achieve.clone(), "human:alice").is_err());
+        apply_ok(&store, GoalAction::Refine { patch: GoalPatch::default() }, "human:alice")?;
+        assert!(store.apply(achieve.clone(), "human:alice").is_err());
+        let current = current_ok(&store)?;
+        let GoalAction::AttachEvidence { evidence } = &command else {
+            return Err(TestError::Missing("command receipt"));
+        };
+        let marker = crate::goal::verification_marker(
+            &current, "job", 1, harw_types::ContentDigest::of(b"scope"), std::slice::from_ref(evidence)
         )?;
-
-        assert_eq!(event.revision, 2);
+        let mut changed = current.clone();
+        changed.acceptance_criteria[0].verification[0] = VerificationStep::Command {
+            cmd: "cargo test".into(), expect_exit: 1,
+        };
+        let other = crate::goal::verification_marker(
+            &changed, "job", 1, harw_types::ContentDigest::of(b"scope"), std::slice::from_ref(evidence)
+        )?;
+        assert_ne!(other.digest, marker.digest);
+        apply_ok(&store, command, "runtime:work-driver")?;
+        apply_ok(&store, GoalAction::AttachEvidence { evidence: marker }, "runtime:work-driver")?;
+        apply_ok(&store, review, "human:alice")?;
+        let current = current_ok(&store)?;
+        let batch = crate::goal::verified_batch(&current)?;
+        assert_eq!(batch.revision + 1, current.revision);
+        let mut result = serde_json::json!({
+            "source": "work-driver", "job_id": "job", "goal_id": current.id.as_str(),
+            "goal_revision": batch.revision, "proposal": {"status": "achieved"},
+            "receipts": batch.items, "verification": batch.marker,
+        });
+        assert!(batch.matches_result(&current, &result));
+        for field in ["job_id", "goal_revision", "goal_id", "receipts", "verification", "proposal"] {
+            let saved = result[field].take();
+            assert!(!batch.matches_result(&current, &result));
+            result[field] = saved;
+        }
+        let mut stale = current.clone();
+        stale.revision += 1;
+        assert!(crate::goal::verified_batch(&stale).is_err());
+        let mut replaced = current.clone();
+        replaced.statement.push_str(" changed");
+        assert!(crate::goal::verified_batch(&replaced).is_err());
+        apply_ok(&store, achieve, "human:alice")?;
         assert_eq!(current_ok(&store)?.status, GoalStatus::Achieved);
         Ok(())
     }

@@ -1019,17 +1019,17 @@
     "vi": "tác nhân thực thi: {names}",
     "hi": "वर्कर: {names}"
   },
-  "agents.grant_any_worker": {
-    "en": "any worker it may start",
-    "de": "jeder Worker, den er starten darf",
-    "es": "cualquier trabajador que pueda iniciar",
-    "fr": "tout agent d’exécution qu’il peut démarrer",
-    "pt": "qualquer trabalhador que possa iniciar",
-    "ja": "起動できるすべてのワーカー",
-    "zh-CN": "它可启动的任何工作代理",
-    "ko": "시작할 수 있는 모든 작업자",
-    "vi": "mọi tác nhân thực thi mà nó được phép khởi động",
-    "hi": "कोई भी वर्कर जिसे वह शुरू कर सकता है"
+  "agents.grant_no_worker": {
+    "en": "no verified workers",
+    "de": "keine bestätigten Worker",
+    "es": "ningún trabajador verificado",
+    "fr": "aucun agent d’exécution vérifié",
+    "pt": "nenhum trabalhador verificado",
+    "ja": "確認済みのワーカーなし",
+    "zh-CN": "无已验证的工作代理",
+    "ko": "확인된 작업자 없음",
+    "vi": "không có tác nhân thực thi đã xác minh",
+    "hi": "कोई सत्यापित वर्कर नहीं"
   },
   "agents.grant_new_workers": {
     "en": "newly allowed workers: {names}",

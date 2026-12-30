@@ -16,7 +16,7 @@
 //! | `filesystem_write` | a `Write`- or `WriteOther`-class tool is admitted |
 //! | `sandbox` | see [`sandbox_levels`] |
 //! | `resources.wall_timeout_secs` | min(`[limits] max_wall_time_seconds`, `[spawn.budget] max_wall_secs`) |
-//! | `resources.memory_max_bytes`, `pids_max` | none (no DSL key yet) |
+//! | `resources.memory_max_bytes`, `pids_max` | positive [requires] ceilings, if declared |
 //! | `kernel.landlock` | `false` (see below) |
 //! | `kernel.cgroup_v2` | a memory or pids limit is set |
 //! | `kernel.user_namespaces`, `dod_ebpf` | `false` (no source yet) |
@@ -61,6 +61,9 @@ impl Pass for DeriveRequirements<'_> {
             unit.ir.spawn.budget.as_ref(),
             Some(self.target),
         );
+        if let Some(contract) = unit.ir.launch_contract {
+            contract.strengthen(&mut unit.ir.requirements);
+        }
         unit.ir.requirements.local_broker = unit.transport.is_some_and(|manifest| {
             manifest.profile == harw_agent_artifact::TransportProfile::LocalBroker
         });

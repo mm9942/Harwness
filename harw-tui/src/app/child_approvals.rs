@@ -58,6 +58,11 @@ pub(crate) struct ChildApprovalPrompt {
 }
 
 impl ChildApprovalPrompt {
+    fn requires_explicit_operator(&self) -> bool {
+        matches!(self.request.call.name.as_str(),
+            harw_runtime::assigned_read::APPOINT | harw_runtime::assigned_read::EXECUTE)
+    }
+
     /// Ob das Kind noch auf die Antwort wartet.
     fn is_waiting(&self) -> bool {
         !self.reply.is_closed()
@@ -91,6 +96,8 @@ impl ChildApprovalBroker for TuiChildApprovalBroker {
 /// Zustand der Kind-Freigaben in der TUI (Feld `ChatApp::child_approvals`).
 #[derive(Debug, Default)]
 pub(crate) struct ChildApprovalUi {
+    // Drop fences even a response racing session replacement.
+    assigned_read: Option<harw_runtime::assigned_read::Attachment>,
     receiver: Option<UnboundedReceiver<ChildApprovalPrompt>>,
     queue: VecDeque<ChildApprovalPrompt>,
     /// Die gerade im Dialog gezeigte Frage und seit wann.
@@ -171,8 +178,11 @@ pub(crate) fn attach(
     let Some(spawner) = spawner else {
         return;
     };
-    let (ui, broker) = ChildApprovalUi::channel();
-    spawner.attach_child_approval_broker(Arc::new(broker));
+    let (mut ui, broker) = ChildApprovalUi::channel();
+    let broker = Arc::new(broker);
+    ui.assigned_read = app.runtime().and_then(|runtime|
+        runtime.attach_assigned_read_ui(app.session_id(), spawner, broker.clone()));
+    spawner.attach_child_approval_broker(broker);
     if let Some(auto) = auto {
         auto.set_child_relay_available(true);
     }
@@ -266,11 +276,20 @@ fn approve_waiting_in_mode(app: &mut ChatApp, mode: Option<ApprovalMode>) -> boo
         return false;
     }
     let mut prompts: Vec<ChildApprovalPrompt> = Vec::new();
-    if let Some((prompt, _)) = app.approval.child_approvals.open.take() {
+    if !app.approval.child_approvals.open.as_ref()
+        .is_some_and(|(prompt, _)| prompt.requires_explicit_operator())
+        && let Some((prompt, _)) = app.approval.child_approvals.open.take()
+    {
         app.approval.pending_approval_dialog = None;
         prompts.push(prompt);
     }
-    prompts.extend(app.approval.child_approvals.queue.drain(..));
+    for prompt in std::mem::take(&mut app.approval.child_approvals.queue) {
+        if prompt.requires_explicit_operator() {
+            app.approval.child_approvals.queue.push_back(prompt);
+        } else {
+            prompts.push(prompt);
+        }
+    }
     let mut answered = false;
     for prompt in prompts {
         if !prompt.is_waiting() {
@@ -386,7 +405,20 @@ fn decide(app: &mut ChatApp, choice: ApprovalChoice) {
     app.approval.pending_approval_dialog = None;
     let requester = prompt.request.requester_label();
     let tool = prompt.request.call.name.as_str().to_owned();
-    let answer = answer_for(choice);
+    let answer = if prompt.requires_explicit_operator() {
+        // Only a deliberate, single-use dialog decision. Remember, learn
+        // and mode changes cannot grant or extend a delegation.
+        if let Some(attached) = app.approval.child_approvals.assigned_read.as_ref()
+            && app.runtime().is_some_and(|r| r.owns_assigned_read_ui(app.session_id(), attached))
+            && matches!(choice, ApprovalChoice::Approve)
+        {
+            ChildApprovalAnswer::Approve
+        } else {
+            ChildApprovalAnswer::Reject { reason: None }
+        }
+    } else {
+        answer_for(choice)
+    };
     let line = match &answer {
         ChildApprovalAnswer::Approve => {
             format!("✓ {tool} für {requester} einmalig freigegeben.")
@@ -454,6 +486,40 @@ fn build_dialog(app: &ChatApp, request: &ChildApprovalRequest) -> ApprovalDialog
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod assigned_read_tests {
+    use super::*;
+    use crate::app::tests::test_chat_app;
+    use crate::test_support::{TestError, TestResult};
+    use harw_tools::{ToolCall, ToolName};
+    use harw_types::{SessionId, ToolCallId};
+
+    #[test]
+    fn full_access_never_answers_either_assigned_read_decision() -> TestResult {
+        for name in [harw_runtime::assigned_read::APPOINT, harw_runtime::assigned_read::EXECUTE] {
+            let mut app = test_chat_app()?;
+            let (ui, broker) = ChildApprovalUi::channel();
+            app.approval.child_approvals = ui;
+            let mut answer = broker.submit(ChildApprovalRequest {
+                child: SessionId::new(), role: "supervisor".into(), tree_path: vec![],
+                call: ToolCall { id: ToolCallId::new(), name: ToolName::new(name),
+                    arguments: serde_json::json!({}) },
+                timeout: Duration::from_secs(60), reason: None,
+            }).ok_or(TestError::Missing("prompt"))?;
+            let prompt = app.approval.child_approvals.receiver.as_mut()
+                .and_then(|r| r.try_recv().ok()).ok_or(TestError::Missing("queue"))?;
+            app.approval.child_approvals.queue.push_back(prompt);
+            assert!(!approve_waiting_in_mode(&mut app, Some(ApprovalMode::FullAccess)));
+            assert!(show_next(&mut app));
+            assert!(!approve_waiting_in_mode(&mut app, Some(ApprovalMode::FullAccess)));
+            assert!(matches!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+            decide(&mut app, ApprovalChoice::Approve);
+            assert!(matches!(answer.try_recv(), Ok(ChildApprovalAnswer::Reject { .. })));
+        }
+        Ok(())
+    }
+}
 
 // PL-100 O1: der vom Kern zugeschriebene Grund (DoD-Taint) erscheint im
 // Freigabedialog, für Kind- und Wurzel-Fragen. Eigenes Testmodul neben

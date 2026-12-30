@@ -341,10 +341,14 @@ pub(crate) mod seal {
             std::process::id()
         ));
         let result = (|| -> PlanResult<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temporary)?;
             file.write_all(bytes)?;
             file.flush()?;
             file.sync_all()?;
@@ -483,6 +487,8 @@ impl StagedWrite {
 /// }, "orchestrator").unwrap();
 /// ```
 pub struct FilePlanStore {
+    #[cfg(unix)]
+    history_anchor:Option<crate::history_source::HistoryAnchor>,
     inner: RwLock<Inner>,
     config: PlanToolConfig,
     indeterminate: AtomicBool,
@@ -528,7 +534,12 @@ pub(crate) struct RootLock {
 impl RootLock {
     // Status readers may neither create a missing lock nor open for writing.
     pub(crate) fn observe(path: &Path) -> PlanResult<Self> {
-        let file = std::fs::File::open(path)?;
+        Self::observe_file(std::fs::File::open(path)?)
+    }
+
+    /// The already anchored read-only lock descriptor is provided by an
+    /// independently admitted source owner. No path reopen or creation.
+    pub(crate) fn observe_file(file: std::fs::File) -> PlanResult<Self> {
         match FileExt::try_lock_shared(&file) {
             Ok(()) => Ok(Self { file }),
             Err(fs4::TryLockError::WouldBlock) => Err(PlanError::StoreContended),
@@ -545,12 +556,14 @@ impl RootLock {
     }
 
     fn open(path: &Path, shared: bool) -> PlanResult<Self> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
         let lock = if shared {
             FileExt::try_lock_shared(&file)
         } else {
@@ -814,6 +827,8 @@ impl FilePlanStore {
     }
 
     fn open_inner(root: PathBuf, config: PlanToolConfig, provision: bool) -> PlanResult<Self> {
+        #[cfg(unix)]
+        let history_anchor=crate::history_source::HistoryAnchor::capture(&root);
         let _lock = Self::lock_root(&root)?;
         let loaded = Self::load(&root)?;
         if provision {
@@ -830,6 +845,8 @@ impl FilePlanStore {
                 .map_err(PlanError::Config)?;
         }
         Ok(Self {
+            #[cfg(unix)]
+            history_anchor:history_anchor.filter(|anchor|anchor.current()),
             inner: RwLock::new(Inner {
                 plans: loaded.plans,
                 active: loaded.active,
@@ -1365,10 +1382,14 @@ impl FilePlanStore {
             .unwrap_or_default();
         let tmp_path = path.with_extension(format!("tmp-{}-{}", std::process::id(), nonce));
         let write_result = (|| -> PlanResult<()> {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut f = options.open(&tmp_path)?;
             f.write_all(content)?;
             f.flush()?;
             f.sync_all()?;
@@ -1421,10 +1442,14 @@ impl FilePlanStore {
             Some(receipt) => crate::file_wal::encode_progress(candidate, events, receipt)?,
             None => crate::file_wal::encode(candidate, events)?,
         };
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
         let original_len = file.metadata()?.len();
         // Job lease is already held by the caller. No job lock is acquired
         // here. This is the final check before the authoritative WAL append.
@@ -1785,6 +1810,72 @@ impl FilePlanStore {
 }
 
 impl PlanStore for FilePlanStore {
+    #[cfg(unix)]
+    fn observe_local_history(&self,selection:crate::plan_history_density::PlanHistorySelection<'_>,
+        limits:crate::plan_history_density::PlanHistoryLimits,live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanHistoryObservation,crate::plan_history_density::PlanHistoryRefusal> {
+        use crate::plan_history_density::PlanHistoryRefusal as E;
+        if self.indeterminate.load(std::sync::atomic::Ordering::Acquire) { return Err(E::Unavailable); }
+        if !live() { return Err(E::Denied); }
+        let anchor=self.history_anchor.as_ref().ok_or(E::Unavailable)?;
+        if !anchor.current() { return Err(E::Stale); }
+        // The descriptor-bound reader takes the original physical store
+        // lock. Do not call the ordinary current()/history() from inside it.
+        let observed=crate::plan_history_density::observe_plan_history(anchor.root(),selection, &self.config,limits,
+            ||!self.indeterminate.load(std::sync::atomic::Ordering::Acquire) && live() && anchor.current())?;
+        if !anchor.current() { return Err(E::Stale); }
+        if !live() { return Err(E::Denied); }
+        Ok(observed)
+    }
+
+    #[cfg(unix)]
+    fn observe_local_history_with_budget(&self,selection:crate::plan_history_density::PlanHistorySelection<'_>,
+        limits:crate::plan_history_density::PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanHistoryObservation,crate::plan_history_density::PlanHistoryRefusal> {
+        use crate::plan_history_density::PlanHistoryRefusal as E;
+        let result=(||{
+        budget.check(live).map_err(|_|E::Denied)?;
+        if self.indeterminate.load(std::sync::atomic::Ordering::Acquire) { return Err(E::Unavailable); }
+        if !live() { return Err(E::Denied); }
+        let anchor=self.history_anchor.as_ref().ok_or(E::Unavailable)?;
+        if !anchor.current() { return Err(E::Stale); }
+        // The descriptor-bound reader takes the original physical store
+        // lock. Do not call the ordinary current()/history() from inside it.
+        let observed=crate::plan_history_density::observe_plan_history_with_budget(anchor.root(),selection, &self.config,limits,budget,
+            ||!self.indeterminate.load(std::sync::atomic::Ordering::Acquire) && live() && anchor.current())?;
+        if !anchor.current() { return Err(E::Stale); }
+        budget.check(live).map_err(|_|E::Denied)?;
+        Ok(observed)
+        })();
+        if result.is_err(){budget.retire();}
+        result
+    }
+
+    /// Read the actual current object and its validated source commitment
+    /// under the same retained store owner and original byte allowance.
+    #[cfg(unix)]
+    fn observe_current_with_budget(&self,selection:crate::plan_history_density::PlanCurrentSelection<'_>,
+        limits:crate::plan_history_density::PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanCurrentSource,crate::plan_history_density::PlanHistoryRefusal> {
+        use crate::plan_history_density::PlanHistoryRefusal as E;
+        let result=(||{
+        budget.check(live).map_err(|_|E::Denied)?;
+        if self.indeterminate.load(std::sync::atomic::Ordering::Acquire) { return Err(E::Unavailable); }
+        if !live() { return Err(E::Denied); }
+        let anchor=self.history_anchor.as_ref().ok_or(E::Unavailable)?;
+        if !anchor.current() { return Err(E::Stale); }
+        // The descriptor-bound reader takes the original physical store
+        // lock. Do not call the ordinary current()/history() from inside it.
+        let observed=crate::plan_history_density::observe_plan_current_with_budget(anchor.root(),selection, &self.config,limits,budget,
+            ||!self.indeterminate.load(std::sync::atomic::Ordering::Acquire) && live() && anchor.current())?;
+        if !anchor.current() { return Err(E::Stale); }
+        budget.check(live).map_err(|_|E::Denied)?;
+        Ok(observed)
+        })();
+        if result.is_err(){budget.retire();}
+        result
+    }
+
     fn admission_snapshot(
         &self,
         admission: &crate::parent_progress::ParentAdmission,
@@ -1937,13 +2028,35 @@ impl PlanStore for FilePlanStore {
         )
     }
 
+    fn apply_snapshot_checked(
+        &self,
+        plan: &PlanId,
+        actions: Vec<PlanAction>,
+        actor: &str,
+        expected_rev: RevisionId,
+        check_target: &dyn Fn(&Plan, PlanMeta) -> PlanResult<()>,
+        before_publish: &dyn Fn() -> PlanResult<()>,
+    ) -> PlanResult<PlanRevision> {
+        self.apply_current_checked(
+            plan, actions, actor, expected_rev,
+            &|snapshot, meta, _| check_target(snapshot, meta),
+            before_publish,
+        )
+    }
+
     fn history(&self, since: Option<RevisionId>) -> PlanResult<Vec<PlanEvent>> {
+        self.history_guarded(since,&|_|true)
+    }
+
+    fn history_guarded(&self,since:Option<RevisionId>,admit:&dyn Fn(&Plan)->bool)
+        ->PlanResult<Vec<PlanEvent>> {
         let inner = self.read_inner()?;
 
         // Ohne aktiven Plan gibt es keine History.
         let Some(slot) = inner.active_slot() else {
             return Ok(Vec::new());
         };
+        if !admit(&slot.plan) { return Ok(Vec::new()); }
 
         Ok(slot
             .history

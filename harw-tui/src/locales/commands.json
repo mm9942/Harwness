@@ -1475,6 +1475,18 @@
     "hi": "स्वप्न रन की स्थिति दिखाएँ",
     "de": "Stand des Traumlaufs anzeigen"
   },
+  "commands.subcommand.dream.learn": {
+    "en": "Review local project command outcomes once",
+    "es": "Revisar una vez los resultados de comandos del proyecto local",
+    "fr": "Examiner une fois les résultats des commandes du projet local",
+    "pt": "Rever uma vez os resultados dos comandos do projeto local",
+    "ja": "ローカルプロジェクトのコマンド結果を一度だけ確認",
+    "zh-CN": "一次性检查本地项目的命令结果",
+    "ko": "로컬 프로젝트 명령 결과 한 번 검토",
+    "vi": "Xem xét kết quả lệnh của dự án cục bộ một lần",
+    "hi": "स्थानीय प्रोजेक्ट के कमांड परिणामों की एक बार समीक्षा करें",
+    "de": "Befehlsergebnisse des lokalen Projekts einmalig auswerten"
+  },
   "commands.subcommand.dream.review": {
     "en": "Review, accept or reject proposals",
     "es": "Revisar, aceptar o rechazar propuestas",

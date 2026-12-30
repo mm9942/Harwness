@@ -463,20 +463,12 @@ pub fn derive_from_raw_args(input: TokenStream) -> TokenStream {
     }
 }
 
-/// Validate an agent declaration and pass the annotated function through.
+/// Register a native agent entry point returning `std::process::ExitCode`.
 ///
-/// The current runtime has no agent registration or execution trait for this
-/// macro to implement.  Consequently, this macro deliberately emits the
-/// original function unchanged after validating its declaration.
-///
-/// # Supported arguments
-///
-/// - `name = "..."`
-/// - `role = "..."`
-/// - `description = "..."`
-///
-/// Each argument may occur at most once.  The annotated item must be a
-/// function; no runtime behavior is generated.
+/// Required string arguments are `name` (definition ID), `role`, `artifact`
+/// (path relative to the source) and `digest`. Optional `description` adds
+/// documentation. The version comes from the generated crate manifest.
+/// The guard verifies the embedded bundle before invoking the function body.
 #[proc_macro_attribute]
 pub fn agent(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = match agent::parse_agent_args(attr.into()) {

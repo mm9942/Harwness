@@ -242,6 +242,10 @@ fn is_usage_of(frame: &SessionFrame, turn: &harw_types::TurnId) -> bool {
 }
 
 impl AttachmentQueue {
+    pub(crate) fn same_attachment(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Append an initial replay batch. A failed fit preserves what was queued.
     pub(crate) fn try_attach(&self, envelopes: impl IntoIterator<Item = FrameEnvelope>) -> bool {
         let Some(mut state) = self.inner.lock() else {

@@ -133,6 +133,10 @@ pub fn run_with_embedded_uia(artifact: &'static [u8], home: HomeChoice) -> ExitC
             return ExitCode::from(2);
         }
     };
+    if embedded.ir.launch_contract.is_some_and(|policy| policy.needs_enforced_launch()) {
+        eprintln!("harw: no attested UIA launch confinement owner");
+        return ExitCode::from(2);
+    }
     let selected = match harw_runtime::deployment::selected_deployed_transport(embedded.transport) {
         Ok(selected) => selected,
         Err(error) => {

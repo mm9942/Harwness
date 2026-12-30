@@ -2,6 +2,7 @@ use super::*;
 
 mod attachments;
 mod cancelled_reply;
+mod explorer;
 mod personal;
 mod retrieval;
 
@@ -9490,6 +9491,67 @@ async fn a_delegation_without_agent_and_role_is_refused_with_the_candidates() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn automatic_handoff_checks_the_chosen_definitions_kind() -> TestResult {
+    let spawner = CatalogSpawner::new(selection_catalog());
+    for kind in ["errand", "unknown-kind"] {
+        // A worker declares errand. Two task words would still select coding.
+        let (_, result) = delegate_once(
+            &spawner,
+            AGENTS_DELEGATE_TOOL,
+            serde_json::json!({
+                "role": "orchestrator", "task_kind": kind, "task": "rust modul",
+                "user_named": true,
+            }),
+        )
+        .await?;
+        let message = refused(&spawner, result)?;
+        assert!(message.contains("Aufgabenart"), "{message}");
+        assert!(!message.contains(kind));
+    }
+    let (id, result) = delegate_once(
+        &spawner,
+        AGENTS_DELEGATE_TOOL,
+        serde_json::json!({
+            "role": "orchestrator", "task_kind": " Coding ", "task": "quellen modul",
+        }),
+    )
+    .await?;
+    let (role, _, record) = started(&spawner, &id, &result)?;
+    assert_eq!(role, "coding-orchestrator");
+    assert_eq!(record.task_kind.as_deref(), Some("coding"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn blocked_or_name_only_specialists_cannot_redirect_a_scoped_handoff() -> TestResult {
+    for origin in [TargetOrigin::BuiltIn, TargetOrigin::Project, TargetOrigin::Run] {
+        let mut catalog = selection_catalog();
+        for target in &mut catalog {
+            if target.name == "coding-orchestrator" {
+                target.origin = origin;
+            }
+        }
+        let spawner = CatalogSpawner::new(catalog);
+        if origin == TargetOrigin::BuiltIn {
+            spawner.block("coding-orchestrator", "required tool unavailable");
+        }
+        for task in ["quellen modul", "work"] {
+            let (_, result) = delegate_once(
+                &spawner,
+                AGENTS_DELEGATE_TOOL,
+                serde_json::json!({
+                    "role": "orchestrator", "task_kind": "coding", "task": task,
+                }),
+            )
+            .await?;
+            let message = refused(&spawner, result)?;
+            assert!(message.contains("Aufgabenart"), "{message}");
+        }
+    }
+    Ok(())
+}
+
 /// Gemischte Arbeit und ein Gleichstand verschiedener Aufgabenarten gehen an
 /// den allgemeinen Orchestrator.
 #[tokio::test]
@@ -11630,6 +11692,159 @@ fn null_strings_are_removed_only_from_optional_top_level_fields() {
 }
 
 #[test]
+fn compiled_calls_keep_explicit_values_and_require_a_live_owner() -> TestResult {
+    let ir = crate::session::tests::agent_ir("worker", r#"
+[tools]
+admitted = ["fs.glob", "fs.read"]
+[selection]
+requires = ["fs.glob"]
+"#)?;
+    let scope = test_spawn_context()?;
+    let bound = |names: &[&str]| make_session(
+        StubToolProvider::with_names(names),
+        SessionActivation::new(ToolProfile::Full),
+    ).with_executable_agent_ir(&ir)
+        .with_spawn_context(scope.clone())
+        .with_tool_permission_check(|_, _| harw_tools::discovery::Gate::CheckAtDispatch);
+    let session = bound(&["fs.glob"]);
+    assert!(super::discovery::prepare_model_catalog(&session).is_ok());
+    let fields = serde_json::json!({"path": "null", "limit": null, "recursive": false});
+    let mut calls = [ToolCall {
+        name: ToolName::new("fs.glob"),
+        id: ToolCallId::new(),
+        arguments: fields.clone(),
+    }];
+    normalize_null_string_arguments(&session, &mut calls);
+    assert_eq!(calls[0].arguments, fields);
+    assert!(super::discovery::prepare_model_catalog(&bound(&["fs.read"])).is_err());
+    Ok(())
+}
+
+#[test]
+fn required_schema_without_permission_evidence_is_not_a_model_binding() -> TestResult {
+    use harw_tools::discovery::Gate;
+    let ir = crate::session::tests::agent_ir("worker", r#"
+[tools]
+admitted = ["fs.read"]
+[selection]
+requires = ["fs.read"]
+"#)?;
+    let session = make_session(StubToolProvider::with_names(&["fs.read"]),
+        SessionActivation::new(ToolProfile::Full))
+        .with_executable_agent_ir(&ir)
+        .with_spawn_context(test_spawn_context()?);
+    assert!(super::capabilities::registered_tool_revision(&session).is_err());
+    let session = session.with_tool_permission_check(|_, _| Gate::Excluded);
+    assert!(super::discovery::prepare_model_catalog(&session).is_err());
+    let session = session.with_tool_permission_check(|_, _| Gate::CheckAtDispatch);
+    let valid = super::capabilities::registered_tool_revision(&session)?;
+    let stopped = session.with_default_turn_limits(TurnLimits {
+        max_tool_calls: 0, ..TurnLimits::unlimited()
+    });
+    assert!(super::capabilities::registered_tool_revision(&stopped).is_err());
+    assert_ne!(valid.as_bytes(), &[0; 32]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_surface_follows_live_turn_and_inherited_call_meters() -> TestResult {
+    let session = make_session(StubToolProvider::with_names(&["fs.read"]),
+        SessionActivation::new(ToolProfile::Full))
+        .with_spawn_context(test_spawn_context()?)
+        .with_tool_permission_check(|_, _| harw_tools::discovery::Gate::CheckAtDispatch);
+    let input = TurnInputContext {
+        session_id: session.id().clone(), turn_id: TurnId::new(), metadata: serde_json::Value::Null,
+    };
+    for (turn, inherited, spent) in [(1, 8, 0), (8, 3, 2)] {
+        let control = TurnControl::new()
+            .with_limits(TurnLimits { max_tool_calls: turn, ..TurnLimits::unlimited() })
+            .with_tool_call_budget(inherited, spent);
+        assert_eq!(control.remaining_tool_calls(), 1);
+        let (request, round) = assemble_round_request(&session, &input, &control, &input.turn_id,
+            &harw_types::TokenUsage::default(), None, None).await
+            .map_err(ctx("last tool call"))?.ok_or(TestError::Missing("last call request"))?;
+        assert!(request.tools.iter().any(|tool| tool.name() == "fs.read"));
+        control.record_tool_calls(1);
+        assert_eq!(control.remaining_tool_calls(), 0);
+        assert!(round.before_dispatch(&session, &input, &request).is_err());
+        let (final_request, final_round) = assemble_round_request(&session, &input, &control,
+            &input.turn_id, &harw_types::TokenUsage::default(), None, None).await
+            .map_err(ctx("final answer"))?.ok_or(TestError::Missing("final request"))?;
+        assert!(final_request.tools.is_empty());
+        assert!(final_round.before_dispatch(&session, &input, &final_request).is_ok());
+        assert_eq!(control.tool_calls(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_permission_change_rejects_an_assembled_request_before_dispatch() -> TestResult {
+    use harw_tools::discovery::Gate;
+    let mut session = make_session(StubToolProvider::with_names(&["fs.read"]),
+        SessionActivation::new(ToolProfile::Full))
+        .with_spawn_context(test_spawn_context()?)
+        .with_tool_permission_check(|_, _| Gate::CheckAtDispatch);
+    let input = TurnInputContext {
+        session_id: session.id().clone(),
+        turn_id: TurnId::new(),
+        metadata: serde_json::Value::Null,
+    };
+    let (request, round) = assemble_round_request(
+        &session, &input, &TurnControl::new(), &input.turn_id,
+        &harw_types::TokenUsage::default(), None, None,
+    ).await.map_err(ctx("assemble tool revision"))?
+        .ok_or(TestError::Missing("assembled request"))?;
+    let old = super::capabilities::registered_tool_revision(&session)?;
+    // No schema, provider or session replacement. Only the budget changed.
+    session.set_default_turn_limits(Some(TurnLimits { max_tool_calls: 1, ..TurnLimits::unlimited() }));
+    assert_ne!(super::capabilities::registered_tool_revision(&session)?, old);
+    let result = round.before_dispatch(&session, &input, &request);
+    assert!(matches!(result, Err(CoreError::TurnRejected(reason)) if reason == super::retrieval::STALE_CONTEXT));
+    Ok(())
+}
+
+#[test]
+fn discovery_distinguishes_delegation_from_invocation_and_rechecks_policy() -> TestResult {
+    use harw_tools::discovery::{Gate, TOOL_DISCOVER_NAME, ToolDiscoveryResponse};
+    use harw_tools::spec::TOOL_DESCRIBE_NAME;
+    let source = StubToolProvider::with_names(&[TOOL_DISCOVER_NAME, TOOL_DESCRIBE_NAME, "fs.read", "fs.write"]);
+    let mut session = make_session(source, SessionActivation::new(ToolProfile::Full))
+        .with_spawn_context(test_spawn_context()?)
+        .with_tool_permission_check(|name, _| if name == "fs.write" {
+            Gate::MissingOwner
+        } else { Gate::CheckAtDispatch });
+    session.set_progressive_tool_metadata(true);
+    let context = ToolExecutionContext::new(session.id().clone(), TurnId::new(), test_sandbox()?);
+    let discover = discovery_call(serde_json::json!({"query":"fs."}));
+    let (context, receipt) = prepare_tool_discovery(&session, context, &discover);
+    let Some(ToolDiscoveryResponse::Page(page)) = context.tool_discovery() else {
+        return Err(TestError::Missing("filtered discovery"));
+    };
+    assert_eq!(page.tools, vec!["fs.read".to_owned()]);
+    assert_eq!(page.capabilities[0].invocation, Gate::CheckAtDispatch);
+    assert_eq!(page.capabilities[0].issue_derived, Gate::MissingOwner);
+    assert_eq!(page.capabilities[0].delegate_execution, Gate::Unknown);
+    assert!(session.capability_inventory().iter().any(|e|
+        e.name == "fs.write" && e.invocation == Gate::MissingOwner));
+    let mut result = ToolCallResult::success(serde_json::to_value(page).map_err(ctx("serialize page"))?);
+    session.set_default_turn_limits(Some(TurnLimits { max_tool_calls: 1, ..TurnLimits::unlimited() }));
+    finish_tool_discovery(&mut session, receipt, &mut result);
+    assert!(!result.is_success());
+    assert!(discovery_next_model_tools(&session)?.iter().all(|tool| tool.name() != "fs.read"));
+    Ok(())
+}
+
+#[test]
+fn unbound_runtimes_cannot_be_supplied_by_a_generic_executor() {
+    let names = ["py3.exec", "frontend.render", "nodejs.exec", "py3.plan", "py30.read"];
+    let session = make_session(StubToolProvider::with_names(&names), SessionActivation::new(ToolProfile::Full));
+    for name in &names[..4] {
+        assert!(find_executor(&session, &ToolName::new(*name)).is_none());
+    }
+    assert!(find_executor(&session, &ToolName::new("py30.read")).is_some());
+}
+
+#[test]
 fn normalization_uses_the_tool_schema_and_skips_unknown_tools() {
     let provider = StubToolProvider::with_names(&["fs.glob"]);
     let session = make_session(provider, SessionActivation::new(ToolProfile::Full));
@@ -11864,7 +12079,7 @@ fn discovery_call(arguments: serde_json::Value) -> ToolCall {
 }
 
 fn discovery_next_model_tools(session: &AgentSession) -> TestResult<Vec<ToolSpec>> {
-    let (tools, projection) =
+    let (tools, projection, _) =
         super::discovery::prepare_model_catalog(session).map_err(ctx("next model catalog"))?;
     let projection = projection.ok_or(TestError::Missing("progressive schema projection"))?;
     Ok(tools
@@ -11888,7 +12103,7 @@ fn delayed_tool_description_expires_across_mode_or_provider_round_trip() -> Test
     for mode_switch in [true, false] {
         let (described, receipt) = prepare_tool_discovery(&session, context.clone(), &describe);
         assert!(described.described_tool().is_some() && receipt.is_some());
-        let (tools, projection) = super::discovery::prepare_model_catalog(&session)
+        let (tools, projection, _) = super::discovery::prepare_model_catalog(&session)
             .map_err(ctx("current discovery projection"))?;
         let projection = projection.ok_or(TestError::Missing("discovery projection"))?;
         let resident = tools
@@ -11961,6 +12176,15 @@ fn discovery_reveals_full_schema_only_after_success_and_only_when_requested() ->
     };
     let described = serde_json::to_value(page).map_err(ctx("described result"))?;
     assert_eq!(described["described_tools"], serde_json::json!([expected]));
+    let capability = &described["capabilities"][0];
+    assert_eq!(capability["name"], "fs.read");
+    assert_eq!(capability["requirement"], "unknown");
+    assert_eq!(capability["binding"], "bound");
+    assert_eq!(capability["invocation"], "unknown");
+    assert_eq!(capability["issue_derived"], "missing_owner");
+    assert_eq!(capability["outcome"], "inventory_only");
+    assert!(capability["descriptor_digest"].is_string());
+    assert!(capability["catalog_revision"].is_string());
     assert_eq!(discovery_next_model_tools(&session)?, initial);
     let mut failed = ToolCallResult::error("discovery failed");
     finish_tool_discovery(&mut session, receipt, &mut failed);
@@ -12244,7 +12468,7 @@ fn metadata_projection_does_not_mount_missing_discovery_operations() -> TestResu
     activation.disable_tool(ToolName::new(harw_tools::spec::TOOL_DESCRIBE_NAME));
     let mut session = make_session(source, activation);
     session.set_progressive_tool_metadata(true);
-    let (specs, deferred) = super::discovery::prepare_model_catalog(&session)
+    let (specs, deferred, _) = super::discovery::prepare_model_catalog(&session)
         .map_err(ctx("tools for the existing profile"))?;
     assert!(deferred.is_none());
     assert_eq!(
@@ -12313,7 +12537,7 @@ fn same_turn_approval_replay_keeps_exact_selection_without_promoting_history() -
         .map_err(ctx("typed approval replay"))?;
     assert_eq!(resumed.call.id, pending.id);
     assert_eq!(resumed.call.arguments, pending.arguments);
-    let (specs, projection) =
+    let (specs, projection, _) =
         prepare_model_catalog(&session).map_err(ctx("replay tool surface"))?;
     let projection = projection.ok_or(TestError::Missing("progressive schema projection"))?;
     let names: Vec<_> = specs
@@ -13842,15 +14066,14 @@ async fn an_answer_for_another_call_does_not_activate_a_grant() -> TestResult {
         TurnControl::new(),
     )
     .await?;
-    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(awaited_call(&outcome), Some(&id));
     assert!(spawner.state().view.rights.is_empty());
-    expect_single_error(&session, "nobody approved this call")
+    Ok(())
 }
 
-/// Full Access: geprüft wird trotzdem, gefragt wird niemand, und eine
-/// Zustimmung wird nicht erfunden.
+/// Auch Full Access gibt keine Zustimmung zu einem neuen Recht.
 #[tokio::test]
-async fn full_mode_reviews_a_grant_once_without_a_pause() -> TestResult {
+async fn full_mode_waits_for_the_exact_grant_answer() -> TestResult {
     let spawner = GrantSpawner::with_full_mode(true);
     let id = ToolCallId::new();
     let mut session = granting_root(&spawner, &id, ApprovalDecision::Allow)?;
@@ -13863,10 +14086,10 @@ async fn full_mode_reviews_a_grant_once_without_a_pause() -> TestResult {
         TurnControl::new(),
     )
     .await?;
-    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(awaited_call(&outcome), Some(&id));
     assert_eq!(spawner.state().reviews, vec![id.clone()]);
-    assert_eq!(spawner.state().answers, vec![(id, GrantAnswer::TimedOut)]);
-    assert_eq!(spawner.state().view.rights.len(), 1);
+    assert!(spawner.state().answers.is_empty());
+    assert!(spawner.state().view.rights.is_empty());
     Ok(())
 }
 
@@ -14300,7 +14523,7 @@ fn the_rights_block_shows_limits_senders_and_transit() -> TestResult {
     assert_eq!(lines.len(), 5, "{}", own.body);
     assert!(lines[1].contains("starts left: any number until the run ends"));
     assert!(lines[1].contains("time left: until the run ends"));
-    assert!(lines[1].contains("for: every worker that may be started"));
+    assert!(lines[1].contains("for: no verified workers"));
     assert!(lines[2].contains("starts left: 2"), "{}", lines[2]);
     assert!(lines[2].contains("time left: 2 min"), "{}", lines[2]);
     assert!(lines[2].contains("not usable for your own workers"));

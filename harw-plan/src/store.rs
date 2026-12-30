@@ -137,6 +137,38 @@ pub(crate) fn check_batch_target<'a>(
 /// `Send + Sync` — alle Methoden nehmen `&self` und sichern intern via `RwLock`
 /// oder vergleichbare Mechanismen.
 pub trait PlanStore: Send + Sync {
+    /// Optional anonymous history projection through this exact store.
+    /// No default path reopen, generic history fallback, or authorization.
+    /// The caller must supply an already authorized, still-live selection.
+    /// The callback must not re-enter this store or acquire its mutation lock.
+    #[cfg(unix)]
+    fn observe_local_history(&self,_selection:crate::plan_history_density::PlanHistorySelection<'_>,
+        _limits:crate::plan_history_density::PlanHistoryLimits,_live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanHistoryObservation,crate::plan_history_density::PlanHistoryRefusal> {
+        Err(crate::plan_history_density::PlanHistoryRefusal::Unavailable)
+    }
+
+    /// Same owner and scope, with a pre-existing, non-resettable source
+    /// byte allowance. Unsupported implementations retire it; no fallback
+    /// to the ordinary unaccounted store interface.
+    #[cfg(unix)]
+    fn observe_local_history_with_budget(&self,_selection:crate::plan_history_density::PlanHistorySelection<'_>,
+        _limits:crate::plan_history_density::PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,_live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanHistoryObservation,crate::plan_history_density::PlanHistoryRefusal> {
+        budget.retire();
+        Err(crate::plan_history_density::PlanHistoryRefusal::Unavailable)
+    }
+
+    /// Read the actual current object and its validated source commitment
+    /// under the same retained store owner and original byte allowance.
+    #[cfg(unix)]
+    fn observe_current_with_budget(&self,_selection:crate::plan_history_density::PlanCurrentSelection<'_>,
+        _limits:crate::plan_history_density::PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,_live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanCurrentSource,crate::plan_history_density::PlanHistoryRefusal> {
+        budget.retire();
+        Err(crate::plan_history_density::PlanHistoryRefusal::Unavailable)
+    }
+
     /// Read a durably committed, digest-pinned revision for review, even after archival.
     /// Ephemeral stores must leave this unsupported.
     /// A historical snapshot cannot authorize work or reconcile later progress.
@@ -298,6 +330,17 @@ pub trait PlanStore: Send + Sync {
     /// - [`PlanError::Io`] / [`PlanError::Serde`] bei Lesefehler.
     fn history(&self, since: Option<RevisionId>) -> PlanResult<Vec<PlanEvent>>;
 
+    /// Read history only if the caller's guard admits the same active
+    /// Plan under the same store lock as the event selection. Returning
+    /// an empty list for absence or denial avoids a scope oracle.
+    /// Foreign stores must implement the atomic contract; a current()
+    /// followed by history() is not a valid fallback. The guard must not
+    /// re-enter the store.
+    fn history_guarded(&self, _since: Option<RevisionId>, _admit: &dyn Fn(&Plan)->bool)
+        -> PlanResult<Vec<PlanEvent>> {
+        Err(PlanError::CatalogUnsupported { operation: "history_guarded" })
+    }
+
     /// Wendet mehrere Aktionen atomar an — alles oder nichts.
     ///
     /// # Description
@@ -360,6 +403,24 @@ pub trait PlanStore: Send + Sync {
         Err(PlanError::CatalogUnsupported {
             operation: "apply_batch_checked",
         })
+    }
+
+    /// Compare active contents and approval metadata under the same writer
+    /// lock as the revision CAS. Neither check may re-enter a store. Empty
+    /// batches run both checks without publishing any mutation.
+    ///
+    /// # Errors
+    /// Unsupported stores must refuse. A failed check publishes no events.
+    fn apply_snapshot_checked(
+        &self,
+        _plan: &PlanId,
+        _actions: Vec<PlanAction>,
+        _actor: &str,
+        _expected_rev: RevisionId,
+        _check_target: &dyn Fn(&Plan, PlanMeta) -> PlanResult<()>,
+        _before_publish: &dyn Fn() -> PlanResult<()>,
+    ) -> PlanResult<PlanRevision> {
+        Err(PlanError::CatalogUnsupported { operation: "apply_snapshot_checked" })
     }
 
     // ── Plan-Katalog (Runde 5, Teil P) ──────────────────────────────────────

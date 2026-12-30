@@ -340,8 +340,7 @@ pub struct GrantSummary {
     pub hosts: BTreeSet<String>,
     /// Worker, die erst dieses Recht freigibt.
     pub targets: BTreeSet<String>,
-    /// Worker, für die es gilt; leer heißt jeder, den der Orchestrator
-    /// starten darf.
+    /// Exakter Worker-Kreis aus der Zustimmung. Eine leere Liste gibt keinen Worker frei.
     pub workers: BTreeSet<String>,
     /// Verbleibende Starts.
     pub uses_left: Option<u32>,

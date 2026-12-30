@@ -22,8 +22,15 @@ pub fn collect_providers(unit: &mut CompileUnit) -> Vec<String> {
     unit.features.insert(defaults.core_feature().to_owned());
     let mut unknown = Vec::new();
     for tool in unit.effective_tools() {
+        if defaults.missing_owner(&tool).is_some() {
+            unknown.push(tool);
+            continue;
+        }
         match defaults.capability(&tool) {
-            Some(entry) => {
+            Some(entry) if !entry.provider_id.trim().is_empty()
+                && !entry.crate_name.trim().is_empty()
+                && !entry.feature.trim().is_empty()
+                && !entry.class.trim().is_empty() => {
                 let provider = unit
                     .providers
                     .entry(entry.provider_id.to_owned())
@@ -33,10 +40,14 @@ pub fn collect_providers(unit: &mut CompileUnit) -> Vec<String> {
                         feature: entry.feature.to_owned(),
                         tools: Vec::new(),
                     });
+                if provider.crate_name != entry.crate_name || provider.feature != entry.feature {
+                    unknown.push(tool);
+                    continue;
+                }
                 provider.tools.push(tool);
                 unit.features.insert(entry.feature.to_owned());
             }
-            None => unknown.push(tool),
+            _ => unknown.push(tool),
         }
     }
     unknown
@@ -63,7 +74,9 @@ impl Pass for ReachableTools {
             )
             .with_path("tools.admitted")
             .with_span(unit.span_of_item("tools.admitted", &tool));
-            if !close.is_empty() {
+            if let Some(missing) = builtin_defaults().missing_owner(&tool) {
+                diagnostic = diagnostic.with_help(format!("Missing execution owner: {missing}"));
+            } else if !close.is_empty() {
                 let names: Vec<String> = close.into_iter().take(3).map(|(_, name)| name).collect();
                 diagnostic = diagnostic.with_help(format!(
                     "{} Did you mean: {}",

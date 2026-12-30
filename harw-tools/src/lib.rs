@@ -24,6 +24,7 @@ pub mod args;
 pub mod call;
 pub mod context_load;
 pub mod discovery;
+pub mod exploration;
 pub mod error;
 pub mod executor;
 pub mod lifetime_guard;

@@ -38,6 +38,10 @@ mod mission;
 mod models;
 mod monitor;
 mod overview;
+#[cfg(feature = "app-provider-management")]
+pub mod offline_frontend;
+#[cfg(feature = "app-provider-management")]
+pub use offline_frontend::{IntroAdmission, check_onboarding_intro};
 #[cfg(all(feature = "vault-uia-native", unix))]
 #[allow(dead_code)] // Requires an enrolled Library owner and Android bridge.
 mod private_library;
@@ -50,6 +54,21 @@ mod private_library_owner;
 mod projection;
 mod provider;
 mod providers;
+#[cfg(feature = "app-provider-management")]
+pub use providers::adapter::series::{SeriesOwner, SeriesValue, series_document};
+#[cfg(feature = "app-provider-management")]
+pub use providers::adapter::{AdapterCapability, AdapterManifest, AppAdapterSession, ReviewedSelection, RoleFence, SelectionError};
+#[cfg(feature = "app-provider-management")]
+pub use providers::analysis::{
+    AnalysisFinding, AnalysisInput, AnalysisPartition, AnalysisPermit, AnalysisRequestReview,
+    AnalysisResult, AnalysisReview, AnalysisSpan, ContinuityKind, VerificationKind,
+    ExternalAnalysisBatch, ExternalAnalysisReceipt, ExternalAnalysisRoute,
+};
+#[cfg(feature = "app-provider-management")]
+pub use providers::content::{
+    ContentCandidate, ContentFrame, ContentPermit, ContentSource,
+    RendererLiteral, RendererProjection, RendererUsage,
+};
 mod qr;
 mod secrets;
 mod session_title;

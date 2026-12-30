@@ -239,7 +239,12 @@ impl DekWrapper for LocalHpkeDekWrapper {
     }
 
     fn public_wrap_pin(&self) -> Option<[u8; 32]> {
-        public_pin(&self.key_id, self.key_generation, self.policy, &self.public_key)
+        public_pin(
+            &self.key_id,
+            self.key_generation,
+            self.policy,
+            &self.public_key,
+        )
     }
 
     fn wrap_dek(&self, dek: &[u8], aad: &[u8]) -> SecretsResult<Vec<u8>> {
@@ -275,18 +280,33 @@ impl DekWrapper for LocalHpkeDekWrapper {
 
 /// One canonical commitment for the exact policy, identity, generation and
 /// actual hybrid recipient public bytes. Never accept a key name as a pin.
-fn public_pin(key_id: &str, generation: u32, policy: CryptoPolicy, public: &[u8]) -> Option<[u8; 32]> {
+fn public_pin(
+    key_id: &str,
+    generation: u32,
+    policy: CryptoPolicy,
+    public: &[u8],
+) -> Option<[u8; 32]> {
     let identity = serde_json::to_vec(&(
-        "harwness.secrets.public-wrap.v1", LOCAL_HPKE_PROFILE_ID,
-        key_id, generation, policy, public,
-    )).ok()?;
+        "harwness.secrets.public-wrap.v1",
+        LOCAL_HPKE_PROFILE_ID,
+        key_id,
+        generation,
+        policy,
+        public,
+    ))
+    .ok()?;
     Some(Sha256::digest(identity).into())
 }
 
-fn wrap_public(policy: CryptoPolicy, public: &[u8], dek: &[u8], aad: &[u8]) -> SecretsResult<Vec<u8>> {
+fn wrap_public(
+    policy: CryptoPolicy,
+    public: &[u8],
+    dek: &[u8],
+    aad: &[u8],
+) -> SecretsResult<Vec<u8>> {
     let suite = suite_for(policy.kem, policy.aead)?;
-    let recipient = RecipientPublicKey::from_bytes(suite.kem(), public)
-        .map_err(SecretsError::Seal)?;
+    let recipient =
+        RecipientPublicKey::from_bytes(suite.kem(), public).map_err(SecretsError::Seal)?;
     HpkeEnvelope::seal(suite, &recipient, LOCAL_HPKE_INFO_V3, aad, dek)
         .map(|envelope| envelope.to_bytes())
         .map_err(SecretsError::Seal)
@@ -303,33 +323,105 @@ pub struct PublicHpkeDekWrapper {
     public: Vec<u8>,
     pin: [u8; 32],
 }
+/// Only public data; never a secret envelope, key seed or grant.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicRecipientDescriptor {
+    key_id: String,
+    generation: u32,
+    policy: CryptoPolicy,
+    public: Vec<u8>,
+}
+const MAX_PUBLIC_DESCRIPTOR_BYTES: usize = 32_768;
+
 impl PublicHpkeDekWrapper {
+    /// Encodes only the public key, its name/generation and suite. The
+    /// expected pin is deliberately not included in the untrusted envelope.
+    /// A separately authenticated owner channel must supply it on receipt.
+    pub fn encode_public_descriptor(&self) -> SecretsResult<Vec<u8>> {
+        let descriptor = PublicRecipientDescriptor {
+            key_id: self.key_id.clone(),
+            generation: self.generation,
+            policy: self.policy,
+            public: self.public.clone(),
+        };
+        let bytes = serde_json::to_vec(&descriptor)
+            .map_err(|_| invalid_identity("public descriptor encoding"))?;
+        if bytes.len() > MAX_PUBLIC_DESCRIPTOR_BYTES {
+            return Err(invalid_identity("public descriptor size"));
+        }
+        Ok(bytes)
+    }
+    /// Parses bounded canonical public metadata then checks it against the
+    /// independently pinned actual recipient. Decoding cannot authorize a
+    /// source disclosure; this returns only a wrap-only capability.
+    pub fn decode_pinned_descriptor(bytes: &[u8], expected: [u8; 32]) -> SecretsResult<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_PUBLIC_DESCRIPTOR_BYTES || expected == [0; 32] {
+            return Err(invalid_identity("public descriptor size or pin"));
+        }
+        let d: PublicRecipientDescriptor = serde_json::from_slice(bytes)
+            .map_err(|_| invalid_identity("public descriptor syntax"))?;
+        if serde_json::to_vec(&d)
+            .map_err(|_| invalid_identity("public descriptor encoding"))?
+            .as_slice()
+            != bytes
+        {
+            return Err(invalid_identity("noncanonical public descriptor"));
+        }
+        Self::from_pinned(d.key_id, d.generation, d.policy, d.public, expected)
+    }
     pub fn from_pinned(
-        key_id: impl Into<String>, generation: u32, policy: CryptoPolicy,
-        public: Vec<u8>, expected: [u8; 32],
+        key_id: impl Into<String>,
+        generation: u32,
+        policy: CryptoPolicy,
+        public: Vec<u8>,
+        expected: [u8; 32],
     ) -> SecretsResult<Self> {
         let key_id = key_id.into();
         validate_wrapper_identity(&key_id, LOCAL_HPKE_PROFILE_ID)?;
         let suite = suite_for(policy.kem, policy.aead)?;
         // Validate the actual hybrid key before accepting the capability.
         RecipientPublicKey::from_bytes(suite.kem(), &public).map_err(SecretsError::Seal)?;
-        if expected == [0; 32] || public_pin(&key_id,generation,policy,&public) != Some(expected) {
-            return Err(SecretsError::DekWrapperMismatch { field: "public recipient key".into() });
+        if expected == [0; 32] || public_pin(&key_id, generation, policy, &public) != Some(expected)
+        {
+            return Err(SecretsError::DekWrapperMismatch {
+                field: "public recipient key".into(),
+            });
         }
-        Ok(Self { key_id, generation, policy, public, pin: expected })
+        Ok(Self {
+            key_id,
+            generation,
+            policy,
+            public,
+            pin: expected,
+        })
     }
 }
 impl DekWrapper for PublicHpkeDekWrapper {
-    fn profile_id(&self) -> &str { LOCAL_HPKE_PROFILE_ID }
-    fn key_id(&self) -> &str { &self.key_id }
-    fn key_generation(&self) -> u32 { self.generation }
-    fn public_wrap_pin(&self) -> Option<[u8; 32]> { Some(self.pin) }
+    fn profile_id(&self) -> &str {
+        LOCAL_HPKE_PROFILE_ID
+    }
+    fn key_id(&self) -> &str {
+        &self.key_id
+    }
+    fn key_generation(&self) -> u32 {
+        self.generation
+    }
+    fn public_wrap_pin(&self) -> Option<[u8; 32]> {
+        Some(self.pin)
+    }
     fn wrap_dek(&self, dek: &[u8], aad: &[u8]) -> SecretsResult<Vec<u8>> {
         wrap_public(self.policy, &self.public, dek, aad)
     }
-    fn unwrap_dek(&self, _wrapped: &[u8], _generation: u32, _aad: &[u8]) -> SecretsResult<Zeroizing<Vec<u8>>> {
+    fn unwrap_dek(
+        &self,
+        _wrapped: &[u8],
+        _generation: u32,
+        _aad: &[u8],
+    ) -> SecretsResult<Zeroizing<Vec<u8>>> {
         Err(SecretsError::DekWrapperUnavailable {
-            profile: LOCAL_HPKE_PROFILE_ID.into(), reason: "public-only wrapping capability".into(),
+            profile: LOCAL_HPKE_PROFILE_ID.into(),
+            reason: "public-only wrapping capability".into(),
         })
     }
 }
@@ -365,19 +457,146 @@ mod tests {
     #[test]
     fn public_wrapper_has_no_unwrap_authority_and_rejects_substituted_actual_key() -> TestResult {
         let owner = wrapper(3)?;
-        let pin=owner.public_wrap_pin().ok_or(TestError::Unexpected("owner pin".into()))?;
-        let public=owner.public_key_bytes().to_vec();
-        let receiver=PublicHpkeDekWrapper::from_pinned(owner.key_id(), 3, owner.policy(), public.clone(), pin)?;
-        assert_eq!(receiver.public_wrap_pin(),Some(pin));
-        let record=crate::envelope::seal_v3(&receiver,&CryptoPolicy::strongest(),crate::SecretId::new(),b"synthetic IR")?;
-        assert_eq!(crate::envelope::open_v3(&owner,&record)?.expose_secret().as_ref(),b"synthetic IR");
-        assert!(crate::envelope::open_v3(&receiver,&record).is_err());
-        let other=LocalHpkeDekWrapper::new(owner.key_id(),3,owner.policy(),SecretBox::new(vec![8;32].into_boxed_slice()))?;
-        assert_ne!(other.public_wrap_pin(),Some(pin));
-        assert!(PublicHpkeDekWrapper::from_pinned(owner.key_id(),3,owner.policy(),other.public_key_bytes().to_vec(),pin).is_err());
-        assert!(PublicHpkeDekWrapper::from_pinned(owner.key_id(),4,owner.policy(),public.clone(),pin).is_err());
-        assert!(PublicHpkeDekWrapper::from_pinned("other/key",3,owner.policy(),public.clone(),pin).is_err());
-        assert!(PublicHpkeDekWrapper::from_pinned(owner.key_id(),3,CryptoPolicy::ml_kem_768_p256(),public,pin).is_err());
+        let pin = owner
+            .public_wrap_pin()
+            .ok_or(TestError::Unexpected("owner pin".into()))?;
+        let public = owner.public_key_bytes().to_vec();
+        let receiver = PublicHpkeDekWrapper::from_pinned(
+            owner.key_id(),
+            3,
+            owner.policy(),
+            public.clone(),
+            pin,
+        )?;
+        assert_eq!(receiver.public_wrap_pin(), Some(pin));
+        let record = crate::envelope::seal_v3(
+            &receiver,
+            &CryptoPolicy::strongest(),
+            crate::SecretId::new(),
+            b"synthetic IR",
+        )?;
+        assert_eq!(
+            crate::envelope::open_v3(&owner, &record)?
+                .expose_secret()
+                .as_ref(),
+            b"synthetic IR"
+        );
+        assert!(crate::envelope::open_v3(&receiver, &record).is_err());
+        let other = LocalHpkeDekWrapper::new(
+            owner.key_id(),
+            3,
+            owner.policy(),
+            SecretBox::new(vec![8; 32].into_boxed_slice()),
+        )?;
+        assert_ne!(other.public_wrap_pin(), Some(pin));
+        assert!(
+            PublicHpkeDekWrapper::from_pinned(
+                owner.key_id(),
+                3,
+                owner.policy(),
+                other.public_key_bytes().to_vec(),
+                pin
+            )
+            .is_err()
+        );
+        assert!(
+            PublicHpkeDekWrapper::from_pinned(
+                owner.key_id(),
+                4,
+                owner.policy(),
+                public.clone(),
+                pin
+            )
+            .is_err()
+        );
+        assert!(
+            PublicHpkeDekWrapper::from_pinned("other/key", 3, owner.policy(), public.clone(), pin)
+                .is_err()
+        );
+        assert!(
+            PublicHpkeDekWrapper::from_pinned(
+                owner.key_id(),
+                3,
+                CryptoPolicy::ml_kem_768_p256(),
+                public,
+                pin
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn public_descriptor_roundtrip_requires_independent_pin_and_canonical_bytes() -> TestResult {
+        let owner = wrapper(3)?;
+        let pin = owner
+            .public_wrap_pin()
+            .ok_or(TestError::Unexpected("owner pin".into()))?;
+        let public = PublicHpkeDekWrapper::from_pinned(
+            owner.key_id(),
+            3,
+            owner.policy(),
+            owner.public_key_bytes().to_vec(),
+            pin,
+        )?;
+        let encoded = public.encode_public_descriptor()?;
+        let parsed: serde_json::Value = serde_json::from_slice(&encoded)
+            .map_err(|_| TestError::Unexpected("descriptor JSON".into()))?;
+        assert_eq!(parsed.as_object().map(|o| o.len()), Some(4));
+        assert!(parsed.get("seed").is_none() && parsed.get("pin").is_none());
+        let decoded = PublicHpkeDekWrapper::decode_pinned_descriptor(&encoded, pin)?;
+        let wrapped = decoded.wrap_dek(&[0x42; 32], b"synthetic handoff")?;
+        assert_eq!(
+            owner
+                .unwrap_dek(&wrapped, 3, b"synthetic handoff")?
+                .as_slice(),
+            [0x42; 32]
+        );
+        assert!(
+            decoded
+                .unwrap_dek(&wrapped, 3, b"synthetic handoff")
+                .is_err()
+        );
+        assert!(PublicHpkeDekWrapper::decode_pinned_descriptor(&encoded, [0; 32]).is_err());
+        let other = LocalHpkeDekWrapper::new(
+            owner.key_id(),
+            3,
+            owner.policy(),
+            SecretBox::new(vec![8; 32].into_boxed_slice()),
+        )?;
+        assert!(
+            PublicHpkeDekWrapper::decode_pinned_descriptor(
+                &encoded,
+                other
+                    .public_wrap_pin()
+                    .ok_or(TestError::Unexpected("other pin".into()))?
+            )
+            .is_err()
+        );
+        let mut trailing = encoded.clone();
+        trailing.push(b' ');
+        assert!(PublicHpkeDekWrapper::decode_pinned_descriptor(&trailing, pin).is_err());
+        let mut changed = parsed.clone();
+        changed["generation"] = serde_json::json!(4);
+        assert!(
+            PublicHpkeDekWrapper::decode_pinned_descriptor(
+                &serde_json::to_vec(&changed)
+                    .map_err(|_| TestError::Unexpected("encode".into()))?,
+                pin
+            )
+            .is_err()
+        );
+        let mut injected = parsed;
+        injected["pin"] = serde_json::json!(pin);
+        assert!(
+            PublicHpkeDekWrapper::decode_pinned_descriptor(
+                &serde_json::to_vec(&injected)
+                    .map_err(|_| TestError::Unexpected("encode".into()))?,
+                pin
+            )
+            .is_err()
+        );
+        assert!(PublicHpkeDekWrapper::decode_pinned_descriptor(&vec![b'x'; 32769], pin).is_err());
         Ok(())
     }
 

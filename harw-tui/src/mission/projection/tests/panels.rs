@@ -65,6 +65,13 @@ fn suspended_row_and_three_recent_jobs_coexist_with_sixty_outcomes_and_one_linke
     }
     // Timestamps, not snapshot position, determine the three recent rows.
     jobs.reverse();
+    let mut ui = WindowUi::default();
+    ui.toggle_job_history();
+    let keys = jobs_window::row_keys(&jobs, &ui);
+    assert_eq!(keys, ["held-job", "j-60", "j-59", "j-58"]);
+    ui.select_edge(true, &keys);
+    assert_eq!(jobs_window::selected_job(&jobs, &ui).as_deref(), Some("j-58"));
+
     let mut monitor = AgentMonitor::default();
     monitor.set_jobs(jobs.clone());
     let (active, finished) = render(&monitor);
@@ -118,5 +125,58 @@ fn suspended_row_and_three_recent_jobs_coexist_with_sixty_outcomes_and_one_linke
     );
     assert!(finished.contains("uia-worker ×1 ✓1"), "{finished}");
     assert_eq!(running_job_count(monitor.jobs()), 1);
+    Ok(())
+}
+
+#[test]
+fn mixed_end_times_keep_attention_order_and_break_ties_by_reverse_snapshot() -> TestResult {
+    let tie = Timestamp::from_second(1_767_225_600).map_err(ctx("tie"))?;
+    let newest = Timestamp::from_second(1_767_225_601).map_err(ctx("newest"))?;
+    let later = Timestamp::from_second(1_767_225_602).map_err(ctx("unresolved"))?;
+    let completed = |id: &str, ended_at: Option<Timestamp>| JobRow {
+        ended_at,
+        ..with_origin(job_in(id, JobState::Succeeded), tool("job.start"))
+    };
+    let mut monitor = AgentMonitor::default();
+    monitor.set_jobs(vec![
+        completed("newest", Some(newest)),
+        JobRow {
+            suspension_unresolved: true,
+            ended_at: Some(later),
+            ..job_in("held", JobState::Failed)
+        },
+        completed("tie-b", Some(tie)),
+        job_in("running", JobState::Running),
+        completed("tie-c", Some(tie)),
+        job_in("frozen", JobState::Suspended),
+        completed("tie-a", Some(tie)),
+        completed("undated", None),
+    ]);
+    let jobs = monitor.jobs();
+    let mut ui = WindowUi::default();
+    let attention = ["held", "running", "frozen"];
+    assert_eq!(jobs_window::row_keys(jobs, &ui), attention);
+    ui.toggle_job_history();
+    let keys = jobs_window::row_keys(jobs, &ui);
+    // Only two tied rows fit. The later snapshot entries win, irrespective of ID.
+    assert_eq!(keys, ["held", "running", "frozen", "newest", "tie-a", "tie-c"]);
+    assert_eq!(older_job_count(jobs), 2);
+    ui.select_edge(true, &keys);
+    assert_eq!(jobs_window::selected_job(jobs, &ui).as_deref(), Some("tie-c"));
+    // A refresh moves tie-c up a row and admits tie-b at the old cursor index.
+    let mut refreshed = jobs.to_vec();
+    refreshed.retain(|row| row.id != "newest");
+    assert_eq!(
+        jobs_window::selected_job(&refreshed, &ui).as_deref(),
+        Some("tie-c")
+    );
+    ui.hide_job_history();
+    assert_eq!(jobs_window::row_keys(jobs, &ui), attention);
+    assert_eq!(jobs_window::selected_job(jobs, &ui).as_deref(), Some("frozen"));
+
+    // The grouped history still includes both the excluded tie and the undated job.
+    let rows = terminal_aggregate(&monitor, jobs);
+    let summary = row_of(&rows, "tool:job.start")?;
+    assert_eq!((summary.total, summary.listed()), (5, 5));
     Ok(())
 }

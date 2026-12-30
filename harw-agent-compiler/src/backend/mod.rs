@@ -47,6 +47,8 @@ pub struct BuildOptions {
     pub target: Option<String>,
     /// `--harw-src`.
     pub harw_src: Option<PathBuf>,
+    /// Optional independently reviewed ModelIR pin for an explicit native UIA.
+    pub work_release: Option<harw_agent_artifact::ArtifactDigest>,
     /// Native UIA builds: the personalized harw's own home name
     /// (`~/.<name>`).
     pub home_name: Option<String>,
@@ -126,6 +128,51 @@ pub fn required_features(compiled: &Compiled) -> BTreeSet<String> {
     features
 }
 
+fn build_inputs(
+    env: &CompilerEnv, compiled: &Compiled, options: &BuildOptions,
+) -> Result<(harw_agent_artifact::Bundle, String), CompileError> {
+    if options.work_release.is_some() && (!options.native || options.artifact_only
+        || options.runner.is_some() || options.harw_src.is_none()
+        || compiled.unit.ir.role != harw_agent_dsl::roles::AgentRoleId::UserInterface)
+    {
+        return Err(CompileError::Other("native Work requires an explicit UIA build".into()));
+    }
+    // Compiled exposes two independent representations to library callers.
+    // Refuse stale pairs before probing a runner or provisioning native builds.
+    if crate::artifact_out::build_artifact(&compiled.unit)?.digest() != compiled.artifact.digest() {
+        return Err(CompileError::Other(
+            "compiled unit and packaged artifact disagree".into(),
+        ));
+    }
+
+    let bundle = crate::artifact_out::bundle_of(&compiled.artifact)?;
+    if bundle.header.transport != compiled.unit.transport {
+        return Err(CompileError::Other(
+            "package transport does not match the embedded manifest".into(),
+        ));
+    }
+    let target = options
+        .target
+        .clone()
+        .unwrap_or_else(|| env.host_target.clone());
+    Ok((bundle, target))
+}
+
+/// Validate the same compiled pair and fixed checkout inputs as a native
+/// build. This operation never discovers a toolchain or installs a binary.
+pub(crate) fn check_work_product(
+    env: &CompilerEnv, compiled: &Compiled, options: &BuildOptions,
+) -> Result<native::WorkProductReport, CompileError> {
+    let (bundle, target) = build_inputs(env, compiled, options)?;
+    let release = options.work_release.ok_or_else(|| CompileError::Other(
+        "product inspection requires an independent release".into(),
+    ))?;
+    let native = NativeBackend {
+        env, harw_src: options.harw_src.as_deref(), target: &target, work_release: Some(release),
+    };
+    native.check_product(options.home_name.as_deref(), &compiled.artifact, &bundle)
+}
+
 /// Runs the chosen backend for a compiled agent and installs the result.
 ///
 /// # Errors
@@ -139,11 +186,8 @@ pub fn build(
     probe: &dyn RunnerProbe,
     progress: &mut dyn FnMut(&str),
 ) -> Result<BuildReport, CompileError> {
+    let (bundle, target) = build_inputs(env, compiled, options)?;
     let ir = &compiled.unit.ir;
-    let target = options
-        .target
-        .clone()
-        .unwrap_or_else(|| env.host_target.clone());
     let name = ir.binary.name.clone();
     let digest = compiled.artifact.digest().to_hex();
     let interfaces: Vec<String> = ir
@@ -161,12 +205,13 @@ pub fn build(
         BackendKind::Artifact
     };
     let now = time::OffsetDateTime::now_utc();
-    let record = BuildRecord {
+    let mut record = BuildRecord {
         schema: BUILD_RECORD_SCHEMA.to_owned(),
         name: name.clone(),
         definition_id: ir.id.to_string(),
         version: ir.version.0.to_string(),
         artifact_digest: digest.clone(),
+        executable_digest: None,
         snapshot: ir
             .snapshot
             .as_ref()
@@ -182,6 +227,7 @@ pub fn build(
         sequence: 0,
         backend: backend.as_str().to_owned(),
         target: target.clone(),
+        local: None,
         file: if backend == BackendKind::ArtifactOnly {
             format!("{name}.harwa")
         } else {
@@ -224,7 +270,14 @@ pub fn build(
                 runner.path.display(),
                 runner.source
             ));
-            let capabilities = probe.capabilities(&runner.path)?;
+            let bound = crate::artifact_out::requires_bound_runner(&bundle);
+            let runner_bytes = std::fs::read(&runner.path)
+                .map_err(CompileError::io(format!("read {}", runner.path.display())))?;
+            let capabilities = if bound {
+                runner::probe_image(probe, &runner_bytes)?
+            } else {
+                probe.capabilities(&runner.path)?
+            };
             // Nur die Tool-Provider: `required_features` enthält zusätzlich die
             // Interfaces (Cargo-Features des nativen Builds), die der Runner
             // unter `interfaces` meldet und `problems` getrennt prüft.
@@ -240,7 +293,6 @@ pub fn build(
                 .cloned()
                 .collect();
             let mut problems = capabilities.problems(&report.interfaces, &feature_list);
-            let bundle = crate::artifact_out::bundle_of(&compiled.artifact)?;
             problems.extend(
                 capabilities.persona_problem(crate::artifact_out::requires_persona_ir(&bundle)),
             );
@@ -248,6 +300,9 @@ pub fn build(
             problems.extend(capabilities.persona_fields_problem(reads_persona_fields));
             let reads_selection = crate::artifact_out::requires_selection_ir(&bundle);
             problems.extend(capabilities.selection_problem(reads_selection));
+            problems.extend(capabilities.binding_problem(
+                bound, bundle.agents.len() > 1, &target,
+            ));
             if let Some(problem) = compiled
                 .unit
                 .transport
@@ -262,8 +317,6 @@ pub fn build(
                 });
             }
             report.notes.extend(capabilities.version_note());
-            let runner_bytes = std::fs::read(&runner.path)
-                .map_err(CompileError::io(format!("read {}", runner.path.display())))?;
             let binary = append_to_executable(&runner_bytes, &compiled.artifact);
             // The same check the runner does at startup.
             EmbeddedArtifact::from_executable_bytes(&binary)?;
@@ -274,6 +327,7 @@ pub fn build(
             let native = NativeBackend {
                 env,
                 harw_src: options.harw_src.as_deref(),
+                work_release: options.work_release,
                 target: &target,
             };
             let flavor = if ir.role == harw_agent_dsl::roles::AgentRoleId::UserInterface {
@@ -319,8 +373,10 @@ pub fn build(
 
     std::fs::create_dir_all(bin.root())
         .map_err(CompileError::io(format!("create {}", bin.root().display())))?;
-    report.installed = bin.install(&record, &bytes, executable, executable)?;
-    progress(&format!("installed {}", report.installed.file.display()));
+    if executable {
+        record.executable_digest = Some(harw_agent_artifact::ArtifactDigest::of(&bytes).to_hex());
+    }
+    let mut profile_to_install = None;
     let packaged = compiled
         .unit
         .transport
@@ -335,7 +391,7 @@ pub fn build(
             .map_or(NativeFlavor::Runner, |native| native.flavor);
         // Never write a unit this executable cannot serve.
         if flavor == wanted && target.contains("-linux-") && !target.contains("android") {
-            report.package = package::write_package(profile, &report.installed.dir)?;
+            profile_to_install = Some(profile);
         } else {
             let wanted = match wanted {
                 NativeFlavor::Harw => "harw",
@@ -347,14 +403,45 @@ pub fn build(
         }
     }
 
-    if let Some(output) = &options.output {
+    let output = if let Some(output) = &options.output {
         let path = output_path(env, output, &record.file);
+        // A caller-supplied output may alias a managed binary or receipt.
+        // Reject the store, even through a parent symlink. Replace external
+        // files atomically so that a hard link cannot truncate another inode.
+        let parent = path
+            .parent()
+            .ok_or_else(|| CompileError::Other("invalid output".into()))?
+            .canonicalize()
+            .map_err(CompileError::io("resolve output directory"))?;
+        let store = bin
+            .root()
+            .canonicalize()
+            .map_err(CompileError::io("resolve bin directory"))?;
+        if parent.starts_with(store) || path.is_symlink() {
+            return Err(CompileError::Other("output aliases the bin directory or a symlink".into()));
+        }
+        let temp = tempfile::NamedTempFile::new_in(&parent)
+            .map_err(CompileError::io("stage output"))?;
         if executable {
-            write_executable(&path, &bytes)?;
+            write_executable(temp.path(), &bytes)?;
         } else {
-            std::fs::write(&path, &bytes)
+            std::fs::write(temp.path(), &bytes)
                 .map_err(CompileError::io(format!("write {}", path.display())))?;
         }
+        Some((temp, path))
+    } else {
+        None
+    };
+
+    let make_current = executable && target == env.host_target;
+    (report.installed, report.package) =
+        bin.install_package(&record, &bytes, executable, make_current, profile_to_install)?;
+    progress(&format!("installed {}", report.installed.file.display()));
+
+    if let Some((temp, path)) = output {
+        temp.persist(&path).map_err(|e| {
+            CompileError::io("installed version but failed to publish output")(e.error)
+        })?;
         progress(&format!("copied to {}", path.display()));
         report.output = Some(path);
     }
@@ -476,6 +563,46 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_unit_cannot_relabel_a_valid_artifact() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let env = CompilerEnv::isolated(root.path().join("home"), root.path().to_path_buf());
+        let options = BuildOptions {
+            artifact_only: true,
+            ..BuildOptions::default()
+        };
+        let probe = Announces(&["core"]);
+        let mut product = compiled("")?;
+        product.unit.transport = Some(TransportManifest::new(TransportProfile::AgentOutbound));
+        let result = build(&env, &product, &options, &probe, &mut |_| {});
+        assert!(matches!(result, Err(CompileError::Other(ref message))
+            if message == "compiled unit and packaged artifact disagree"));
+        assert!(!env.bin_dir().exists());
+        product.artifact = build_artifact(&product.unit)?;
+        let report = build(&env, &product, &options, &probe, &mut |_| {})?;
+        assert_eq!(report.artifact_digest, product.artifact.digest().to_hex());
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_file_is_detected_even_when_the_root_snapshot_matches() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let env = CompilerEnv::isolated(root.path().join("home"), root.path().to_path_buf());
+        let mut product = compiled("")?;
+        product.unit.put_file("knowledge", "knowledge/x.md".into(), b"A".to_vec());
+        product.artifact = build_artifact(&product.unit)?;
+        product.unit.put_file("knowledge", "knowledge/x.md".into(), b"B".to_vec());
+        let options = BuildOptions {
+            artifact_only: true,
+            ..BuildOptions::default()
+        };
+        let result = build(&env, &product, &options, &Announces(&[]), &mut |_| {});
+        assert!(matches!(result, Err(CompileError::Other(ref message))
+            if message == "compiled unit and packaged artifact disagree"));
+        assert!(!env.bin_dir().exists());
+        Ok(())
+    }
+
+    #[test]
     fn test_build_refuses_a_runner_that_does_not_read_the_selection_fields() -> TestResult {
         let root = tempfile::tempdir()?;
         let env = CompilerEnv::isolated(root.path().join("home"), root.path().to_path_buf());
@@ -580,6 +707,15 @@ mod tests {
         };
         let linux = "x86_64-unknown-linux-gnu";
 
+        let mut mismatched = compiled("")?;
+        mismatched.unit.transport = Some(TransportManifest::new(TransportProfile::AgentOutbound));
+        let options = BuildOptions {
+            artifact_only: true,
+            ..BuildOptions::default()
+        };
+        assert!(build(&env, &mismatched, &options, &Announces(&["core"]), &mut |_| {}).is_err());
+        assert!(!env.bin_dir().exists());
+
         let worker = run(TransportProfile::AgentOutbound, linux, false)?;
         let dir = worker.installed.dir.join("package");
         assert_eq!(
@@ -601,6 +737,11 @@ mod tests {
 
         let android = run(TransportProfile::AgentPeer, "aarch64-linux-android", false)?;
         assert!(android.package.is_empty());
+        if env.host_target != android.target {
+            assert!(!android.installed.current);
+            assert!(BinDir::new(env.bin_dir())
+                .set_current(&android.name, &android.installed.dir_name).is_err());
+        }
         assert!(android.notes.iter().any(|line| line.contains("agent-peer")));
 
         for (profile, artifact_only) in [
@@ -611,6 +752,8 @@ mod tests {
             assert!(plain.package.is_empty());
             assert!(!plain.notes.iter().any(|line| line.contains("install")));
         }
+        std::fs::write(&worker.package[0], "replaced")?;
+        assert!(run(TransportProfile::AgentOutbound, linux, false).is_err());
         Ok(())
     }
 }

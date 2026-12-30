@@ -115,6 +115,7 @@ pub mod finding_store;
 pub mod fragment_registry;
 pub mod goal_context;
 pub mod intent_cycle;
+pub mod assigned_read;
 pub mod job_bridge;
 pub mod metrics;
 pub mod plan_context;
@@ -123,6 +124,7 @@ pub mod team_contribution;
 pub mod team_plan;
 pub mod trigger_cycle;
 pub mod verify_exec;
+pub mod native_work_state;
 pub mod work_driver;
 
 pub use crate::cells::{

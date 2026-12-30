@@ -258,10 +258,17 @@ impl ToolOutcomeObserver for MemoryCaptureObserver {
         }
     }
 
-    // `on_turn_finished` bleibt beim No-op-Standard aus
-    // `harw_core::capture::ToolOutcomeObserver` — das Projektgedächtnis
-    // braucht kein eigenes Signal am Turn-Ende, nur am Sitzungsende
-    // ([`MemoryConsolidationHook`]).
+    fn on_turn_finished(&self, session_id: &SessionId) {
+        if let Some(tracker) = &self.feedback {
+            if self.reader().is_some()
+                || !may_capture(self.home_context.as_deref(), &self.capture, "feedback close")
+            {
+                tracker.forget_session(session_id.as_str());
+            } else {
+                tracker.finish_turn(session_id.as_str());
+            }
+        }
+    }
 }
 
 /// Löst beim Ende einer Sitzung Flush und Konsolidierung des
@@ -675,6 +682,131 @@ fn run_sweep(spec: &MemoryMaintenanceSpec, ledger: Option<(Arc<JobStore>, WorkId
 // ---------------------------------------------------------------------
 // Fakten-Stores für jeden Einstieg
 // ---------------------------------------------------------------------
+
+/// Local source custody for the actual isolated project store of one root
+/// runtime. This is intentionally not an authenticated network node or a
+/// general MemoryReview grant. No selected fact or private bytes leave here.
+pub(crate) struct LocalProjectFactSource {
+    context: Arc<ResolvedHomeContext>,
+    sessions_root: PathBuf,
+    session: SessionId,
+    generation: harw_types::ItemId,
+    phase: std::sync::atomic::AtomicU8,
+    mount: harw_memory::routing::mounted_facts::LocalFactMountCustody,
+}
+impl LocalProjectFactSource {
+    const PREPARED: u8 = 0;
+    const LIVE: u8 = 1;
+    const CLOSED: u8 = 2;
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pin(
+        context: Arc<ResolvedHomeContext>,
+        sessions_root: PathBuf,
+        session: SessionId,
+        store: Arc<FactStore>,
+    ) -> Option<Self> {
+        context.memory.recheck_pinned_policy().ok()?;
+        let origin = fact_label(&write_origin(&context))?;
+        let mount = harw_memory::routing::mounted_facts::LocalFactMountCustody::pin(
+            store, &context.project_home.memories_dir(), &origin,
+        )?;
+        let source = Self {
+            context, sessions_root, session, mount,
+            generation: harw_types::ItemId::new(),
+            phase: std::sync::atomic::AtomicU8::new(Self::PREPARED),
+        };
+        source.checked_revision()?;
+        Some(source)
+    }
+
+    /// The actual root was successfully issued. Closing wins even if it
+    /// races this activation. A failed or closed assembly cannot reopen it.
+    pub(crate) fn activate(&self) {
+        use std::sync::atomic::Ordering;
+        if self.checked_revision().is_some() {
+            let _ = self.phase.compare_exchange(
+                Self::PREPARED, Self::LIVE, Ordering::AcqRel, Ordering::Acquire,
+            );
+        }
+    }
+
+    /// Seal before calling potentially blocking lifecycle hooks.
+    pub(crate) fn close(&self) {
+        self.phase.store(Self::CLOSED, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Local source revision only, while this actual root remains issued.
+    /// No evidence truth or model-dispatch authorization is returned.
+    pub(crate) fn current_revision(&self) -> Option<harw_types::ContentDigest> {
+        use std::sync::atomic::Ordering;
+        if self.phase.load(Ordering::Acquire) != Self::LIVE {
+            return None;
+        }
+        let revision = self.checked_revision()?;
+        (self.phase.load(Ordering::Acquire) == Self::LIVE).then_some(revision)
+    }
+
+    /// Separate selected local Memory metadata/feedback read. No general
+    /// source grant follows from the custody revision; the host must authorize
+    /// this exact purpose and selection independently before and after read.
+    pub(crate) fn read_selected_memory_features(&self,expected:harw_types::ContentDigest,
+        name:&str,selection:harw_memory::routing::mounted_facts::LocalMemoryFactSelection,
+        mut current:impl FnMut()->bool)
+        ->Option<harw_memory::routing::mounted_facts::LocalMemoryFactObservation> {
+        let mut live=|| self.current_revision()==Some(expected) && current()
+            && self.current_revision()==Some(expected);
+        if !live() { return None; }
+        let value=self.mount.read_selected_memory_features(name,selection,|_,_|live())?;
+        live().then_some(value)
+    }
+
+    fn checked_revision(&self) -> Option<harw_types::ContentDigest> {
+        use harw_memory::{PartId, PartState, ProjectPartStore};
+        let memory = &self.context.memory;
+        memory.recheck_pinned_policy().ok()?;
+        if !self.mount.is_current() {
+            return None;
+        }
+        let layout = memory.part_layout()?;
+        let part = memory.part()?;
+        let project = memory.project()?;
+        if harw_session_store::session_part(&self.sessions_root, &self.session)
+            .ok()??.as_str() != part.as_str()
+            || harw_session_store::TranscriptStore::new(&self.sessions_root)
+                .catalog_session_purpose(&self.session).ok()?.is_some()
+        {
+            return None;
+        }
+        let parts = ProjectPartStore::new(layout.root.parent()?);
+        let id = PartId::parse(part.as_str()).ok()?;
+        let record = parts.load(&id).ok()??;
+        if parts.part_dir(&id) != layout.root
+            || record.part() != &id || record.state() != PartState::Active
+            || record.project().as_str() != project.as_str()
+            || !record.bound_sessions().contains(self.session.as_str())
+        {
+            return None;
+        }
+        // A durable session can be reopened in a new assembly. The live
+        // owner generation is distinct from record identity and cannot be
+        // reconstructed from the old session, policy or directory.
+        let bytes = serde_json::to_vec(&("harw.memory.local-source-custody/v2",
+            &self.generation, &self.session, project.as_str(), memory.project_root(),
+            memory.policy_revision()?, part.as_str(), record.revision(), &self.sessions_root,
+        )).ok()?;
+        if parts.load(&id).ok()?? != record
+            || harw_session_store::session_part(&self.sessions_root, &self.session)
+                .ok()??.as_str() != part.as_str()
+            || harw_session_store::TranscriptStore::new(&self.sessions_root)
+                .catalog_session_purpose(&self.session).ok()?.is_some()
+            || !self.mount.is_current()
+        {
+            return None;
+        }
+        memory.recheck_pinned_policy().ok()?;
+        Some(harw_types::ContentDigest::of(&bytes))
+    }
+}
 
 /// Die Fakten-Stores einer Sitzung, siehe [`open_session_fact_stores`].
 #[derive(Default)]

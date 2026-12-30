@@ -34,6 +34,10 @@ impl ExternalRolePin{
     }
     pub(super) fn current(&self)->bool{
         let Ok(_lock)=super::ROUTE_WRITES.lock() else{return false;};
+        self.current_locked()
+    }
+    /// Caller holds ROUTE_WRITES across the entire role set.
+    pub(super) fn current_locked(&self)->bool{
         let active=harw_home::active_profile_name(self.home.home());
         harw_home::profile_dir(self.home.home(),&active).is_ok_and(|p|p==self.home.profile_dir())&&
             assignment_epoch(self.home.profile_dir(),self.role)==self.epoch&&

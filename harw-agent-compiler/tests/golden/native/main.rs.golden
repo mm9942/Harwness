@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+#[harw_macros::agent(name = "harwness.agent.evidence-critic@1", role = "worker", artifact = "../agent.harwa", digest = "<artifact-digest>")]
 fn main() -> std::process::ExitCode {
     if let Err(error) = harw_agent_artifact::EmbeddedArtifact::verify_current_exe_matches(
         include_bytes!("../agent.harwa"),

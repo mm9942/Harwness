@@ -23,7 +23,7 @@
 //!   "ir_schema": "harwness.agent-ir/v2",
 //!   "interfaces": ["cli", "repl", "mcp", "http", "tui"],
 //!   "features": ["core", "tool-fs", "tool-doc", "..."],
-//!   "child_protocol": "harwness.agent-child/v1"
+//!   "child_protocol": "harwness.agent-child/v2"
 //! }
 //! ```
 //!
@@ -44,7 +44,7 @@ use crate::error::CompileError;
 pub const CAPABILITIES_SCHEMA: &str = "harwness.agent-runner.capabilities/v1";
 
 /// The child-process protocol label a runner reports.
-pub const CHILD_PROTOCOL: &str = "harwness.agent-child/v1";
+pub const CHILD_PROTOCOL: &str = "harwness.agent-child/v2";
 
 /// Where a runner candidate comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -252,6 +252,20 @@ impl RunnerCapabilities {
         problems
     }
 
+    /// Do not ship a new obligation to a decoder that only understands
+    /// the pre-assignment child protocol, even at the same crate version.
+    pub(crate) fn binding_problem(&self, required: bool, children: bool, target: &str) -> Option<String> {
+        if !required {
+            return None;
+        }
+        let owners = self.features.iter().filter(|label| {
+            label.as_str() == harw_agent_dsl::ir_v2::BOUND_AGENT_IR_CAPABILITY
+        }).count();
+        (owners != 1 || self.target != target || self.runner_version != HARW_VERSION
+            || (children && self.child_protocol.as_deref() != Some(CHILD_PROTOCOL)))
+            .then(|| "missing or incompatible bound AgentIR runner, target or child transport".into())
+    }
+
     /// Check the decoder capability required by Persona-bearing artifacts.
     pub(crate) fn persona_problem(&self, required: bool) -> Option<String> {
         (required
@@ -323,6 +337,18 @@ pub trait RunnerProbe {
     /// # Errors
     /// [`CompileError::RunnerIncompatible`] if the runner does not answer.
     fn capabilities(&self, runner: &Path) -> Result<RunnerCapabilities, CompileError>;
+}
+
+/// A bound build must append precisely the runner image that answered the
+/// probe. Keep the original file untouched and probe an exclusive copy.
+pub(crate) fn probe_image(
+    probe: &dyn RunnerProbe, bytes: &[u8],
+) -> Result<RunnerCapabilities, CompileError> {
+    let name = if cfg!(windows) { "harw-agent-runner.exe" } else { "harw-agent-runner" };
+    let copy = harw_agent_artifact::embed::TempExecutable::create(
+        &std::env::temp_dir(), name, bytes,
+    )?;
+    probe.capabilities(copy.path())
 }
 
 /// Runs `<runner> --capabilities` as a process.
@@ -444,6 +470,26 @@ mod tests {
         );
         let flagged = locate_runner(&env, Some(&bindir.join(RUNNER_BINARY)), &target)?;
         assert_eq!(flagged.source, RunnerSource::Flag);
+        Ok(())
+    }
+
+    #[test]
+    fn binding_needs_one_owner_target_version_and_protocol() -> Result<(), String> {
+        let wire = format!(r#"{{"schema":"{CAPABILITIES_SCHEMA}","runner_version":"{HARW_VERSION}","target":"local","artifact_formats":[1],"ir_schema":"harwness.agent-ir/v2","interfaces":["cli"],"features":["core"]}}"#);
+        let mut caps = RunnerCapabilities::parse(&wire)?;
+        let marker = harw_agent_dsl::ir_v2::BOUND_AGENT_IR_CAPABILITY.to_owned();
+        assert!(caps.binding_problem(true, false, "local").is_some());
+        caps.features.push(marker.clone());
+        assert!(caps.binding_problem(true, false, "local").is_none());
+        assert!(caps.binding_problem(true, true, "local").is_some());
+        caps.child_protocol = Some(CHILD_PROTOCOL.to_owned());
+        assert!(caps.binding_problem(true, true, "local").is_none());
+        assert!(caps.binding_problem(true, true, "elsewhere").is_some());
+        caps.runner_version.push('x');
+        assert!(caps.binding_problem(true, true, "local").is_some());
+        caps.runner_version = HARW_VERSION.into();
+        caps.features.push(marker);
+        assert!(caps.binding_problem(true, true, "local").is_some());
         Ok(())
     }
 

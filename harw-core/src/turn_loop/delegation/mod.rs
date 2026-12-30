@@ -1198,7 +1198,31 @@ fn choose_target(
         task: &call.task,
     };
     match (select_target(&targets, &request), agent) {
-        (Ok(record), _) => Ok((record.agent.clone(), Some(record))),
+        (Ok(record), None) => {
+            // The generic ranker can fall back to words even when a kind
+            // was supplied. An automatic handoff must not silently change
+            // that kind. Check the chosen roster entry, not the record:
+            // recorded_kind accepts vocabulary from *any* visible group.
+            if let Some(kind) = call.task_kind.as_deref().map(|kind| kind.trim().to_lowercase())
+                && !kind.is_empty()
+                && kind != MIXED_TASK_KIND
+                && !targets.get(&record.agent).is_some_and(|target| {
+                    target.origin == record.origin
+                        && TargetGroup::of_role_label(&target.role) == call.role
+                        && target.task_kinds.iter().any(|k| k.trim().to_lowercase() == kind)
+                })
+            {
+                return Err(DelegationRefusal::new(
+                    "task-kind-mismatch",
+                    format!(
+                        "{call_name}: Kein passendes Ziel für diese Rolle und Aufgabenart. \
+                         Auftrag und Zuständigkeit mit der UIA klären."
+                    ),
+                ));
+            }
+            Ok((record.agent.clone(), Some(record)))
+        }
+        (Ok(record), Some(_)) => Ok((record.agent.clone(), Some(record))),
         (Err(SelectionRefusal::NotOffered { .. }), Some(agent)) if !call.strict => {
             Ok((agent, None))
         }

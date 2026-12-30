@@ -165,6 +165,7 @@ pub struct ToolExecutionContext {
     session_id: SessionId,
     turn_id: TurnId,
     sandbox: SandboxSpec,
+    assigned_read: Option<AssignedRead>,
     work_audit: Option<WorkAudit>,
     cancel: Option<CancelToken>,
     lifetime_guard: Option<crate::ToolLifetimeGuard>,
@@ -173,13 +174,81 @@ pub struct ToolExecutionContext {
     tool_discovery: Option<ToolDiscoveryResponse>,
 }
 
+/// One observed file, from the actual executor. Dropping this callback
+/// abandons the attempt, including on cancellation or a failed open.
+pub type FinishAssignedRead = Box<dyn FnOnce(harw_types::ContentDigest, &std::fs::Metadata) -> bool + Send>;
+pub type BeginAssignedRead = Arc<dyn Fn(&harw_types::ToolCallId) -> Option<FinishAssignedRead> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct AssignedRead {
+    session: SessionId,
+    path: String,
+    claimed: Arc<std::sync::atomic::AtomicBool>,
+    begin: BeginAssignedRead,
+}
+
+impl std::fmt::Debug for AssignedRead {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("AssignedRead")
+    }
+}
+
+impl AssignedRead {
+    pub fn new(session: SessionId, path: String, begin: BeginAssignedRead) -> Self {
+        Self { session, path, begin, claimed: Arc::default() }
+    }
+
+    /// Discovery advertises exactly the accepted argument, not the general
+    /// filesystem provider's optional byte ranges or alternate read modes.
+    pub fn spec(&self) -> ToolSpec {
+        use crate::schema::{JsonSchema, JsonSchemaType};
+        let path = JsonSchema {
+            schema_type: Some(JsonSchemaType::String),
+            enum_values: Some(vec![serde_json::Value::String(self.path.clone())]),
+            ..JsonSchema::default()
+        };
+        ToolSpec::Function(crate::spec::FunctionToolSpec {
+            name: crate::ToolName::new("fs.read"),
+            description: "Read this assigned UTF-8 file once, in full (up to 65536 bytes).".into(),
+            strict: true,
+            parameters: JsonSchema {
+                schema_type: Some(JsonSchemaType::Object),
+                properties: Some(std::collections::BTreeMap::from([("path".to_owned(), path)])),
+                required: Some(vec!["path".to_owned()]),
+                ..JsonSchema::default()
+            }.into_strict(),
+        })
+    }
+
+    pub fn begin(&self, ctx: &ToolExecutionContext, call: &ToolCall, path: &str) -> Option<FinishAssignedRead> {
+        if ctx.session_id() != &self.session || self.path != path || call.name.as_str() != "fs.read"
+            || ctx.cancel().is_none_or(|stop| stop.is_cancelled())
+            || !ctx.sandbox().permissions().iter().eq([harw_authority::Permission::ReadWorkspace])
+            || !ctx.sandbox().write_scope().allows_path(std::path::Path::new(path))
+            || self.claimed.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return None;
+        }
+        (self.begin)(&call.id)
+    }
+}
+
 impl ToolExecutionContext {
+    #[must_use]
+    pub fn with_assigned_read(mut self, binding: Option<AssignedRead>) -> Self {
+        self.assigned_read = binding;
+        self
+    }
+
+    pub fn assigned_read(&self) -> Option<&AssignedRead> { self.assigned_read.as_ref() }
+
     #[must_use]
     pub fn new(session_id: SessionId, turn_id: TurnId, sandbox: SandboxSpec) -> Self {
         Self {
             session_id,
             turn_id,
             sandbox,
+            assigned_read: None,
             work_audit: None,
             cancel: None,
             lifetime_guard: None,

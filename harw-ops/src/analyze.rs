@@ -70,15 +70,8 @@
 //! gegen die `TaskId` **und** den `write_scope`; Analyse-Knoten haben keinen
 //! `write_scope`, also entscheidet allein die `TaskId`.
 //!
-//! # Rückfall — `/analyze` darf daran nicht scheitern
-//! `/analyze` ist der einzige Ende-zu-Ende-Pfad der Planungsfläche. Jede Stufe
-//! der Zell-Auflösung fällt deshalb auf das bisherige Verhalten zurück, statt
-//! einen Fehler zu erzeugen: eine nicht ladbare Organisation, ein fehlender
-//! Clan, eine fehlende Zelle, ein Muster ohne Treffer, ein Auflösungsfehler und
-//! sogar eine Zelle, die nur einen *Teil* der Ebene auswählt, führen alle zu
-//! einer einzigen Welle mit allen Einheiten der Ebene in Graph-Reihenfolge
-//! ([`wave_batches`]). Eine Zelle darf die Arbeit einer Ebene umsortieren und
-//! aufteilen — sie darf sie niemals verschlucken.
+//! Die Research-Zelle ist für diese Operation Pflicht. Fehlt sie oder
+//! deckt sie die Stufe nicht exakt ab, endet die Operation vor Planänderungen.
 //!
 //! # `bottom_up = false`
 //! Top-down heißt hier: die Wellen laufen in umgekehrter Reihenfolge **und** die
@@ -1549,11 +1542,6 @@ struct WavePlan<'a> {
 /// # Rückgabe
 /// `Some(organization)` bei erfolgreicher Auflösung, sonst `None`.
 ///
-/// # Rückfall
-/// Ein Fehler wird protokolliert und zu `None`: eine defekte oder fehlende
-/// Organisationsdefinition darf `/analyze` nicht anhalten — die Operation
-/// verliert dann nur die deklarative Wellensteuerung, nicht ihre Funktion.
-///
 /// # Nebenläufigkeit
 /// Zustandslos; kein I/O außer der Systemuhr für die Trace-Zeitstempel.
 fn load_organization() -> Option<ResolvedOrganization> {
@@ -1625,8 +1613,8 @@ fn wave_plan(root: &Path, units: &[&AnalysisUnit]) -> Plan {
 ///
 /// # Rückfall
 /// Ein Auflösungsfehler (leeres `members_from_plan`) und eine Zelle ohne
-/// Treffer werden protokolliert und zu `None` — der Aufrufer fährt dann die
-/// ungeteilte Welle.
+/// Treffer werden protokolliert und zu `None`. Die Operation verweigert
+/// die Welle vor jeder Planänderung.
 ///
 /// # Nebenläufigkeit
 /// Rein bis auf die Systemuhr in [`wave_plan`].
@@ -1663,67 +1651,12 @@ fn cell_plan_for_wave(
 
 /// Übersetzt die Batches einer aufgelösten Zelle in Einheiten-Gruppen.
 ///
-/// # Beschreibung
-/// Bildet jede `TaskId` eines Batches auf ihr Einheit zurück. Die Zelle darf die
-/// Ebene umsortieren und aufteilen, aber nichts verschlucken: deckt sie nicht
-/// **jedes** Einheit der Ebene ab, wird das Ergebnis verworfen und die ungeteilte
-/// Welle zurückgegeben. Sonst würde eine zu enge Zelle stillschweigend Einheiten
-/// von der Analyse ausschließen — ein Rückschritt gegenüber dem Verhalten ohne
-/// Organisation.
-///
-/// # Argumente
-/// - `cell` (`Option<&CellPlan>`): die aufgelöste Zelle dieser Ebene.
-/// - `units` (`&[&AnalysisUnit]`): die Einheiten der Ebene in Graph-Reihenfolge.
-///
-/// # Rückgabe
-/// Die Batches in Ausführungsreihenfolge; im Rückfall genau ein Batch mit allen
-/// Einheiten.
-///
-/// # Nebenläufigkeit
-/// Rein funktional, keine Seiteneffekte.
+/// Eine unvollständige Bindung liefert keine ausführbaren Batches.
 fn wave_batches<'a>(
     cell: Option<&CellPlan>,
     units: &[&'a AnalysisUnit],
 ) -> Vec<Vec<&'a AnalysisUnit>> {
-    let Some(cell) = cell else {
-        return vec![units.to_vec()];
-    };
-
-    let mut batches: Vec<Vec<&'a AnalysisUnit>> = Vec::with_capacity(cell.batches.len());
-    let mut covered = 0_usize;
-    for batch in &cell.batches {
-        let mut members: Vec<&'a AnalysisUnit> = Vec::with_capacity(batch.len());
-        for task in batch {
-            match units
-                .iter()
-                .find(|unit| node_id(&unit.name) == task.as_str())
-            {
-                Some(unit) => {
-                    members.push(*unit);
-                    covered += 1;
-                }
-                None => tracing::warn!(
-                    cell = cell.cell_id.as_str(),
-                    task = task.as_str(),
-                    "analyze.cell.member_without_unit"
-                ),
-            }
-        }
-        if !members.is_empty() {
-            batches.push(members);
-        }
-    }
-
-    if batches.is_empty() || covered != units.len() {
-        tracing::warn!(
-            cell = cell.cell_id.as_str(),
-            covered,
-            expected = units.len(),
-            "analyze.cell.partial_cover — Rückfall auf die ungeteilte Welle"
-        );
-        return vec![units.to_vec()];
-    }
-    batches
+    harw_plan_bridge::cells::batches_for_items(cell, units, |unit| TaskId::new(node_id(&unit.name)))
 }
 
 /// Baut die Welle einer Ebene aus Zelle oder Rückfall.
@@ -1746,7 +1679,11 @@ fn plan_wave<'a>(
 ) -> WavePlan<'a> {
     let resolved = cell_plan_for_wave(cell, root, units);
     WavePlan {
-        batches: wave_batches(resolved.as_ref(), units),
+        batches: if cell.is_some() && resolved.is_none() {
+            Vec::new()
+        } else {
+            wave_batches(resolved.as_ref(), units)
+        },
         join: resolved
             .as_ref()
             .map_or(JoinSemantics::AllTerminal, |plan| plan.join),
@@ -1855,8 +1792,7 @@ async fn analyze(ctx: &OpContext, args: AnalyzeArgs) -> Result<OpOutput, OpError
     let unit_count = leaf_first.len();
     let rendered = graph.render_levels();
 
-    // Die Wellensteuerung kommt aus der eingebauten Organisation; jede Stufe
-    // fällt einzeln auf das bisherige Verhalten zurück (siehe Modul-Doku).
+    // Jede Stufe muss vor Planung und Spawn exakt abgedeckt sein.
     let organization = load_organization();
     let cell = organization
         .as_ref()
@@ -1865,6 +1801,10 @@ async fn analyze(ctx: &OpContext, args: AnalyzeArgs) -> Result<OpOutput, OpError
         .iter()
         .map(|units| plan_wave(cell, root, units))
         .collect();
+
+    if cell.is_none() || waves.iter().any(|wave| wave.cell_id.is_none() || wave.batches.is_empty()) {
+        return Err(OpError::NotAvailable("research cell assignment incomplete".into()));
+    }
 
     let waves_json: Vec<Value> = levels
         .iter()
@@ -1891,6 +1831,13 @@ async fn analyze(ctx: &OpContext, args: AnalyzeArgs) -> Result<OpOutput, OpError
     }
 
     // ── Plan aufbauen ────────────────────────────────────────────────────────
+    let (clan, _) = cell.ok_or_else(|| OpError::NotAvailable("research clan missing".into()))?;
+    let spawner = ctx.managed_spawner()
+        .ok_or_else(|| OpError::NotAvailable("research spawner unavailable".into()))?;
+    let caller = spawner.session_organizational_role(ctx.session_id())
+        .ok_or_else(|| OpError::NotAvailable("research caller role unavailable".into()))?;
+    let record = spawner.child_record(ctx.session_id());
+    let child_role = research_assignment(clan, caller, record.as_ref().map(|r| r.role.as_str()))?;
     let plan = require_service!(ctx.plan_store(), "Plan-Store");
     ensure_plan(plan.as_ref())?;
 
@@ -1915,13 +1862,6 @@ async fn analyze(ctx: &OpContext, args: AnalyzeArgs) -> Result<OpOutput, OpError
 
     // ── Wellen fahren ────────────────────────────────────────────────────────
     let budget = parse_budget_hint(ANALYST_BUDGET)?;
-    // Dieselbe Rollenwahl wie `/explore` und `/research*`: eine UIA-Wurzel
-    // darf den `Worker` `analyst` nie starten (Spawn-Matrix), siehe
-    // [`analyst_role_for`].
-    let child_role = analyst_role_for(
-        ctx.managed_spawner()
-            .and_then(|spawner| spawner.session_organizational_role(ctx.session_id())),
-    );
     let mut wave_order: Vec<&WavePlan<'_>> = waves.iter().collect();
     if !bottom_up {
         wave_order.reverse();
@@ -1974,6 +1914,9 @@ async fn analyze(ctx: &OpContext, args: AnalyzeArgs) -> Result<OpOutput, OpError
             )
             .await?;
 
+            if results.len() != batch.len() {
+                return Err(OpError::Execution("research cell result count mismatch".into()));
+            }
             for (unit, outcome) in batch.iter().zip(results) {
                 let id = node_id(&unit.name);
                 match outcome {
@@ -2078,6 +2021,42 @@ fn analyst_role_for(caller: Option<AgentRoleId>) -> &'static str {
         Some(AgentRoleId::UserInterface) => role_names::UIA_EXPLORER,
         _ => role_names::ANALYST,
     }
+}
+
+/// Bind the built-in family and both role definitions before creating
+/// plan nodes. Actual delegation and sandbox grants remain with the spawner.
+fn research_assignment(
+    clan: &RawClanSpec,
+    caller: AgentRoleId,
+    assigned: Option<&str>,
+) -> Result<&'static str, OpError> {
+    use harw_agent_dsl::ir_v2::{AgentIr, ReturnContract};
+    use harw_registry_defaults::embedded_agents::{builtin_agent_irs, builtin_family_definitions};
+    let deny = || OpError::NotAvailable("research family assignment unavailable".into());
+    let families = builtin_family_definitions().map_err(|_| deny())?;
+    let family = families.values().find(|f| f.id == clan.family.id).ok_or_else(deny)?;
+    let roles = builtin_agent_irs(offset_from_timestamp(jiff::Timestamp::now()))
+        .map_err(|_| deny())?;
+    let leader = roles.get(&clan.leader.id.name).ok_or_else(deny)?;
+    let name = analyst_role_for(Some(caller));
+    let worker = roles.get(name).ok_or_else(deny)?;
+    let matches = |entry: &harw_agent_dsl::ids::DefinitionRef, ir: &AgentIr| {
+        entry.id == ir.id && entry.version.as_ref().is_none_or(|v| v == &ir.version)
+    };
+    if clan.id != RESEARCH_CLAN_ID
+        || clan.family.version.as_ref().is_some_and(|v| v != &family.version)
+        || leader.role != AgentRoleId::ChildOrchestrator
+        || !matches(&clan.leader, leader)
+        || !family.orchestrators.iter().any(|entry| matches(entry, leader))
+        || (caller == AgentRoleId::ChildOrchestrator && assigned != Some(leader.id.name.as_str()))
+        || !family.workers.iter().any(|entry| matches(entry, worker))
+        || !matches!(worker.role, AgentRoleId::Worker | AgentRoleId::UiaWorker)
+        || !harw_agent_dsl::roles::can_spawn(caller, worker.role)
+        || worker.return_pipeline.contract != Some(ReturnContract::ResearchFinding)
+    {
+        return Err(deny());
+    }
+    Ok(name)
 }
 
 /// Bewertet, ob der Analyse-Bericht vollständig ist.
@@ -2822,9 +2801,7 @@ mod tests {
     }
 
     #[test]
-    fn test_wave_batches_falls_back_when_the_cell_misses_a_crate() {
-        // Eine Zelle darf die Ebene aufteilen und umsortieren, aber kein Crate
-        // verschlucken: deckt sie nicht alle ab, gilt die ungeteilte Welle.
+    fn test_wave_batches_refuse_when_the_cell_misses_a_crate() {
         let crates = [crate_node("a", 0), crate_node("b", 0)];
         let level: Vec<&AnalysisUnit> = crates.iter().collect();
         let cell = CellPlan {
@@ -2837,9 +2814,7 @@ mod tests {
 
         let batches = wave_batches(Some(&cell), &level);
 
-        assert_eq!(batches.len(), 1);
-        let names: Vec<&str> = batches[0].iter().map(|node| node.name.as_str()).collect();
-        assert_eq!(names, vec!["a", "b"], "kein Crate darf verlorengehen");
+        assert!(batches.is_empty());
     }
 
     #[test]
@@ -3290,7 +3265,8 @@ mod tests {
 /// Regressionstests zum Bugreport „analyze: no delegation capability“ (Runde 5).
 #[cfg(test)]
 mod delegation_tests {
-    use super::{analyst_role_for, completion_status};
+    use super::{analyst_role_for, completion_status, clan_cell, RESEARCH_CLAN_ID};
+    use crate::test_support::{TestError, TestResult};
     use harw_agent_dsl::roles::AgentRoleId;
     use harw_registry_defaults::profile::role_names;
     use serde_json::json;
@@ -3344,5 +3320,22 @@ mod delegation_tests {
         let notice = notice.unwrap_or_default();
         assert!(notice.contains("Spawn-Matrix"), "{notice}");
         assert!(notice.contains("root-orchestrator"), "{notice}");
+    }
+
+    #[test]
+    fn research_assignment_checks_clan_leader_and_closed_worker_roles() -> TestResult {
+        let organization = super::load_organization().ok_or(TestError::Missing("organization"))?;
+        let (clan, _) = clan_cell(&organization, RESEARCH_CLAN_ID).ok_or(TestError::Missing("clan"))?;
+        use AgentRoleId::*;
+        assert_eq!(super::research_assignment(clan, UserInterface, None).ok(), Some(role_names::UIA_EXPLORER));
+        assert_eq!(super::research_assignment(clan, RootOrchestrator, None).ok(), Some(role_names::ANALYST));
+        assert!(super::research_assignment(clan, ChildOrchestrator, Some(&clan.leader.id.name)).is_ok());
+        for caller in [ChildOrchestrator, Worker, UiaWorker, AgentSteward] {
+            assert!(super::research_assignment(clan, caller, Some("other")).is_err());
+        }
+        let mut foreign = clan.clone();
+        foreign.family.id.major += 1;
+        assert!(super::research_assignment(&foreign, RootOrchestrator, None).is_err());
+        Ok(())
     }
 }

@@ -53,7 +53,26 @@ pub fn load_from_bytes(bytes: &[u8]) -> Result<(Artifact, Bundle), RunnerError> 
 /// [`AgentIr`] (only possible if the bundle was built against an older or
 /// newer IR schema than this runner reads).
 pub fn root_ir(bundle: &Bundle) -> Result<AgentIr, RunnerError> {
-    Ok(serde_json::from_value(bundle.header.ir.clone())?)
+    Ok(AgentIr::decode_artifact(&bundle.header.ir, &bundle.header.root)?)
+}
+
+/// Check the actual binary, including all descendants, before dispatch.
+/// Registry assembly separately proves that the selected executors are live.
+pub(crate) fn check_linked_tools(agent: &harw_runtime::EmbeddedAgent) -> Result<(), RunnerError> {
+    let linked = crate::capabilities::compiled_features();
+    for id in agent.agent_ids() {
+        let ir = agent.agent_ir(id).ok_or_else(|| RunnerError::Usage(format!("missing {id}")))?;
+        for tool in &ir.permissions.tools {
+            let served = harw_registry_defaults::capability_catalog::lookup(tool)
+                .is_some_and(|entry| linked.contains(&entry.feature()));
+            if !served {
+                return Err(RunnerError::Runtime(harw_runtime::RuntimeError::Config {
+                    detail: format!("agent {id}: unlinked provider for {tool}"),
+                }));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Runs `--verify`: loads and verifies via `load`, prints the digest (or,
@@ -65,8 +84,13 @@ pub fn run_verify(
     load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>,
     json: bool,
 ) -> ExitCode {
-    match load() {
-        Ok((artifact, _bundle)) => {
+    match load().and_then(|(artifact, bundle)| {
+        let agent = harw_runtime::EmbeddedAgent::from_bundle(bundle, &artifact)
+            .map_err(RunnerError::Runtime)?;
+        check_linked_tools(&agent)?;
+        Ok(artifact)
+    }) {
+        Ok(artifact) => {
             let digest = artifact.digest();
             if json {
                 println!(r#"{{"ok":true,"digest":"{digest}"}}"#);
@@ -224,11 +248,11 @@ mod tests {
     }
 
     #[test]
-    fn test_run_verify_reports_success_and_failure() -> TestResult {
+    fn test_run_verify_rejects_untyped_ir_even_with_valid_hashes() -> TestResult {
         let bytes = fake_bundle_artifact()?;
         assert_eq!(
             run_verify(|| load_from_bytes(&bytes), true),
-            ExitCode::SUCCESS
+            ExitCode::from(1)
         );
         assert_eq!(
             run_verify(|| Err(RunnerError::Usage("no artifact".to_owned())), false),

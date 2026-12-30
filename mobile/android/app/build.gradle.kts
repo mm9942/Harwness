@@ -24,10 +24,28 @@ val localUia = when (providers.environmentVariable("HARW_LOCAL_UIA").orNull) {
     else -> throw GradleException("HARW_LOCAL_UIA must be 0 or 1.")
 }
 
+// Independent release-channel pin. Absence leaves the native resource route
+// installed. A partial configuration must stop the build.
+val onboardingPin = providers.environmentVariable("HARW_ONBOARDING_RELEASE").orNull
+val onboardingManifest = providers.environmentVariable("HARW_ONBOARDING_MANIFEST").orNull
+val onboardingSignature = providers.environmentVariable("HARW_ONBOARDING_SIGNATURE").orNull
+check((onboardingPin == null && onboardingManifest == null && onboardingSignature == null) ||
+    (onboardingSignature?.matches(Regex("[0-9a-f]{6618}")) == true &&
+    (onboardingPin?.matches(Regex("[0-9a-f]{64}")) == true &&
+        onboardingManifest?.let { it.toByteArray().size in 1..65536 } == true))) {
+    "HARW_ONBOARDING_RELEASE, HARW_ONBOARDING_SIGNATURE and HARW_ONBOARDING_MANIFEST must be supplied together"
+}
+
 val pairedOwner = when (providers.environmentVariable("HARW_PAIRED_APP_OWNER").orNull) {
     null, "", "0" -> false
     "1" -> true
     else -> throw GradleException("HARW_PAIRED_APP_OWNER must be 0 or 1.")
+}
+
+val requireOwner = when (providers.environmentVariable("HARW_REQUIRE_OWNER").orNull) {
+    null, "0" -> false
+    "1" -> true
+    else -> throw GradleException("HARW_REQUIRE_OWNER must be 0 or 1.")
 }
 
 fun sha256Of(input: InputStream): String {
@@ -86,12 +104,24 @@ fun verifyOwnerSet(generated: File, cargoLock: File, enabled: Boolean): String? 
     val record = generated.resolve("harw-native-provenance.json")
     val paired = generated.resolve("uniffi/uniffi/harw_app_paired_ffi/harw_app_paired_ffi.kt")
     check(enabled == paired.isFile) { "Paired Kotlin feature mismatch" }
-    if (!enabled && !record.exists()) return null
+    if (!enabled && !requireOwner && !record.exists()) return null
     val meta = JsonSlurper().parse(record) as Map<*, *>
     val features = meta["cargoFeatures"] as List<*>
     check(("paired-app-owner" in features) == enabled &&
         meta.containsKey("pairedBindingsSha256") == enabled)
-    if (!enabled) return null
+    if (!enabled && !requireOwner) return null
+    if (requireOwner) {
+        val pin = providers.environmentVariable("HARW_OWNER_REVISION").orNull
+        val source = meta["source"] as Map<*, *>
+        check(pin != null && pin.matches(Regex("[0-9a-f]{40}")) &&
+            source["commit"] == pin && source["dirty"] == false)
+        val expected = buildList {
+            addAll(listOf("local-llama", "android-vpn", "fleet-hub-publisher"))
+            if (localUia) add("vault-uia-chat")
+            if (enabled) add("paired-app-owner")
+        }
+        check(meta["defaultCargoFeatures"] == true && features == expected)
+    }
     check(meta["abi"] == "arm64-v8a" && meta["cargoLockSha256"] == cargoLock.ownerDigest())
     val library = generated.resolve("jniLibs/arm64-v8a/libharw_mobile_ffi.so")
     val digest = library.ownerDigest()
@@ -107,7 +137,7 @@ fun verifyOwnerSet(generated: File, cargoLock: File, enabled: Boolean): String? 
     }
     binding(generated.resolve("uniffi/uniffi/harw_mobile_ffi/harw_mobile_ffi.kt"),
         "harw_mobile_ffi", "bindingsSha256")
-    binding(paired, "harw_app_paired_ffi", "pairedBindingsSha256")
+    if (enabled) binding(paired, "harw_app_paired_ffi", "pairedBindingsSha256")
     return digest
 }
 
@@ -160,6 +190,7 @@ android {
 
     defaultConfig {
         buildConfigField("boolean", "LOCAL_UIA", localUia.toString())
+        buildConfigField("String", "ONBOARDING_RELEASE", "\"${onboardingPin.orEmpty()}\"")
         applicationId = "dev.harw.mobile"
         manifestPlaceholders["pairedOwnerEnabled"] = pairedOwner.toString()
         minSdk = 28
@@ -210,7 +241,7 @@ android {
         jniLibs {
             useLegacyPackaging = false
             // Preserve the exact post-link bytes bound to both namespaces.
-            if (pairedOwner) keepDebugSymbols += "**/libharw_mobile_ffi.so"
+            if (pairedOwner || requireOwner) keepDebugSymbols += "**/libharw_mobile_ffi.so"
         }
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
     }
@@ -280,13 +311,13 @@ tasks.named("preBuild") { dependsOn(verifyMobileBridge) }
 
 // Read the final packaged bytes, after AGP's strip/merge pipeline. The release
 // verifier separately runs zipalign -c -P 16 and checks every packaged ELF.
-if (pairedOwner) androidComponents.onVariants { variant ->
+if (pairedOwner || requireOwner) androidComponents.onVariants { variant ->
     val namePart = variant.name.replaceFirstChar { it.uppercaseChar() }
     val apkFolder = variant.artifacts.get(SingleArtifact.APK)
     val inspect = tasks.register("verify${namePart}PairedApk") {
         inputs.dir(apkFolder)
         doLast {
-            val expected = checkNotNull(verifyOwnerSet(ownerGenerated.get().asFile, ownerLock, true))
+            val expected = checkNotNull(verifyOwnerSet(ownerGenerated.get().asFile, ownerLock, pairedOwner))
             val apks = apkFolder.get().asFile.walkTopDown().filter { it.extension == "apk" }.toList()
             check(apks.isNotEmpty())
             for (apk in apks) ZipFile(apk).use { zip ->

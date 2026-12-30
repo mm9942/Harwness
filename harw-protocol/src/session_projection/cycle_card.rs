@@ -409,6 +409,7 @@ mod tests {
                     duration_ms: None,
                     attempts: 1,
                     can_cancel: true,
+                    lease: None,
                     can_retry: false,
                 },
                 spec_summary: String::new(),

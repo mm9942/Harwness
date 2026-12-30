@@ -24,6 +24,9 @@ jiff = { workspace = true }
 # Skipped/quarantined records are reported, never silently dropped.
 tracing = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+harw-fsutil = { path = "../harw-fsutil" }
+
 [dev-dependencies]
 # `JobScope` in test fixtures needs TenantId/WorkspaceId/ApprovalActor
 # (known inversion in harw-job-core, see its crate docs). Test-only edge.

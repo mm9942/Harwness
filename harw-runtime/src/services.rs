@@ -498,6 +498,7 @@ pub struct RuntimeServices {
     knowledge: Option<Arc<KnowledgeStore>>,
     agent_events: Option<Arc<AgentEventHub>>,
     dream_launcher: Option<Arc<dyn harw_ops::dream_run::DreamLauncher>>,
+    project_review_host: Option<Arc<harw_ops::dream::ProjectReviewHost>>,
     /// Vor der ersten Ausgabe eines freigegebenen Projektteils durch
     /// `/memory recall`. Ohne ihn bleiben diese Teile dort ungelesen.
     released_delivery: Option<Arc<dyn harw_registry_defaults::memory_tools::ReleasedDelivery>>,
@@ -518,6 +519,8 @@ pub struct RuntimeServices {
     /// Modell-Werkzeug-Fläche der Wurzel-Sitzung selbst (siehe
     /// [`Self::with_work_driver_caller`]).
     work_driver_caller: Option<Arc<harw_ops::work_driver::WorkDriverCaller>>,
+    // Separately admitted hosted root. Not the ordinary job store.
+    hosted_work_enqueue: Option<Arc<harw_ops::work_driver::HostedWorkEnqueueStore>>,
     // The local host supplies its LIVE filter after runtime assembly. No
     // other host or resumed session can replace it on this instance.
     work_driver_launch_scope: OnceLock<Option<Arc<WorkDriverLaunchScope>>>,
@@ -569,6 +572,7 @@ impl RuntimeServices {
             knowledge: None,
             agent_events: None,
             dream_launcher: None,
+            project_review_host: None,
             released_delivery: None,
             auto_decision_log: None,
             plan_confirm: None,
@@ -576,6 +580,7 @@ impl RuntimeServices {
             live_config: None,
             job_manager: None,
             work_driver_caller: None,
+            hosted_work_enqueue: None,
             work_driver_launch_scope: OnceLock::new(),
             follow_ups: OnceLock::new(),
             model_use_source: None,
@@ -648,6 +653,15 @@ impl RuntimeServices {
         caller: Option<Arc<harw_ops::work_driver::WorkDriverCaller>>,
     ) -> Self {
         self.work_driver_caller = caller;
+        self
+    }
+
+    /// Only the checked RuntimeAssembly root composition installs this.
+    /// No generic store or execution registry is installed by this method.
+    #[must_use]
+    pub(crate) fn with_hosted_work_enqueue(mut self,
+        enqueue: Arc<harw_ops::work_driver::HostedWorkEnqueueStore>) -> Self {
+        self.hosted_work_enqueue = Some(enqueue);
         self
     }
 
@@ -734,6 +748,16 @@ impl RuntimeServices {
         launcher: Arc<dyn harw_ops::dream_run::DreamLauncher>,
     ) -> Self {
         self.dream_launcher = Some(launcher);
+        self
+    }
+
+    /// One host per local isolated TUI assembly. No global holder.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn with_project_review_host(
+        mut self, host: Arc<harw_ops::dream::ProjectReviewHost>,
+    ) -> Self {
+        self.project_review_host = Some(host);
         self
     }
 
@@ -979,6 +1003,7 @@ impl RuntimeServices {
     /// | `Arc<dyn JobTransitions>` (Speicher + `JobStore` + Freigabe-Akteur) | ✓ | ✓ | — | — |
     /// | `Arc<AgentEventHub>` (falls gebunden, `/matrix`) | ✓ | ✓ | — | — |
     /// | `Arc<dyn DreamLauncher>` (falls gebunden, `/dream run`, Plan D5) | ✓ | — | — | — |
+    /// | `Arc<ProjectReviewHost>` (isolated local TUI only) | ✓ | — | — | — |
     /// | `Arc<dyn FollowUpSink>` (falls gebunden, `/dream review`, nie im isolierten Projekt) | ✓ | — | — | — |
     /// | `Arc<dyn LiveModelControl>` (falls gebunden, Live-Modellwechsel) | ✓ | — | — | — |
     /// | `Arc<LiveConfig>` (falls gebunden; `Arc<ResolvedConfig>` ist dann überall der Live-Stand) | ✓ | — | — | — |
@@ -1180,10 +1205,24 @@ impl RuntimeServices {
         {
             insert_service(&mut map, &mut names, Arc::clone(caller));
         }
+        if surface == ServiceSurface::ModelTool && self.parts.job_store.is_none()
+            && self.parts.job_executions.is_none() && self.work_driver_caller.is_some()
+            && self.parts.plan.as_ref().is_some_and(|plan| plan.plan_config.enabled && plan.plan_config.persist)
+            && let Some(enqueue) = &self.hosted_work_enqueue
+        {
+            insert_service(&mut map, &mut names, Arc::clone(enqueue));
+        }
         if surface == ServiceSurface::ModelTool
             && let Some(Some(scope)) = self.work_driver_launch_scope.get()
         {
             insert_service(&mut map, &mut names, Arc::clone(scope));
+        }
+        if surface == ServiceSurface::Slash && self.project_review_host.is_some()
+            && let Some(Some(scope)) = self.work_driver_launch_scope.get()
+        {
+            // Opaque inspection only. Do not mount the ModelTool launch service.
+            insert_service(&mut map, &mut names,
+                harw_ops::work_driver::observations::LocalReviewScope::new(Arc::clone(scope)));
         }
         // Die vier deklarierten Differenzen — und nur sie.
         if let Some(spawner) = self
@@ -1218,6 +1257,15 @@ impl RuntimeServices {
             .filter(|_| surface == ServiceSurface::Slash)
         {
             insert_service(&mut map, &mut names, Arc::clone(launcher));
+        }
+        if surface == ServiceSurface::Slash
+            && let Some(host) = &self.project_review_host
+            && self.home_context.as_ref().is_some_and(|context|
+                context.memory.state() == harw_home::ProjectMemoryState::Isolated)
+            && self.job_store_for_context().is_some()
+            && self.parts.plan.is_some()
+        {
+            insert_service(&mut map, &mut names, Arc::clone(host));
         }
         if let Some(delivery) = self
             .released_delivery
@@ -1275,7 +1323,9 @@ impl RuntimeServices {
         {
             insert_service(&mut map, &mut names, Arc::clone(gateway));
         }
-        if let Some(plan) = &self.parts.plan {
+        if let Some(plan) = self.parts.plan.as_ref().filter(|_| {
+            self.hosted_work_enqueue.is_none() || surface==ServiceSurface::ModelTool
+        }) {
             // `register_plan_services` legt genau diese vier Typen ab
             // (harw-plan-bridge/src/context_ext.rs:202-205). Der Test
             // `plan_names_match_what_the_bridge_registers` hält die Liste

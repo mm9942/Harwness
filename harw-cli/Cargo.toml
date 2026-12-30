@@ -22,11 +22,35 @@ doctest = false
 name = "harw"
 path = "src/main.rs"
 
+# Explicit compile-only API probe; ordinary builds without the native work
+# feature skip it. The negative cfg is only supplied to this example target.
+[[example]]
+name = "hosted_claim_type_probe"
+path = "examples/hosted_claim_type_probe.rs"
+required-features = ["native-work-advice"]
+
 [features]
 onion-child-info-broker = ["onion-internal-probe", "harw-node-listener/onion-child-info-broker"]
 onion-internal-probe = ["onion", "harw-node-listener/onion-internal-probe", "harw-session-remote/endpoint-credentials"]
 uia-local-llama = ["onion", "dep:harw-llama", "harw-llama/engine"]
 default = []
+# Host-only typed consumers. Building either feature does not mount a host.
+reviewed-python-worker = ["dep:harw-tool-python", "harw-tool-python/supervised-worker"]
+frontend-projection-worker = ["dep:harw-tool-frontend"]
+# Explicit compiler-linked diagnostic WorkDriver model, disabled by default.
+native-work-advice = ["dep:harw-native-model", "dep:harw-native-model-bridge", "harw-native-model-bridge/work-state", "harw-native-model-bridge/session-context"]
+# Purpose-specific Memory/Dream review adapter; does not activate a model.
+native-memory-context = ["dep:harw-native-model", "dep:harw-native-model-bridge", "harw-native-model-bridge/session-context"]
+native-advisory = ["dep:harw-native-model", "dep:harw-native-model-bridge", "harw-native-model-bridge/verification", "harw-native-model-bridge/tool-selection"]
+native-command-evidence = ["native-advisory", "harw-native-model-bridge/work-state"]
+native-command-cognition = ["native-advisory", "harw-native-model-bridge/work-state"]
+native-local-memory-features = ["native-advisory", "harw-native-model-bridge/local-memory-features"]
+native-local-dream-feedback = ["native-advisory", "harw-native-model-bridge/local-dream-feedback"]
+native-local-diary-density = ["native-advisory", "harw-native-model-bridge/local-diary-density"]
+native-local-workbench-density = ["native-advisory", "harw-native-model-bridge/local-workbench-density"]
+native-local-goal-history = ["native-advisory", "native-work-advice", "harw-native-model-bridge/local-goal-history-source"]
+native-local-plan-history = ["native-advisory", "native-work-advice", "harw-native-model-bridge/local-plan-history-source"]
+native-local-job-history = ["native-advisory", "harw-native-model-bridge/local-job-history-source"]
 # Linux release/source-install profile. The listener and launcher policies
 # still require explicit provisioning. Other EOP roles are separate builds.
 linux-product = ["onion-terminal", "onion-fleet-process", "eop-client"]
@@ -124,6 +148,8 @@ harw-lens = { path = "../harw-lens" }
 # -- sonst baute dieser Befehl einen Index, den `lens.ask` mangels
 # passendem Modell/passender Chunker-Fassung (K43) doch wieder ablehnt.
 harw-macros = { path = "../harw-macros" }
+harw-tool-python = { path = "../harw-tool-python", optional = true }
+harw-tool-frontend = { path = "../harw-tool-frontend", optional = true }
 harw-tool-lens = { path = "../harw-tool-lens" }
 # `doc.read_pdf` (Design docs/design/doc_read_pdf_design.md): `src/doc_ocr.rs`
 # installiert deren Mistral-OCR-Backend beim Boot eines Laufzeitpfads
@@ -169,6 +195,8 @@ harw-job-store = { path = "../harw-job-store" }
 # Produktions-, nicht Test-Abhängigkeiten.
 harw-plan = { path = "../harw-plan" }
 harw-plan-bridge = { path = "../harw-plan-bridge" }
+harw-native-model = { path = "../harw-native-model", optional = true }
+harw-native-model-bridge = { path = "../harw-native-model-bridge", optional = true }
 # `sync`: watch/oneshot für den geordneten Shutdown von `harw serve`
 # (`main.rs::serve_until`); `signal`: SIGTERM/SIGINT (`lifecycle::ShutdownSignals`).
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "signal", "sync"] }
@@ -286,6 +314,7 @@ harw-job-executor-oci = { path = "../harw-job-executor-oci", optional = true }
 harw-placement-model = { path = "../harw-placement-model", optional = true }
 
 [dev-dependencies]
+harw-context-ledger = { path = "../harw-context-ledger" }
 tempfile = "3"
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "process", "io-util", "fs", "test-util"] }

@@ -8,6 +8,8 @@ mod mobile;
 #[cfg(feature = "companion")]
 pub mod companion;
 #[cfg(feature = "companion")]
+pub mod enrollment;
+#[cfg(feature = "companion")]
 pub mod offer;
 use mobile::PairedAppPort;
 pub use mobile::MobileVisit;

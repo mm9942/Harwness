@@ -376,3 +376,250 @@ fn topics_and_evidence_are_bounded() -> TestResult {
     assert_eq!(book.topics().iter().count(), MAX_TOPICS);
     Ok(())
 }
+
+fn offer(book: &mut Notebook, expected: u64, run: &str) -> TestResult<TopicReceipt> {
+    let mut update = suggestion(HypothesisStatus::Supported);
+    update.source_work = work(run);
+    book.propose_update(&work(TOPIC), expected, update, at(20)?)
+        .map_err(crate::test_support::ctx("offer"))
+}
+
+fn assessment(book: &Notebook) -> TestResult<EvidenceReview> {
+    topic(book)?
+        .evidence_review(&work("h1"))
+        .ok_or(TestError::Missing("evidence review"))
+}
+
+#[test]
+fn evidence_loss_marks_pending_context_without_guessing_the_survey() -> TestResult {
+    let mut book = created()?;
+    change(&mut book, 1, evidence("h1", "measurement", true), 2)?;
+    change(&mut book, 2, evidence("h2", "survey", true), 3)?;
+    offer(&mut book, 3, "survey")?;
+    let mut before = first(&book)?.clone();
+    book.settle_topic_evidence(at(21)?, |_, run| match run.as_str() {
+        "survey" => Availability::Withdrawn,
+        _ => Availability::Available,
+    });
+    assert_eq!(first(&book)?, &before);
+    book.settle_topic_evidence(at(22)?, |_, _| Availability::Expired);
+    before.reopened = true;
+    assert_eq!(first(&book)?, &before);
+    let stored = serde_json::to_vec(&book)?;
+    let mut book: Notebook = serde_json::from_slice(&stored)?;
+    assert!(offer(&mut book, 3, "survey")?.replay);
+    book.settle_topic_evidence(at(23)?, |_, _| Availability::Available);
+    assert_eq!(serde_json::to_vec(&book)?, stored);
+    let view = assessment(&book)?;
+    assert_eq!((view.supporting, view.opposing, view.expired), (0, 0, 1));
+    assert_eq!(view.reviewed_status, None);
+    assert_eq!(view.suggested_status, Some(HypothesisStatus::Supported));
+    assert!(view.reopened);
+    offer(&mut book, 6, "survey")?;
+    assert!(first(&book)?.reopened);
+    offer(&mut book, 7, "replacement")?;
+    assert!(!first(&book)?.reopened && first(&book)?.needs_review());
+    Ok(())
+}
+
+#[test]
+fn identical_work_ids_do_not_revoke_a_survey_or_reset_owner_review() -> TestResult {
+    let mut book = created()?;
+    change(&mut book, 1, evidence("h1", "work:1", true), 2)?;
+    let decision = review("h1", HypothesisStatus::Rejected, "Owner review");
+    change(&mut book, 2, decision, 3)?;
+    offer(&mut book, 3, "work:1")?;
+    let before = first(&book)?.clone();
+    book.settle_topic_evidence(at(21)?, |_, _| Availability::Withdrawn);
+    assert_eq!(first(&book)?.proposal, before.proposal);
+    offer(&mut book, 5, "replacement")?;
+    let view = assessment(&book)?;
+    assert_eq!(view.reviewed_status, Some(HypothesisStatus::Rejected));
+    assert_eq!(view.suggested_status, Some(HypothesisStatus::Supported));
+    assert_eq!((view.supporting, view.opposing, view.withdrawn), (0, 0, 1));
+    assert!(view.reopened && !view.conflicting_stances());
+    assert_eq!(first(&book)?.decision, before.decision);
+    assert_eq!(first(&book)?.history, before.history);
+    let reopen = review("h1", HypothesisStatus::Open, "Recheck");
+    change(&mut book, 6, reopen, 24)?;
+    assert!(!first(&book)?.needs_review());
+    Ok(())
+}
+
+fn measured(
+    book: &mut Notebook,
+    schedule: &str,
+    run: &str,
+    tick: i64,
+    side: Stance,
+) -> TestResult {
+    let revision = topic(book)?.revision;
+    let change_row = TopicChange::AddEvidence {
+        hypothesis: Some(work("h1")),
+        stance: Some(side),
+        schedule: work(schedule),
+        run: work(run),
+        source: Some(ObservedSource {
+            digest: ContentDigest::of(run.as_bytes()),
+            url: "https://example.org/rail".into(),
+            observed_at: at(tick)?,
+        }),
+    };
+    change(book, revision, change_row, 10)?;
+    Ok(())
+}
+
+#[test]
+fn opposite_changes_survive_aggregation_and_loss_never_bridges_a_gap() -> TestResult {
+    let mut book = created()?;
+    measured(&mut book, "east", "last", 3, Stance::For)?;
+    measured(&mut book, "west", "last", 3, Stance::Against)?;
+    measured(&mut book, "east", "first", 1, Stance::For)?;
+    measured(&mut book, "east", "middle", 2, Stance::Against)?;
+    measured(&mut book, "west", "middle", 2, Stance::For)?;
+    let prior = topic(&book)?.clone();
+    let view = assessment(&book)?;
+    assert_eq!((view.supporting, view.opposing), (3, 2));
+    assert!(view.conflicting_stances() && view.opposing_changes());
+    assert_eq!(view.changes.toward_support, 1);
+    assert_eq!(view.changes.toward_opposition, 1);
+    assert_eq!(topic(&book)?, &prior);
+    book.settle_topic_evidence(at(11)?, |schedule, run| {
+        if schedule.as_str() == "east" && run.as_str() == "middle" {
+            Availability::Withdrawn
+        } else {
+            Availability::Available
+        }
+    });
+    let view = assessment(&book)?;
+    assert_eq!((view.supporting, view.opposing, view.withdrawn), (3, 1, 1));
+    assert!(view.conflicting_stances() && !view.opposing_changes());
+    assert_eq!(view.changes.toward_opposition, 1);
+    assert_eq!((view.changes.unknown, view.changes.unchanged), (1, 0));
+    assert!(!first(&book)?.needs_review());
+    Ok(())
+}
+
+#[test]
+fn ambiguous_pairs_abstain_and_duplicate_references_fail_closed() -> TestResult {
+    let mut book = created()?;
+    assert!(topic(&book)?.evidence_review(&work("missing")).is_none());
+    assert_eq!(assessment(&book)?.changes, StanceChanges::default());
+    measured(&mut book, "a", "first", 1, Stance::For)?;
+    assert_eq!(assessment(&book)?.changes.unknown, 1);
+    measured(&mut book, "a", "second", 2, Stance::For)?;
+    assert_eq!(assessment(&book)?.changes.unchanged, 1);
+    let mut changed = topic(&book)?.clone();
+    let [first, second] = changed.evidence.as_mut_slice() else {
+        return Err(TestError::Missing("pair"));
+    };
+    second.digest = first.digest;
+    second.stance = Some(Stance::Against);
+    let id = work("h1");
+    let unknown = |topic: &ResearchTopic| {
+        topic
+            .evidence_review(&id)
+            .is_some_and(|view| view.changes.unknown == 1)
+    };
+    assert!(unknown(&changed));
+    let mut changed = topic(&book)?.clone();
+    let last = changed.evidence.last_mut().ok_or(TestError::Missing("last"))?;
+    last.url = Some("https://example.org/bus".into());
+    assert!(unknown(&changed));
+    measured(&mut book, "a", "tie", 1, Stance::Against)?;
+    assert!(unknown(topic(&book)?));
+    let mut changed = topic(&book)?.clone();
+    let duplicate = changed
+        .evidence
+        .last()
+        .ok_or(TestError::Missing("last"))?
+        .clone();
+    changed.evidence.push(duplicate);
+    assert!(changed.evidence_review(&id).is_none());
+    Ok(())
+}
+
+#[test]
+fn contrary_attachment_reopens_once_and_never_overrules_a_review() -> TestResult {
+    let mut book = created()?;
+    let decided = review("h1", HypothesisStatus::Supported, "Initial review");
+    change(&mut book, 1, decided, 2)?;
+    measured(&mut book, "daily", "one", 3, Stance::For)?;
+    let mut expected = first(&book)?.clone();
+    assert!(!expected.needs_review());
+    measured(&mut book, "daily", "two", 4, Stance::Against)?;
+    expected.reopened = true;
+    assert_eq!(first(&book)?, &expected);
+    let confirmed = review("h1", HypothesisStatus::Supported, "Considered both");
+    change(&mut book, 4, confirmed, 12)?;
+    let mut replay = evidence("h1", "two", false);
+    if let TopicChange::AddEvidence { schedule, stance, .. } = &mut replay {
+        *schedule = work("daily");
+        *stance = Some(Stance::Against);
+    }
+    assert!(change(&mut book, 3, replay, 13)?.replay);
+    assert!(assessment(&book)?.conflicting_stances());
+    assert!(!first(&book)?.needs_review());
+    assert_eq!(topic(&book)?.revision, 5);
+    Ok(())
+}
+
+#[test]
+fn editing_a_pending_statement_clears_only_its_suggestion_and_context_mark() -> TestResult {
+    let mut book = created()?;
+    change(&mut book, 1, evidence("h1", "old", true), 2)?;
+    offer(&mut book, 2, "survey")?;
+    book.settle_topic_evidence(at(21)?, |_, _| Availability::Withdrawn);
+    assert!(first(&book)?.reopened);
+    let edited = save(&[("h1", "A revised statement"), ("h2", "It takes place")]);
+    change(&mut book, 4, edited, 22)?;
+    let row = first(&book)?;
+    assert!(!row.needs_review() && !row.reviewed());
+    assert_eq!(row.decision.status, HypothesisStatus::Open);
+    assert_eq!(assessment(&book)?.withdrawn, 1);
+    Ok(())
+}
+
+#[test]
+fn survey_receipt_binds_origin_and_loss_cannot_replay_or_erase_a_replacement() -> TestResult {
+    let mut book = created()?;
+    let id = work(TOPIC);
+    let first_pin = ContentDigest::of(b"first approved occurrence");
+    let second_pin = ContentDigest::of(b"second approved occurrence");
+    let update = suggestion(HypothesisStatus::Supported);
+    let available = |_: &WorkId, _: &WorkId| Availability::Available;
+    let lost = std::collections::BTreeSet::from([first_pin]);
+    book.propose_survey_update(&id, 1, update.clone(), first_pin, at(2)?)
+        .map_err(crate::test_support::ctx("accept"))?;
+    assert!(matches!(
+        book.propose_survey_update(&id, 1, update.clone(), second_pin, at(3)?),
+        Err(TopicRefusal::Conflict { current: Some(2) })
+    ));
+    let mut replacement = book.clone();
+    replacement
+        .propose_update(&id, 2, update.clone(), at(3)?)
+        .map_err(crate::test_support::ctx("replace with unbound proposal"))?;
+    let before = topic(&replacement)?.clone();
+    replacement.settle_topic_sources(at(4)?, available, &lost);
+    assert_eq!(topic(&replacement)?, &before);
+    assert!(!serde_json::to_string(&replacement)?.contains("\"surveys\""));
+
+    let mut reviewed = book.clone();
+    let decision = review("h1", HypothesisStatus::Rejected, "Checked by owner");
+    change(&mut reviewed, 2, decision, 3)?;
+    let before = topic(&reviewed)?.clone();
+    reviewed.settle_topic_sources(at(4)?, available, &lost);
+    assert_eq!(topic(&reviewed)?, &before);
+
+    book.settle_topic_sources(at(4)?, available, &lost);
+    assert!(first(&book)?.proposal.is_none());
+    let after = topic(&book)?.clone();
+    assert_eq!(after.revision, 3);
+    let replay = book
+        .propose_survey_update(&id, 1, update, first_pin, at(5)?)
+        .map_err(crate::test_support::ctx("replay"))?;
+    assert!(replay.replay && replay.current_revision == 3);
+    book.settle_topic_sources(at(6)?, available, &lost);
+    assert_eq!(topic(&book)?, &after);
+    Ok(())
+}

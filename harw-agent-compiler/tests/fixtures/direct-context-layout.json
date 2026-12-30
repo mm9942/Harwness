@@ -1,0 +1,17 @@
+{
+        "schema": "harwness.relation-layout/v1",
+        "fields": [
+            {"name":"palace-links","requirement":"required","source":"reviewed-project-palace",
+             "value-type":"direct-reference","cardinality":{"kind":"variable","min":0,"max":8},
+             "masks":"known-only"},
+            {"name":"offered-records","requirement":"optional","source":"live-turn-ledger",
+             "value-type":"u32","cardinality":{"kind":"fixed","count":1},
+             "masks":"known-unknown-conflicting"},
+            {"name":"omitted-records","requirement":"forbidden","source":"live-turn-ledger",
+             "value-type":"u32","cardinality":{"kind":"fixed","count":1},
+             "masks":"absent-only"},
+            {"name":"used-records","requirement":"required","source":"live-turn-ledger",
+             "value-type":"u32","cardinality":{"kind":"fixed","count":1},
+             "masks":"known-only"}
+        ]
+    }

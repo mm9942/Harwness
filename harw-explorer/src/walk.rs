@@ -125,6 +125,7 @@ fn run(
         let entry = match result {
             Ok(entry) => entry,
             Err(error) => {
+                scan.incomplete();
                 tracing::debug!(%error, "explorer: eintrag nicht lesbar, übersprungen");
                 continue;
             }
@@ -137,9 +138,13 @@ fn run(
             continue;
         }
         let Ok(rel) = entry.path().strip_prefix(root) else {
+            scan.incomplete();
             tracing::debug!(path = %entry.path().display(), "explorer: eintrag außerhalb der wurzel");
             continue;
         };
+        if entry.depth() >= opts.max_depth && entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            scan.incomplete();
+        }
         if !visit(rel, &entry) {
             break;
         }
@@ -183,10 +188,16 @@ fn make_node(
     let (kind, size) = if is_dir {
         (FileKind::Dir, 0)
     } else if sniff_contents {
-        let size = entry.metadata().map_or(0, |metadata| metadata.len());
+        let size = entry.metadata().map_or_else(|_| {
+            scan.invalidate(rel);
+            0
+        }, |metadata| metadata.len());
         let head = scan
             .head(rel, crate::filetype::HEAD_LEN)
-            .unwrap_or_default();
+            .unwrap_or_else(|_| {
+                scan.invalidate(rel);
+                Vec::new()
+            });
         (crate::filetype::classify(rel, &head), size)
     } else {
         (

@@ -145,6 +145,8 @@ use uuid::Uuid;
 // Freigabe und Eignung eines Ziels, weitergebbare Rechte und der
 // Auswahl-Datensatz (`child_controller/delegation_rights.rs`).
 mod delegation_rights;
+pub mod assigned_read;
+pub mod assigned_receipt;
 
 /// Meldungstext für ein Geschwisterkind, das von [`JoinSemantics::AnyTerminal`]
 /// abgebrochen wurde, weil ein anderes Kind zuerst fertig war.
@@ -592,6 +594,7 @@ fn cap_task_text(text: &str, max_bytes: usize) -> String {
 /// Crates sonst bräche).
 #[derive(Debug, Clone, Default)]
 struct ChildTaskState {
+    assigned_receipt: Option<assigned_receipt::AssignedChildReceipt>,
     /// Der ungekürzte Auftrag; wird vom ersten Lauf mit leerem
     /// [`TurnInput`] als User-Text verbraucht.
     pending_task: Option<String>,
@@ -2846,6 +2849,58 @@ pub trait ChildRegistryFactory: Send + Sync {
     fn executable_agent_ir(&self, _role: &str) -> Option<&ExecutableAgentIr> {
         None
     }
+
+    /// Execution ceiling of a registered wave profile. It cannot authorize
+    /// delegation or grant rights. A missing provider refuses this route.
+    fn wave_execution_ceiling(&self, _role: &str) -> Option<harw_authority::PermissionSet> {
+        None
+    }
+}
+
+enum AdmissionSandbox {
+    Explicit(SandboxSpec),
+    RosterWave(SandboxSpec),
+}
+
+impl From<SandboxSpec> for AdmissionSandbox {
+    fn from(sandbox: SandboxSpec) -> Self {
+        Self::Explicit(sandbox)
+    }
+}
+
+// These are the only effectful tool families this wave route may relay.
+// Parent activation and the child's exact declared names are checked separately.
+fn wave_effect(tool: &str) -> Option<harw_authority::Permission> {
+    use harw_authority::Permission;
+    match tool {
+        "fs.write" | "fs.edit" => Some(Permission::WriteWorkspace),
+        "shell.exec" | "job.start" | "cargo.test_one" => Some(Permission::ExecuteProcess),
+        _ => None,
+    }
+}
+
+fn clamp_roster_wave(
+    sandbox: &SandboxSpec,
+    ir: &ExecutableAgentIr,
+    execution: &harw_authority::PermissionSet,
+    granted: &SessionActivation,
+    relay: &BTreeSet<harw_authority::Permission>,
+) -> SandboxSpec {
+    use harw_authority::{Permission, PermissionRequest};
+    let surface = ir.tool_surface();
+    let own = execution.iter().filter(|permission| {
+        !matches!(permission, Permission::WriteWorkspace | Permission::ExecuteProcess)
+            || surface.admitted().iter().any(|name| {
+                wave_effect(name) == Some(*permission)
+                    && !surface.forbidden().contains(name)
+                    && granted.is_tool_enabled(&harw_tools::ToolName::new(name.as_str()))
+            })
+    });
+    let mut request = PermissionRequest::from_permissions(own.chain(relay.iter().copied()));
+    if request.contains(Permission::NetworkAccess) {
+        request = request.with_network_scope(sandbox.network_scope().clone());
+    }
+    sandbox.restrict(&request)
 }
 
 struct ChildRoleDefinition {
@@ -2863,6 +2918,7 @@ struct ChildRoleDefinition {
 /// [`ManagedAgentSpawner::with_external_root_parent`] may install it.
 #[derive(Debug, Clone)]
 struct ExternalRootParent {
+    snapshot: Option<harw_agent_dsl::executable::SnapshotId>,
     session_id: SessionId,
     spawn_context: SpawnContext,
     reasoning_effort: Option<ReasoningEffort>,
@@ -2905,6 +2961,7 @@ impl ExternalRootParent {
 /// Kontextdecke und Tiefe werden unverändert weiter geschnitten.
 #[derive(Debug, Clone)]
 struct CheckedOutParent {
+    snapshot: Option<harw_agent_dsl::executable::SnapshotId>,
     parent_session_id: Option<SessionId>,
     spawn_context: Option<SpawnContext>,
     reasoning_effort: Option<ReasoningEffort>,
@@ -2933,6 +2990,7 @@ struct CheckedOutParent {
 impl CheckedOutParent {
     fn of(session: &AgentSession) -> Self {
         Self {
+            snapshot: session.executable_snapshot_id().cloned(),
             parent_session_id: session.parent_session_id().cloned(),
             spawn_context: session.spawn_context().cloned(),
             reasoning_effort: session.reasoning_effort(),
@@ -2963,6 +3021,8 @@ impl CheckedOutParent {
 /// The production-shaped [`AgentSpawner`] implementation. It is shared by
 /// registries but admits children only into its owned [`SessionManager`].
 pub struct ManagedAgentSpawner {
+    tool_permission_check: Option<crate::session::ToolPermissionCheck>,
+    explorer_check: Option<crate::session::ExplorerCheck>,
     manager: Arc<Mutex<SessionManager>>,
     limits: ChildLimits,
     roles: BTreeMap<String, ChildRoleDefinition>,
@@ -3115,6 +3175,7 @@ pub struct ManagedAgentSpawner {
     /// über fehlende Rechte ([`crate::delegation_grants`]). Blatt-Sperre, nur
     /// im Speicher.
     grants: GrantBook,
+    assigned_reader: OnceLock<assigned_read::Binding>,
     /// Was ein befristetes Recht enthalten darf ([`Self::with_grant_policy`]).
     /// `None` = fail-closed: es gibt keine befristeten Rechte.
     grant_policy: Option<GrantPolicy>,
@@ -3856,6 +3917,8 @@ impl ManagedAgentSpawner {
             role_effort_weights: RoleEffortWeights::default(),
             drift_observer: None,
             guard_policy: crate::guard::GuardPolicy::default(),
+            tool_permission_check: None,
+            explorer_check: None,
             pitfall_advisor: None,
             recent_delegation_hashes: Mutex::new(BTreeMap::new()),
             checked_out: Mutex::new(BTreeMap::new()),
@@ -3888,6 +3951,7 @@ impl ManagedAgentSpawner {
             internal_child_transcripts: false,
             selection_notes: Mutex::new(VecDeque::new()),
             grants: GrantBook::default(),
+            assigned_reader: OnceLock::new(),
             grant_policy: None,
             root_tools: OnceLock::new(),
         }
@@ -4141,6 +4205,20 @@ impl ManagedAgentSpawner {
         self
     }
 
+    /// Evaluate each admitted child's own sandbox using the runtime catalog.
+    #[must_use]
+    pub fn with_tool_permission_check(mut self, check: crate::session::ToolPermissionCheck) -> Self {
+        self.tool_permission_check = Some(check);
+        self
+    }
+
+    /// The parser is shared, but offers and receipts are local to the child.
+    #[must_use]
+    pub fn with_explorer_check(mut self, check: crate::session::ExplorerCheck) -> Self {
+        self.explorer_check = Some(check);
+        self
+    }
+
     /// Setzt die Turn-Wächter-Schwellenwerte, die jede über diesen
     /// Controller admittierte Kind-Session erhält (Welle FANIN-K) — dieselbe
     /// Politik wie die Wurzel-Session.
@@ -4238,6 +4316,7 @@ impl ManagedAgentSpawner {
         }
         drop(manager);
         self.external_root_parent = Some(ExternalRootParent {
+            snapshot: None,
             session_id,
             spawn_context,
             reasoning_effort,
@@ -4274,6 +4353,7 @@ impl ManagedAgentSpawner {
                 "the definition does not match the role of the external root parent",
             ));
         }
+        root.snapshot = Some(definition.snapshot_id());
         root.declared_workers = delegation_rights::DeclaredWorkers::of(definition);
         root.pass_on_tools =
             if definition.role() == harw_agent_dsl::roles::AgentRoleId::UserInterface {
@@ -4577,6 +4657,56 @@ impl ManagedAgentSpawner {
         suggestions: Option<AgentSuggestions>,
     ) -> Result<ChildGuard<'_>, AgentSpawnError> {
         self.admit(role, input, sandbox, suggestions)
+            .map(|child| self.guard_child(child))
+    }
+
+    /// The registered factory and the executable IR must agree with the
+    /// assignment's exact role. This is a ceiling only, never a reservation.
+    #[must_use]
+    pub fn wave_execution_ceiling(&self, role: &str) -> Option<harw_authority::PermissionSet> {
+        let definition = self.roles.get(role)?;
+        let factory = &definition.registry_factory;
+        let ir = factory.executable_agent_ir(role)?;
+        if ir.role() != definition.organizational_role || ir.specialization() != role {
+            return None;
+        }
+        factory.wave_execution_ceiling(role)
+    }
+
+    /// Uses the admitting factory itself even when a nested tool context
+    /// has no separately installed registry-factory service.
+    #[must_use]
+    pub fn wave_return_pipeline(
+        &self,
+        role: &str,
+    ) -> Option<&harw_agent_dsl::executable::ReturnPipeline> {
+        self.wave_execution_ceiling(role)?;
+        let factory = &self.roles.get(role)?.registry_factory;
+        Some(factory.executable_agent_ir(role)?.return_pipeline())
+    }
+
+    /// The fanout path normally uses synchronous admission. A reserved
+    /// reader instead needs the two independent decisions before admission.
+    pub async fn spawn_assigned_wave_guarded(
+        &self, input: SpawnInput, current: SandboxSpec,
+    ) -> Result<ChildGuard<'_>, AgentSpawnError> {
+        let _review = self.prepare_assigned_read("assigned-reader", &input, &current, false)
+            .await?.ok_or_else(|| Self::reject("no assigned reader owner"))?;
+        self.spawn_wave_child_guarded("assigned-reader", input, current)
+    }
+
+    /// Admit a roster-bound wave slot through the regular grant reservation.
+    /// The caller provides its current sandbox, never an authority override.
+    ///
+    /// # Errors
+    /// Missing profile, invalid target or any ordinary admission refusal.
+    pub fn spawn_wave_child_guarded(
+        &self,
+        role: &str,
+        input: SpawnInput,
+        current: SandboxSpec,
+    ) -> Result<ChildGuard<'_>, AgentSpawnError> {
+        self.admit(role, input, AdmissionSandbox::RosterWave(current), None)
             .map(|child| self.guard_child(child))
     }
 
@@ -5344,7 +5474,7 @@ impl ManagedAgentSpawner {
             .sandbox
             .restrict(recovery.authority.request());
         let child = self
-            .admit_inner(&recovery.role, input, sandbox, None, Some(recovery), None)
+            .admit_inner(&recovery.role, input, sandbox.into(), None, Some(recovery), None)
             .map_err(AdmitRejection::into_error)?;
 
         let mut session = {
@@ -7783,6 +7913,8 @@ impl ManagedAgentSpawner {
         let record = self
             .child_record(child)
             .ok_or_else(|| Self::reject(format!("child {child} is not admitted")))?;
+        self.grants.claim_assigned_turn(child, &mut input, Instant::now())
+            .map_err(Self::reject)?;
         // Every run of a child comes through here, so this precedes its first
         // transcript write. Repeating it on a later run is harmless: it only
         // sets a flag and never relabels an existing transcript. A failure
@@ -8122,7 +8254,7 @@ impl ManagedAgentSpawner {
         let continue_from = self.take_backend_resume(child);
         let plan_mode = match self.manager.lock() {
             Ok(manager) => self.lineage_in_plan_mode(&manager, child),
-            Err(_) => false,
+            Err(_) => true,
         };
         let spec = crate::child_backend::ChildRunSpec {
             child: child.clone(),
@@ -8197,6 +8329,9 @@ impl ManagedAgentSpawner {
         let Ok(session) = manager.get(child) else {
             return ChildBackendRights::default();
         };
+        if child == parent || session.parent_session_id() != Some(parent) {
+            return ChildBackendRights::default();
+        }
         let Some(child_sandbox) = session
             .spawn_context()
             .map(|context| context.sandbox.clone())
@@ -8211,6 +8346,32 @@ impl ManagedAgentSpawner {
         else {
             return ChildBackendRights::default();
         };
+        // Ask the live parent separately. child_rights_ceiling may include
+        // a temporary grant to a worker and must never authorize a relay.
+        let workspace = child_sandbox.write_scope().is_workspace()
+            && parent_sandbox.write_scope().is_workspace()
+            && parent_sandbox.workspace() == child_sandbox.workspace();
+        let live_workspace = workspace && !self.lineage_in_plan_mode(&manager, child);
+        let relay = live_workspace && session.spawn_context().is_some_and(|context|
+            context.organizational_role == harw_agent_dsl::roles::AgentRoleId::ChildOrchestrator);
+        let delegable = session.delegable();
+        let live_parent = self.parent_rights(&manager, parent, false);
+        let may_relay = |name: &str, permission: Permission| {
+            let tool = harw_tools::ToolName::new(name);
+            relay && session.pass_on_tools().contains(name)
+                && delegable.is_tool_enabled(&tool)
+                && child_sandbox.permissions().contains(permission)
+                && live_parent.as_ref().is_some_and(|(active, scope)| {
+                    active.is_tool_enabled(&tool)
+                        && scope.workspace() == child_sandbox.workspace()
+                        && scope.write_scope().is_workspace()
+                        && scope.permissions().contains(permission)
+                })
+        };
+        let onward_write = may_relay("fs.write", Permission::WriteWorkspace);
+        let onward_edit = may_relay("fs.edit", Permission::WriteWorkspace);
+        let onward_process = child_sandbox.permissions().contains(Permission::ExecuteProcess)
+            && may_relay("shell.exec", Permission::ExecuteProcess);
         drop(manager);
 
         let tools: BTreeSet<String> = specs
@@ -8230,7 +8391,13 @@ impl ManagedAgentSpawner {
             .filter(|host| parent_sandbox.network_scope().allows(host))
             .map(ToOwned::to_owned)
             .collect();
-        let host = tools.iter().any(|tool| {
+        // A sandbox may carry rights for relaying. Execution additionally
+        // requires an actual enabled tool on this child's own surface.
+        let write = live_workspace && granted(Permission::WriteWorkspace)
+            && (tools.contains("fs.write") || tools.contains("fs.edit"));
+        let shell = live_workspace && granted(Permission::ExecuteProcess)
+            && tools.iter().any(|name| LabelClassifier.classify(name).is_some_and(|c| c.shell));
+        let host = live_workspace && tools.iter().any(|tool| {
             LabelClassifier
                 .classify(tool)
                 .is_some_and(|classes| classes.host)
@@ -8240,8 +8407,13 @@ impl ManagedAgentSpawner {
         });
         ChildBackendRights {
             network_open: granted(Permission::NetworkAccess),
-            write: granted(Permission::WriteWorkspace),
-            shell: granted(Permission::ExecuteProcess),
+            onward_write,
+            onward_edit,
+            onward_process,
+            write_workspace: (onward_write || onward_edit || onward_process || write || shell || host)
+                .then(|| child_sandbox.workspace().canonical_root().to_owned()),
+            write,
+            shell,
             host,
             full_access,
             network_hosts,
@@ -9629,6 +9801,7 @@ impl ManagedAgentSpawner {
     {
         use harw_extension_api::DelegationUnavailable;
         let no_context = |detail: String| DelegationUnavailable::NoSpawnContext { detail };
+        let offer = self.assigned_reader.get().and_then(|b| b.preview(parent_session_id));
         let manager = self
             .manager
             .lock()
@@ -9692,7 +9865,9 @@ impl ManagedAgentSpawner {
             .ok_or_else(|| {
                 no_context("delegation caller has no trusted sandbox context".to_owned())
             })?;
-        let grant_scope = self.grant_scope(&manager, &caller);
+        let offer = offer.filter(|hint| self.read_ceiling(&manager, &hint.route, &sandbox)
+            && !hint.fence.revoked() && hint.expires > Instant::now());
+        let grant_scope = self.grant_scope(&manager, &caller, offer.is_some());
         drop(manager);
         let active = self
             .active
@@ -9747,7 +9922,26 @@ impl ManagedAgentSpawner {
             if !permanent && !added.as_ref().is_some_and(|rights| rights.opens_target) {
                 continue;
             }
-            let widened = added.as_ref().map(|rights| rights.delegable(&delegable));
+            let mut widened = added.as_ref().map(|rights| rights.delegable(&delegable));
+            if permanent && added.is_none()
+                && let Some(hint) = &offer
+                && hint.route.worker == target.name && hint.live_in(&active)
+                && target.role == harw_agent_dsl::roles::AgentRoleId::Worker
+                && self.matches_reader(&hint.route)
+                && !delegable.explicitly_denies_tool(&harw_tools::ToolName::new("fs.read"))
+                && let Some(scope) = &grant_scope
+                && let Some(facts) = self.start_facts(scope, &caller, &delegation_rights::HandOff {
+                    target: &target.name, target_role: target.role, permanent,
+                    delegable: &delegable, sandbox: &sandbox, unchanged: true,
+                })
+                && facts.tools.contains("fs.read") && facts.blocked.is_none()
+            {
+                // Recommendation only. No entry in the grant book until the
+                // exact handoff has been consumed by the independent owner.
+                let mut preview = delegable.clone();
+                preview.enable_tool(harw_tools::ToolName::new("fs.read"));
+                widened = Some(preview);
+            }
             let info = self.delegation_target_info(&target.name, target.role);
             if !crate::delegation_visibility::delegable_in_mode(plan_mode, info.read_only) {
                 result.withheld_by_plan_mode.push(info);
@@ -9892,7 +10086,7 @@ impl ManagedAgentSpawner {
         &self,
         role_name: &str,
         mut input: SpawnInput,
-        sandbox: SandboxSpec,
+        sandbox: impl Into<AdmissionSandbox>,
         suggestions: Option<AgentSuggestions>,
     ) -> Result<SessionId, AgentSpawnError> {
         // Der Auswahl-Datensatz dieser Übergabe wird vor jeder Prüfung
@@ -9907,7 +10101,7 @@ impl ManagedAgentSpawner {
             .admit_inner(
                 role_name,
                 input,
-                sandbox,
+                sandbox.into(),
                 suggestions,
                 None,
                 selection.as_ref(),
@@ -10008,7 +10202,7 @@ impl ManagedAgentSpawner {
         &self,
         role_name: &str,
         input: SpawnInput,
-        sandbox: SandboxSpec,
+        sandbox: AdmissionSandbox,
         suggestions: Option<AgentSuggestions>,
         recovery: Option<&ChildRecoveryView>,
         selection: Option<&harw_extension_api::SelectionRecord>,
@@ -10058,6 +10252,15 @@ impl ManagedAgentSpawner {
         // (unbekanntes Effort-Label) lehnt die Admission fail-closed ab, bevor
         // irgendein Zustand entsteht.
         let executable_ir = definition.registry_factory.executable_agent_ir(role_name);
+        let (sandbox, wave) = match sandbox {
+            AdmissionSandbox::Explicit(sandbox) => (sandbox, None),
+            AdmissionSandbox::RosterWave(sandbox) => {
+                let execution = self.wave_execution_ceiling(role_name)
+                    .ok_or_else(|| Self::reject("missing registered wave profile"))?;
+                let ir = executable_ir.ok_or_else(|| Self::reject("missing wave agent IR"))?;
+                (sandbox, Some((execution, ir)))
+            }
+        };
         let child_budget = match executable_ir.and_then(|ir| ir.spawn_contract().budget()) {
             Some(spec) => Self::budget_from_spec(spec)?,
             None => AgentBudget::default(),
@@ -10084,6 +10287,24 @@ impl ManagedAgentSpawner {
         }
         let allow_pause = executable_ir.is_some_and(|ir| ir.lifecycle_machine().allow_pause());
 
+        // A registered authority consumes the exact handoff before any
+        // controller lock. Its refusal is terminal, even for an otherwise
+        // eligible worker. A recovery cannot inherit this grant.
+        let assigned = if recovery.is_none() && definition.organizational_role == harw_agent_dsl::roles::AgentRoleId::Worker {
+            self.assigned_read(role_name, &input)?
+        } else {
+            None
+        };
+        // The general custom-worker exception and temporary grants must
+        // never turn this pass-only seat into an alternate read route.
+        if self.child_record(&input.parent_session_id).is_some_and(|parent|
+            parent.role == "assigned-read-supervisor" && role_name != "assigned-reader")
+        {
+            return Err(AdmitRejection::Other(Self::reject("not the appointed reader")));
+        }
+        if role_name == "assigned-reader" && assigned.is_none() {
+            return Err(AdmitRejection::Other(Self::reject("no independent read mandate")));
+        }
         // The manager lock is taken up front (rather than after the active/
         // cancellations locks, as in earlier revisions) so the parent's
         // trusted `SpawnContext.organizational_role` is available for the
@@ -10201,6 +10422,38 @@ impl ManagedAgentSpawner {
         // Agent-IR) — ein lesendes Kind bekommt dadurch kein Schreibwerkzeug.
         // Aus demselben Grund weitet ein befristetes Recht nur eine
         // unverändert durchgereichte Sandbox.
+        // The compiled external root may have a separately installed pass-on
+        // ceiling. Recover only explicitly delegated dimensions missing from
+        // the execution view. Never replace a scoped sandbox, a foreign
+        // workspace, an egress restriction or a deliberately reduced handoff.
+        if wave.is_some() && self.lineage_in_plan_mode(&manager, &input.parent_session_id) {
+            return Err(Self::reject("a write or process wave is not available in plan mode").into());
+        }
+        let sandbox = if wave.is_some() && sandbox != parent_context.sandbox {
+            let trusted = &parent_context.sandbox;
+            let external = self.external_root_parent.as_ref()
+                .filter(|root| root.session_id == input.parent_session_id && parent_depth == 0);
+            let restores_only_relay = external.is_some_and(|root| {
+                trusted.permissions().iter().all(|permission| {
+                    sandbox.permissions().contains(permission)
+                        || root.pass_on_tools.iter().any(|name| {
+                            wave_effect(name) == Some(permission)
+                                && parent_activation.is_tool_enabled(&harw_tools::ToolName::new(name.as_str()))
+                        })
+                })
+            });
+            if !restores_only_relay || sandbox.workspace() != trusted.workspace()
+                || !sandbox.write_scope().is_workspace() || sandbox.write_scope() != trusted.write_scope()
+                || sandbox.network_scope() != trusted.network_scope()
+                || !sandbox.permissions().is_subset_of(trusted.permissions())
+                || sandbox.authority().origin() != trusted.authority().origin()
+            {
+                return Err(Self::reject("wave context differs from its registered parent").into());
+            }
+            trusted.clone()
+        } else {
+            sandbox
+        };
         let sandbox_unchanged = sandbox == parent_context.sandbox;
         let (sandbox, parent_sandbox_ceiling) = if let Some(recovery) = recovery {
             if !recovery
@@ -10242,7 +10495,7 @@ impl ManagedAgentSpawner {
         let permanent =
             self.permanently_granted(&caller, definition.organizational_role, role_name);
         let grant_scope = if recovery.is_none() {
-            self.grant_scope(&manager, &caller)
+            self.grant_scope(&manager, &caller, assigned.is_some())
         } else {
             None
         };
@@ -10262,7 +10515,16 @@ impl ManagedAgentSpawner {
                     },
                 )
             })
-            .and_then(|facts| self.grants.reserve(&facts, Instant::now()));
+            .and_then(|facts| match &assigned {
+                Some(release) if permanent && self.read_ceiling(&manager, &release.route, &sandbox) =>
+                    self.grants.reserve_assigned(&facts, release,
+                        spawn_task_text(input.instructions.as_deref(), &input.context)?, Instant::now()),
+                Some(_) => None,
+                None => self.grants.reserve(&facts, Instant::now()),
+            });
+        if assigned.is_some() && reservation.is_none() {
+            return Err(AdmitRejection::Other(Self::reject("assigned read unavailable")));
+        }
         if !permanent
             && !reservation
                 .as_ref()
@@ -10291,6 +10553,23 @@ impl ManagedAgentSpawner {
             .as_ref()
             .map(|reservation| reservation.rights().tools.clone())
             .unwrap_or_default();
+        // Only the original parent can supply an onward ceiling. Worker
+        // grants below are single-assignment rights and cannot feed this set.
+        let mut relay = BTreeSet::new();
+        if let Some((_, ir)) = &wave
+            && ir.role() == harw_agent_dsl::roles::AgentRoleId::ChildOrchestrator
+            && !self.lineage_in_plan_mode(&manager, &input.parent_session_id)
+        {
+            for name in ir.spawn_contract().pass_on_tools() {
+                if let Some(permission) = wave_effect(name)
+                    && sandbox.permissions().contains(permission)
+                    && parent_activation.is_tool_enabled(&harw_tools::ToolName::new(name.as_str()))
+                    && !ir.tool_surface().admitted().contains(name)
+                {
+                    relay.insert(permission);
+                }
+            }
+        }
         let parent_activation = match &reservation {
             Some(reservation) => reservation.rights().delegable(&parent_activation),
             None => parent_activation,
@@ -10301,6 +10580,12 @@ impl ManagedAgentSpawner {
         {
             Some(widened) => (widened.clone(), widened),
             None => (sandbox, parent_sandbox_ceiling),
+        };
+        let sandbox = match wave {
+            Some((execution, ir)) => {
+                clamp_roster_wave(&sandbox, ir, &execution, &parent_activation, &relay)
+            }
+            None => sandbox,
         };
         let need_base = if recovery.is_none() {
             self.need_base(&manager, &input.parent_session_id)
@@ -10383,6 +10668,14 @@ impl ManagedAgentSpawner {
             .cancellations
             .lock()
             .map_err(|_| Self::reject("child cancellation registry lock is poisoned"))?;
+        if let Some(release) = &assigned {
+            if !assigned_receipt::live_parents(release, &active, Timestamp::now())
+                || [&release.route.issuer, &release.route.supervisor].iter().any(|seat|
+                    cancellations.get(seat.session.as_str()).is_none_or(|t| t.is_cancelled()))
+            {
+                return Err(AdmitRejection::Other(Self::reject("assigned read revoked")));
+            }
+        }
         // Ein Kind als Elternteil: sein bei der Admission festgestelltes
         // Modell, falls seine Session kein eigenes `active_model` trägt.
         if parent_model.is_none() {
@@ -10444,6 +10737,13 @@ impl ManagedAgentSpawner {
             child_budget
         } else {
             self.cap_admitted_budget(&active, &input.parent_session_id, child_budget)?
+        };
+        let child_budget = if assigned.is_some() {
+            tighten_agent_budget(child_budget, AgentBudget {
+                max_tool_calls: Some(1), ..AgentBudget::default()
+            })
+        } else {
+            child_budget
         };
         // Ein Kind mit befristetem Recht läuft höchstens bis zu dessen Ende.
         let child_budget = match reservation
@@ -10744,6 +11044,12 @@ impl ManagedAgentSpawner {
             // gesetztes Verbot fiele dabei weg. Eine Autoritätsgrenze darf
             // keinen Moduswechsel überleben müssen — sie muss ihn überleben.
             child_session.narrow_base_activation(&parent_activation);
+            if let Some(check) = self.tool_permission_check {
+                child_session.install_tool_permission_check(check);
+            }
+            if let Some(check) = self.explorer_check {
+                child_session.install_explorer_check(check);
+            }
             // Runde 9, E6: das Kind startet im aktuellen Live-Modus des
             // Baums und folgt späteren Wechseln (von seiner Basis aus).
             child_session.attach_live_mode(self.live_mode.follower());
@@ -10752,12 +11058,45 @@ impl ManagedAgentSpawner {
         // weitergebbar sein: die Fabrik kann sie weggelassen haben. Verluste
         // ohne diese Bedingung verhindern den Start nicht, werden aber
         // gemeldet.
+        let registration = Arc::new(OnceLock::new());
+        if let Some(release) = &assigned {
+            let Some((owner, executor)) = self.assigned_reader.get().and_then(|binding|
+                Some((Arc::clone(&binding.owner), binding.owner.executor()?))) else {
+                let _ = manager.remove(&child);
+                return Err(AdmitRejection::Other(Self::reject("no protected assigned reader")));
+            };
+            let slot = Arc::clone(&registration);
+            let binding = harw_tools::executor::AssignedRead::new(
+                child.clone(), release.assignment.path.clone(),
+                Arc::new(move |call| owner.begin_read(slot.get()?, call)),
+            );
+            manager.get_mut(&child).map_err(|_| Self::reject("missing assigned reader"))?
+                .assigned_read = Some((binding, executor));
+        }
         let lost_tools: BTreeSet<String> = {
             let child_session = manager.get(&child).map_err(|error| {
                 Self::reject(format!(
                     "child session {child} disappeared before the tool check: {error}"
                 ))
             })?;
+            if assigned.as_ref().is_some_and(|release| {
+                child_session.id() != &child
+                    || !matches!(child_session.role(), AgentRole::Agent { name } if name == &release.route.worker)
+                    || child_session.parent_session_id() != Some(&release.route.supervisor.session)
+                    || child_session.executable_snapshot_id() != Some(&release.route.worker_snapshot)
+                    || child_session.spawn_context().is_none_or(|context|
+                        context.organizational_role != harw_agent_dsl::roles::AgentRoleId::Worker
+                            || context.sandbox.workspace() != &release.route.workspace)
+                    || !child_session.activation().is_tool_enabled(&harw_tools::ToolName::new("fs.read"))
+                    || crate::session::tool_binding(child_session.registry(), "fs.read")
+                        != harw_tools::discovery::Binding::Bound
+                    || child_session.spawn_context().is_none_or(|context|
+                        !context.sandbox.permissions().iter().eq([harw_authority::Permission::ReadWorkspace]))
+            })
+            {
+                let _ = manager.remove(&child);
+                return Err(AdmitRejection::Other(Self::reject("no bound workspace reader")));
+            }
             if let Some(tool) = self.uncallable_required_tool(role_name, child_session) {
                 let _ = manager.remove(&child);
                 return Err(AdmitRejection::Other(Self::reject(format!(
@@ -11111,6 +11450,10 @@ impl ManagedAgentSpawner {
         if let (Some(max_bytes), Some(text)) = (task_max_bytes, pending_task.as_deref())
             && text.len() > max_bytes
         {
+            if assigned.is_some() {
+                let _ = manager.remove(&child);
+                return Err(AdmitRejection::Other(Self::reject("assigned task cannot be truncated")));
+            }
             let original = text.len();
             pending_task = Some(cap_task_text(text, max_bytes));
             tracing::warn!(
@@ -11160,6 +11503,12 @@ impl ManagedAgentSpawner {
             consumed: ChildUsage::default(),
             charged_to_parent: ChildUsage::default(),
         };
+        if assigned.as_ref().is_some_and(|release|
+            !assigned_receipt::live_parents(release, &active, Timestamp::now()))
+        {
+            let _ = manager.remove(&child);
+            return Err(AdmitRejection::Other(Self::reject("assigned parent lease ended")));
+        }
         // Unmittelbar vor der dauerhaften Lease: ist ein genutztes Recht
         // inzwischen vorbei oder zurückgenommen, startet das Kind nicht.
         if let Some(reservation) = &mut reservation
@@ -11210,10 +11559,20 @@ impl ManagedAgentSpawner {
                 .token
                 .child()
         };
+        if let Some(release) = &assigned {
+            release.fence.attach(&child_cancel);
+        }
         cancellations.insert(child.as_str().to_owned(), child_cancel);
         // Ab hier scheitert die Admission nicht mehr: der Start zählt.
         if let Some(reservation) = reservation {
             reservation.keep();
+        }
+        // Only a consumed release that survived actual session registration
+        // and grant attachment can produce this process-local observation.
+        let assigned_receipt = assigned.and_then(|release|
+            assigned_receipt::AssignedChildReceipt::registered(release, &child, &active));
+        if let Some(receipt) = &assigned_receipt {
+            let _ = registration.set(receipt.clone());
         }
         // Runde 5, Teil M: Aktivitätsjournal ab der Admission (Auftrag,
         // Start beim Journal des Elternteils). Der Comms-Lock ist ein Blatt.
@@ -11228,6 +11587,7 @@ impl ManagedAgentSpawner {
                 tasks.insert(
                     child.as_str().to_owned(),
                     ChildTaskState {
+                        assigned_receipt,
                         pending_task,
                         task: task.clone(),
                         outcome_detail: None,
@@ -11288,7 +11648,12 @@ impl AgentSpawner for ManagedAgentSpawner {
         sandbox: SandboxSpec,
         suggestions: Option<AgentSuggestions>,
     ) -> SpawnFuture<'a> {
-        Box::pin(async move { self.admit(role, input, sandbox, suggestions) })
+        Box::pin(async move {
+            let _review = self.prepare_assigned_read(
+                role, &input, &sandbox, suggestions.is_some(),
+            ).await?;
+            self.admit(role, input, sandbox, suggestions)
+        })
     }
 
     fn child_finished(&self, child: &SessionId) {
@@ -14667,6 +15032,14 @@ must_include = ["secrets.vault"]
         )?);
         let requested_ceiling = test_ceiling(&["history.tail"], TrustClass::Evidence, 200)?;
         let spawner = worker_spawner(manager)
+            .with_tool_permission_check(|_, sandbox| {
+                use harw_tools::discovery::Gate;
+                if sandbox.permissions().contains(Permission::WriteWorkspace) {
+                    Gate::CheckAtDispatch
+                } else {
+                    Gate::Excluded
+                }
+            })
             .with_external_root_parent(
                 parent.clone(),
                 parent_context,
@@ -14690,6 +15063,8 @@ must_include = ["secrets.vault"]
             .manager
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let worker = manager.get(&child).map_err(ctx("child session"))?;
+        assert_eq!(worker.invocation_gate("fs.write"), harw_tools::discovery::Gate::Excluded);
         let child_context = manager
             .get(&child)
             .map_err(ctx("child is manager-owned"))?
@@ -15859,6 +16234,7 @@ targets = ["worker"]
             .insert(
                 child.as_str().to_owned(),
                 ChildTaskState {
+                    assigned_receipt: None,
                     pending_task: Some(task.to_owned()),
                     task: orchestration_detail_head(task),
                     outcome_detail: None,

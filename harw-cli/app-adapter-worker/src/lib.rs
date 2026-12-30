@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod review;
+pub mod series;
 pub mod delivery;
 pub mod page;
 pub mod offer_custody;
@@ -201,3 +202,6 @@ impl Stage<'_> {
         Ok(next)
     }
 }
+
+/// Proof of possession for separately reviewed installation enrollment.
+pub mod installation_proof;

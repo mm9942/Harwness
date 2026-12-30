@@ -3093,6 +3093,7 @@ name = "harw-explorer"
 version = "0.11.0"
 dependencies = [
  "globset",
+ "harw-digest",
  "harw-fsutil",
  "ignore",
  "infer",
@@ -3785,6 +3786,7 @@ dependencies = [
  "harw-home",
  "harw-infra-client",
  "harw-job-runtime",
+ "harw-job-store",
  "harw-knowledge",
  "harw-macros",
  "harw-matrix-game",
@@ -3800,6 +3802,7 @@ dependencies = [
  "harw-research",
  "harw-retention",
  "harw-sandbox",
+ "harw-secrets",
  "harw-session-store",
  "harw-tool-job",
  "harw-tool-plan",
@@ -3809,6 +3812,7 @@ dependencies = [
  "harw-untrusted-text",
  "harw-web",
  "jiff 0.2.37",
+ "secrecy 0.8.0",
  "serde",
  "serde_json",
  "time",

@@ -84,7 +84,6 @@ fn task_text(plan: &Plan, node: &PlanNode) -> String {
 
 fn complete(node: &PlanNode, verified: &BTreeSet<TaskId>) -> bool {
     verified.contains(&node.id)
-        || (node.status == PlanNodeStatus::Completed && !node.evidence.is_empty())
 }
 
 fn worker_issue(worker: &WorkerState) -> Option<&str> {
@@ -113,6 +112,11 @@ fn check_limits(
     } else {
         return None;
     };
+    if matches!(reason, GiveUpReason::TokenBudget | GiveUpReason::WallBudget) {
+        return Some(RoundEnd::Finish(needs_input(&format!(
+            "Approved {} exhausted. A new admission is required.", give_up_label(reason)
+        ))));
+    }
     Some(RoundEnd::Finish(JobOutcome::Failed {
         reason: format!("work-driver plan run gave up ({})", give_up_label(reason)),
     }))
@@ -122,6 +126,9 @@ fn verification_steps_for_node(
     spec: &WorkDriverSpec,
     node: &PlanNode,
 ) -> Result<Vec<VerificationStep>, String> {
+    if node.acceptance_criteria.is_empty() {
+        return Err(format!("Plan node '{}' has no acceptance criteria.", node.id));
+    }
     let mut steps = steps_from_commands(&spec.verify);
     for criterion in &node.acceptance_criteria {
         if criterion.verification.is_empty()
@@ -148,6 +155,26 @@ fn verification_steps_for_node(
     Ok(steps)
 }
 
+fn exact_step_receipts(steps: &[VerificationStep], receipts: &[EvidenceRef]) -> bool {
+    !steps.is_empty() && steps.len() == receipts.len()
+        && harw_plan::goal::coherent_command_expectations(steps)
+        && steps.iter().zip(receipts).all(|(step, receipt)| {
+            if receipt.actor != DRIVER_ACTOR || receipt.digest.is_none() {
+                return false;
+            }
+            match step {
+                VerificationStep::Command { cmd, expect_exit } => {
+                    matches!(receipt.kind, harw_plan::EvidenceKind::CargoTest
+                        | harw_plan::EvidenceKind::Clippy | harw_plan::EvidenceKind::VerifiedCommand)
+                        && receipt.locator == harw_plan::goal::command_receipt_locator(cmd, *expect_exit)
+                }
+                VerificationStep::Artifact { path } => receipt.kind == harw_plan::EvidenceKind::Diff
+                    && receipt.locator == *path && !path.trim().is_empty(),
+                _ => false,
+            }
+        })
+}
+
 async fn verify_node(
     input: &WorkDriverPlanJobInput,
     node: &PlanNode,
@@ -158,12 +185,12 @@ async fn verify_node(
         Ok(steps) => steps,
         Err(reason) => return RoundEnd::Finish(needs_input(&reason)),
     };
-    let report = ports.verifier.verify(&steps).await;
+    let report = ports.verifier.verify_obligations(&steps, Some(&node.id), state.iteration).await;
     if let Err(reason) = admitted_plan(input, ports) {
         return RoundEnd::Finish(needs_input(&reason));
     }
     match report.verdict {
-        VerifyVerdict::Passed if !report.evidence.is_empty() => {
+        VerifyVerdict::Passed if exact_step_receipts(&steps, &report.evidence) => {
             if let Some(progress) = state.plan_progress.as_mut() {
                 progress.verified_nodes.insert(node.id.clone());
             }
@@ -210,17 +237,58 @@ pub(super) async fn drive_round(
         .iter()
         .filter(|node| node.status != PlanNodeStatus::Superseded)
         .collect();
+    // Historical node status alone does not prove a dependency. Revalidate
+    // against this claim before scheduling work or proposing completion.
+    if let Some(node) = active.iter().find(|node| {
+        node.status == PlanNodeStatus::Completed && !complete(node, &progress.verified_nodes)
+    }) {
+        if let Some(end) = check_limits(&input.spec, state, memory, now) {
+            return end;
+        }
+        return verify_node(input, node, state, ports).await;
+    }
     if !active.is_empty()
         && active
             .iter()
             .all(|node| complete(node, &progress.verified_nodes))
     {
+        // A later wave can invalidate earlier nodes. Verify one ordered
+        // complete set at acceptance, under the same live revision fence.
+        let mut final_steps = Vec::new();
+        let mut distinct = BTreeSet::new();
+        for node in &active {
+            match verification_steps_for_node(&input.spec, node) {
+                Ok(steps) => {
+                    for step in steps {
+                        let key = match &step {
+                            VerificationStep::Command { cmd, expect_exit } => (cmd.clone(), Some(*expect_exit)),
+                            VerificationStep::Artifact { path } => (path.clone(), None),
+                            _ => return RoundEnd::Finish(needs_input("Unsupported acceptance check.")),
+                        };
+                        if distinct.insert(key) {
+                            final_steps.push(step);
+                        }
+                    }
+                }
+                Err(reason) => return RoundEnd::Finish(needs_input(&reason)),
+            }
+        }
+        let final_report = ports.verifier.verify_obligations(&final_steps, None, state.iteration).await;
+        if final_report.verdict != VerifyVerdict::Passed
+            || final_report.evidence.len() != final_steps.len()
+            || !exact_step_receipts(&final_steps, &final_report.evidence)
+            || admitted_plan(input, ports).is_err()
+        {
+            return RoundEnd::Finish(needs_input("Final plan verification is incomplete or stale."));
+        }
         return RoundEnd::Finish(JobOutcome::Succeeded {
             result: serde_json::json!({
                 "source": "work-driver",
                 "job_id": state.work_id,
                 "plan_id": input.target.plan_id,
                 "plan_revision": input.target.plan_revision,
+                "checks": final_steps,
+                "receipts": final_report.evidence,
                 "proposal": { "status": "completed", "verified_nodes": progress.verified_nodes },
                 "summary": "The admitted plan has verified nodes. Review the evidence and confirm completion in the plan.",
             }),
@@ -275,25 +343,16 @@ pub(super) async fn drive_round(
                 return verify_node(input, node, state, ports).await;
             }
         }
-        let existing = state
-            .workers
-            .iter()
-            .position(|worker| worker.scope.id == scope.id);
-        if let Some(index) = existing {
-            let worker = &state.workers[index];
-            if !memory.rate_limit_pending.contains(&worker.worker_id)
-                || worker.attempts >= input.spec.max_attempts_per_worker.max(1)
-            {
-                return RoundEnd::Finish(needs_input(
-                    "The prior candidate turn has no verified result. Review its output before retrying.",
-                ));
-            }
+        if state.workers.iter().any(|worker| worker.scope.id == scope.id) {
+            return RoundEnd::Finish(needs_input(
+                "The prior candidate turn has no verified result. Review its output before retrying.",
+            ));
         }
         if candidates.len() < memory.parallel_now()
             && scope.owned_paths.iter().all(|path| !paths.contains(path))
         {
             paths.extend(scope.owned_paths.iter().cloned());
-            candidates.push((node, scope, existing));
+            candidates.push((node, scope));
         }
     }
     if candidates.is_empty() {
@@ -302,34 +361,22 @@ pub(super) async fn drive_round(
         ));
     }
     let role = worker_role_of(&input.spec);
-    if matches!(role_access(&role), RoleAccess::ReadOnly) {
+    if !ports.workers.admits_candidate_writer(&role) {
         return RoundEnd::Finish(needs_input(
             "The admitted plan needs a candidate writer role.",
         ));
     }
     let mut wave = Vec::with_capacity(candidates.len());
-    for (node, scope, existing) in candidates {
-        let worker_id = match existing {
-            Some(index) => {
-                // Only an in-claim 429 can reach this branch. It consumes the
-                // round and usage budgets without spending a worker attempt.
-                let worker = &state.workers[index];
-                memory.rate_limit_pending.remove(&worker.worker_id);
-                worker.worker_id.clone()
-            }
-            None => {
-                let worker_id = allocate_worker_id(state, memory);
-                state.workers.push(WorkerState {
-                    worker_id: worker_id.clone(),
-                    scope: scope.clone(),
-                    attempts: 0,
-                    last_result: None,
-                    context_tokens_used: 0,
-                    cache_hit_ratio: None,
-                });
-                worker_id
-            }
-        };
+    for (node, scope) in candidates {
+        let worker_id = allocate_worker_id(state, memory);
+        state.workers.push(WorkerState {
+            worker_id: worker_id.clone(),
+            scope: scope.clone(),
+            attempts: 0,
+            last_result: None,
+            context_tokens_used: 0,
+            cache_hit_ratio: None,
+        });
         wave.push(WorkerRequest {
             worker_id,
             role: role.clone(),

@@ -187,6 +187,53 @@ impl<'a> ScopedPlanStore<'a> {
 }
 
 impl PlanStore for ScopedPlanStore<'_> {
+    #[cfg(unix)]
+    fn observe_local_history(&self,selection:crate::plan_history_density::PlanHistorySelection<'_>,
+        limits:crate::plan_history_density::PlanHistoryLimits,live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanHistoryObservation,crate::plan_history_density::PlanHistoryRefusal> {
+        // Scope is checked before invoking the underlying store. Nested
+        // scopes compose, and the actual reader checks the exact tenant
+        // again inside its physical store lock.
+        if !scope_admits(self.scope.as_ref(),selection.tenant) || !live() {
+            return Err(crate::plan_history_density::PlanHistoryRefusal::Denied);
+        }
+        self.inner.observe_local_history(selection,limits,live)
+    }
+
+    #[cfg(unix)]
+    fn observe_local_history_with_budget(&self,selection:crate::plan_history_density::PlanHistorySelection<'_>,
+        limits:crate::plan_history_density::PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanHistoryObservation,crate::plan_history_density::PlanHistoryRefusal> {
+        // Scope is checked before invoking the underlying store. Nested
+        // scopes compose, and the actual reader checks the exact tenant
+        // again inside its physical store lock.
+        if !scope_admits(self.scope.as_ref(),selection.tenant) || budget.check(live).is_err() {
+            budget.retire();
+            return Err(crate::plan_history_density::PlanHistoryRefusal::Denied);
+        }
+        let result=self.inner.observe_local_history_with_budget(selection,limits,budget,live);
+        if result.is_err(){budget.retire();}
+        result
+    }
+
+    /// Read the actual current object and its validated source commitment
+    /// under the same retained store owner and original byte allowance.
+    #[cfg(unix)]
+    fn observe_current_with_budget(&self,selection:crate::plan_history_density::PlanCurrentSelection<'_>,
+        limits:crate::plan_history_density::PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanCurrentSource,crate::plan_history_density::PlanHistoryRefusal> {
+        // Scope is checked before invoking the underlying store. Nested
+        // scopes compose, and the actual reader checks the exact tenant
+        // again inside its physical store lock.
+        if !scope_admits(self.scope.as_ref(),selection.tenant) || budget.check(live).is_err() {
+            budget.retire();
+            return Err(crate::plan_history_density::PlanHistoryRefusal::Denied);
+        }
+        let result=self.inner.observe_current_with_budget(selection,limits,budget,live);
+        if result.is_err(){budget.retire();}
+        result
+    }
+
     fn current(&self) -> PlanResult<Plan> {
         let plan = self.inner.current()?;
         if self.admits(&plan) {
@@ -256,11 +303,14 @@ impl PlanStore for ScopedPlanStore<'_> {
         if self.scope.is_none() {
             return self.inner.history(since);
         }
-        match self.current() {
-            Ok(_) => self.inner.history(since),
-            Err(PlanError::PlanNotFound) => Ok(Vec::new()),
-            Err(error) => Err(error),
-        }
+        self.history_guarded(since,&|_|true)
+    }
+
+    fn history_guarded(&self,since:Option<RevisionId>,admit:&dyn Fn(&Plan)->bool)
+        ->PlanResult<Vec<PlanEvent>> {
+        // Compose nested scopes at the actual owner's atomic selection.
+        // Never check current() before separately reading active history.
+        self.inner.history_guarded(since,&|plan|self.admits(plan)&&admit(plan))
     }
 
     fn admission_snapshot(
@@ -339,6 +389,27 @@ impl PlanStore for ScopedPlanStore<'_> {
         }
         self.inner
             .apply_batch_checked(plan, actions, actor, expected_rev, before_publish)
+    }
+
+    fn apply_snapshot_checked(
+        &self,
+        plan: &PlanId,
+        actions: Vec<PlanAction>,
+        actor: &str,
+        expected_rev: RevisionId,
+        check_target: &dyn Fn(&Plan, PlanMeta) -> PlanResult<()>,
+        before_publish: &dyn Fn() -> PlanResult<()>,
+    ) -> PlanResult<PlanRevision> {
+        self.inner.apply_snapshot_checked(
+            plan, actions, actor, expected_rev,
+            &|snapshot, meta| {
+                if !self.admits(snapshot) {
+                    return Err(PlanError::PlanNotFound);
+                }
+                check_target(snapshot, meta)
+            },
+            before_publish,
+        )
     }
 
     fn list_plans(&self) -> PlanResult<Vec<PlanSummary>> {
@@ -462,6 +533,53 @@ impl<'a> ScopedGoalStore<'a> {
 }
 
 impl GoalStore for ScopedGoalStore<'_> {
+    #[cfg(unix)]
+    fn observe_local_history(&self,selection:crate::goal_history_density::GoalHistorySelection<'_>,
+        limits:crate::goal_history_density::GoalHistoryLimits,live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalHistoryObservation,crate::goal_history_density::GoalHistoryRefusal> {
+        // Scope is checked before invoking the underlying store. Nested
+        // scopes compose, and the actual reader checks the exact tenant
+        // again inside its physical store lock.
+        if !scope_admits(self.scope.as_ref(),selection.tenant) || !live() {
+            return Err(crate::goal_history_density::GoalHistoryRefusal::Denied);
+        }
+        self.inner.observe_local_history(selection,limits,live)
+    }
+
+    #[cfg(unix)]
+    fn observe_local_history_with_budget(&self,selection:crate::goal_history_density::GoalHistorySelection<'_>,
+        limits:crate::goal_history_density::GoalHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalHistoryObservation,crate::goal_history_density::GoalHistoryRefusal> {
+        // Scope is checked before invoking the underlying store. Nested
+        // scopes compose, and the actual reader checks the exact tenant
+        // again inside its physical store lock.
+        if !scope_admits(self.scope.as_ref(),selection.tenant) || budget.check(live).is_err() {
+            budget.retire();
+            return Err(crate::goal_history_density::GoalHistoryRefusal::Denied);
+        }
+        let result=self.inner.observe_local_history_with_budget(selection,limits,budget,live);
+        if result.is_err(){budget.retire();}
+        result
+    }
+
+    /// Read the actual current object and its validated source commitment
+    /// under the same retained store owner and original byte allowance.
+    #[cfg(unix)]
+    fn observe_current_with_budget(&self,selection:crate::goal_history_density::GoalCurrentSelection<'_>,
+        limits:crate::goal_history_density::GoalHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalCurrentSource,crate::goal_history_density::GoalHistoryRefusal> {
+        // Scope is checked before invoking the underlying store. Nested
+        // scopes compose, and the actual reader checks the exact tenant
+        // again inside its physical store lock.
+        if !scope_admits(self.scope.as_ref(),selection.tenant) || budget.check(live).is_err() {
+            budget.retire();
+            return Err(crate::goal_history_density::GoalHistoryRefusal::Denied);
+        }
+        let result=self.inner.observe_current_with_budget(selection,limits,budget,live);
+        if result.is_err(){budget.retire();}
+        result
+    }
+
     fn current(&self) -> PlanResult<Goal> {
         let goal = self.inner.current()?;
         if self.admits(&goal) {
@@ -723,6 +841,9 @@ mod tests {
         )?;
         let after = scoped.current()?;
         assert!(after.revision > before.revision);
+        let restricted=ScopedPlanStore::new(&store,Some(tenant("tenant-a")));
+        assert!(matches!(restricted.history(None),
+            Err(PlanError::CatalogUnsupported {operation:"history_guarded"})));
         assert!(matches!(
             scoped.apply_batch_checked(
                 &after.id,
@@ -737,6 +858,31 @@ mod tests {
         ));
         assert_eq!(scoped.revision(), after.revision);
         Ok(())
+    }
+
+    #[test]
+    fn guarded_plan_history_follows_only_the_admitted_active_plan() -> TestResult {
+        fn exercise(store:&dyn PlanStore)->TestResult {
+            let a=ScopedPlanStore::new(store,Some(tenant("tenant-a")));
+            let b=ScopedPlanStore::new(store,Some(tenant("tenant-b")));
+            create(&a,"p-a")?;
+            add_node(&a,"t-a")?;
+            assert_eq!(a.history(None)?.len(),2);
+            create(&b,"p-b")?;
+            assert!(a.history(None)?.is_empty());
+            assert_eq!(b.history(None)?.len(),1);
+            // Even a nested unscoped wrapper cannot remove the first
+            // tenant restriction when the active plan switches.
+            let nested=ScopedPlanStore::new(&a,None);
+            assert!(nested.history_guarded(None,&|_|true)?.is_empty());
+            store.switch_plan(&PlanId::new("p-a"),ACTOR)?;
+            assert_eq!(nested.history_guarded(Some(RevisionId::new(2)),&|_|true)?.len(),1);
+            assert!(b.history(None)?.is_empty());
+            Ok(())
+        }
+        exercise(&InMemoryPlanStore::new())?;
+        let dir=tempfile::tempdir()?;
+        exercise(&FilePlanStore::new(dir.path())?)
     }
 
     #[test]

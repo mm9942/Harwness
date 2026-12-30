@@ -267,9 +267,10 @@ fn count_decay_candidates(
     now: OffsetDateTime,
 ) -> MemoryResult<usize> {
     let facts = store.list()?;
+    let usage = store.usage_snapshot()?;
     let mut count = 0usize;
     for fact in &facts {
-        let (used_count, last_used) = store.usage(&fact.name).unwrap_or((0, fact.updated));
+        let (used_count, last_used) = usage.get(&fact.name).copied().unwrap_or((0, fact.updated));
         if used_count != 0 {
             continue;
         }

@@ -949,6 +949,16 @@ impl PersonalUiaComposer {
             let (fragment, recall_check, commit_gate) = recall
                 .for_turn(&check, processor)
                 .map_err(|_| recall_unavailable())?;
+            // The grant may have changed between preparation and compose.
+            // Revalidate before admitting text, outside the async executor.
+            // Keep the separate dispatch check after queueing as well.
+            let before = Arc::clone(&recall_check);
+            if !tokio::task::spawn_blocking(move || before())
+                .await
+                .unwrap_or(false)
+            {
+                return Err(recall_unavailable());
+            }
             control = control.with_personal_recall(fragment)?;
             (Some(recall_check), Some(commit_gate))
         } else {

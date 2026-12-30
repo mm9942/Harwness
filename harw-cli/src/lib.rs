@@ -190,6 +190,22 @@ mod web;
 mod worker_cancellation;
 
 pub use embedded_uia::{HomeChoice, run_with_embedded_uia};
+#[cfg(feature = "native-memory-context")]
+pub mod native_memory_context;
+#[cfg(feature = "native-advisory")]
+pub mod native_advisory;
+#[cfg(all(feature = "native-command-evidence", feature = "native-work-advice"))]
+pub mod native_command_evidence_entry;
+#[cfg(all(unix,any(feature="native-local-goal-history",feature="native-local-plan-history",feature="native-local-job-history")))]
+pub mod native_history_entry;
+#[cfg(feature = "native-work-advice")]
+pub mod native_work_claim;
+#[cfg(feature = "native-work-advice")]
+mod native_work_model_entry;
+#[cfg(feature = "native-work-advice")]
+pub use native_work_model_entry::run_with_embedded_uia_and_work_model;
+#[cfg(feature = "native-work-advice")]
+pub use harw_native_model_bridge::work_state::{CompiledWorkFactory, ErasedWorkEngine};
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -2085,10 +2101,77 @@ pub(crate) fn resolve_serve_paths(
     Ok((layers, storage_root, Some(home)))
 }
 
+#[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+pub use job_worker::reviewed::{OwnerBootstrap, ReviewedOffers, ReviewedOwners};
+#[cfg(feature = "frontend-projection-worker")]
+pub use job_worker::reviewed::Consume as ProjectionConsumer;
+
+#[cfg(target_os = "linux")]
+pub use job_worker::checkout_owner::{PatchReviewBootstrap, PatchReviews, PatchTicket};
+#[cfg(target_os = "linux")]
+pub use job_worker::job_policy_owner::{JobPolicyReviewBootstrap, JobPolicyReviews};
+#[cfg(all(target_os="linux",feature="native-command-evidence"))]
+pub use native_advisory::job_owned_command::{CommandPolicyLimits,CommandPolicySignal};
+#[cfg(all(target_os="linux",feature="native-command-evidence"))]
+pub use job_worker::job_policy_owner::CommandPolicyInbox;
+#[cfg(all(target_os="linux",feature="native-command-evidence",feature="native-command-cognition"))]
+pub use job_worker::job_policy_owner::CommandCognitionInbox;
+
+#[cfg(target_os = "linux")]
+type CheckoutBootstrap = Box<
+    dyn FnOnce(Arc<JobStore>) -> Result<Arc<job_worker::checkout::Registration>, String> + Send,
+>;
+
+/// Local host bindings. Ordinary CLI, remote peers and project parts receive
+/// no executor by default. A checkout supervisor must be wired inside this crate.
+#[derive(Default)]
+pub struct WorkerBindings {
+    /// Mount the host's authenticated domain owners on this service's profile.
+    #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+    pub reviewed: Option<OwnerBootstrap>,
+    #[cfg(target_os = "linux")]
+    checkout: Option<CheckoutBootstrap>,
+    /// A review-only inbox receives a request from a live authenticated turn.
+    /// This cannot register a checkout writer.
+    #[cfg(target_os = "linux")]
+    pub patch_reviews: Option<PatchReviewBootstrap>,
+    /// A separately mounted job-local policy broker, not a hosted turn or executor.
+    #[cfg(target_os = "linux")]
+    pub job_policy_reviews: Option<JobPolicyReviewBootstrap>,
+}
+
+#[cfg(test)]
+mod worker_binding_tests {
+    #[test]
+    fn ordinary_service_has_no_execution_owners() {
+        let bindings = super::WorkerBindings::default();
+        #[cfg(target_os = "linux")]
+        assert!(bindings.checkout.is_none());
+        #[cfg(target_os = "linux")]
+        assert!(bindings.patch_reviews.is_none());
+        #[cfg(target_os = "linux")]
+        assert!(bindings.job_policy_reviews.is_none());
+        #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+        assert!(bindings.reviewed.is_none());
+        let _ = bindings;
+    }
+}
+
 fn serve_mcp(
     layers: Vec<PathBuf>,
     storage_root: PathBuf,
     home: Option<PathBuf>,
+) -> Result<(), String> {
+    serve_mcp_with_owners(layers, storage_root, home, WorkerBindings::default())
+}
+
+/// Start the listener and worker with in-process owner registration. A failed
+/// requested registration aborts startup before opening the listener.
+pub fn serve_mcp_with_owners(
+    layers: Vec<PathBuf>,
+    storage_root: PathBuf,
+    home: Option<PathBuf>,
+    owners: WorkerBindings,
 ) -> Result<(), String> {
     let config = discover_config(&layers).map_err(|error| error.to_string())?;
     config.validate().map_err(|error| error.to_string())?;
@@ -2197,7 +2280,7 @@ fn serve_mcp(
     // oder ohne baubaren Runner greift der bisherige Fallback-Verifier.
     let verify_runner = runtime_root
         .as_ref()
-        .and_then(|root| verify_sandbox::build(&root.home, &root.cwd));
+        .and_then(|root| verify_sandbox::build_for_worker(&root.home,&root.cwd,&store));
     // Kanban-Karten (Plan D2) liegen im Wissensspeicher des Profils, dessen
     // Job-Speicher dieser Dienst bedient (`<storage_root>/knowledge`). Ohne
     // HARW-Home bleiben `kanban_card`-Jobs unberührt.
@@ -2227,6 +2310,48 @@ fn serve_mcp(
             home: home.to_path_buf(),
             configured_submitters: Arc::clone(&worker_context.configured_submitters),
         });
+
+
+    // Mount once before the listener can accept work. The exact store handles
+    // also have to match when the worker consumes the offered job.
+    let _ = &owners;
+    #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+    let reviewed = owners.reviewed.map(|mount| -> Result<ReviewedOwners, String> {
+        if parts.is_none() || worker_context.runtime_root.is_none() {
+            return Err("reviewed execution requires the active local profile and runtime".into());
+        }
+        let knowledge = worker_context.knowledge.as_ref().ok_or("missing profile knowledge")?;
+        let registry = mount(Arc::clone(&store), Arc::clone(knowledge))?;
+        if !registry.matches_profile(&store, knowledge) {
+            return Err("reviewed registry belongs to another service".into());
+        }
+        Ok(registry)
+    }).transpose()?;
+    #[cfg(target_os = "linux")]
+    let job_policy_review = if let Some(bootstrap) = owners.job_policy_reviews {
+        if parts.is_none() { return Err("job policy review requires the active profile service".into()); }
+        let root = worker_context.runtime_root.as_ref().ok_or("missing job policy runtime")?;
+        Some(job_worker::job_policy_owner::bind(Arc::clone(&store), &root.home, &root.cwd, bootstrap)?)
+    } else { None };
+    #[cfg(target_os = "linux")]
+    let checkout_review = if let Some(attach) = owners.patch_reviews {
+        if parts.is_none() {
+            return Err("patch review requires the active profile service".into());
+        }
+        let root = worker_context.runtime_root.as_ref().ok_or("missing patch review runtime")?;
+        Some(job_worker::checkout_owner::bind(Arc::clone(&store), &root.home, &root.cwd, attach)?)
+    } else { None };
+    #[cfg(target_os = "linux")]
+    let checkout = owners.checkout.map(|mount| -> Result<_, String> {
+        if parts.is_none() || worker_context.runtime_root.is_none() {
+            return Err("checkout requires the active local profile and runtime".into());
+        }
+        let registration = mount(Arc::clone(&store))?;
+        if !Arc::ptr_eq(&registration.store, &store) {
+            return Err("checkout belongs to another service".into());
+        }
+        Ok(registration)
+    }).transpose()?;
 
     // Zwei Runtimes (G-054): der Listener behält seine `current_thread`-Runtime
     // auf dem Hauptthread; der Job-Worker bekommt eine eigene auf einem eigenen
@@ -2277,6 +2402,14 @@ fn serve_mcp(
             shutdown_rx,
             worker_context,
             job_worker::JobWorkerService {
+                #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
+                reviewed,
+                #[cfg(target_os = "linux")]
+                checkout,
+                #[cfg(target_os = "linux")]
+                checkout_review,
+                #[cfg(target_os = "linux")]
+                job_policy_review,
                 options: worker_options,
                 parts,
             },
@@ -3126,17 +3259,30 @@ pub(crate) fn build_plan_services(
     plan_space: &str,
     goal_space: &str,
 ) -> Result<PlanServices, String> {
+    build_plan_services_with_physical(project_home,config,plan_space,goal_space)
+        .map(|(services,_)|services)
+}
+
+/// Preserve the concrete persistent allocation before trait erasure, only
+/// for the worker composition root that needs it. Never open a second
+/// store solely for readback. The ordinary service API is unchanged.
+fn build_plan_services_with_physical(
+    project_home:&harw_home::project::ProjectHome,
+    config:&PlanToolConfig,
+    plan_space:&str,
+    goal_space:&str,
+)->Result<(PlanServices,Option<Arc<FilePlanStore>>),String>{
     if !config.is_enabled() {
         tracing::info!(
             reason = "tools.plan.enabled = false",
             "plan.services.skipped"
         );
-        return Ok(PlanServices {
+        return Ok((PlanServices {
             plan: None,
             goal: None,
             findings: None,
             config: config.clone(),
-        });
+        },None));
     }
 
     // Die Pfade eines Teils enthalten dessen Kennung; sie steht in keinem Log
@@ -3152,7 +3298,7 @@ pub(crate) fn build_plan_services(
     let plan_root = project_home.plans_dir().join(plan_space);
     let goal_root = project_home.goals_dir().join(goal_space);
 
-    let (plan, goal): (Arc<dyn PlanStore>, Arc<dyn GoalStore>) = if config.persist {
+    let (plan, goal, physical): (Arc<dyn PlanStore>, Arc<dyn GoalStore>,Option<Arc<FilePlanStore>>) = if config.persist {
         let plan_store =
             FilePlanStore::with_config(&plan_root, config.clone()).map_err(|error| {
                 if part {
@@ -3172,11 +3318,13 @@ pub(crate) fn build_plan_services(
                 goal_root.display()
             )
         })?;
-        (Arc::new(plan_store), Arc::new(goal_store.with_live_reads()))
+        let physical=Arc::new(plan_store);
+        (physical.clone(),Arc::new(goal_store.with_live_reads()),Some(physical))
     } else {
         (
             Arc::new(InMemoryPlanStore::new()),
             Arc::new(InMemoryGoalStore::new()),
+            None,
         )
     };
 
@@ -3198,12 +3346,12 @@ pub(crate) fn build_plan_services(
         );
     }
 
-    Ok(PlanServices {
+    Ok((PlanServices {
         plan: Some(plan),
         goal: Some(goal),
         findings: Some(findings),
         config: config.clone(),
-    })
+    },physical))
 }
 
 /// Registriert Kern-, Planungs- und WorkDriver-Operationen in einer frischen
@@ -3497,8 +3645,8 @@ pub(crate) fn build_plan_home_services(
     project_home: &harw_home::project::ProjectHome,
     project_root: &Path,
 ) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
-    let services =
-        build_plan_services(project_home, config, DEFAULT_PLAN_SPACE, DEFAULT_GOAL_SPACE)?;
+    let (services,physical) =
+        build_plan_services_with_physical(project_home, config, DEFAULT_PLAN_SPACE, DEFAULT_GOAL_SPACE)?;
     let Some(plan) = services.plan else {
         return Ok(None);
     };
@@ -3506,11 +3654,15 @@ pub(crate) fn build_plan_home_services(
     let ceiling = harw_runtime::root_sandbox(EntryKind::JobPlanNode, project_root)
         .map_err(|error| error.to_string())?;
 
-    Ok(Some(Arc::new(job_worker::PlanNodeServices::new(
-        plan,
-        ceiling,
-        PLAN_NODE_JOB_ACTOR.to_owned(),
-    ))))
+    let services=match physical {
+        Some(physical)=>{
+            let erased:Arc<dyn PlanStore>=physical.clone();
+            if !Arc::ptr_eq(&plan,&erased){return Err("worker plan source allocation mismatch".into());}
+            job_worker::PlanNodeServices::from_persistent_plan(physical,ceiling,PLAN_NODE_JOB_ACTOR.to_owned())
+        }
+        None=>job_worker::PlanNodeServices::new(plan,ceiling,PLAN_NODE_JOB_ACTOR.to_owned()),
+    };
+    Ok(Some(Arc::new(services)))
 }
 
 /// Baut die [`RuntimeSpec`] eines lokalen Einstiegs.
@@ -4065,21 +4217,24 @@ fn print_memory_precision_check(home: &Path) {
         return;
     };
     let report = harw_memory::feedback::report(&store);
-    if report.delivered == 0 {
+    if report.delivered == 0 && !report.revision_source_present && !report.revision_unavailable {
         return;
     }
-    let label = if report.useless.is_empty() {
+    let label = if report.useless.is_empty() && report.revision_without_mentions == 0
+        && !report.revision_unavailable && !report.revision_totals_overflow
+    {
         "PASS"
     } else {
         "WARN"
     };
     let verdicts = harw_memory::fact_outcomes::verdict_stats(&dir);
+    let legacy = harw_memory::fact_outcomes::legacy_heuristic_verdict_stats(&dir);
     println!(
-        "check memory.precision: {label} — {}; Outcomes {} bestätigt / {} widerlegt / {} offen",
+        "check memory.precision: {label} — {}; {} abgeschlossene Reviews ohne geprüften Outcome; historische Heuristik {} positiv / {} negativ (unverifiziert)",
         report.summary(),
-        verdicts.confirmed,
-        verdicts.refuted,
-        verdicts.inconclusive
+        verdicts.inconclusive,
+        legacy.confirmed,
+        legacy.refuted
     );
 }
 
@@ -4890,6 +5045,35 @@ mod tests {
     }
 
     #[test]
+    fn persistent_worker_plan_owner_is_not_reopened_or_inferred()->TestResult {
+        let home=tempfile::tempdir().map_err(ctx("home"))?;
+        let root=harw_home::project::ProjectRoot{root:home.path().to_path_buf(),
+            trust_key:home.path().to_path_buf(),kind:harw_home::project::ProjectKind::Directory};
+        let project=harw_home::project::ProjectHome::at(&root);
+        let mut config=PlanToolConfig::enabled_defaults();config.persist=true;
+        let actual=build_plan_home_services(&config,&project,home.path())
+            .map_err(ctx("worker services"))?.ok_or(TestError::Missing("services"))?;
+        let physical=actual.physical_plan().ok_or(TestError::Missing("physical plan"))?;
+        let erased:&dyn PlanStore=physical;
+        assert!(std::ptr::addr_eq(erased,actual.plan()));
+        let plan_id=PlanId::new("one");
+        physical.apply(PlanAction::Create{plan_id:plan_id.clone(),goal:"synthetic".into()},"human:fixture")
+            .map_err(ctx("create"))?;
+        assert_eq!(actual.plan().current().map_err(ctx("current"))?.id,plan_id);
+        // The helper may be passed an injected store. Even a concrete file
+        // store through the generic constructor does not gain owner custody.
+        let other=Arc::new(FilePlanStore::with_config(&home.path().join("other"),config.clone())
+            .map_err(ctx("other store"))?);
+        let injected=job_worker::PlanNodeServices::new(other,actual.sandbox().clone(),"test".into());
+        assert!(injected.physical_plan().is_none());
+        config.persist=false;
+        let ephemeral=build_plan_home_services(&config,&project,home.path())
+            .map_err(ctx("ephemeral services"))?.ok_or(TestError::Missing("ephemeral"))?;
+        assert!(ephemeral.physical_plan().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn disabled_plan_surface_registers_nothing_and_creates_no_directories() -> TestResult {
         // `persist = true` bei `enabled = false`: gerade dann darf nichts auf
         // der Platte entstehen — sonst sähe ein abgeschaltetes Werkzeug beim
@@ -5303,14 +5487,15 @@ mod tests {
             "das Ziel muss an eine echte Plan-Revision gebunden sein"
         );
 
-        // Der Akteur-Nachweis: derselbe Akteur dürfte das Ziel abschließen.
+        // Auch der menschliche Ersteller braucht einen aktuellen Nachweis.
         let achieve = GoalAction::SetStatus {
             status: GoalStatus::Achieved,
             reason: Some("alle Kriterien belegt".to_owned()),
         };
-        harw_plan::goal::validate_goal_action(Some(&goal), &achieve, CLI_ACTOR).map_err(ctx(
-            "ein menschlicher Akteur darf das Ziel für erreicht erklären",
-        ))?;
+        assert!(matches!(
+            harw_plan::goal::validate_goal_action(Some(&goal), &achieve, CLI_ACTOR),
+            Err(harw_plan::PlanError::GoalTransitionReserved { .. })
+        ));
         match harw_plan::goal::validate_goal_action(Some(&goal), &achieve, "model:test") {
             Err(harw_plan::PlanError::ActorNotAuthorized { .. }) => {}
             other => {

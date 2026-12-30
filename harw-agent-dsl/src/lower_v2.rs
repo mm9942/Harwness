@@ -26,6 +26,7 @@
 //! | `[context]` (`[context_program]`) | [`ContextProgram`] (with the bound program) |
 //! | `[return]` (`[return_pipeline]`) | [`ReturnPipeline`] |
 //! | `[models]` | [`Models`] |
+//! | `[requires]` | [launch contract](crate::ir_v2::LaunchContract) |
 //! | `[limits]` | [`Limits`] |
 //! | `[work]` | [`Work`] |
 //! | `[research]` | [`Research`] |
@@ -38,7 +39,7 @@
 //! | `skills` | [`Skills`] |
 //!
 //! Forward-compatible, documented but not lowered: `[compatibility]`,
-//! `[binding]`, `[scope]`, `[requires]`, `[metadata]`.
+//! `[binding]`, `[scope]`, `[metadata]`.
 //!
 //! # Concurrency
 //! Pure apart from the [`InstructionsLoader`] the caller supplies.
@@ -93,6 +94,7 @@ pub const LOWERED_TABLES: &[&str] = &[
     "return_pipeline",
     "models",
     "limits",
+    "requires",
     "work",
     "research",
     "verification",
@@ -104,7 +106,7 @@ pub const LOWERED_TABLES: &[&str] = &[
 
 /// Tables the DSL documents but this version does not lower (warning).
 pub const FORWARD_COMPATIBLE_TABLES: &[&str] =
-    &["compatibility", "binding", "scope", "requires", "metadata"];
+    &["compatibility", "binding", "scope", "metadata"];
 
 /// Loads instruction files for [`lower_v2`].
 ///
@@ -777,12 +779,12 @@ fn default_binary_name(specialization: &str) -> String {
     name
 }
 
-/// `true` if `table` has `[context] program`.
+/// Whether either spelling binds a context program.
 fn binds_program(table: &toml::Table) -> bool {
-    table
-        .get("context")
-        .and_then(toml::Value::as_table)
-        .is_some_and(|context| context.contains_key(CONTEXT_PROGRAM_KEY))
+    ["context", "context_program"].iter().any(|name| {
+        table.get(*name).and_then(toml::Value::as_table)
+            .is_some_and(|context| context.contains_key(CONTEXT_PROGRAM_KEY))
+    })
 }
 
 /// The target's own top-level tables (highest-priority target file first).
@@ -837,7 +839,7 @@ fn report_shadowed_tables(
         if own_value.is_array() || key == "authority" || raw.patch.contains_key(key) {
             continue;
         }
-        if key == "context" && program_bound {
+        if matches!(key.as_str(), "context" | "context_program") && program_bound {
             continue;
         }
         let own_rest = merged_rest(key, own_value);
@@ -869,29 +871,32 @@ const CONTEXT_KEYS: &[&str] = &[
     "exclude",
 ];
 
-/// Checks `[context]` keys and the `program` type in the resolved config and
-/// the own tables (before binding rewrites the table).
-///
-/// # Returns
-/// `false` if `program` has the wrong type (binding is then skipped).
+/// Check every input before binding replaces selectors and policy. A
+/// malformed own value must not disappear behind an inherited default.
 fn check_context_tables(cx: &mut Cx<'_>, resolved_config: &toml::Table, own: &toml::Table) -> bool {
-    let mut program_ok = true;
     for source in [resolved_config, own] {
+        let _ = cx.section(source, &["context", "context_program"]);
         for name in ["context", "context_program"] {
             let Some(toml::Value::Table(table)) = source.get(name) else {
                 continue;
             };
             cx.check_keys(table, name, CONTEXT_KEYS);
-            if let Some(value) = table
-                .get(CONTEXT_PROGRAM_KEY)
-                .filter(|value| !value.is_str())
-            {
-                cx.wrong_type(&join(name, CONTEXT_PROGRAM_KEY), "a string", value);
-                program_ok = false;
+            if table.contains_key("policy") && table.contains_key("context_policy") {
+                cx.report(
+                    &codes::SCHEMA_ALIAS_CONFLICT,
+                    &join(name, "context_policy"),
+                    "only one of policy and context_policy may be specified",
+                );
+            }
+            for key in [CONTEXT_PROGRAM_KEY, "policy", "context_policy"] {
+                let _ = cx.opt_str(table, name, key);
+            }
+            for key in ["must_include", "exclude"] {
+                let _ = cx.opt_strings(table, name, key);
             }
         }
     }
-    program_ok
+    !cx.diagnostics.has_errors()
 }
 
 /// Binds the context program, reporting failures.
@@ -901,13 +906,23 @@ fn bind_program(
     config: &mut toml::Table,
     library: Option<&ContextProgramLibrary>,
 ) -> Option<BoundContextProgram> {
-    let name = crate::bind::context_program_name(own, config)
-        .ok()
-        .flatten()?;
+    let name = match crate::bind::context_program_name(own, config) {
+        Ok(name) => name?,
+        Err(error) => {
+            cx.push_error(&error);
+            return None;
+        }
+    };
+    let path = if own.contains_key("context_program")
+        || (!binds_program(own) && config.contains_key("context_program")) {
+        "context_program.program"
+    } else {
+        "context.program"
+    };
     let Some(library) = library else {
         cx.report_help(
             &codes::CTX_UNKNOWN_PROGRAM,
-            "context.program",
+            path,
             format!(
                 "context program `{name}` is bound, but no context-program library was supplied"
             ),
@@ -918,7 +933,10 @@ fn bind_program(
     match crate::bind::bind_context_program(own, config, library, OffsetDateTime::UNIX_EPOCH) {
         Ok(bound) => bound,
         Err(error) => {
-            cx.push_error(&error);
+            let diagnostic = Diagnostic::from_dsl_error(&error)
+                .with_path(path)
+                .with_span(cx.index.span_for(path));
+            cx.push(diagnostic);
             None
         }
     }
@@ -1019,12 +1037,25 @@ fn lower_delegation(cx: &mut Cx<'_>, config: &toml::Table) -> (Option<Vec<String
     let Some((table, name)) = cx.section(config, &["delegation"]) else {
         return (None, Vec::new());
     };
-    cx.check_keys(table, name, &["targets", "pass_on_tools"]);
+    use crate::ir_v2::GrantDistribution;
+    cx.check_keys(table, name, &["targets", "pass_on_tools", "grant_distribution"]);
+    if let Some(value) = cx.opt_str(table, name, "grant_distribution") {
+        let parsed = serde_json::from_value::<GrantDistribution>(serde_json::Value::String(value));
+        let result = parsed.map_err(|_| "unknown grant distribution")
+            .and_then(GrantDistribution::require_worker_only);
+        if let Err(reason) = result {
+            cx.report(&codes::PARSE_OUT_OF_RANGE, &join(name, "grant_distribution"), reason);
+        }
+    }
     let targets = cx.opt_strings(table, name, "targets");
     let pass_on_tools = cx
         .opt_strings(table, name, "pass_on_tools")
         .unwrap_or_default();
     check_tool_list(cx, &pass_on_tools, &join(name, "pass_on_tools"));
+    if pass_on_tools.iter().any(|tool| !GrantDistribution::transferable(tool)) {
+        cx.report(&codes::PARSE_OUT_OF_RANGE, &join(name, "pass_on_tools"),
+            "only exact execution rights may be passed on");
+    }
     (targets, pass_on_tools)
 }
 
@@ -1357,6 +1388,40 @@ fn lower_models(cx: &mut Cx<'_>, config: &toml::Table) -> Option<Models> {
         fallbacks,
         required_env,
     })
+}
+
+fn lower_launch_contract(cx: &mut Cx<'_>, config: &toml::Table) -> Option<crate::ir_v2::LaunchContract> {
+    use crate::ir_v2::{LaunchContract, RequirementLevel, SandboxRequirementLevels};
+    let (table, prefix) = cx.section(config, &["requires"])?;
+    cx.check_keys(table, prefix, &[
+        "filesystem", "network", "no_new_privs", "capabilities", "resource_limits",
+        "memory_max_bytes", "pids_max",
+    ]);
+    let mut level = |key: &str| match cx.opt_str(table, prefix, key).as_deref() {
+        None => RequirementLevel::NotNeeded,
+        Some("best_effort") => RequirementLevel::BestEffort,
+        Some("required") => RequirementLevel::Required,
+        Some(_) => {
+            cx.report(&codes::PARSE_OUT_OF_RANGE, &join(prefix, key),
+                "expected required or best_effort, omit the key to inherit");
+            RequirementLevel::NotNeeded
+        }
+    };
+    let sandbox = SandboxRequirementLevels {
+        filesystem: level("filesystem"), network: level("network"),
+        no_new_privs: level("no_new_privs"), capabilities: level("capabilities"),
+        resource_limits: level("resource_limits"),
+    };
+    let contract = LaunchContract {
+        sandbox,
+        memory_max_bytes: cx.opt_u64(table, prefix, "memory_max_bytes"),
+        pids_max: cx.opt_u64(table, prefix, "pids_max"),
+    };
+    if !contract.valid() {
+        cx.report(&codes::PARSE_OUT_OF_RANGE, prefix, "expected a launch obligation and positive ceilings");
+        return None;
+    }
+    Some(contract)
 }
 
 fn lower_limits(cx: &mut Cx<'_>, config: &toml::Table) -> Option<Limits> {
@@ -2134,6 +2199,11 @@ fn lower_v2_indexed(
     let return_pipeline = lower_return(&mut cx, &config);
     let models = lower_models(&mut cx, &config);
     let limits = lower_limits(&mut cx, &config);
+    let launch_contract = lower_launch_contract(&mut cx, &config);
+    let mut requirements = crate::ir_v2::ExecutionRequirements::default();
+    if let Some(contract) = launch_contract {
+        contract.strengthen(&mut requirements);
+    }
     let work = lower_work(&mut cx, &config);
     let research = lower_research(&mut cx, &config);
     let verification = lower_verification(&mut cx, &config);
@@ -2198,7 +2268,8 @@ fn lower_v2_indexed(
         },
         binary,
         permissions,
-        requirements: crate::ir_v2::ExecutionRequirements::default(),
+        launch_contract,
+        requirements,
         trace: Trace {
             steps: resolved
                 .trace

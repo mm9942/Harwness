@@ -18,6 +18,7 @@
 //! the tool-outcome observer). [`MemoryLedger`] collects entries for tests,
 //! [`FileLedger`] appends JSON lines.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -94,11 +95,63 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Recent successful writes for an exact session and turn. These are counts
+/// of records, not unique fragments, verified facts or a completion verdict.
+/// Neither the absence of a record nor a positive count proves anything about
+/// the truth of a fragment. No labels, provider names or content leave here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TurnActivity {
+    pub offered_records: u32,
+    pub omitted_records: u32,
+    pub used_records: u32,
+}
+
+impl TurnActivity {
+    fn observe(&mut self, kind: LedgerKind) {
+        let count = match kind {
+            LedgerKind::Offered => &mut self.offered_records,
+            LedgerKind::Omitted => &mut self.omitted_records,
+            LedgerKind::Used => &mut self.used_records,
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
 /// Receiver of ledger entries. Implementations must not block for long and
 /// must never fail the turn: errors are swallowed or logged by the sink.
 pub trait LedgerSink: Send + Sync {
     /// Records `entries` (one turn's worth).
     fn record(&self, entries: &[LedgerEntry]);
+
+    /// An actual assembled request with no gathered fragments still advances
+    /// the in-process turn revision. It is not a fragment record, a durable
+    /// receipt, a successful model response or an authorization. Sinks that
+    /// do not expose live observations may ignore it.
+    fn record_empty_round(&self, _session: &str, _turn: &str) {}
+
+    /// Optional current-process observation, not a complete historical record.
+    /// The trusted caller must supply its own admitted session and turn IDs;
+    /// string equality is not authorization. Missing or evicted observations
+    /// return None, never a fabricated zero. Other sink implementations may
+    /// decline this capability.
+    fn observed_turn(&self, _session_id: &str, _turn_id: &str) -> Option<TurnActivity> {
+        None
+    }
+
+    /// One read of counts and their sequence from the same live sink.
+    /// Two independent getters cannot establish this binding across eviction.
+    /// A sink without a coherent projection must decline native consumption.
+    fn observed_turn_snapshot(
+        &self, _session: &str, _turn: &str,
+    ) -> Option<(TurnActivity, std::num::NonZeroU64)> {
+        None
+    }
+
+    /// Sequence of the last successful observation for this exact turn.
+    /// Only comparable within the same live sink. Counts can repeat after eviction.
+    fn observed_turn_revision(&self, _session: &str, _turn: &str) -> Option<std::num::NonZeroU64> {
+        None
+    }
 }
 
 /// In-memory sink for tests and for readers that aggregate in process.
@@ -143,7 +196,139 @@ pub const DEFAULT_MAX_BYTES: u64 = 4 * 1_048_576;
 pub struct FileLedger {
     dir: PathBuf,
     max_bytes: u64,
-    file: Mutex<Option<File>>,
+    state: Mutex<FileState>,
+}
+
+/// Bounded, process-local projection of successful ledger writes. This is
+/// not a second store: it has no durable contents and never replays files.
+pub const MAX_OBSERVED_TURNS: usize = 64;
+const MAX_OBSERVED_ID_BYTES: usize = 128;
+
+#[derive(Debug, Default)]
+struct FileState {
+    file: Option<File>,
+    observation: ObservationState,
+}
+
+#[derive(Debug, Default)]
+struct ObservationState {
+    sequence: u64,
+    recent: VecDeque<(String, String, TurnActivity, u64)>,
+}
+
+impl ObservationState {
+    fn observe(&mut self, entry: &LedgerEntry) {
+        self.advance(&entry.session_id, &entry.turn_id, Some(entry.kind));
+    }
+
+    fn advance(&mut self, session: &str, turn: &str, kind: Option<LedgerKind>) {
+        if session.is_empty()
+            || turn.is_empty()
+            || session.len() > MAX_OBSERVED_ID_BYTES
+            || turn.len() > MAX_OBSERVED_ID_BYTES
+        {
+            return;
+        }
+        let Some(next) = self.sequence.checked_add(1) else {
+            self.recent.clear();
+            return;
+        };
+        self.sequence = next;
+        let existing = self
+            .recent
+            .iter()
+            .position(|(s, t, ..)| s == session && t == turn);
+        let mut row = existing
+            .and_then(|index| self.recent.remove(index))
+            .unwrap_or_else(|| {
+                (
+                    session.to_owned(),
+                    turn.to_owned(),
+                    TurnActivity::default(),
+                    next,
+                )
+            });
+        if let Some(kind) = kind {
+            row.2.observe(kind);
+        }
+        row.3 = next;
+        if self.recent.len() == MAX_OBSERVED_TURNS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(row);
+    }
+
+    fn snapshot(&self, session: &str, turn: &str)
+        -> Option<(TurnActivity, std::num::NonZeroU64)>
+    {
+        let row = self.recent.iter().find(|(s, t, ..)| s == session && t == turn)?;
+        Some((row.2, std::num::NonZeroU64::new(row.3)?))
+    }
+}
+
+/// Process-local, root-specific observation sink for isolated projects.
+/// Retains only bounded counts, root/turn identifiers and sequence. Label,
+/// provider, reason, token/byte data and the entries themselves are discarded.
+/// This is not a durable ledger, fact provenance, or a model grant.
+pub struct EphemeralRootLedger {
+    session: String,
+    state: Mutex<Option<ObservationState>>,
+}
+impl EphemeralRootLedger {
+    pub fn new(session: impl Into<String>) -> Self {
+        Self {
+            session: session.into(),
+            state: Mutex::new(Some(ObservationState::default())),
+        }
+    }
+
+    /// Permanently seal and drop every observation at the root's close.
+    /// Even a retained sink cannot resume recording.
+    pub fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = None;
+        }
+    }
+}
+
+impl LedgerSink for EphemeralRootLedger {
+    fn record(&self, entries: &[LedgerEntry]) {
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(state) = guard.as_mut() {
+                for entry in entries.iter().filter(|entry| entry.session_id == self.session) {
+                    state.observe(entry);
+                }
+            }
+        }
+    }
+
+    fn record_empty_round(&self, session: &str, turn: &str) {
+        if session != self.session {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(state) = guard.as_mut() {
+                state.advance(session, turn, None);
+            }
+        }
+    }
+
+    fn observed_turn(&self, session: &str, turn: &str) -> Option<TurnActivity> {
+        self.observed_turn_snapshot(session, turn).map(|row| row.0)
+    }
+
+    fn observed_turn_revision(&self, session: &str, turn: &str) -> Option<std::num::NonZeroU64> {
+        self.observed_turn_snapshot(session, turn).map(|row| row.1)
+    }
+
+    fn observed_turn_snapshot(
+        &self, session: &str, turn: &str,
+    ) -> Option<(TurnActivity, std::num::NonZeroU64)> {
+        if session != self.session {
+            return None;
+        }
+        self.state.try_lock().ok()?.as_ref()?.snapshot(session, turn)
+    }
 }
 
 impl FileLedger {
@@ -156,7 +341,7 @@ impl FileLedger {
         Ok(Self {
             dir: dir.to_path_buf(),
             max_bytes: max_bytes.max(1024),
-            file: Mutex::new(None),
+            state: Mutex::new(FileState::default()),
         })
     }
 
@@ -165,12 +350,33 @@ impl FileLedger {
     }
 
     fn append(&self, entries: &[LedgerEntry]) -> std::io::Result<()> {
-        let mut guard = self
-            .file
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| std::io::Error::other("ledger lock poisoned"))?;
-        if guard.is_none() {
-            *guard = Some(
+        let result = self.append_batch(&mut state.file, entries);
+        match result {
+            Ok(()) => {
+                for entry in entries {
+                    state.observation.observe(entry);
+                }
+            }
+            Err(_) => {
+                // A partial/failed append may have invalidated the counts.
+                // Discard the projection instead of claiming complete activity.
+                state.observation.recent.clear();
+            }
+        }
+        result
+    }
+
+    fn append_batch(
+        &self,
+        file: &mut Option<File>,
+        entries: &[LedgerEntry],
+    ) -> std::io::Result<()> {
+        if file.is_none() {
+            *file = Some(
                 OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -183,10 +389,10 @@ impl FileLedger {
             text.push_str(&line);
             text.push('\n');
         }
-        if let Some(file) = guard.as_mut() {
-            file.write_all(text.as_bytes())?;
-            if file.metadata()?.len() > self.max_bytes {
-                *guard = None;
+        if let Some(handle) = file.as_mut() {
+            handle.write_all(text.as_bytes())?;
+            if handle.metadata()?.len() > self.max_bytes {
+                *file = None;
                 std::fs::rename(self.active(), self.dir.join(LEDGER_ROTATED))?;
             }
         }
@@ -202,6 +408,30 @@ impl LedgerSink for FileLedger {
         // A broken ledger must never break a turn.
         let _ = self.append(entries);
     }
+
+    fn record_empty_round(&self, session: &str, turn: &str) {
+        // No fragment to persist and no synthetic JSON line. This observation
+        // belongs only to the current process, just like the live sequence.
+        if let Ok(mut state) = self.state.lock() {
+            state.observation.advance(session, turn, None);
+        }
+    }
+
+    fn observed_turn(&self, session_id: &str, turn_id: &str) -> Option<TurnActivity> {
+        self.observed_turn_snapshot(session_id, turn_id).map(|row| row.0)
+    }
+
+    fn observed_turn_revision(&self, session: &str, turn: &str) -> Option<std::num::NonZeroU64> {
+        self.observed_turn_snapshot(session, turn).map(|row| row.1)
+    }
+
+    fn observed_turn_snapshot(
+        &self, session: &str, turn: &str,
+    ) -> Option<(TurnActivity, std::num::NonZeroU64)> {
+        // Do not block an interactive caller behind file writes.
+        let state = self.state.try_lock().ok()?;
+        state.observation.snapshot(session, turn)
+    }
 }
 
 #[cfg(test)]
@@ -213,6 +443,121 @@ mod tests {
 
     fn entry(kind: LedgerKind, label: &str) -> LedgerEntry {
         LedgerEntry::new("s1", "t1", kind, label)
+    }
+
+    #[test]
+    fn ephemeral_root_observes_only_own_session_and_seals_on_close() {
+        let ledger = EphemeralRootLedger::new("s1");
+        assert_eq!(ledger.observed_turn_snapshot("s1", "t1"), None);
+        ledger.record(&[
+            entry(LedgerKind::Offered, "private-a"),
+            LedgerEntry::new("other-session", "t1", LedgerKind::Used, "private-b"),
+            entry(LedgerKind::Omitted, "private-c"),
+        ]);
+        let first = ledger.observed_turn_snapshot("s1", "t1");
+        assert_eq!(first.map(|row| row.0), Some(TurnActivity {
+            offered_records: 1, omitted_records: 1, used_records: 0,
+        }));
+        assert_eq!(ledger.observed_turn_snapshot("other-session", "t1"), None);
+        for n in 0..MAX_OBSERVED_TURNS {
+            ledger.record(&[LedgerEntry::new("s1", format!("turn-{n}"), LedgerKind::Used, "label")]);
+        }
+        assert_eq!(ledger.observed_turn_snapshot("s1", "t1"), None);
+        ledger.record(&[entry(LedgerKind::Offered, "private-a")]);
+        assert!(ledger.observed_turn_revision("s1", "t1") > first.map(|row| row.1));
+        ledger.close();
+        ledger.record(&[entry(LedgerKind::Used, "late")]);
+        assert_eq!(ledger.observed_turn_snapshot("s1", "t1"), None);
+    }
+
+    #[test]
+    fn native_activity_is_exact_scoped_and_only_observed() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ledger = FileLedger::open(dir.path(), DEFAULT_MAX_BYTES).map_err(ctx("open"))?;
+        ledger.record(&[
+            entry(LedgerKind::Offered, "private-a"),
+            LedgerEntry::new("other-session", "t1", LedgerKind::Used, "private-b"),
+            LedgerEntry::new("s1", "other-turn", LedgerKind::Omitted, "private-c"),
+            entry(LedgerKind::Omitted, "private-d"),
+        ]);
+        ledger.record(&[entry(LedgerKind::Used, "private-a")]);
+        assert_eq!(
+            ledger.observed_turn("s1", "t1"),
+            Some(TurnActivity {
+                offered_records: 1,
+                omitted_records: 1,
+                used_records: 1
+            })
+        );
+        assert_eq!(ledger.observed_turn("missing", "t1"), None);
+        // Current-process-only observations are not silently reconstructed
+        // from unbound or rotated historical records.
+        let reopened = FileLedger::open(dir.path(), DEFAULT_MAX_BYTES).map_err(ctx("reopen"))?;
+        assert_eq!(reopened.observed_turn("s1", "t1"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn native_activity_does_not_claim_failed_writes() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ledger = FileLedger::open(dir.path(), DEFAULT_MAX_BYTES).map_err(ctx("open"))?;
+        std::fs::create_dir(dir.path().join(LEDGER_FILE)).map_err(ctx("block file"))?;
+        ledger.record(&[entry(LedgerKind::Used, "not-persisted")]);
+        assert_eq!(ledger.observed_turn("s1", "t1"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn turn_revision_cannot_repeat_after_eviction_or_count_replay() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ledger = FileLedger::open(dir.path(), DEFAULT_MAX_BYTES).map_err(ctx("open"))?;
+        let revision = || ledger.observed_turn_revision("s1", "t1");
+        assert_eq!(revision(), None);
+        ledger.record(&[entry(LedgerKind::Used, "same")]);
+        let first = revision();
+        let initial = ledger.observed_turn_snapshot("s1", "t1");
+        assert_eq!(initial.map(|row| row.1), first);
+        assert!(first.is_some());
+        for i in 0..MAX_OBSERVED_TURNS {
+            ledger.record(&[LedgerEntry::new(
+                "other",
+                &format!("turn-{i}"),
+                LedgerKind::Used,
+                "other",
+            )]);
+            if i == 0 {
+                assert_eq!(revision(), first);
+            }
+        }
+        assert_eq!(revision(), None);
+        ledger.record(&[entry(LedgerKind::Used, "same")]);
+        assert!(revision() > first);
+        let replay = ledger.observed_turn_snapshot("s1", "t1");
+        assert_eq!(replay.map(|row| row.0), initial.map(|row| row.0));
+        assert_ne!(replay, initial);
+        Ok(())
+    }
+
+    #[test]
+    fn native_activity_recent_index_is_bounded() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ledger = FileLedger::open(dir.path(), DEFAULT_MAX_BYTES).map_err(ctx("open"))?;
+        ledger.record(&[entry(LedgerKind::Offered, "first")]);
+        for n in 0..MAX_OBSERVED_TURNS {
+            ledger.record(&[LedgerEntry::new(
+                "s1",
+                format!("turn-{n}"),
+                LedgerKind::Used,
+                "a",
+            )]);
+        }
+        assert_eq!(ledger.observed_turn("s1", "t1"), None);
+        assert!(
+            ledger
+                .observed_turn("s1", &format!("turn-{}", MAX_OBSERVED_TURNS - 1))
+                .is_some()
+        );
+        Ok(())
     }
 
     #[test]

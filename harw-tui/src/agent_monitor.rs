@@ -1998,7 +1998,7 @@ fn grant_head(right: &GrantSummary) -> String {
 }
 
 /// Was ein eigenes befristetes Recht umfasst. Leere Listen fallen weg, außer
-/// bei den Workern: dort heißt leer „jeder, den der Agent starten darf“.
+/// bei den Workern bedeutet eine leere Liste, dass keine Zuweisung belegt ist.
 fn grant_details(right: &GrantSummary) -> String {
     let workers = grant_names(
         "agents.grant_workers",
@@ -2006,7 +2006,7 @@ fn grant_details(right: &GrantSummary) -> String {
         right.workers.iter().cloned(),
     )
     .unwrap_or_else(|| {
-        crate::i18n::tr("agents.grant_any_worker", "any worker it may start").to_owned()
+        crate::i18n::tr("agents.grant_no_worker", "no verified workers").to_owned()
     });
     [
         // Die Kennung ordnet die Zeile zu, wenn der Agent mehrere Rechte hat.
@@ -3867,7 +3867,7 @@ mod tests {
         let shown = grants_screen(vec![right(None, None)], Vec::new())?;
         assert!(shown.contains("until the run ends"), "{shown}");
         assert!(shown.contains("any number of starts"), "{shown}");
-        assert!(shown.contains("any worker it may start"), "{shown}");
+        assert!(shown.contains("no verified workers"), "{shown}");
         assert!(shown.contains("tools: shell.exec"), "{shown}");
         assert!(shown.contains("permissions: ExecuteProcess"), "{shown}");
         assert!(!shown.contains("0 min"), "{shown}");

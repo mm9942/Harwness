@@ -382,7 +382,7 @@ fn format_grants(view: &harw_extension_api::GrantView) -> String {
             }
         ));
         let workers = if right.workers.is_empty() {
-            "jeder, den er starten darf".to_owned()
+            "keine bestätigten Worker".to_owned()
         } else {
             names(&right.workers)
         };
@@ -953,6 +953,9 @@ fn roster_skip_text(reason: harw_registry_defaults::roster::RosterSkipReason) ->
         RosterSkipReason::BuiltInName => {
             "der Name gehört einer eingebauten Rolle oder Basis".to_owned()
         }
+        RosterSkipReason::LaunchContractUnavailable => {
+            "der Startpfad kann die verlangte Isolation nicht durchsetzen".to_owned()
+        }
         RosterSkipReason::DuplicateName => {
             "eine Definition mit kleinerer ID trägt den Namen schon".to_owned()
         }
@@ -1515,7 +1518,7 @@ mod tests {
         let mut everywhere = right(None, None);
         everywhere.workers.clear();
         let unlimited = super::format_grants(&view(everywhere));
-        assert!(unlimited.contains("  Worker: jeder, den er starten darf"));
+        assert!(unlimited.contains("  Worker: keine bestätigten Worker"));
         assert!(unlimited.contains("  übrige Starts: beliebig viele, bis der Lauf endet"));
         assert!(unlimited.contains("  übrige Zeit: bis der Lauf endet"));
         assert!(!unlimited.contains('0'), "{unlimited}");

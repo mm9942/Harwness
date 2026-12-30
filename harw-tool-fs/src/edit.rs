@@ -14,8 +14,8 @@
 //!   Workspace-Wurzel geöffnet; ein Symlink am Ziel wird nicht verfolgt,
 //!   sondern abgelehnt (die Datei muss eine vorhandene reguläre Datei sein).
 //! - Größenobergrenze [`MAX_EDIT_FILE_BYTES`] für Ausgangs- und Ergebnisdatei.
-//! - Geschrieben wird atomar über [`harw_fsutil::write_atomic`] in das
-//!   geöffnete Elternverzeichnis (`/proc/self/fd/<fd>`); die Rechte-Bits der
+//! - Geschrieben wird atomar über [`harw_fsutil::write_atomic_at_checked`] in das
+//!   geöffnete Elternverzeichnis; die Rechte-Bits der
 //!   vorhandenen Datei bleiben erhalten.
 //!
 //! # Ergebnis
@@ -37,16 +37,14 @@
 use crate::error::FsToolError;
 use crate::symlink::resolve_for_write;
 use crate::tree::{MAX_SCAN_FILE_BYTES, Workspace, normalize_relative, open_file_in, read_bounded};
-use crate::write::protected_component;
+use crate::write::{protected_component, publish_workspace_file};
 use harw_authority::Permission;
-use harw_fsutil::{AtomicWriteOptions, write_atomic};
 use harw_tools::{
     ToolCall, ToolOutput,
     error::ToolsError,
     executor::{ToolExecutionContext, ToolExecutor, ToolExecutorFuture},
 };
 use serde::Deserialize;
-use std::os::unix::fs::PermissionsExt;
 
 /// Größenobergrenze (Bytes) für die zu bearbeitende Datei und ihr Ergebnis.
 ///
@@ -200,7 +198,7 @@ impl FsEditExecutor {
         };
 
         // Elternverzeichnis und Zieldatei symlinkfrei öffnen.
-        let workspace = match Workspace::open(ctx.sandbox().workspace().canonical_root()) {
+        let workspace = match Workspace::open_strict(ctx.sandbox().workspace().canonical_root()) {
             Ok(workspace) => workspace,
             Err(err) => return Ok(ToolOutput::error(FsToolError::Io(err).to_string())),
         };
@@ -223,8 +221,8 @@ impl FsEditExecutor {
                 )));
             }
         };
-        let mode = match file.metadata() {
-            Ok(meta) => meta.permissions().mode() & 0o777,
+        let expected = match file.metadata() {
+            Ok(meta) => meta,
             Err(err) => return Ok(ToolOutput::error(FsToolError::Io(err).to_string())),
         };
         let bytes = match read_bounded(&file, MAX_EDIT_FILE_BYTES) {
@@ -238,7 +236,6 @@ impl FsEditExecutor {
             }
             Err(err) => return Ok(ToolOutput::error(FsToolError::Io(err).to_string())),
         };
-        drop(file);
         let content = match String::from_utf8(bytes) {
             Ok(content) => content,
             Err(_) => {
@@ -279,13 +276,8 @@ impl FsEditExecutor {
             )));
         }
 
-        // Solange `parent` offen ist, bezeichnet dieser Pfad genau das geöffnete
-        // Verzeichnis (`/proc/self/fd/<fd>`).
-        let target = workspace.dir_path(&parent, parent_rel).join(name);
-        if let Err(err) = write_atomic(
-            &target,
-            updated.as_bytes(),
-            AtomicWriteOptions::with_mode(mode),
+        if let Err(err) = publish_workspace_file(
+            ctx, &relative, &parent, Some(&expected), updated.as_bytes(),
         ) {
             return Ok(ToolOutput::error(FsToolError::Io(err).to_string()));
         }
@@ -397,6 +389,25 @@ mod tests {
     use super::*;
     use crate::test_support::{Fixture, SECRET, TestError, TestResult, call, render};
     use std::fs;
+
+    #[test]
+    fn cancelled_edit_leaves_the_preimage_untouched() -> TestResult {
+        use harw_types::cancel::{CancelReason, CancelToken};
+
+        let fixture = Fixture::new()?;
+        let path = fixture.ws.join("source");
+        fs::write(&path, "before")?;
+        let stop = CancelToken::new();
+        let context = fixture.ctx(vec![Permission::WriteWorkspace])?.with_cancel(stop.child());
+        stop.cancel(CancelReason::User);
+        let request = call("fs.edit", serde_json::json!({
+            "path": "source", "old_string": "before", "new_string": "after"
+        }));
+        let error = expect_error(FsEditExecutor.edit_file(&context, &request)?)?;
+        assert!(error.contains("cancelled"));
+        assert_eq!(fs::read_to_string(path)?, "before");
+        Ok(())
+    }
 
     /// Führt `fs.edit` mit `args` in einem Workspace mit `WriteWorkspace` aus.
     fn run(fixture: &Fixture, args: serde_json::Value) -> TestResult<ToolOutput> {

@@ -490,6 +490,38 @@ pub struct GoalEvent {
 /// # Concurrency
 /// `Send + Sync` — Implementierungen müssen thread-sicher sein.
 pub trait GoalStore: Send + Sync {
+    /// Optional anonymous history projection through this exact store.
+    /// No default path reopen, generic history fallback, or authorization.
+    /// The caller must supply an already authorized, still-live selection.
+    /// The callback must not re-enter this store or acquire its mutation lock.
+    #[cfg(unix)]
+    fn observe_local_history(&self,_selection:crate::goal_history_density::GoalHistorySelection<'_>,
+        _limits:crate::goal_history_density::GoalHistoryLimits,_live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalHistoryObservation,crate::goal_history_density::GoalHistoryRefusal> {
+        Err(crate::goal_history_density::GoalHistoryRefusal::Unavailable)
+    }
+
+    /// Same owner and scope, with a pre-existing, non-resettable source
+    /// byte allowance. Unsupported implementations retire it; no fallback
+    /// to the ordinary unaccounted store interface.
+    #[cfg(unix)]
+    fn observe_local_history_with_budget(&self,_selection:crate::goal_history_density::GoalHistorySelection<'_>,
+        _limits:crate::goal_history_density::GoalHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,_live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalHistoryObservation,crate::goal_history_density::GoalHistoryRefusal> {
+        budget.retire();
+        Err(crate::goal_history_density::GoalHistoryRefusal::Unavailable)
+    }
+
+    /// Read the actual current object and its validated source commitment
+    /// under the same retained store owner and original byte allowance.
+    #[cfg(unix)]
+    fn observe_current_with_budget(&self,_selection:crate::goal_history_density::GoalCurrentSelection<'_>,
+        _limits:crate::goal_history_density::GoalHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,_live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalCurrentSource,crate::goal_history_density::GoalHistoryRefusal> {
+        budget.retire();
+        Err(crate::goal_history_density::GoalHistoryRefusal::Unavailable)
+    }
+
     /// Gibt das aktuelle Goal zurück.
     ///
     /// # Errors
@@ -694,6 +726,173 @@ fn validate_terms(id: &GoalId, constraints: &[Constraint]) -> PlanResult<()> {
     Ok(())
 }
 
+/// Runtime-owned binding of one complete observation to its input revision.
+/// The sealed snapshot contains this marker after all the referenced items.
+/// It carries no authority independent of the store event and actor.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Observation {
+    pub(crate) revision: u64,
+    pub(crate) count: usize,
+    work: String,
+    epoch: u64,
+    scope: harw_types::ContentDigest,
+}
+
+impl Observation {
+    pub(crate) fn marker(&self, goal: &Goal, items: &[EvidenceRef]) -> PlanResult<EvidenceRef> {
+        if self.epoch == 0 || self.work.trim().is_empty() || self.count == 0 || self.count != items.len()
+            || self.revision == 0 || items.iter().any(|e| e.actor != "runtime:work-driver"
+                || e.digest.is_none() || e.kind == EvidenceKind::Job || e.locator.trim().is_empty())
+        {
+            return Err(PlanError::StoreContended);
+        }
+        let material = serde_json::to_vec(&(
+            "harw.verification/v1", self, &goal.id, &goal.tenant, &goal.plan_id,
+            &goal.plan_revision, &goal.statement, &goal.acceptance_criteria, &goal.invariants,
+            &goal.constraints, &goal.non_goals, &goal.open_questions, items,
+        ))?;
+        Ok(EvidenceRef {
+            kind: EvidenceKind::Job,
+            locator: format!("verification/v1/{}", serde_json::to_string(self)?),
+            actor: "runtime:work-driver".into(),
+            attached_at: items[0].attached_at,
+            digest: Some(harw_types::ContentDigest::of(&material)),
+        })
+    }
+}
+
+/// Seal a single checked execution including typed expected exits and inputs.
+///
+/// # Errors
+/// Returns an error for unbound or incomplete observations.
+pub fn verification_marker(
+    goal: &Goal, work: &str, epoch: u64, scope: harw_types::ContentDigest, items: &[EvidenceRef],
+) -> PlanResult<EvidenceRef> {
+    Observation {
+        revision: goal.revision, count: items.len(), work: work.to_owned(), epoch, scope,
+    }.marker(goal, items)
+}
+
+/// Exact verified batch at the end of a goal revision. Later human
+/// attestations may follow it, but cannot fill in missing machine receipts.
+pub struct VerifiedBatch<'a> {
+    /// Job identity held by the runtime when the verifier ran.
+    pub work: String,
+    /// Fencing epoch of the attempt, not of an earlier attempt.
+    pub epoch: u64,
+    /// Immutable job admission commitment.
+    pub scope: harw_types::ContentDigest,
+    /// Goal revision at which the final batch marker was committed.
+    pub revision: u64,
+    /// Marker that the terminal job must return.
+    pub marker: &'a EvidenceRef,
+    /// Ordered observations preceding the marker.
+    pub items: &'a [EvidenceRef],
+}
+
+/// Look up the latest complete batch without treating it as job success.
+///
+/// # Errors
+/// Rejects missing or inconsistent markers, detached items and revision drift.
+pub fn verified_batch(goal: &Goal) -> PlanResult<VerifiedBatch<'_>> {
+    let (index, marker) = goal.evidence.iter().enumerate().rev()
+        .find(|(_, item)| item.kind != EvidenceKind::Manual || !item.actor.starts_with("human:"))
+        .ok_or(PlanError::StoreContended)?;
+    let payload = marker.locator.strip_prefix("verification/v1/").ok_or(PlanError::StoreContended)?;
+    let obs: Observation = serde_json::from_str(payload)?;
+    let start = index.checked_sub(obs.count).ok_or(PlanError::StoreContended)?;
+    let items = &goal.evidence[start..index];
+    let expected = obs.marker(goal, items)?;
+    let revision = goal.revision.checked_sub((goal.evidence.len() - index - 1) as u64)
+        .ok_or(PlanError::StoreContended)?;
+    if obs.revision.checked_add(obs.count as u64).and_then(|n| n.checked_add(1)) != Some(revision)
+        || marker.kind != expected.kind || marker.actor != expected.actor
+        || marker.locator != expected.locator || marker.digest != expected.digest
+        || marker.attached_at != expected.attached_at
+    {
+        return Err(PlanError::StoreContended);
+    }
+    Ok(VerifiedBatch {
+        work: obs.work, epoch: obs.epoch, scope: obs.scope, revision, marker, items,
+    })
+}
+
+impl VerifiedBatch<'_> {
+    /// Exact projection of this sealed batch in the WorkDriver terminal row.
+    #[must_use]
+    pub fn matches_result(&self, goal: &Goal, result: &serde_json::Value) -> bool {
+        result["source"] == "work-driver" && result["job_id"] == self.work
+            && result["goal_id"] == goal.id.as_str()
+            && result["goal_revision"].as_u64() == Some(self.revision)
+            && result["proposal"]["status"] == "achieved"
+            && serde_json::to_value(self.items).is_ok_and(|items| result["receipts"] == items)
+            && serde_json::to_value(self.marker).is_ok_and(|marker| result["verification"] == marker)
+    }
+}
+
+/// Canonical verification locator. The signed exit is terminated before
+/// the opaque command, so delimiters inside the command never alias an exit.
+/// The content digest still addresses the actual observed trace bytes.
+#[must_use]
+pub fn command_receipt_locator(cmd: &str, expect_exit: i32) -> String {
+    format!("verified-command/v1/{expect_exit}/{cmd}")
+}
+
+/// One invocation cannot simultaneously attest different expected exits.
+#[must_use]
+pub fn coherent_command_expectations<'a>(
+    steps: impl IntoIterator<Item = &'a VerificationStep>,
+) -> bool {
+    let mut exits = std::collections::BTreeMap::new();
+    steps.into_iter().all(|step| match step {
+        VerificationStep::Command { cmd, expect_exit } => !cmd.trim().is_empty()
+            && exits.insert(cmd, expect_exit).is_none_or(|old| old == expect_exit),
+        _ => true,
+    })
+}
+
+/// Check the evidence supplied by the guard owner for this revision. A
+/// coverage projection, a plan node and a model verdict cannot substitute for
+/// these receipts. The store additionally checks the contiguous event tail.
+#[must_use]
+pub fn completion_supported(goal: &Goal, receipts: &[EvidenceRef]) -> bool {
+    let mut manual = std::collections::BTreeSet::new();
+    let steps = goal.acceptance_criteria.iter().flat_map(|c| &c.verification)
+        .chain(goal.invariants.iter().flat_map(|i| &i.verification));
+    if !coherent_command_expectations(steps.clone()) || steps.into_iter().any(|step| {
+        matches!(step, VerificationStep::Manual { note } if !manual.insert(note))
+    }) {
+        return false;
+    }
+    let checked = |steps: &[VerificationStep]| {
+        !steps.is_empty() && steps.iter().all(|step| {
+            receipts.iter().any(|item| {
+                if item.digest.is_none() || item.locator.trim().is_empty() {
+                    return false;
+                }
+                let driver = item.actor == "runtime:work-driver";
+                match step {
+                    VerificationStep::Command { cmd, expect_exit } => driver
+                        && item.locator == command_receipt_locator(cmd, *expect_exit)
+                        && matches!(item.kind, EvidenceKind::CargoTest | EvidenceKind::Clippy | EvidenceKind::VerifiedCommand),
+                    VerificationStep::Artifact { path } => driver && item.locator == *path
+                        && item.kind == EvidenceKind::Diff,
+                    VerificationStep::Manual { note } => item.kind == EvidenceKind::Manual
+                        && item.locator == *note
+                        && item.actor.strip_prefix("human:").is_some_and(|id| !id.trim().is_empty()),
+                    VerificationStep::TraceEvent { .. } | VerificationStep::CollectSources { .. } => false,
+                }
+            })
+        })
+    };
+    goal.status == GoalStatus::Active
+        && !goal.acceptance_criteria.is_empty()
+        && goal.open_questions.is_empty()
+        && goal.acceptance_criteria.iter().all(|c| checked(&c.verification))
+        && goal.invariants.iter().all(|i| checked(&i.verification))
+}
+
 /// Validiert eine Goal-Aktion (rein).
 ///
 /// # Description
@@ -701,11 +900,9 @@ fn validate_terms(id: &GoalId, constraints: &[Constraint]) -> PlanResult<()> {
 /// - Status-Matrix: `Draft`→`Active`|`Abandoned`; `Active`→`Blocked`|`Achieved`|
 ///   `Abandoned`|`Superseded`; `Blocked`→`Active`|`Abandoned`|`Superseded`;
 ///   `Achieved`/`Abandoned`/`Superseded` terminal.
-/// - `Achieved` verlangt mindestens ein Akzeptanzkriterium (die vollständige
-///   "alle Kriterien belegt"-Prüfung erfordert einen [`GoalReport`] und liegt beim
-///   Aufrufer, siehe [`evaluate_goal`]).
-/// - `Achieved`/`Abandoned` sind nur mit einem `actor` erlaubt, der nicht mit
-///   `"model:"` beginnt — sonst [`PlanError::ActorNotAuthorized`].
+/// - `Achieved` verlangt einen menschlichen Akteur und Belege für alle
+///   Kriterien und Invarianten. Der Store prüft den aktuellen Ereignisverlauf.
+/// - `Abandoned` darf kein Modell veranlassen.
 /// - `Refine`/`Condense` können `invariants` gar nicht berühren und `Condense` auch
 ///   `acceptance_criteria` nicht (durch die Typen [`GoalPatch`] und
 ///   [`GoalAction::Condense`] garantiert).
@@ -737,8 +934,18 @@ pub fn validate_goal_action(
     action: &GoalAction,
     actor: &str,
 ) -> PlanResult<()> {
+    if let Some(current) = goal
+        && matches!(current.status, GoalStatus::Achieved | GoalStatus::Abandoned | GoalStatus::Superseded)
+        && !matches!(action, GoalAction::Inspect)
+        && !matches!(action, GoalAction::Set { goal: next } if next.id != current.id)
+    {
+        return Err(PlanError::GoalTransitionReserved { status: "Terminal goal is immutable".into() });
+    }
     match action {
         GoalAction::Set { goal: new_goal } => {
+            if new_goal.status == GoalStatus::Achieved {
+                return Err(PlanError::GoalTransitionReserved { status: "Set cannot bypass achievement review".into() });
+            }
             if new_goal.statement.trim().is_empty() {
                 return Err(PlanError::InvalidId {
                     field: "statement",
@@ -755,7 +962,16 @@ pub fn validate_goal_action(
                 *status,
                 current.acceptance_criteria.len(),
                 actor,
-            )
+            )?;
+            if *status == GoalStatus::Achieved {
+                if !actor.strip_prefix("human:").is_some_and(|id| !id.trim().is_empty()) {
+                    return Err(PlanError::ActorNotAuthorized { action: "Goal::Achieved".into(), actor: actor.into() });
+                }
+                if !completion_supported(current, &current.evidence) {
+                    return Err(PlanError::GoalTransitionReserved { status: "Achievement needs current evidence for every criterion and invariant".into() });
+                }
+            }
+            Ok(())
         }
 
         GoalAction::Refine { patch } => {
@@ -861,7 +1077,7 @@ pub fn apply_goal_action(goal: &mut Goal, action: &GoalAction, now: OffsetDateTi
 /// Evidenz-Einträge belegt wird.
 ///
 /// Zuordnung (Design-Doc §5): `Command` → Evidenz mit `kind` [`EvidenceKind::CargoTest`]
-/// oder [`EvidenceKind::Clippy`] und `locator == cmd`; `Artifact` → Evidenz mit `kind`
+/// oder [`EvidenceKind::Clippy`] oder [`EvidenceKind::VerifiedCommand`] und passendem [`command_receipt_locator`]. `Artifact` → Evidenz mit `kind`
 /// [`EvidenceKind::Diff`] oder [`EvidenceKind::Job`] und `locator == path`;
 /// `TraceEvent` → Evidenz mit `kind == `[`EvidenceKind::TraceSpan`] und
 /// `locator == name`; `Manual` → Evidenz mit `kind == `[`EvidenceKind::Manual`] und
@@ -870,9 +1086,14 @@ pub fn apply_goal_action(goal: &mut Goal, action: &GoalAction, now: OffsetDateTi
 fn verification_satisfied_by(step: &VerificationStep, evidence: &[&EvidenceRef]) -> bool {
     match step {
         VerificationStep::CollectSources { .. } => false,
-        VerificationStep::Command { cmd, .. } => evidence.iter().any(|e| {
-            matches!(e.kind, EvidenceKind::CargoTest | EvidenceKind::Clippy) && &e.locator == cmd
-        }),
+        VerificationStep::Command { cmd, expect_exit } => {
+            let expected = command_receipt_locator(cmd, *expect_exit);
+            evidence.iter().any(|e| {
+                matches!(e.kind, EvidenceKind::CargoTest | EvidenceKind::Clippy | EvidenceKind::VerifiedCommand)
+                    && e.actor == "runtime:work-driver" && e.digest.is_some()
+                    && e.locator == expected
+            })
+        }
         VerificationStep::Artifact { path } => evidence.iter().any(|e| {
             matches!(e.kind, EvidenceKind::Diff | EvidenceKind::Job) && &e.locator == path
         }),
@@ -1127,7 +1348,6 @@ mod tests {
             (GoalStatus::Draft, GoalStatus::Active),
             (GoalStatus::Draft, GoalStatus::Abandoned),
             (GoalStatus::Active, GoalStatus::Blocked),
-            (GoalStatus::Active, GoalStatus::Achieved),
             (GoalStatus::Active, GoalStatus::Abandoned),
             (GoalStatus::Active, GoalStatus::Superseded),
             (GoalStatus::Blocked, GoalStatus::Active),
@@ -1170,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_goal_action_achieved_reserved_for_model_actor_ok_for_human() {
+    fn achievement_requires_human_and_bound_receipts() {
         let goal = make_goal(GoalStatus::Active);
         let action = GoalAction::SetStatus {
             status: GoalStatus::Achieved,
@@ -1186,7 +1406,20 @@ mod tests {
             validate_goal_action(Some(&goal), &action, "model:gpt"),
             Err(PlanError::ActorNotAuthorized { .. })
         ));
+        assert!(validate_goal_action(Some(&goal), &action, "human:alice").is_err());
+        let mut goal = goal;
+        goal.acceptance_criteria[0].verification = vec![VerificationStep::Manual { note: "review".into() }];
+        goal.evidence.push(EvidenceRef {
+            kind: EvidenceKind::Manual, locator: "review".into(), actor: "human:alice".into(),
+            attached_at: OffsetDateTime::UNIX_EPOCH, digest: Some(harw_types::ContentDigest::of(b"review")),
+        });
         assert!(validate_goal_action(Some(&goal), &action, "human:alice").is_ok());
+        assert!(validate_goal_action(Some(&goal), &action, "runtime:work-driver").is_err());
+        goal.evidence[0].digest = None;
+        assert!(validate_goal_action(Some(&goal), &action, "human:alice").is_err());
+        goal.status = GoalStatus::Achieved;
+        assert!(validate_goal_action(Some(&goal), &GoalAction::Refine { patch: GoalPatch::default() }, "human:alice").is_err());
+        assert!(validate_goal_action(None, &GoalAction::Set { goal }, "human:alice").is_err());
     }
 
     #[test]
@@ -1216,6 +1449,32 @@ mod tests {
     }
 
     #[test]
+    fn a_command_receipt_cannot_prove_a_different_exit() {
+        let mut goal = make_goal(GoalStatus::Active);
+        let command = |expect_exit| VerificationStep::Command { cmd: "check /7/report".into(), expect_exit };
+        goal.acceptance_criteria[0].verification = vec![command(7)];
+        goal.evidence.push(EvidenceRef {
+            kind: EvidenceKind::VerifiedCommand,
+            locator: command_receipt_locator("check /7/report", 7),
+            actor: "runtime:work-driver".into(), attached_at: OffsetDateTime::UNIX_EPOCH,
+            digest: Some(harw_types::ContentDigest::of(b"trace")),
+        });
+        assert!(completion_supported(&goal, &goal.evidence));
+        goal.acceptance_criteria[0].verification = vec![command(0)];
+        assert!(!completion_supported(&goal, &goal.evidence));
+        assert_eq!(evaluate_goal_with_evidence(&goal, None).criteria_open, vec![0]);
+        goal.evidence[0].locator = "check /7/report".into();
+        assert!(!completion_supported(&goal, &goal.evidence));
+        goal.evidence[0].locator = command_receipt_locator("check /7/report", 0);
+        assert!(completion_supported(&goal, &goal.evidence));
+        goal.invariants.push(Invariant {
+            id: "exit".into(), statement: "Different expectation".into(),
+            verification: vec![command(7)],
+        });
+        assert!(!completion_supported(&goal, &goal.evidence));
+    }
+
+    #[test]
     fn test_evaluate_goal_coverage_half_when_one_of_two_criteria_met() {
         let mut goal = make_goal(GoalStatus::Active);
         goal.acceptance_criteria = vec![
@@ -1237,10 +1496,10 @@ mod tests {
         let mut node = make_node("t1", PlanNodeStatus::Completed);
         node.evidence = vec![EvidenceRef {
             kind: EvidenceKind::CargoTest,
-            locator: "cargo test".to_owned(),
+            locator: command_receipt_locator("cargo test", 0),
             attached_at: OffsetDateTime::UNIX_EPOCH,
-            actor: "ci".to_owned(),
-            digest: None,
+            actor: "runtime:work-driver".to_owned(),
+            digest: Some(harw_types::ContentDigest::of(b"trace")),
         }];
         let plan = make_plan(vec![node]);
 

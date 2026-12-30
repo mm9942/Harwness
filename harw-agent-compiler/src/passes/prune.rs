@@ -21,8 +21,7 @@ use crate::unit::CompileUnit;
 ///   from agents that cannot start anything: workers and orchestrators
 ///   without delegation targets or child orchestrators.
 /// - A handoff `transfer_to_<x>` is dropped unless `<x>` is a delegation
-///   target or child orchestrator (the root orchestrator keeps its handoffs:
-///   its targets come from the built-in organization).
+///   target or child orchestrator in this artifact, including at the root.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PruneUnusedTools;
 
@@ -40,8 +39,10 @@ impl Pass for PruneUnusedTools {
             .map(|(name, _)| name)
             .collect();
         let role = unit.ir.role;
-        let is_root = role == AgentRoleId::RootOrchestrator;
-        let can_spawn = is_root || (role == AgentRoleId::ChildOrchestrator && !children.is_empty());
+        let can_spawn = !children.is_empty() && matches!(
+            role,
+            AgentRoleId::RootOrchestrator | AgentRoleId::ChildOrchestrator | AgentRoleId::UserInterface
+        );
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut kept: Vec<String> = Vec::new();
         let mut pruned: Vec<(String, String)> = Vec::new();
@@ -51,8 +52,7 @@ impl Pass for PruneUnusedTools {
             }
             let reason = if defaults.spawn_tools().contains(&tool.as_str()) && !can_spawn {
                 Some("the agent can start no child agent".to_owned())
-            } else if !is_root
-                && defaults.is_handoff_tool(tool)
+            } else if defaults.is_handoff_tool(tool)
                 && tool
                     .strip_prefix("transfer_to_")
                     .is_some_and(|target| !children.contains(target))

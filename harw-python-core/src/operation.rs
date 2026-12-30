@@ -54,6 +54,82 @@ impl OperationDescriptor {
     }
 }
 
+/// Implemented by each generated operation marker.
+pub trait ReviewOperation: 'static {
+    /// Resolve the marker's generated contract.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid declaration.
+    fn review_descriptor(&self) -> Result<OperationDescriptor, PyError>;
+}
+
+/// Host-side identity resolution for a *specific* operation. This is not an
+/// execution capability. An export implementation cannot stand in for a loader.
+///
+/// ```compile_fail,E0277
+/// use harw_python_core::{AdapterIdentity, ExportCsv, LoadCsv, ReviewAdapterFor};
+/// struct Exporter(AdapterIdentity);
+/// impl ReviewAdapterFor<ExportCsv> for Exporter {
+///     fn identity(&self, _: ExportCsv) -> AdapterIdentity { self.0.clone() }
+/// }
+/// fn wrong(owner: &Exporter) {
+///     let _ = LoadCsv::register_adapter(owner);
+/// }
+/// ```
+///
+/// A partial provider also cannot be linked as a complete installation.
+///
+/// ```compile_fail,E0277
+/// use harw_python_core::{first_party_registrations, LoadCsv, ReviewAdapterFor};
+/// fn partial(owner: &impl ReviewAdapterFor<LoadCsv>) {
+///     let _ = first_party_registrations(owner);
+/// }
+/// ```
+pub trait ReviewAdapterFor<Operation: ReviewOperation> {
+    /// Identify the installed adapter code for this operation.
+    fn identity(&self, operation: Operation) -> crate::AdapterIdentity;
+}
+
+/// A registration can be obtained only through a typed host provider. Drafts
+/// cannot supply a descriptor and an unrelated identity as independent fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdapterRegistration {
+    marker: std::any::TypeId,
+    descriptor: OperationDescriptor,
+    identity: crate::AdapterIdentity,
+}
+
+impl AdapterRegistration {
+    /// Bind a provider to its declared operation before erasing its type.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid declaration.
+    pub fn bind<Operation: ReviewOperation>(
+        operation: Operation,
+        owner: &impl ReviewAdapterFor<Operation>,
+    ) -> Result<Self, PyError> {
+        Ok(Self {
+            marker: std::any::TypeId::of::<Operation>(),
+            descriptor: operation.review_descriptor()?,
+            identity: owner.identity(operation),
+        })
+    }
+
+    /// Match the actual Rust marker before comparing its wire contract.
+    /// A third-party declaration can duplicate a wire ID and schema.
+    /// The type ID stays process-local and never enters persistent identities.
+    #[must_use]
+    pub fn is_first_party(&self) -> bool {
+        first_party_descriptors_declares(self.marker)
+    }
+
+    /// Consume this typed registration for canonical catalog validation.
+    #[must_use]
+    pub fn into_parts(self) -> (OperationDescriptor, crate::AdapterIdentity) {
+        (self.descriptor, self.identity)
+    }
+}
+
 /// Descriptors by operation version.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Catalog(BTreeMap<OperationId, OperationDescriptor>);

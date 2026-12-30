@@ -23,6 +23,8 @@ pub struct MobileAppOwnerVisit {
     profile_id: String,
     #[cfg(feature = "paired-app-owner")]
     enrollment: std::sync::OnceLock<Arc<harw_app_paired_ffi::node::NodeEnrollment>>,
+    #[cfg(all(feature = "paired-app-owner", feature = "app-provider-management"))]
+    series_service: std::sync::OnceLock<Arc<paired::AppAttribution>>,
 }
 
 fn pinned_onion(state: &CoreState) -> Option<Arc<Link>> {
@@ -90,6 +92,8 @@ impl MobileCore {
             profile_id,
             #[cfg(feature = "paired-app-owner")]
             enrollment: std::sync::OnceLock::new(),
+            #[cfg(all(feature = "paired-app-owner", feature = "app-provider-management"))]
+            series_service: std::sync::OnceLock::new(),
         });
         drop(state);
         #[cfg(feature = "paired-app-owner")]
@@ -195,6 +199,8 @@ mod tests {
             profile_id: "synthetic".into(),
             #[cfg(feature = "paired-app-owner")]
             enrollment: std::sync::OnceLock::new(),
+            #[cfg(all(feature = "paired-app-owner", feature = "app-provider-management"))]
+            series_service: std::sync::OnceLock::new(),
         };
         let child = pin.stop.clone();
         pin.retire();

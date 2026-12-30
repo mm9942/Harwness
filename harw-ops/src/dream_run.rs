@@ -13,14 +13,14 @@
 //!    (Halter [`DREAM_JOB_HOLDER`]), damit kein Job-Worker ihn beansprucht.
 //!    Retry-Politik mit genau einem Versuch: läuft die Lease ab (Absturz),
 //!    endet der Job beim nächsten Reconcile terminal `Failed`.
-//! 4. **Eingaben**: der vom Aufrufer gebaute Transkript-Kontext plus
-//!    jüngste Diary-Einträge, Topics und Palace-Knoten, jeweils gedeckelt
-//!    ([`knowledge_context`]); alles als untrusted Kontext gerahmt.
+//! 4. **Eingaben**. Der vom Aufrufer freigegebene Transkript-Kontext
+//!    wird als untrusted gerahmt. Die lokale Operator-Vorschau
+//!    ([`knowledge_context`]) bleibt außerhalb des Modellturns.
 //! 5. **Modell**: ein [`DreamReasoner`] liefert eine Antwort nach dem
 //!    JSON-Vertrag ([`parse_dream_output`]); ist sie ungültig, gibt es
 //!    **genau einen** Reparatur-Turn ([`repair_prompt`], Vorbild
 //!    `harw_matrix_game::prompts::repair_prompt`). Scheitert auch der, wird
-//!    die erste Antwort als Fließtext-Bericht ohne Vorschläge abgelegt.
+//!    der Lauf ohne erfolgreichen Bericht beendet.
 //! 6. **Budget**: geschätzte Token und Wanduhr werden gegen
 //!    [`DreamSettings::budget_tokens`]/[`DreamSettings::max_wall`] gebucht;
 //!    eine Überschreitung bricht den Lauf ab, bevor ein Bericht entsteht.
@@ -28,14 +28,12 @@
 //!    Workbench-`prune_expired` und Palace-Veraltungskandidaten — letztere
 //!    nur als `maintenance`-Vorschläge, nie als Löschung. Davor und vor
 //!    Schritt 8 wird [`DreamReasoner::may_write`] gefragt.
-//! 8. **Bericht**: Markdown über `KnowledgeStore::write_dream_report` plus
-//!    strukturierte Seitendatei (`write_report_data`) mit allen Vorschlägen
-//!    im Status `pending`. Danach Job `Succeeded` bzw. `Failed` und
-//!    Zustand aktualisiert (auch ein Fehlschlag setzt `last_run_at`, damit
-//!    der Cooldown greift). Darf der Lauf nicht mehr schreiben, etwa weil
-//!    sein Projekt gelöscht wurde, scheitert er stattdessen ohne jede weitere
-//!    Spur: Laufmarkierung und Lease bleiben stehen und verfallen über
-//!    [`DreamSettings::running_stale_after`] bzw. den Lease-Ablauf.
+//! 8. **Bericht**. Vor dem Abschluss liegt nur der private Entwurf in der
+//!    Outbox. Erst der dauerhafte Jobabschluss gibt die Seitendatei und
+//!    zuletzt das sichtbare Markdown frei. Der nächste Lauf prüft eine
+//!    offene Outbox unter derselben Laufsperre. Er stellt die Projektion
+//!    eines bestätigten Jobs wieder her und verwirft abgebrochene Entwürfe.
+//!    Lokale Analysen ohne Ledger erlauben keine Übernahme per Review.
 //!
 //! Der Kern kennt weder Provider noch Transkript-Speicher: das Modell kommt
 //! über [`DreamReasoner`], der Transkript-Kontext als fertiger Text. Die
@@ -74,7 +72,7 @@ use harw_knowledge::diary::{self, DiaryTrigger};
 use harw_knowledge::dream::{
     DREAM_DATA_SCHEMA_VERSION, DreamProposal, DreamReport, DreamReportData, DreamRunStatus,
     DreamRunningMarker, DreamSchedulerState, DreamSuggestion, DreamSuggestionKind,
-    DreamSuggestionStatus, palace_stale_candidates, update_scheduler_state, write_report_data,
+    DreamSuggestionStatus, palace_stale_candidates, update_scheduler_state,
 };
 use harw_knowledge::index::KnowledgeIndex;
 use harw_knowledge::memory::palace::{TITLE_KEY, artifact_status};
@@ -83,6 +81,8 @@ use harw_session_store::{CompleteRequest, JobStore};
 use harw_types::{ApprovalActor, TenantId, WorkspaceId};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
+
+pub(crate) mod publication;
 
 /// Lease-Halter und Einreicher-Id der Traum-Jobs im Ledger.
 pub const DREAM_JOB_HOLDER: &str = "dream";
@@ -133,6 +133,29 @@ pub trait DreamReasoner: Send + Sync {
         label: &'a str,
         prompt: &'a str,
     ) -> DreamFuture<'a, Result<String, String>>;
+
+    /// Optional independently selected local observation contract. This
+    /// commitment is part of the actual Dream admission, not prompt text.
+    fn local_observation_contract(&self)->Option<harw_types::ContentDigest> { None }
+
+    /// May run only on a live admitted job with its exact contract. Default
+    /// introduces no source read, model execution or knowledge write.
+    fn observe_admitted<'a>(&'a self,_fence:&'a DreamExecutionFence<'_>)->DreamFuture<'a,Result<(),String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Optional live job fence for a reflection. Existing test/legacy
+    /// adapters may only check before and after; the runtime provider
+    /// cooperatively follows this actual fence during the turn.
+    fn reflect_fenced<'a>(&'a self,label:&'a str,prompt:&'a str,fence:&'a DreamExecutionFence<'_>)
+        ->DreamFuture<'a,Result<String,String>> {
+        Box::pin(async move {
+            fence.ensure_current()?;
+            let result=self.reflect(label,prompt).await;
+            fence.ensure_current()?;
+            result
+        })
+    }
 
     /// Ob der Lauf noch in seinen Speicher schreiben darf; [`run_dream`] fragt
     /// vor jedem Schreibabschnitt.
@@ -424,6 +447,8 @@ pub struct DreamRunOutcome {
     pub report_id: String,
     /// Pfad des Markdown-Berichts.
     pub report_path: PathBuf,
+    /// Digest of the original typed sidecar before any human decisions.
+    pub report_digest: harw_types::ContentDigest,
     /// Die geschriebene Seitendatei.
     pub data: DreamReportData,
     /// `true`, wenn die Modellantwort dem JSON-Vertrag entsprach.
@@ -465,20 +490,86 @@ impl fmt::Debug for DreamRunRequest<'_> {
     }
 }
 
+/// Read-only fence for an actual Dream admission, distinct from a
+/// user turn, WorkDriver claim or permission to expose private knowledge.
+/// Constructed by the actual Dream runner, never by a model argument.
+pub struct DreamExecutionFence<'a> {
+    ledger:Option<&'a LedgerJob<'a>>,
+    reasoner:&'a dyn DreamReasoner,
+    deadline:Instant,
+}
+impl DreamExecutionFence<'_> {
+    pub fn deadline(&self)->Instant { self.deadline }
+    pub fn ensure_current(&self)->Result<(),String> {
+        if Instant::now()>=self.deadline { return Err("Traum-Budget überschritten".into()); }
+        self.reasoner.may_write()?;
+        if let Some(job)=self.ledger { job.with_current(||())?; }
+        if Instant::now()>=self.deadline { return Err("Traum-Budget überschritten".into()); }
+        Ok(())
+    }
+    pub fn remaining(&self)->Result<Duration,String> {
+        self.ensure_current()?;
+        let left=self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err("Traum-Budget überschritten".into()); }
+        Ok(left)
+    }
+    /// Exact current JobStore instance, not a same-path substitute.
+    pub fn owns_jobs(&self,jobs:&JobStore)->bool {
+        self.ledger.is_some_and(|job|std::ptr::eq(job.jobs,jobs)) && self.ensure_current().is_ok()
+    }
+    pub fn observation_contract(&self)->Option<harw_types::ContentDigest> {
+        self.ensure_current().ok()?;
+        let row=&self.ledger?.admitted;
+        let contract=serde_json::from_value(row.input.get("local_observation")?.clone()).ok()?;
+        self.ensure_current().ok()?;
+        Some(contract)
+    }
+
+    /// One combined exact read fence for a selected local observer.
+    /// The actual stored admission is immutable inside LedgerJob; avoid
+    /// repeated independent store locks for owner, contract and binding.
+    pub fn checked_observation_for(&self,jobs:&JobStore,contract:harw_types::ContentDigest)
+        ->Option<harw_types::ContentDigest> {
+        let job=self.ledger?;
+        if !std::ptr::eq(job.jobs,jobs)
+            || serde_json::from_value::<harw_types::ContentDigest>(job.admitted.input.get("local_observation")?.clone()).ok()!=Some(contract) {
+            return None;
+        }
+        self.observation_binding()
+    }
+
+    /// Host-only job identity commitment. No endpoint lease secret or raw
+    /// prompt, diary, transcript or goal text is exposed by this interface.
+    pub fn observation_binding(&self)->Option<harw_types::ContentDigest> {
+        self.ensure_current().ok()?;
+        let job=self.ledger?;
+        let row=&job.admitted;
+        let digest=harw_types::ContentDigest::of_domain_stream("harw.dream.live-observation/v1",|writer|
+            serde_json::to_writer(writer,&(job.jobs.root(),&row.job.id,&row.scope,&row.input,
+                &row.job.budget,row.submitted_at,row.lease_epoch,row.revision))).ok()?;
+        self.ensure_current().ok()?;
+        Some(digest)
+    }
+}
+
 /// Führt einen Traumlauf aus (siehe Moduldoku).
 ///
 /// # Fehler
 /// - [`DreamRunError::Busy`], wenn ein anderer Lauf die Sperre hält.
 /// - [`DreamRunError::Failed`] bei Zustands-/Ledger-/Modell-/Budget- oder
-///   Schreibfehlern; der Job steht dann `Failed`, der Zustand trägt den
-///   Fehler. Ebenso, wenn [`DreamReasoner::may_write`] ablehnt; dann werden
-///   weder Job noch Zustand fortgeschrieben, vor dem ersten Schritt entsteht
-///   gar nichts.
+///   Schreibfehlern oder wenn [`DreamReasoner::may_write`] ablehnt. Nach
+///   einem bestätigten Ledger-Abschluss kann die Veröffentlichung noch
+///   ausstehen. In diesem Fall bleibt die Outbox zur Wiederaufnahme stehen.
 pub async fn run_dream(
     reasoner: &dyn DreamReasoner,
     request: DreamRunRequest<'_>,
 ) -> Result<DreamRunOutcome, DreamRunError> {
     reasoner.may_write().map_err(DreamRunError::Failed)?;
+    let observation_contract=reasoner.local_observation_contract();
+    if observation_contract.is_some_and(|digest|digest.as_bytes()==&[0;32])
+        || (observation_contract.is_some() && request.jobs.is_none()) {
+        return Err(DreamRunError::Failed("Lokale Traum-Beobachtung ohne gültige Ledger-Zulassung".into()));
+    }
     let lock_path = request.knowledge.root().join("dreams").join(".run.lock");
     let _run_lock = KnowledgeLock::acquire_with_timeout(&lock_path, RUN_LOCK_WAIT).map_err(
         |error| match &error {
@@ -489,6 +580,9 @@ pub async fn run_dream(
         },
     )?;
 
+    reasoner.may_write().map_err(DreamRunError::Failed)?;
+    publication::recover(&request).map_err(DreamRunError::Failed)?;
+    reasoner.may_write().map_err(DreamRunError::Failed)?;
     let work_id = allocate_work_id(request.knowledge, request.jobs, request.now);
     update_scheduler_state(request.knowledge, |state| {
         state.running = Some(DreamRunningMarker {
@@ -500,13 +594,22 @@ pub async fn run_dream(
     })
     .map_err(|error| DreamRunError::Failed(format!("Traum-Zustand nicht schreibbar: {error}")))?;
 
+    // Freeze once. Admission and reflection must see exactly the same bytes.
+    let started = Instant::now();
+    // The operator owns the diary and the index. Neither the scheduler
+    // nor a manual trigger transfers those read rights to the model. There
+    // is no admitted agent identity or per-source release on DreamRunRequest.
+    let prompt = dream_prompt(
+        request.trigger, request.transcript_context,
+        "(keine Freigabe privater Wissenseinträge für den Modellturn)\n",
+    );
     let ledger = match request.jobs {
-        Some(jobs) => match LedgerJob::admit(jobs, &work_id, &request) {
+        Some(jobs) => match LedgerJob::admit_with_observation(jobs,&work_id,&request,&prompt,observation_contract) {
             Ok(ledger) => Some(ledger),
             Err(error) => {
                 let message = format!("Traum-Job nicht im Ledger zulassbar: {error}");
                 if reasoner.may_write().is_ok() {
-                    finish_state(&request, &work_id, Err(&message), None);
+                    let _ = finish_state(&request, &work_id, Err(&message), None);
                 }
                 return Err(DreamRunError::Failed(message));
             }
@@ -514,61 +617,69 @@ pub async fn run_dream(
         None => None,
     };
 
-    let started = Instant::now();
-    let result = execute(reasoner, &request, &work_id, ledger.is_some()).await;
+    let result = execute(reasoner, &request, &work_id, ledger.as_ref(), &prompt, started).await;
     // Ein inzwischen gelöschtes Projekt bekommt weder Zustand noch
     // Ledger-Eintrag, und auch ein fertiger Bericht zählt nicht als Erfolg.
     if let Err(refusal) = reasoner.may_write() {
         tracing::warn!(work_id = %work_id, "dream.write_refused");
         return Err(DreamRunError::Failed(result.err().unwrap_or(refusal)));
     }
-    // Abschlusszeit relativ zu `request.now` (monotone Laufdauer), damit die
-    // Lease-Prüfung des Ledgers dieselbe Zeitbasis sieht wie die Zulassung.
-    let completed_at = request
-        .now
-        .saturating_add(signed(started.elapsed()))
-        .unwrap_or(request.now);
+    // Lease and commit use the store clock. The report date is not a clock authority.
+    let completed_at = Timestamp::now();
     match result {
         Ok(outcome) => {
             if let Some(ledger) = &ledger {
-                ledger.finish(
-                    completed_at,
-                    JobOutcome::Succeeded {
-                        result: serde_json::json!({
-                            "report_id": outcome.report_id,
-                            "suggestions": outcome.data.suggestions.len(),
-                            "structured": outcome.structured,
-                            "tokens_estimate": outcome.tokens_estimate,
-                            "trigger": request.trigger.label(),
-                        }),
-                    },
-                );
+                let pending = match publication::stage(request.knowledge, ledger, &outcome) {
+                    Ok(pending) => pending,
+                    Err(message) => {
+                        let _ = ledger.finish(completed_at, JobOutcome::Failed { reason: message.clone() });
+                        let _ = finish_state(&request, &work_id, Err(&message), None);
+                        return Err(DreamRunError::Failed(message));
+                    }
+                };
+                let result = pending.outcome(&ledger.admitted).map_err(DreamRunError::Failed)?;
+                reasoner.may_write().map_err(DreamRunError::Failed)?;
+                if let Err(message) = ledger.finish(Timestamp::now(), result) {
+                    // A lost acknowledgement can follow a durable completion.
+                    // Leave the outbox and marker intact for locked recovery.
+                    return Err(DreamRunError::Failed(message));
+                }
+                reasoner.may_write().map_err(DreamRunError::Failed)?;
+                publication::publish(request.knowledge, ledger.jobs, &pending)
+                    .map_err(DreamRunError::Failed)?;
+            } else {
+                // Local analysis only. No ledger means no review promotion.
+                request.knowledge.project_committed_dream(&markdown_report(&outcome.data), &outcome.data)
+                    .map_err(|e| DreamRunError::Failed(e.to_string()))?;
             }
-            finish_state(&request, &work_id, Ok(()), Some(&outcome.report_id));
+            finish_state(&request, &work_id, Ok(()), Some(&outcome.report_id))?;
+            if ledger.is_some() {
+                publication::clear(request.knowledge).map_err(DreamRunError::Failed)?;
+            }
             Ok(outcome)
         }
         Err(message) => {
             if let Some(ledger) = &ledger {
-                ledger.finish(
+                let _ = ledger.finish(
                     completed_at,
                     JobOutcome::Failed {
                         reason: message.clone(),
                     },
                 );
             }
-            finish_state(&request, &work_id, Err(&message), None);
+            let _ = finish_state(&request, &work_id, Err(&message), None);
             Err(DreamRunError::Failed(message))
         }
     }
 }
 
-/// Hält Ende und Ergebnis eines Laufs im Zustand fest (Fehler nur geloggt).
+/// Hält Ende und Ergebnis eines Laufs im Zustand fest.
 fn finish_state(
     request: &DreamRunRequest<'_>,
     work_id: &str,
     result: Result<(), &str>,
     report_id: Option<&str>,
-) {
+) -> Result<(), DreamRunError> {
     let written = update_scheduler_state(request.knowledge, |state| {
         state.running = None;
         state.last_run_at = Some(request.now);
@@ -576,19 +687,18 @@ fn finish_state(
         state.last_trigger = Some(request.trigger.label().to_owned());
         match result {
             Ok(()) => {
-                state.last_status = Some(DreamRunStatus::Succeeded);
+                state.last_status = request.jobs.map(|_| DreamRunStatus::Succeeded);
                 state.last_error = None;
                 state.last_report_id = report_id.map(str::to_owned);
             }
             Err(message) => {
                 state.last_status = Some(DreamRunStatus::Failed);
+                state.last_report_id = None;
                 state.last_error = Some(message.to_owned());
             }
         }
     });
-    if let Err(error) = written {
-        tracing::warn!(%error, work_id, "dream.state_write_failed");
-    }
+    written.map(|_| ()).map_err(|error| DreamRunError::Failed(error.to_string()))
 }
 
 /// Der eigentliche Lauf nach Sperre, Zustand und Ledger.
@@ -596,23 +706,45 @@ async fn execute(
     reasoner: &dyn DreamReasoner,
     request: &DreamRunRequest<'_>,
     work_id: &str,
-    in_ledger: bool,
+    ledger: Option<&LedgerJob<'_>>,
+    prompt: &str,
+    started: Instant,
 ) -> Result<DreamRunOutcome, String> {
-    let started = Instant::now();
-    let knowledge = knowledge_context(request.knowledge);
-    let prompt = dream_prompt(request.trigger, request.transcript_context, &knowledge);
+    let fence=DreamExecutionFence { ledger,reasoner,deadline:started.checked_add(request.settings.max_wall)
+        .ok_or("Traum-Budget überschritten")? };
+    fence.ensure_current()?;
 
+    if estimate_tokens(prompt.len()) >= request.settings.budget_tokens
+        || started.elapsed() >= request.settings.max_wall
+    {
+        return Err("Traum-Budget überschritten".to_owned());
+    }
+    if let Some(contract)=reasoner.local_observation_contract() {
+        if fence.observation_contract()!=Some(contract) { return Err("Traum-Beobachtungsvertrag geändert".into()); }
+        reasoner.observe_admitted(&fence).await?;
+        fence.ensure_current()?;
+        if fence.observation_contract()!=Some(contract) { return Err("Traum-Beobachtungsvertrag geändert".into()); }
+    } else if fence.observation_contract().is_some() {
+        return Err("Traum-Beobachtungsvertrag fehlt".into());
+    }
     let first = reasoner
-        .reflect(work_id, &prompt)
+        .reflect_fenced(work_id,prompt,&fence)
         .await
         .map_err(|error| format!("Reflexions-Turn fehlgeschlagen: {error}"))?;
+    fence.ensure_current()?;
     let mut spent = prompt.len().saturating_add(first.len());
     let parsed = match parse_dream_output(&first) {
         Ok(parsed) => Some(parsed),
         Err(error) => {
             let repair = repair_prompt(&error, &first);
+            if estimate_tokens(spent.saturating_add(repair.len())) >= request.settings.budget_tokens
+                || started.elapsed() >= request.settings.max_wall
+            {
+                return Err("Kein Budget für die Reparatur".to_owned());
+            }
+            fence.ensure_current()?;
             let label = format!("{work_id}-repair");
-            match reasoner.reflect(&label, &repair).await {
+            match reasoner.reflect_fenced(&label,&repair,&fence).await {
                 Ok(second) => {
                     spent = spent
                         .saturating_add(repair.len())
@@ -626,11 +758,11 @@ async fn execute(
             }
         }
     };
-    let structured = parsed.is_some();
-    let (summary, model_suggestions) = match parsed {
-        Some(parsed) => (parsed.summary, parsed.suggestions),
-        None => (fallback_summary(&first), Vec::new()),
-    };
+    // A failed repair is an abstention. Never convert free text into a
+    // successful job or run maintenance on the basis of an invalid response.
+    fence.ensure_current()?;
+    let parsed = parsed.ok_or_else(|| "Traum-Antwort nach Reparatur ungültig".to_owned())?;
+    let (summary, model_suggestions) = (parsed.summary, parsed.suggestions);
 
     // Budget vor dem Schreiben buchen: eine Überschreitung hinterlässt
     // keinen Bericht.
@@ -646,10 +778,12 @@ async fn execute(
         .and_then(|()| budget.charge_wall(&mut usage, signed(started.elapsed())))
         .map_err(|error| format!("Traum-Budget überschritten: {error}"))?;
 
-    // Ein gescheiterter Reparatur-Turn endet oben ohne Fehler; hat er das Ende
-    // des Projekts gemeldet, hält erst diese Prüfung den Lauf an.
-    reasoner.may_write()?;
-    let (maintenance, stale) = run_maintenance(request.knowledge, request.now, request.settings);
+    fence.ensure_current()?;
+    let maintain = || run_maintenance(request.knowledge, request.now, request.settings);
+    let (maintenance, stale) = match ledger {
+        Some(job) => job.with_current(maintain)?,
+        None => maintain(),
+    };
 
     let mut suggestions: Vec<(DreamSuggestionKind, Option<String>, String)> = model_suggestions
         .into_iter()
@@ -670,7 +804,7 @@ async fn execute(
         _ => 2,
     });
 
-    let summary = render_summary(request, &summary, structured, &maintenance);
+    let summary = render_summary(request, &summary, &maintenance);
     let data = DreamReportData {
         schema_version: DREAM_DATA_SCHEMA_VERSION,
         work_id: work_id.to_owned(),
@@ -691,22 +825,24 @@ async fn execute(
     };
     let report = markdown_report(&data);
     reasoner.may_write()?;
-    let report_path = request
-        .knowledge
-        .write_dream_report(&report)
-        .map_err(|error| format!("Traumbericht nicht schreibbar: {error}"))?;
-    write_report_data(request.knowledge, &data.report_date(), work_id, &data)
-        .map_err(|error| format!("Traum-Seitendatei nicht schreibbar: {error}"))?;
+    if started.elapsed() >= request.settings.max_wall {
+        return Err("Traum-Zeitbudget vor Veröffentlichung überschritten".into());
+    }
+    let report_path = request.knowledge.dream_path(&data.report_date(), work_id);
+    let report_digest = harw_types::ContentDigest::of_domain_stream("harw.dream.report.v1", |writer| {
+        serde_json::to_writer(writer, &data)
+    }).map_err(|error| error.to_string())?;
 
     Ok(DreamRunOutcome {
         work_id: work_id.to_owned(),
         report_id: report.artifact_id().as_str().to_owned(),
         report_path,
+        report_digest,
         data,
-        structured,
+        structured: true,
         maintenance,
         tokens_estimate,
-        in_ledger,
+        in_ledger: ledger.is_some(),
     })
 }
 
@@ -714,7 +850,6 @@ async fn execute(
 fn render_summary(
     request: &DreamRunRequest<'_>,
     summary: &str,
-    structured: bool,
     maintenance: &DreamMaintenance,
 ) -> String {
     let mut out = format!(
@@ -722,9 +857,6 @@ fn render_summary(
         request.trigger.describe(),
         summary.trim()
     );
-    if !structured {
-        out.push_str("\n_Die Modellantwort entsprach nicht dem Vorschlagsvertrag; der Bericht enthält nur Fließtext._\n");
-    }
     out.push_str(&format!(
         "\nWissenspflege: {} Diary-Tag(e) ins Rollup, {} Workbench-Scope(s) entfernt, {} Veraltungskandidat(en).\n",
         maintenance.diary_rolled_up_days, maintenance.workbench_removed, maintenance.stale_candidates
@@ -789,15 +921,6 @@ fn markdown_report(data: &DreamReportData) -> DreamReport {
     }
 }
 
-/// Freitext-Rückfall: die erste Antwort ohne Codezaun, gekürzt.
-fn fallback_summary(raw: &str) -> String {
-    let text = strip_fences(raw).trim();
-    if text.is_empty() {
-        return "(keine Reflexion)".to_owned();
-    }
-    clamp_chars(text, MAX_SUMMARY_CHARS)
-}
-
 /// Wählt eine freie Job-Id `dream-<zeit>` (bei Kollision `-2`, `-3`, …).
 fn allocate_work_id(store: &KnowledgeStore, jobs: Option<&JobStore>, now: Timestamp) -> String {
     let base = format!("dream-{}", now.strftime("%Y%m%dT%H%M%S"));
@@ -835,15 +958,25 @@ struct LedgerJob<'a> {
     jobs: &'a JobStore,
     work_id: WorkId,
     token: LeaseToken,
+    admitted: StoredJob,
 }
 
 impl<'a> LedgerJob<'a> {
     /// Lässt den Lauf als `Running`-Job mit gefencter Lease zu.
+    #[cfg(test)]
     fn admit(
         jobs: &'a JobStore,
         work_id: &str,
         request: &DreamRunRequest<'_>,
+        prompt: &str,
     ) -> Result<Self, String> {
+        Self::admit_with_observation(jobs,work_id,request,prompt,None)
+    }
+
+    fn admit_with_observation(
+        jobs:&'a JobStore,work_id:&str,request:&DreamRunRequest<'_>,prompt:&str,
+        observation:Option<harw_types::ContentDigest>,
+    )->Result<Self,String> {
         let id = WorkId::from_str(work_id);
         let now = request.now;
         let settings = request.settings;
@@ -871,13 +1004,30 @@ impl<'a> LedgerJob<'a> {
         let lease = Lease::acquire_fenced(
             id.clone(),
             DREAM_JOB_HOLDER,
-            now,
+            Timestamp::now(),
             lease_ttl,
             1,
             WorkId::new().as_str(),
         )
         .map_err(|error| error.to_string())?;
         let token = lease.token();
+        let input_digest = harw_types::ContentDigest::of_domain_stream("harw.dream.input.v2", |writer| {
+            serde_json::to_writer(writer, &(
+                request.knowledge.root(), request.knowledge.write_origin(), jobs.root(),
+                request.transcript_context, prompt, request.trigger.label(), now, work_id,
+                settings.budget_tokens, settings.max_wall, settings.diary_retention_days,
+                settings.palace_stale_days,
+            ))
+        }).map_err(|error| error.to_string())?;
+        let input_digest=match observation {
+            Some(contract)=>harw_types::ContentDigest::of_domain_stream("harw.dream.input.local-observation/v1",|writer|
+                serde_json::to_writer(writer,&(input_digest,contract))).map_err(|e|e.to_string())?,
+            None=>input_digest,
+        };
+        let mut input=serde_json::json!({
+            "kind":"dream","input_digest":input_digest,"trigger":request.trigger.label(),"work_id":work_id,
+        });
+        if let Some(contract)=observation { input["local_observation"]=serde_json::json!(contract); }
         let record = StoredJob {
             job,
             scope: JobScope::new(
@@ -887,11 +1037,7 @@ impl<'a> LedgerJob<'a> {
                     id: DREAM_JOB_HOLDER.to_owned(),
                 },
             ),
-            input: serde_json::json!({
-                "kind": "dream",
-                "trigger": request.trigger.label(),
-                "work_id": work_id,
-            }),
+            input,
             submitted_at: now,
             not_before: now,
             lease: Some(lease),
@@ -906,20 +1052,33 @@ impl<'a> LedgerJob<'a> {
             jobs,
             work_id: id,
             token,
+            admitted: record,
         })
     }
 
-    /// Schließt den Job mit `outcome` ab (Fehler nur geloggt: ein
-    /// abgelaufener, bereits reconcilter Job bleibt `Failed`).
-    fn finish(&self, completed_at: Timestamp, outcome: JobOutcome) {
+    // Only synchronous local effects. Never call back into the job store or
+    // wait for a model under the record lock. An altered scope is a refusal.
+    fn with_current<T>(&self, effect: impl FnOnce() -> T) -> Result<T, String> {
+        self.jobs.with_admitted_endpoint_attempt(
+            &self.work_id, 1, self.token.epoch, self.token.endpoint_commitment(),
+            |current| (current == &self.admitted).then(effect),
+        ).map_err(|error| error.to_string())?.flatten()
+            .ok_or_else(|| "Traum-Auftrag nicht mehr aktuell".to_owned())
+    }
+
+    /// The fenced store owns the terminal outcome. A report alone never
+    /// overrides a lost lease or cancellation.
+    fn finish(&self, completed_at: Timestamp, outcome: JobOutcome) -> Result<(), String> {
         let request = CompleteRequest {
             token: self.token.clone(),
             completed_at,
             outcome,
         };
-        if let Err(error) = self.jobs.complete(&self.work_id, &request) {
+        self.jobs.complete_checked(&self.work_id, &request, |deadline| Timestamp::now() < deadline).map_err(|error| {
             tracing::warn!(%error, work_id = %self.work_id, "dream.ledger_complete_failed");
-        }
+            "Traum-Abschluss im Job-Ledger nicht bestätigt".to_owned()
+        })?;
+        Ok(())
     }
 }
 
@@ -948,7 +1107,7 @@ pub fn run_maintenance(
         Ok(report) => maintenance.workbench_removed = report.removed.len(),
         Err(error) => maintenance.errors.push(format!("Workbench: {error}")),
     }
-    let stale = match KnowledgeIndex::rebuild(store) {
+    let stale = match dream_index(store) {
         Ok(index) => palace_stale_candidates(
             &index,
             now,
@@ -968,7 +1127,25 @@ pub fn run_maintenance(
 // Eingaben
 // ---------------------------------------------------------------------------
 
-/// Gedeckelter Wissenskontext: jüngste Diary-Einträge (ohne eigene
+// Operator-only local maintenance and preview. No inference about
+// the permission of an agent or of the model reading the transcript.
+fn dream_index(store: &KnowledgeStore) -> harw_knowledge::KnowledgeResult<KnowledgeIndex> {
+    let index = KnowledgeIndex::rebuild(store)?;
+    let filter = crate::diary::operator_origins(store);
+    let mut visible = KnowledgeIndex::new();
+    for artifact in index.iter() {
+        if artifact.kind != ArtifactKind::DiaryEntry
+            && artifact.frontmatter.visibility.is_operator_only()
+            && filter.allows(&artifact.frontmatter.origin())
+        {
+            visible.insert(artifact.clone());
+        }
+    }
+    Ok(visible)
+}
+
+/// Lokale Vorschau für autorisierte Operatoren. Keine Modellfreigabe.
+/// Sie umfasst jüngste Diary-Einträge (ohne eigene
 /// Traum-Reflexionen), Topics und Palace-Knoten mit Status und Titel.
 ///
 /// # Beschreibung
@@ -979,7 +1156,7 @@ pub fn knowledge_context(store: &KnowledgeStore) -> String {
     let mut out = String::new();
     out.push_str("## Diary (jüngste Einträge)\n");
     out.push_str(&diary_section(store));
-    let index = KnowledgeIndex::rebuild(store);
+    let index = dream_index(store);
     for (heading, kind) in [
         ("## Topics", ArtifactKind::TopicMemory),
         ("## Palace", ArtifactKind::PalaceNode),
@@ -995,6 +1172,7 @@ pub fn knowledge_context(store: &KnowledgeStore) -> String {
 }
 
 fn diary_section(store: &KnowledgeStore) -> String {
+    let filter = crate::diary::operator_origins(store);
     let agents = match diary::list_agents(store) {
         Ok(agents) => agents,
         Err(error) => return format!("(Diary nicht lesbar: {error})\n"),
@@ -1005,9 +1183,12 @@ fn diary_section(store: &KnowledgeStore) -> String {
             continue;
         };
         for date in days.iter().rev().take(DIARY_CONTEXT_DAYS) {
-            let Ok(Some(day)) = diary::read_day_entries(store, &agent, date) else {
+            let Ok(Some(day)) = diary::read_day_entries_from_origins(store, &agent, date, &filter) else {
                 continue;
             };
+            if !day.visibility.is_operator_only() || !day.structured {
+                continue;
+            }
             for entry in day.entries {
                 if entry.trigger == DiaryTrigger::DreamReflection {
                     // Keine Rekursion: eigene Reflexionen sind kein Input.
@@ -1177,8 +1358,13 @@ struct RawDream {
 struct RawSuggestion {
     kind: RawKind,
     text: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_target")]
     target: Option<String>,
+}
+
+// Only an absent key permits selecting the declared default agent.
+fn present_target<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 /// Die Arten, die das Modell vorschlagen darf (`maintenance` nicht).
@@ -1259,16 +1445,14 @@ pub fn parse_dream_output(raw: &str) -> Result<ParsedDream, String> {
                 "Vorschlag {number}: text ist länger als {MAX_SUGGESTION_CHARS} Zeichen"
             ));
         }
-        let target = suggestion
-            .target
-            .map(|target| target.trim().to_owned())
-            .filter(|target| !target.is_empty());
+        let target = suggestion.target;
         if let Some(target) = &target
-            && (target.chars().count() > MAX_TARGET_CHARS || target.chars().any(char::is_control))
+            && (target.is_empty() || target.trim() != target
+                || target.chars().count() > MAX_TARGET_CHARS || target.chars().any(char::is_control)
+                || matches!(suggestion.kind, RawKind::DiaryReflection)
+                    && diary::reflection_agent(Some(target)).is_err())
         {
-            problems.push(format!(
-                    "Vorschlag {number}: target muss einzeilig und höchstens {MAX_TARGET_CHARS} Zeichen lang sein"
-                ));
+            problems.push(format!("Vorschlag {number}: target muss einzeilig, gültig und nicht leer sein"));
         }
         suggestions.push(ParsedSuggestion {
             kind: suggestion.kind.into(),
@@ -1313,7 +1497,7 @@ mod tests {
     use super::*;
     use crate::knowledge_test_support::temporary_store;
     use crate::test_support::{TestError, TestResult, ctx};
-    use harw_knowledge::AgentId;
+    use harw_knowledge::{AgentId, KnowledgeOrigin};
     use harw_knowledge::dream::{read_report_data, read_scheduler_state};
     use std::sync::Mutex;
 
@@ -1426,6 +1610,18 @@ mod tests {
     }
 
     #[test]
+    fn explicit_invalid_diary_target_never_selects_the_default_agent() {
+        for value in ["null", r#""""#, r#"" ""#, r#""../worker""#, r#"" worker""#, "42"] {
+            let raw = r#"{"summary":"ok","suggestions":[{"kind":"diary_reflection","text":"ok","target":TARGET}]}"#
+                .replace("TARGET", value);
+            assert!(parse_dream_output(&raw).is_err(), "{value}");
+        }
+        assert!(parse_dream_output(
+            r#"{"summary":"ok","suggestions":[{"kind":"diary_reflection","text":"ok"}]}"#
+        ).is_ok());
+    }
+
+    #[test]
     fn parse_rejects_contract_violations_with_findings() -> TestResult {
         for (raw, needle) in [
             ("kein json", "kein gültiges JSON"),
@@ -1461,9 +1657,143 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn project_preview_omits_unlabelled_foreign_and_private_agent_entries() -> TestResult {
+        let store = temporary_store("dream-origins")?;
+        let labelled = |digit: &str| -> TestResult<KnowledgeStore> {
+            let id = harw_knowledge::OriginProjectId::parse(&digit.repeat(32))
+                .ok_or(TestError::Missing("project id"))?;
+            Ok(store.clone().with_write_origin(KnowledgeOrigin::Project(id)))
+        };
+        let own = labelled("a")?;
+        let other = labelled("b")?;
+        for (source, text) in [(&own, "local-entry"), (&other, "foreign-entry"), (&store, "unknown-entry")] {
+            diary::record(source, &AgentId::new("root"), DiaryTrigger::Manual, text, at(0)?)
+                .map_err(ctx("record diary"))?;
+        }
+        diary::append(&own, &diary::DiaryEntry {
+            agent_id: AgentId::new("other"), recorded_at: at(0)?,
+            trigger: DiaryTrigger::Manual, visibility: harw_knowledge::VisibilityScope::SelfOnly,
+            body: "private-agent-entry".into(),
+        }).map_err(ctx("private diary"))?;
+        let prompt = knowledge_context(&own);
+        assert!(prompt.contains("local-entry"));
+        assert!(!prompt.contains("private-agent-entry"));
+        assert!(!prompt.contains("foreign-entry"));
+        assert!(!prompt.contains("unknown-entry"));
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoked_dream_job_never_repairs_or_publishes_invalid_response()->TestResult {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        struct CancelOnFirst<'a> {
+            jobs:&'a JobStore,
+            calls:AtomicUsize,
+        }
+        impl DreamReasoner for CancelOnFirst<'_> {
+            fn reflect<'a>(&'a self,label:&'a str,_:&'a str)->DreamFuture<'a,Result<String,String>> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1,Ordering::SeqCst);
+                    self.jobs.cancel(&WorkId::from_str(label),&harw_session_store::CancelRequest {
+                        cancelled_at:Timestamp::now(),cancelled_by:ApprovalActor::Operator { id:"fixture".into() },
+                        reason:"fixture revocation".into(),
+                    }).map_err(|error|error.to_string())?;
+                    Ok("invalid response would normally require repair".into())
+                })
+            }
+        }
+        let store=temporary_store("dream-cancel-reflect")?;
+        let root=tempfile::tempdir().map_err(ctx("ledger"))?;
+        let jobs=JobStore::new(root.path());
+        let settings=DreamSettings::default();
+        let reasoner=CancelOnFirst { jobs:&jobs,calls:AtomicUsize::new(0) };
+        let outcome=run_dream(&reasoner,request(&store,Some(&jobs),&settings,Timestamp::now())).await;
+        assert!(outcome.is_err());
+        assert_eq!(reasoner.calls.load(Ordering::SeqCst),1);
+        let state=harw_knowledge::dream::read_scheduler_state(&store).map_err(ctx("state"))?;
+        let id=state.last_work_id.ok_or(TestError::Missing("terminal work id"))?;
+        let row=jobs.get(&WorkId::from_str(&id)).map_err(ctx("cancelled row"))?;
+        assert_eq!(row.job.state,JobState::Cancelled);
+        assert!(state.last_report_id.is_none());
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_observation_contract_is_frozen_in_actual_dream_admission()->TestResult {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        struct Bound<'a> {
+            jobs:&'a JobStore,
+            contract:harw_types::ContentDigest,
+            observations:AtomicUsize,
+        }
+        impl DreamReasoner for Bound<'_> {
+            fn local_observation_contract(&self)->Option<harw_types::ContentDigest> { Some(self.contract) }
+            fn observe_admitted<'a>(&'a self,fence:&'a DreamExecutionFence<'_>)->DreamFuture<'a,Result<(),String>> {
+                Box::pin(async move {
+                    assert!(fence.owns_jobs(self.jobs));
+                    assert_eq!(fence.observation_contract(),Some(self.contract));
+                    assert!(fence.observation_binding().is_some());
+                    self.observations.fetch_add(1,Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+            fn reflect<'a>(&'a self,_:&'a str,_:&'a str)->DreamFuture<'a,Result<String,String>> {
+                Box::pin(async move {
+                    assert_eq!(self.observations.load(Ordering::SeqCst),1);
+                    Ok(VALID.to_owned())
+                })
+            }
+        }
+        let store=temporary_store("dream-local-observation")?;
+        let root=tempfile::tempdir().map_err(ctx("ledger"))?;
+        let jobs=JobStore::new(root.path());
+        let settings=DreamSettings::default();
+        let contract=harw_types::ContentDigest::of(b"reviewed fixture");
+        let reasoner=Bound { jobs:&jobs,contract,observations:AtomicUsize::new(0) };
+        let denied=run_dream(&reasoner,request(&store,None,&settings,Timestamp::now())).await;
+        assert!(denied.is_err());
+        assert_eq!(reasoner.observations.load(Ordering::SeqCst),0);
+        let outcome=run_dream(&reasoner,request(&store,Some(&jobs),&settings,Timestamp::now()))
+            .await.map_err(ctx("admitted observation"))?;
+        let row=jobs.get(&WorkId::from_str(&outcome.work_id)).map_err(ctx("completed dream"))?;
+        assert_eq!(row.input["local_observation"],serde_json::json!(contract));
+        assert_eq!(reasoner.observations.load(Ordering::SeqCst),1);
+        assert_eq!(row.job.state,JobState::Completed);
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn dream_effects_require_the_exact_live_admission() -> TestResult {
+        let store = temporary_store("dream-admission")?;
+        let root = tempfile::tempdir().map_err(ctx("ledger"))?;
+        let jobs = JobStore::new(root.path());
+        let settings = DreamSettings::default();
+        let req = request(&store, Some(&jobs), &settings, at(0)?);
+        let mut job = LedgerJob::admit(&jobs, "dream-proof", &req, "input").map_err(ctx("admit"))?;
+        let ran = std::cell::Cell::new(0);
+        let effect = || ran.set(ran.get() + 1);
+        job.with_current(effect).map_err(ctx("live"))?;
+        job.admitted.revision += 1;
+        assert!(job.with_current(effect).is_err());
+        job.admitted.revision -= 1;
+        job.finish(Timestamp::now(), JobOutcome::Failed { reason: "stop".into() })
+            .map_err(ctx("finish"))?;
+        assert!(job.with_current(effect).is_err());
+        assert_eq!(ran.get(), 1);
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_structured_run_writes_report_sidecar_ledger_and_state() -> TestResult {
         let store = temporary_store("dream-run")?;
+        diary::record(&store, &AgentId::new("operator"), DiaryTrigger::Manual, "private-diary-19", at(0)?)
+            .map_err(ctx("private operator entry"))?;
+        assert!(knowledge_context(&store).contains("private-diary-19"));
         let jobs_root = tempfile::tempdir().map_err(ctx("jobs tempdir"))?;
         let jobs = JobStore::new(jobs_root.path());
         let settings = DreamSettings::default();
@@ -1515,13 +1845,67 @@ mod tests {
         let prompts = reasoner.prompts();
         assert_eq!(prompts.len(), 1);
         assert!(prompts[0].1.contains("Bitte an Deploy denken"));
-        assert!(prompts[0].1.contains("## Diary"));
+        assert!(!prompts[0].1.contains("private-diary-19"));
+        assert!(!prompts[0].1.contains("## Diary"));
         std::fs::remove_dir_all(store.root()).ok();
         Ok(())
     }
 
     #[tokio::test]
-    async fn exactly_one_repair_turn_then_free_text_fallback() -> TestResult {
+    async fn recovery_projects_only_committed_dreams_and_preserves_review() -> TestResult {
+        for commit in [false, true] {
+            let store = temporary_store("dream-recovery")?;
+            let root = tempfile::tempdir().map_err(ctx("ledger"))?;
+            let jobs = JobStore::new(root.path());
+            let settings = DreamSettings::default();
+            let req = request(&store, Some(&jobs), &settings, at(1_000)?);
+            let ledger = LedgerJob::admit(&jobs, "dream-recovery", &req, "input")
+                .map_err(ctx("admit"))?;
+            let reasoner = Scripted::new(vec![Ok(VALID)]);
+            let out = execute(&reasoner, &req, "dream-recovery", Some(&ledger), "input", Instant::now())
+                .await.map_err(ctx("execute"))?;
+            update_scheduler_state(&store, |state| {
+                state.running = Some(DreamRunningMarker {
+                    work_id: out.work_id.clone(), started_at: req.now, trigger: req.trigger.label().into(),
+                });
+            }).map_err(ctx("marker"))?;
+            let pending = publication::stage(&store, &ledger, &out).map_err(ctx("stage"))?;
+            assert!(!out.report_path.exists());
+            assert!(publication::publish(&store, &jobs, &pending).is_err());
+            let disposition = if commit {
+                pending.outcome(&ledger.admitted).map_err(ctx("outcome"))?
+            } else {
+                JobOutcome::Failed { reason: "lost".into() }
+            };
+            ledger.finish(Timestamp::now(), disposition).map_err(ctx("finish"))?;
+            // Simulated lost acknowledgement between the durable stores.
+            publication::recover(&req).map_err(ctx("recover"))?;
+            assert_eq!(out.report_path.exists(), commit);
+            assert_eq!(reasoner.prompts().len(), 1);
+            if commit {
+                let date = out.data.report_date();
+                let rejected = DreamSuggestionStatus::Rejected;
+                harw_knowledge::dream::set_suggestion_status(&store, &date, &out.work_id, "p1", rejected)
+                    .map_err(ctx("review"))?;
+                publication::publish(&store, &jobs, &pending).map_err(ctx("replay"))?;
+                let mut data = read_report_data(&store, &date, &out.work_id)
+                    .map_err(ctx("read"))?.ok_or(TestError::Missing("report"))?;
+                assert_eq!(data.suggestions[0].status, rejected);
+                publication::verify_review(&store, &jobs, &data).map_err(ctx("confirmed"))?;
+                data.suggestions[0].text.push_str(" changed");
+                assert!(publication::verify_review(&store, &jobs, &data).is_err());
+                std::fs::write(&out.report_path, "replaced").map_err(ctx("alter"))?;
+                assert!(publication::publish(&store, &jobs, &pending).is_err());
+            } else {
+                assert!(publication::verify_review(&store, &jobs, &out.data).is_err());
+            }
+            std::fs::remove_dir_all(store.root()).ok();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_repair_cannot_produce_a_successful_job() -> TestResult {
         let store = temporary_store("dream-repair")?;
         let settings = DreamSettings::default();
         // Erst ungültig, Reparatur gültig.
@@ -1536,14 +1920,11 @@ mod tests {
         assert!(prompts[1].0.ends_with("-repair"));
         assert!(prompts[1].1.contains("ungültig"));
 
-        // Zweimal ungültig → Fließtext ohne Vorschläge, kein dritter Turn.
         let failed = Scripted::new(vec![Ok("Reflexion als Prosa"), Ok("wieder Prosa")]);
-        let outcome = run_dream(&failed, request(&store, None, &settings, at(60)?))
-            .await
-            .map_err(|error| TestError::Unexpected(error.to_string()))?;
-        assert!(!outcome.structured);
-        assert!(outcome.data.suggestions.is_empty());
-        assert!(outcome.data.summary.contains("Reflexion als Prosa"));
+        let result = run_dream(&failed, request(&store, None, &settings, at(60)?)).await;
+        assert!(matches!(result, Err(DreamRunError::Failed(_))));
+        let state = read_scheduler_state(&store).map_err(ctx("read state"))?;
+        assert_eq!(state.last_status, Some(DreamRunStatus::Failed));
         assert_eq!(failed.prompts().len(), 2);
         std::fs::remove_dir_all(store.root()).ok();
         Ok(())
@@ -1626,6 +2007,9 @@ mod tests {
         let outcome = run_dream(&reasoner, request(&store, None, &settings, now))
             .await
             .map_err(|error| TestError::Unexpected(error.to_string()))?;
+        assert!(!reasoner.prompts().iter().any(|(_, prompt)| {
+            prompt.contains("sehr alt") || prompt.contains("topic/alt")
+        }));
         assert_eq!(outcome.maintenance.diary_rolled_up_days, 1);
         assert_eq!(outcome.maintenance.stale_candidates, 1);
         let maintenance = outcome
@@ -1803,7 +2187,8 @@ mod tests {
             (Revoked::new(vec![Ok(VALID)], 1, usize::MAX), false),
             (Revoked::new(prose, 2, usize::MAX), false),
             (Revoked::new(vec![Ok(VALID)], usize::MAX, 2), false),
-            (Revoked::new(vec![Ok(VALID)], usize::MAX, 3), true),
+            (Revoked::new(vec![Ok(VALID)], usize::MAX, 3), false),
+            (Revoked::new(vec![Ok(VALID)], usize::MAX, 4), false),
         ];
         for (index, (reasoner, reported)) in cases.into_iter().enumerate() {
             let store = temporary_store("dream-revoked")?;

@@ -628,7 +628,8 @@ fn compute_rights_delta(
 fn claimed_rights_of(ir: &ExecutableAgentIr) -> DefinitionAuthorCeiling {
     let tools: BTreeSet<String> = ir.tool_surface().admitted().iter().cloned().collect();
     let permissions =
-        PermissionSet::from_policy(tools.iter().filter_map(|tool| crate::tool_permission(tool)));
+        PermissionSet::from_policy(tools.iter().flat_map(|tool|
+            crate::authority::tool_needs(tool).necessary().to_vec()));
     let max_depth = ir.spawn_contract().max_depth().unwrap_or(0);
     let budget = ir.spawn_contract().budget();
     let budget_tokens = budget.and_then(|b| b.max_tokens()).unwrap_or(0);

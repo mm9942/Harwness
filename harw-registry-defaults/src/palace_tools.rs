@@ -36,8 +36,8 @@
 //! das Werkzeug nie zum unbegrenzten Kontext-Dump wird (§2.3).
 //!
 //! # Nebenläufigkeit
-//! `Send + Sync`; hält nur geteilte Speicher. Der Index kommt aus
-//! dem prozessweiten Cache `KnowledgeIndex::cached` (mtime-Signatur).
+//! Jede Anfrage liest die aktuelle Palace-Fläche und filtert sie vor der
+//! Suche nach Freigabe und Herkunft. Die Auswahl ist kein atomarer Snapshot.
 //!
 //! # Fehler
 //! Kein Aufruf gibt `Err` zurück: ungültige Argumente und Speicherfehler
@@ -51,8 +51,14 @@ use harw_extension_api::{
     ToolSpec,
 };
 use harw_home::PartLayout;
-use harw_knowledge::memory::palace::{TITLE_KEY, is_agent_readable, scan_wikilinks};
-use harw_knowledge::memory::recall::search;
+use harw_knowledge::memory::palace::{
+    MAX_DIRECT_LINKS, TITLE_KEY, alias_targets, navigation_revision, visible_navigation,
+};
+#[cfg(test)]
+use harw_knowledge::memory::palace::scan_wikilinks;
+use harw_knowledge::memory::recall::{
+    KeywordRanker, RankedCandidate, RecallRanker, RecallResult, search_with as ranked_search,
+};
 use harw_knowledge::{
     ArtifactId, ArtifactKind, KnowledgeArtifact, KnowledgeIndex, KnowledgeStore, RecallQuery,
     VisibilityScope,
@@ -122,6 +128,32 @@ impl PalaceToolProvider {
         self.memory = memory;
         self
     }
+
+    /// Read a complete direct relation for local structured review. Require
+    /// the same own-project mount as other native knowledge reads. General,
+    /// released and shared-project read rights never expand this selection.
+    /// The caller still owns job, disclosure and purpose authorization.
+    ///
+    /// # Errors
+    /// Refuses unmounted, changed, foreign or inaccessible project stores.
+    pub fn native_project_links(
+        &self,
+        project: &harw_knowledge::OriginProjectId,
+        node: &ArtifactId,
+        revision: &str,
+    ) -> Result<Vec<(ArtifactId, String)>, harw_knowledge::memory::palace::RelationReadError> {
+        use harw_knowledge::memory::palace::{RelationReadError, reviewed_direct_links};
+        let memory = self.memory.as_ref().ok_or(RelationReadError::Denied)?;
+        let filter = memory.native_diary_filter(&self.store).map_err(|_| RelationReadError::Denied)?;
+        if !filter.allows(&harw_knowledge::KnowledgeOrigin::Project(project.clone())) {
+            return Err(RelationReadError::Denied);
+        }
+        let links = reviewed_direct_links(&self.store, project, node, revision);
+        if memory.native_diary_filter(&self.store).ok().as_ref() != Some(&filter) {
+            return Err(RelationReadError::Denied);
+        }
+        links
+    }
 }
 
 // Beide Palace-Werkzeuge lesen nur (`ReadWorkspace`) und sind parallelsicher.
@@ -152,7 +184,7 @@ fn search_spec() -> ToolSpec {
     let mut props = BTreeMap::new();
     props.insert(
         "query".to_owned(),
-        property(JsonSchemaType::String, "Stichwörter für die Suche."),
+        property(JsonSchemaType::String, "Exakte palace/ID, Titel, alias:Name oder Stichwörter."),
     );
     props.insert(
         "limit".to_owned(),
@@ -176,7 +208,7 @@ fn recall_spec() -> ToolSpec {
     let mut props = BTreeMap::new();
     props.insert(
         "query".to_owned(),
-        property(JsonSchemaType::String, "Stichwörter für den Recall."),
+        property(JsonSchemaType::String, "Exakte palace/ID, Titel, alias:Name oder Stichwörter."),
     );
     props.insert(
         "max_hops".to_owned(),
@@ -196,7 +228,7 @@ fn recall_spec() -> ToolSpec {
         name: ToolName::new(PALACE_RECALL),
         description: "Ruft Wissen aus dem Palace ab (nur established): die passenden Knoten \
              mit Inhalt (gekürzt), ausgehenden Links und über Backlinks verbundene Knoten \
-             bis zur Hop-Grenze. Nur lesend; Ausgabe gedeckelt."
+             bis zur Hop-Grenze. IDs und Revisionen identifizieren den Treffer. Links sind Navigationshinweise. Eigenschaften gelten nur für ihren Quellknoten."
             .to_owned(),
         parameters: object_schema(props, &["query"]),
         strict: true,
@@ -253,7 +285,7 @@ fn execute_in_context(
         PalaceTool::Search => PALACE_SEARCH,
         PalaceTool::Recall => PALACE_RECALL,
     };
-    guarded(
+    let output = guarded(
         Some(call.memory),
         name,
         |memory| memory.check_knowledge_read(store),
@@ -261,7 +293,11 @@ fn execute_in_context(
             PalaceTool::Search => search_with(store, Some(call), arguments),
             PalaceTool::Recall => recall_with(store, Some(call), arguments),
         },
-    )
+    );
+    if call.memory.check_knowledge_read(store).is_err() {
+        return ToolOutput::error(format!("{name}: Lesefreigabe nicht mehr gültig"));
+    }
+    output
 }
 
 #[derive(Debug, Deserialize)]
@@ -282,7 +318,7 @@ struct RecallArgs {
     limit: Option<usize>,
 }
 
-/// Der Teil-Index, den Agenten sehen: nur [`is_agent_readable`]-Knoten.
+/// Der Teil-Index, den Agenten sehen: nur [`harw_knowledge::memory::palace::is_agent_readable`]-Knoten.
 ///
 /// # Beschreibung
 /// Weil der Teil-Index ausschließlich freigegebene Knoten enthält, kann
@@ -291,16 +327,13 @@ struct RecallArgs {
 /// enthaltenen Knoten sind `OperatorOnly`; der Recall läuft darum mit
 /// diesem Scope — die eigentliche Zugriffsentscheidung ist der Filter hier.
 fn agent_view(store: &KnowledgeStore) -> Result<KnowledgeIndex, String> {
-    let full = KnowledgeIndex::cached(store).map_err(|error| error.to_string())?;
-    Ok(readable_part(&full))
+    palace_for(store, &harw_knowledge::OriginFilter::any())
 }
 
-fn readable_part(full: &KnowledgeIndex) -> KnowledgeIndex {
-    let mut view = KnowledgeIndex::new();
-    for artifact in full.iter().filter(|artifact| is_agent_readable(artifact)) {
-        view.insert(artifact.clone());
-    }
-    view
+fn palace_for(store: &KnowledgeStore, filter: &harw_knowledge::OriginFilter) -> Result<KnowledgeIndex, String> {
+    let visible = KnowledgeIndex::readable_palace(store, filter)
+        .map_err(|_| "Palace nicht verfügbar".to_owned())?;
+    Ok(visible_navigation(&visible))
 }
 
 /// Hängt die fremden Knoten an `output`. `find` durchsucht je Speicher einen
@@ -314,10 +347,7 @@ fn attach_foreign(
 ) -> Result<(), String> {
     let mut foreign = call.foreign(limit);
     foreign.add_shared(text_field, |store, filter| {
-        let visible = store
-            .index_for_origins(filter)
-            .map_err(|error| error.to_string())?;
-        let view = readable_part(&visible);
+        let view = palace_for(store, filter)?;
         let mut found = find(&view)?;
         for hit in &mut found.hits {
             let origin = hit["id"]
@@ -372,6 +402,76 @@ fn palace_query(text: &str, max_hops: u8, limit: usize) -> RecallQuery {
     query
 }
 
+/// Exact identity, then exact display titles and reviewed alias references.
+/// An explicit unknown ID or alias never falls through to fuzzy matching.
+/// The ranker receives the same prefiltered view as backlink traversal.
+struct Navigation<'a> {
+    aliases: BTreeMap<ArtifactId, &'a KnowledgeArtifact>,
+}
+
+impl<'a> Navigation<'a> {
+    fn new(view: &'a KnowledgeIndex, query: &str) -> Self {
+        let mut aliases = BTreeMap::new();
+        let text = query.trim();
+        if !text.starts_with("palace/") {
+            let label = text.strip_prefix("alias:").unwrap_or(text).trim();
+            let mut sources: Vec<_> = view.iter().collect();
+            sources.sort_by(|a, b| a.id.cmp(&b.id));
+            for source in sources {
+                for target in alias_targets(source, label) {
+                    aliases.entry(target).or_insert(source);
+                }
+            }
+        }
+        Self { aliases }
+    }
+
+    fn witness(&self, id: &ArtifactId) -> Option<serde_json::Value> {
+        let source = self.aliases.get(id)?;
+        Some(serde_json::json!({
+            "id": source.id.as_str(),
+            "revision": navigation_revision(source)?,
+        }))
+    }
+}
+
+impl RecallRanker for Navigation<'_> {
+    fn rank(&self, query: &RecallQuery, candidates: &[&KnowledgeArtifact]) -> Vec<RankedCandidate> {
+        let text = query.text.trim();
+        let by_id = text.starts_with("palace/");
+        let by_alias = text.starts_with("alias:");
+        let exact: Vec<_> = candidates.iter().enumerate().filter_map(|(index, node)| {
+            let matched = if by_id {
+                node.id.as_str() == text
+            } else {
+                (!by_alias && node_title(node) == text) || self.aliases.contains_key(&node.id)
+            };
+            matched.then_some(RankedCandidate { index, score: 1.0 })
+        }).collect();
+        if by_id || by_alias || !exact.is_empty() { return exact; }
+        KeywordRanker.rank(query, candidates)
+    }
+}
+
+fn navigate<'a>(
+    view: &'a KnowledgeIndex, text: &str, hops: u8, limit: usize,
+) -> Result<(RecallResult, Navigation<'a>), String> {
+    let navigation = Navigation::new(view, text);
+    let query = palace_query(text, hops, limit);
+    let result = ranked_search(view, &query, &navigation).map_err(|error| error.to_string())?;
+    Ok((result, navigation))
+}
+
+/// Charge the complete returned row, including escaped strings, identifiers,
+/// navigation and revision fields. Refuse an oversized row as a unit.
+fn charge(row: &serde_json::Value, remaining: &mut usize) -> bool {
+    let Some(rest) = remaining.checked_sub(row.to_string().chars().count()) else {
+        return false;
+    };
+    *remaining = rest;
+    true
+}
+
 /// Kern von `palace.search` (testbar ohne Sandbox-Kontext).
 fn execute_search(store: &KnowledgeStore, arguments: serde_json::Value) -> ToolOutput {
     search_with(store, None, arguments)
@@ -413,7 +513,7 @@ fn search_with(
 
 /// Die Treffer von `palace.search` in einem Teil-Index.
 fn find_snippets(view: &KnowledgeIndex, query: &str, limit: usize) -> Result<FoundHits, String> {
-    let result = search(view, &palace_query(query, 0, limit)).map_err(|error| error.to_string())?;
+    let (result, navigation) = navigate(view, query, 0, limit)?;
     let mut budget = MAX_OUTPUT_CHARS;
     let mut truncated = result.truncated;
     let mut hits = Vec::new();
@@ -425,14 +525,18 @@ fn find_snippets(view: &KnowledgeIndex, query: &str, limit: usize) -> Result<Fou
             truncated = true;
             break;
         }
-        let (snippet, _) = clamp_chars(&node.body, SNIPPET_CHARS.min(budget));
-        budget = budget.saturating_sub(snippet.chars().count());
-        hits.push(serde_json::json!({
+        let (snippet, clipped) = clamp_chars(&node.body, SNIPPET_CHARS.min(budget));
+        let row = serde_json::json!({
+            "revision": navigation_revision(node),
+            "alias_source": navigation.witness(&node.id),
+            "snippet_truncated": clipped,
             "id": node.id.as_str(),
             "title": node_title(node),
             "score": hit.score,
             "snippet": snippet,
-        }));
+        });
+        if !charge(&row, &mut budget) { truncated = true; break; }
+        hits.push(row);
     }
     Ok(FoundHits { hits, truncated })
 }
@@ -493,8 +597,7 @@ fn find_nodes(
     max_hops: u8,
     limit: usize,
 ) -> Result<FoundHits, String> {
-    let result =
-        search(view, &palace_query(query, max_hops, limit)).map_err(|error| error.to_string())?;
+    let (result, navigation) = navigate(view, query, max_hops, limit)?;
     let mut budget = MAX_OUTPUT_CHARS;
     let mut truncated = result.truncated;
     let mut nodes = Vec::new();
@@ -508,27 +611,31 @@ fn find_nodes(
         }
         let (body, clipped) = clamp_chars(&node.body, RECALL_BODY_CHARS.min(budget));
         truncated |= clipped;
-        budget = budget.saturating_sub(body.chars().count());
-        // Ausgehende Links nur auf ebenfalls freigegebene Knoten.
-        let mut links: Vec<String> = node
-            .frontmatter
-            .links
-            .iter()
-            .map(ToString::to_string)
-            .chain(scan_wikilinks(&node.body))
-            .filter(|target| view.get(&ArtifactId::new(target.as_str())).is_some())
-            .collect();
-        links.sort();
-        links.dedup();
-        let via: Vec<&str> = hit.hop_path.iter().map(|id| id.as_str()).collect();
-        nodes.push(serde_json::json!({
+        // A path is a navigation trace. Only one-hop references explicitly
+        // declared by this node appear in its edge list. No property copying.
+        let links = &node.frontmatter.links;
+        let omitted = links.len() > MAX_DIRECT_LINKS;
+        truncated |= omitted;
+        let targets: Vec<_> = links.iter().take(MAX_DIRECT_LINKS).collect();
+        let target_revisions: Vec<_> = targets.iter().map(|id| {
+            view.get(id).and_then(navigation_revision)
+        }).collect();
+        let via: Vec<_> = hit.hop_path.iter().map(|id| id.as_str()).collect();
+        let row = serde_json::json!({
             "id": node.id.as_str(),
+            "revision": navigation_revision(node),
             "title": node_title(node),
+            "alias_source": navigation.witness(&node.id),
             "score": hit.score,
             "via": via,
-            "links": links,
+            "links": targets.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
+            "link_revisions": target_revisions,
+            "links_truncated": omitted,
             "body": body,
-        }));
+            "body_truncated": clipped,
+        });
+        if !charge(&row, &mut budget) { truncated = true; break; }
+        nodes.push(row);
     }
     Ok(FoundHits {
         hits: nodes,
@@ -748,6 +855,79 @@ mod tests {
     }
 
     #[test]
+    fn same_title_keeps_distinct_sources_and_alias_does_not_transfer_a_property() -> TestResult {
+        use harw_knowledge::memory::palace::REVISION_KEY;
+        // One immutable fixture revision. B cites A as an analogue, while
+        // B's possible resemblance to C exists only as a prose hint.
+        let mut index = KnowledgeIndex::new();
+        for (id, title, body, declared) in [
+            ("palace/a", "Lumen", "Only A has property Quartz.", None),
+            ("palace/b", "Lumen", "Analogue [[palace/a|Faro]]. Maybe [[palace/c|Haze]].", Some("palace/a")),
+            ("palace/c", "Drift", "Speculation about [[palace/b]].", None),
+        ] {
+            let mut fm = Frontmatter::new(AgentId::new("reviewer"),
+                VisibilityScope::OperatorOnly, jiff::Timestamp::UNIX_EPOCH);
+            set_status(&mut fm, PalaceStatus::Established);
+            fm.extra.insert(REVISION_KEY.to_owned(), serde_json::json!(7));
+            fm.extra.insert(TITLE_KEY.to_owned(), serde_json::json!(title));
+            fm.links = declared.into_iter().map(ArtifactId::new).collect();
+            index.insert(KnowledgeArtifact::new(ArtifactId::new(id), ArtifactKind::PalaceNode, fm, body));
+        }
+        let view = visible_navigation(&index);
+        let lookup = |query, hops| find_nodes(&view, query, hops, 10)
+            .map(|found| found.hits).map_err(TestError::Unexpected);
+        let both = lookup("Lumen", 0)?;
+        let [a, b] = both.as_slice() else { return Err(TestError::Missing("two labeled nodes")); };
+        assert_eq!(a["title"], b["title"]);
+        assert_eq!(a["id"], "palace/a");
+        assert_eq!(b["id"], "palace/b");
+        assert_ne!(a["revision"], b["revision"]);
+        assert_eq!(lookup("palace/a", 0)?, vec![a.clone()]);
+        let resolved = lookup("alias:Faro", 0)?;
+        let [alias] = resolved.as_slice() else { return Err(TestError::Missing("one alias")); };
+        assert_eq!(alias["id"], a["id"]);
+        assert_eq!(alias["revision"], a["revision"]);
+        assert_eq!(alias["alias_source"]["id"], b["id"]);
+        assert_eq!(alias["alias_source"]["revision"], b["revision"]);
+        assert!(lookup("alias:Haze", 0)?.is_empty());
+        assert!(lookup("palace/absent", 2)?.is_empty());
+        let related = lookup("palace/a", 2)?;
+        let [root, neighbor] = related.as_slice() else { return Err(TestError::Missing("one neighbor")); };
+        assert_eq!(neighbor["via"], serde_json::json!(["palace/a", "palace/b"]));
+        assert_eq!(neighbor["links"], serde_json::json!(["palace/a"]));
+        assert_eq!(neighbor["link_revisions"][0], root["revision"]);
+        assert_eq!(neighbor["revision"], b["revision"]);
+        assert!(root["body"].as_str().is_some_and(|s| s.contains("Quartz")));
+        assert!(!neighbor.to_string().contains("Quartz"));
+        assert!(!neighbor.to_string().contains("palace/c"));
+        assert!(!lookup("palace/c", 0)?.iter().any(|n| n.to_string().contains("Quartz")));
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_drops_withdrawn_nodes_and_bounds_direct_links() -> TestResult {
+        let store = temporary_store("direct-edges")?;
+        let mut body = String::new();
+        for i in 0..10 {
+            let slug = format!("other-{i}");
+            write_node(&store, &slug, PalaceStatus::Established, VisibilityScope::OperatorOnly, "target")?;
+            body.push_str(&format!("[[palace/{slug}]] "));
+        }
+        write_node(&store, "hub", PalaceStatus::Established, VisibilityScope::OperatorOnly, &body)?;
+        let query = serde_json::json!({"query":"palace/hub","max_hops":0});
+        let before = json(execute_recall(&store, query.clone()))?;
+        assert_eq!(before["nodes"][0]["links"].as_array().map(Vec::len), Some(8));
+        assert_eq!(before["nodes"][0]["links_truncated"], true);
+        assert!(!before.to_string().contains("palace/other-9"));
+        write_node(&store, "other-0", PalaceStatus::Superseded, VisibilityScope::OperatorOnly, "target")?;
+        let after = json(execute_recall(&store, query))?;
+        assert!(!after.to_string().contains("palace/other-0"));
+        assert_ne!(before["nodes"][0]["revision"], after["nodes"][0]["revision"]);
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[test]
     fn bounds_and_arguments_are_enforced() -> TestResult {
         let store = seeded("bounds")?;
         let is_error = |output: ToolOutput| matches!(output, ToolOutput::Error { .. });
@@ -812,6 +992,34 @@ mod tests {
         // Je Body höchstens RECALL_BODY_CHARS plus Auslassungszeichen.
         assert!(total <= MAX_OUTPUT_CHARS + 8, "{total}");
         std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn native_projection_requires_exact_own_project_and_active_store() -> TestResult {
+        use crate::memory_tools::fixture::{Reads, World};
+        use harw_knowledge::memory::palace::RelationReadError;
+        let world = World::new()?;
+        let record = world.isolate(
+            "links", Reads { general: true, unknown: true, projects: true }, false,
+        )?;
+        let project = OriginProjectId::parse(record.id.as_str()).ok_or(TestError::Missing("id"))?;
+        let own = Arc::new(KnowledgeStore::new(&PartLayout::at(world.part_dir(&record)?).knowledge)
+            .with_write_origin(KnowledgeOrigin::Project(project.clone())));
+        write_node(&own, "a", PalaceStatus::Established, VisibilityScope::OperatorOnly, "fixture")?;
+        let id = ArtifactId::new("palace/a");
+        let revision = agent_view(&own).map_err(TestError::Unexpected)?
+            .get(&id).and_then(navigation_revision).ok_or(TestError::Missing("revision"))?;
+        let provider = PalaceToolProvider::new(own);
+        assert_eq!(provider.native_project_links(&project, &id, &revision), Err(RelationReadError::Denied));
+        let provider = provider.with_project_memory(Some(world.memory("links")?));
+        assert_eq!(provider.native_project_links(&project, &id, &revision), Ok(vec![]));
+        let other = OriginProjectId::parse(&"b".repeat(32)).ok_or(TestError::Missing("foreign"))?;
+        assert_eq!(provider.native_project_links(&other, &id, &revision), Err(RelationReadError::Denied));
+        let wrong = PalaceToolProvider::new(Arc::new(world.shared_knowledge()
+            .with_write_origin(KnowledgeOrigin::Project(project.clone()))))
+            .with_project_memory(Some(world.memory("links")?));
+        assert_eq!(wrong.native_project_links(&project, &id, &revision), Err(RelationReadError::Denied));
         Ok(())
     }
 

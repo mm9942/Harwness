@@ -130,6 +130,13 @@ impl Pass for ChildClosure<'_> {
                     continue;
                 }
             };
+            if !unit.ir.admits_child_binding(&name, &child.ir) {
+                diagnostics.push(unit.diagnostic(
+                    &codes::CHILD_EXCEEDS_PARENT,
+                    path,
+                    format!("child `{name}`: missing role grant or transitive delegation authority"),
+                ));
+            }
             let levels = family_levels(unit.depth, &child.children);
             for problem in child_problems(&unit.ir, &parent_rights, &child.ir, levels) {
                 diagnostics.push(
@@ -151,7 +158,15 @@ impl Pass for ChildClosure<'_> {
             // Native linking must therefore include the whole family's tools.
             unit.features.extend(child.features);
             for entry in child.entries {
-                if !unit.agents.iter().any(|known| known.id == entry.id) {
+                if let Some(known) = unit.agents.iter().find(|known| known.id == entry.id) {
+                    if known != &entry {
+                        diagnostics.push(unit.diagnostic(
+                            &codes::CHILD_EXCEEDS_PARENT,
+                            path,
+                            format!("conflicting transitive bindings for {}", entry.id),
+                        ));
+                    }
+                } else {
                     unit.agents.push(entry);
                 }
             }
@@ -194,6 +209,12 @@ pub fn child_problems(
     levels: u32,
 ) -> Vec<String> {
     let mut problems = Vec::new();
+    if !parent.requirements.targets.is_empty()
+        && !child.requirements.targets.is_empty()
+        && !parent.requirements.targets.iter().any(|target| child.requirements.targets.contains(target))
+    {
+        problems.push("no common execution target".to_owned());
+    }
     if !can_spawn(parent.role, child.role) {
         problems.push(format!(
             "role {:?} may not start role {:?}",
@@ -370,6 +391,58 @@ mod tests {
         ] {
             assert!(problems(parent, CHILD)?.is_empty(), "{parent}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn assigned_orchestrator_needs_exact_grant_and_bounded_pass_on() -> TestResult {
+        let mut parent = ir("child-orchestrator", "[delegation]\ntargets = ['lead']")?;
+        let mut child = ir("child-orchestrator", "")?;
+        assert!(!parent.admits_child_binding("lead", &child));
+        parent.spawn.child_orchestrators.push("*".into());
+        assert!(!parent.admits_child_binding("lead", &child));
+        parent.spawn.child_orchestrators = vec!["lead".into()];
+        assert!(parent.admits_child_binding("lead", &child));
+        child.spawn.pass_on_tools.push("fs.write".into());
+        assert!(!parent.admits_child_binding("lead", &child));
+        parent.permissions.tools.push("fs.write".into());
+        assert!(!parent.admits_child_binding("lead", &child));
+        parent.permissions.tools.clear();
+        parent.spawn.pass_on_tools.push("fs.write".into());
+        assert!(parent.admits_child_binding("lead", &child));
+        assert!(parent.permissions.tools.is_empty());
+        assert!(!parent.admits_child_binding("another", &child));
+        Ok(())
+    }
+
+    #[test]
+    fn required_handoff_must_have_a_named_direct_edge() -> TestResult {
+        let mut parent = ir("root-orchestrator",
+            "[tools]\nadmitted = ['transfer_to_worker']\n[selection]\nrequires = ['transfer_to_worker']")?;
+        let id = parent.id.to_string();
+        assert!(!parent.has_valid_binding(&id));
+        parent.spawn.child_orchestrators.push("*".into());
+        assert!(!parent.has_valid_binding(&id));
+        parent.spawn.delegation_targets = Some(vec!["other".into()]);
+        assert!(!parent.has_valid_binding(&id));
+        parent.spawn.delegation_targets = Some(vec!["worker".into()]);
+        assert!(parent.has_valid_binding(&id));
+        Ok(())
+    }
+
+    #[test]
+    fn final_binding_rejects_rehashed_version_and_pruned_requirement() -> TestResult {
+        let mut worker = ir("worker", CHILD)?;
+        let id = worker.id.to_string();
+        assert!(worker.has_valid_binding(&id));
+        assert!(!worker.has_valid_binding("other.agent.t@1"));
+        worker.version.0.major += 1;
+        worker = worker.with_snapshot();
+        assert!(!worker.has_valid_binding(&id));
+        worker.version.0.major -= 1;
+        worker.permissions.tools.retain(|name| name != "shell.exec");
+        worker = worker.with_snapshot();
+        assert!(!worker.has_valid_binding(&id));
         Ok(())
     }
 

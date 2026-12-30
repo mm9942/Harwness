@@ -2906,7 +2906,7 @@ pub async fn fanout_children(
         ctx,
         role,
         questions,
-        authority_reducer,
+        FanoutAuthority::Reduced(authority_reducer),
         budget,
         max_parallel,
         join,
@@ -2916,6 +2916,14 @@ pub async fn fanout_children(
         None,
     )
     .await
+}
+
+/// Only the trusted wave policy can select a managed roster handoff.
+/// Arbitrary agent-tool reducer strings never enter this branch.
+#[derive(Clone, Copy)]
+pub(crate) enum FanoutAuthority<'a> {
+    Reduced(&'a str),
+    Roster,
 }
 
 /// Wie [`fanout_children`]; mit `continuation` (Runde 5, Teil J) wird jedes
@@ -2937,7 +2945,7 @@ pub(crate) async fn fanout_children_with(
     ctx: &OpContext,
     role: &str,
     questions: &[Value],
-    authority_reducer: &str,
+    authority: FanoutAuthority<'_>,
     budget: AgentBudget,
     max_parallel: usize,
     join: JoinSemantics,
@@ -2956,8 +2964,10 @@ pub(crate) async fn fanout_children_with(
         OpError::NotAvailable("kein StateStore in diesem Kontext konfiguriert".to_owned())
     })?;
 
-    let reducer = resolve_authority_reducer(authority_reducer);
-    let child_sandbox = reducer(ctx.sandbox());
+    let child_sandbox = match authority {
+        FanoutAuthority::Reduced(name) => resolve_authority_reducer(name)(ctx.sandbox()),
+        FanoutAuthority::Roster => ctx.sandbox().clone(),
+    };
 
     let total = questions.len();
     let requested_slots = max_parallel.max(1);
@@ -2992,13 +3002,19 @@ pub(crate) async fn fanout_children_with(
     // der Scheduler laufende Geschwister kooperativ abbrechen kann.
     let admitted: Vec<OnceLock<SessionId>> = (0..total).map(|_| OnceLock::new()).collect();
     // #22 Welle 1B: die Rückgabe-Validatoren der Zielrolle.
-    let validators = resolve_child_validators(ctx, role);
+    let validators = match authority {
+        FanoutAuthority::Reduced(_) => resolve_child_validators(ctx, role),
+        FanoutAuthority::Roster => spawner.wave_return_pipeline(role)
+            .ok_or_else(|| OpError::NotAvailable("missing registered wave return pipeline".into()))?
+            .validators().to_vec(),
+    };
     let shared = FanoutShared {
         ctx,
         spawner: spawner.as_ref(),
         store: store.as_ref(),
         role,
         child_sandbox: &child_sandbox,
+        roster: matches!(authority, FanoutAuthority::Roster),
         contract,
         validators: &validators,
         winner: &winner,
@@ -3143,6 +3159,7 @@ struct FanoutShared<'a> {
     store: &'a dyn StateStore,
     role: &'a str,
     child_sandbox: &'a SandboxSpec,
+    roster: bool,
     contract: ChildReturnContract,
     /// #22 Welle 1B: `[return] validators` der Zielrolle.
     validators: &'a [String],
@@ -3181,7 +3198,9 @@ async fn run_fanout_slot(
         handoff_call_id: harw_types::ToolCallId::new(),
         // Der Auftrag des Kindes: dieselbe Frage, die auch als initialer
         // Turn-Input übergeben wird (siehe unten).
-        instructions: Some(task_instructions(question)),
+        instructions: Some(if shared.role == "assigned-reader" {
+            question["task"].as_str().ok_or("missing assigned task")?.to_owned()
+        } else { task_instructions(question) }),
         context: question.clone(),
         // This fan-out tool declares no ceiling demand of its own: each
         // question-child simply inherits whatever ceiling its parent
@@ -3191,9 +3210,17 @@ async fn run_fanout_slot(
     // Fail-fast admission (no waiting for a free slot): the wave pre-check in
     // `fanout_children_with` already verified that every child fits, so a
     // rejection here is a concurrent change and is reported immediately.
-    let child_guard = shared
-        .spawner
-        .spawn_child_guarded(shared.role, spawn_input, shared.child_sandbox.clone(), None)
+    let child_guard = if shared.roster && shared.role == "assigned-reader" {
+        shared.spawner.spawn_assigned_wave_guarded(spawn_input, shared.child_sandbox.clone()).await
+    } else if shared.roster {
+        shared.spawner.spawn_wave_child_guarded(
+            shared.role, spawn_input, shared.child_sandbox.clone(),
+        )
+    } else {
+        shared.spawner.spawn_child_guarded(
+            shared.role, spawn_input, shared.child_sandbox.clone(), None,
+        )
+    }
         .map_err(|error| {
             tracing::warn!(role = shared.role, position, error = %error, "agent_fanout.spawn_failed");
             format!("Agent spawn failed: {error}")
@@ -3250,7 +3277,11 @@ async fn run_fanout_slot(
             &child,
             shared.store,
             None,
-            TurnInput::user(question.to_string()),
+            TurnInput::user(if shared.role == "assigned-reader" {
+                question["task"].as_str().ok_or("missing assigned task")?.to_owned()
+            } else {
+                question.to_string()
+            }),
             effective,
         )
         .await

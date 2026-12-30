@@ -113,9 +113,17 @@ impl RoleDefaults {
 /// compiler wraps it in [`CompileError::Other`] (a broken built-in
 /// definition is a build defect, not a user error).
 pub trait BuiltinDefaults: Send + Sync {
+    /// Built-in-only parent chain for non-standalone roles. This checks
+    /// structure only. It cannot authorize execution of the compiled role.
+    fn assigned_ancestry(&self, _name: &str) -> Option<&'static [&'static str]> { None }
+
     /// The catalog row of `tool` (exact rows before prefix rows), or `None`
     /// if no provider serves it.
     fn capability(&self, tool: &str) -> Option<ToolCapability>;
+
+    /// A recognized surface without a provider. Only diagnostic information,
+    /// never a linkable tool, registration or fallback.
+    fn missing_owner(&self, _tool: &str) -> Option<&'static str> { None }
 
     /// Every catalog row as a label: the tool name, or a prefix followed by
     /// `*` (suggestions for unknown tools).

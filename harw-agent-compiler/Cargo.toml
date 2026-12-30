@@ -30,6 +30,7 @@ toml = { workspace = true }
 # `harw agent fmt`: comment-preserving TOML formatting (already in the lockfile
 # through `harw-ops`/`harw-cli`).
 toml_edit = "0.25.13"
+tempfile = { workspace = true }
 
 [dev-dependencies]
 # The real `builtins::BuiltinDefaults` (built-in definitions and bases, the
@@ -37,7 +38,6 @@ toml_edit = "0.25.13"
 # as the `harw` binary does. Only a dev-edge: the normal dependency points
 # from `harw-registry-defaults` to this crate (C must not depend on A).
 harw-registry-defaults = { path = "../harw-registry-defaults" }
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

@@ -47,9 +47,6 @@ impl BoundPersonalRecall {
             PersonalRecallSelection::Legacy(input) => return self.prepare(input),
             PersonalRecallSelection::Spaces(authority) => authority,
         };
-        if self.purpose != PersonalTurnPurpose::Converse || self.processor_route.is_empty() {
-            return Err(denied());
-        }
         let turn = PersonalTurnCheck {
             binding: &self.binding,
             expected_head: self.expected_head,
@@ -59,9 +56,16 @@ impl BoundPersonalRecall {
             model: &self.model,
             purpose: self.purpose,
         };
+        if !valid_recall_turn(&turn, &self.processor_route) {
+            return Err(denied());
+        }
         let disclosure = authority
             .resolve(&turn, &self.processor_route)
             .ok_or_else(denied)?;
+        let now = jiff::Timestamp::now();
+        if now >= disclosure.expires_at || disclosure.evidence.iter().any(|hit| hit.updated > now) {
+            return Err(denied());
+        }
         let namespace = PersonalFactNamespace::from_instance(&self.binding.instance.key).space;
         let body = hosted_projection(
             &namespace,
@@ -72,13 +76,8 @@ impl BoundPersonalRecall {
         )
         .ok_or_else(denied)?;
         let expires_at = disclosure.expires_at;
-        let provider_check = disclosure.provider_check;
-        let check: PersonalRecallSendCheck = Arc::new(move || {
-            jiff::Timestamp::now() < expires_at
-                && provider_check()
-                && jiff::Timestamp::now() < expires_at
-        });
-        if !check() {
+        let check = disclosure.provider_check;
+        if jiff::Timestamp::now() >= expires_at || !check() || jiff::Timestamp::now() >= expires_at {
             return Err(denied());
         }
         let fragment = Fragment {
@@ -125,7 +124,7 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering},
     };
 
-    struct Authority(Arc<AtomicBool>);
+    struct Authority(Arc<AtomicBool>, jiff::Timestamp);
     impl PersonalSpaceAuthority for Authority {
         fn resolve(
             &self,
@@ -147,7 +146,7 @@ mod tests {
                         fact: "label".to_owned(),
                     },
                     revision: NonZeroU64::MIN,
-                    updated: jiff::Timestamp::UNIX_EPOCH,
+                    updated: self.1,
                     digest: ContentDigest::of(space.as_bytes()),
                     body: space.to_owned(),
                 })
@@ -210,7 +209,7 @@ mod tests {
             purpose: PersonalTurnPurpose::Converse,
         };
         let live = Arc::new(AtomicBool::new(true));
-        let prepare = |purpose| {
+        let prepare_at = |purpose, updated| {
             BoundPersonalRecall {
                 binding: binding.clone(),
                 expected_head: turn.expected_head,
@@ -222,9 +221,15 @@ mod tests {
                 processor_route: "approved".into(),
             }
             .prepare_selected(PersonalRecallSelection::Spaces(Arc::new(Authority(
-                Arc::clone(&live),
+                Arc::clone(&live), updated,
             ))))
         };
+        let prepare = |purpose| prepare_at(purpose, jiff::Timestamp::UNIX_EPOCH);
+        assert!(prepare_at(turn.purpose, jiff::Timestamp::MAX).is_err());
+        let mut rotated = binding.clone();
+        rotated.instance.coordinator.epoch = NonZeroU64::new(2).ok_or("epoch")?;
+        let other = PersonalTurnCheck { binding: &rotated, ..turn };
+        assert!(prepare(turn.purpose)?.for_turn(&other, "approved").is_err());
         assert!(prepare(PersonalTurnPurpose::Plan).is_err());
         assert!(prepare(turn.purpose)?.for_turn(&turn, "different").is_err());
         let (fragment, send, (commit, _)) = prepare(turn.purpose)?.for_turn(&turn, "approved")?;
