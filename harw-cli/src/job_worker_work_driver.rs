@@ -2858,6 +2858,8 @@ pub(super) fn attribute_changes(
 pub(super) async fn execute_work_driver_claim(
     mut claim: JobClaim,
     profile_review:Option<super::profile::ProfileReviewWitness>,
+    #[cfg(target_os = "linux")]
+    job_policy_review:Option<super::job_policy_owner::ReviewClaim>,
     input: serde_json::Value,
     provider: Arc<dyn ModelProvider>,
     job_store: Arc<JobStore>,
@@ -3077,6 +3079,8 @@ pub(super) async fn execute_work_driver_claim(
         &runtime_root.cwd,
         driver_model_route == WorkDriverModelRoute::PersonalCatalog,
         profile_review,
+        #[cfg(target_os = "linux")]
+        job_policy_review,
         context.verify_runner.as_ref(),
     );
     if let Err(reason) = gate.validate().await {

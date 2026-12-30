@@ -567,6 +567,8 @@ struct ClaimTask {
     checkout_review: Option<Arc<checkout_owner::Review>>,
     claim: JobClaim,
     profile_review:Option<profile::ProfileReviewWitness>,
+    #[cfg(target_os = "linux")]
+    job_policy_review:Option<job_policy_owner::ReviewClaim>,
     input: serde_json::Value,
     provider: Arc<dyn ModelProvider>,
     job_store: Arc<JobStore>,
@@ -661,6 +663,9 @@ impl WorkerServices {
             self.driver_model_route==WorkDriverModelRoute::Configured
             && matches!(&claim.job.kind,JobKind::Custom(name) if name=="work_driver")
             && proof.matches_renewed(&self.store,&claim));
+        #[cfg(target_os = "linux")]
+        let job_policy_review=profile_review.as_ref().and_then(|proof|
+            self.job_policy_review.as_ref()?.for_claim(&self.store,&claim,proof));
         let control = WorkerExecutionControl::new();
         #[cfg(target_os = "linux")]
         let checkout_review = self.checkout_review.filter(|review| review.targets(&claim.job.id));
@@ -671,6 +676,8 @@ impl WorkerServices {
         let task = ClaimTask {
             claim,
             profile_review,
+            #[cfg(target_os = "linux")]
+            job_policy_review,
             input,
             provider: self.provider,
             job_store: self.store,
@@ -1191,6 +1198,8 @@ pub(crate) async fn run_admitted_personal_cycle(
             let task = ClaimTask {
                 claim,
                 profile_review:None,
+                #[cfg(target_os = "linux")]
+                job_policy_review:None,
                 input: record.input,
                 provider: Arc::new(NoGenericCycleModel),
                 job_store: store,
@@ -1356,8 +1365,6 @@ async fn drive_worker_loop(
     };
     #[cfg(any(target_os = "linux", feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
     let services = &mounted;
-    #[cfg(target_os = "linux")]
-    let _job_policy_owner = services.job_policy_review.as_ref();
     let mut lane =
         WorkDriverLane::with_lanes(JobLanes::new(options.lane_limit(), options.memory_limit()));
     let mut parts = parts.map(PartLanes::new);
@@ -1947,6 +1954,8 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
     let ClaimTask {
         claim,
         profile_review,
+        #[cfg(target_os = "linux")]
+        job_policy_review,
         input,
         provider,
         job_store,
@@ -2022,6 +2031,8 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
         work_driver_job::execute_work_driver_claim(
             claim,
             profile_review,
+            #[cfg(target_os = "linux")]
+            job_policy_review,
             input,
             provider,
             job_store,

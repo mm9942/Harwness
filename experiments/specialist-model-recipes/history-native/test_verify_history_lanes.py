@@ -39,6 +39,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_job_policy_claim_custody_is_actual_dispatch(self):
+        self.assertEqual(command_for("job-policy-claim-custody", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "job_worker::profile::custody_tests::ordinary_profile_dispatch_supplies_revocable_review_witness",
+            "--", "--exact",
+        ])
+
     def test_exact_feature_and_lib_target(self):
         self.assertEqual(command_for("job-owner", False), [
             "cargo", "test", "--locked", "-p", "harw-cli", "--lib",

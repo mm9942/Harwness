@@ -593,11 +593,23 @@ mod custody_tests {
         assert!(!ordinary_review_candidate(&store,Some(&root),&row,true,WorkDriverModelRoute::Configured));
         assert!(!ordinary_review_candidate(&store,Some(&root),&row,false,WorkDriverModelRoute::PersonalCatalog));
         assert!(!ordinary_review_candidate(&store,None,&row,false,WorkDriverModelRoute::Configured));
+        #[cfg(target_os = "linux")]
+        let (policy_host, policy_mount, _policy_stop) = {
+            let host = crate::job_worker::job_policy_owner::fixture_idle_host(&temp.path().join("policy-host"))?;
+            let bootstrap = crate::job_worker::job_policy_owner::JobPolicyReviewBootstrap::new(
+                &host,harw_runtime::EntryKind::Tui,1,|_|Ok(()));
+            let mount=crate::job_worker::job_policy_owner::bind(store.clone(),&root.home,&root.cwd,bootstrap)?;
+            let (stop,shutdown)=tokio::sync::watch::channel(false);
+            assert!(mount.start(&store,shutdown));
+            (host,mount,stop)
+        };
         let context=Arc::new(JobWorkerContext{transcript_root:temp.path().join("transcripts"),
             configured_submitters:Arc::new(BTreeSet::from(["local".to_owned()])),runtime_root:Some(root),
             knowledge:None,verify_runner:None});
         let mut services=WorkerServices::new(store.clone(),Arc::new(JobExecutionRegistry::new()),
             Arc::new(harw_core::EchoModelProvider::new("unused")),None,context);
+        #[cfg(target_os = "linux")]
+        {services.job_policy_review=Some(policy_mount.clone());}
         let received=Arc::new(Mutex::new(None));
         let out=received.clone();
         services.executor=Arc::new(move |task:ClaimTask|->ClaimFuture {
@@ -611,6 +623,17 @@ mod custody_tests {
                 assert!(proof.matches_renewed(&task.job_store,&task.claim));
                 assert_eq!(proof.visit(&task.job_store,&token,&scope,|issuer,live|
                     live() && issuer.claim_for(&task.job_store).is_some()),Some(true));
+                #[cfg(target_os = "linux")]
+                {
+                    let mount=task.job_policy_review.as_ref().expect("missing policy mount witness");
+                    assert_eq!(proof.visit(&task.job_store,&token,&scope,|issuer,live|{
+                        mount.visit(&task.job_store,issuer,live,|_,mount_live|mount_live())
+                    }),Some(Some(true)));
+                    let reopened=Arc::new(JobStore::new(task.job_store.root().parent().expect("profile")));
+                    assert_eq!(proof.visit(&task.job_store,&token,&scope,|issuer,live|{
+                        mount.visit::<()>(&reopened,issuer,live,|_,_|panic!("reopened store"))
+                    }),Some(None));
+                }
                 if let Ok(mut slot)=out.lock(){*slot=Some((proof,token,scope));}
                 task.control.signal_completion();
                 JobOutcome::Succeeded{result:serde_json::json!({"fixture":true})}
@@ -623,6 +646,11 @@ mod custody_tests {
             .take().ok_or_else(||io::Error::other("missing dispatch witness"))?;
         assert!(!proof.live_for(&store,&token,&scope));
         assert!(proof.visit(&store,&token,&scope,|_,_|panic!("retired dispatch")).is_none());
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!policy_host.is_draining());
+            drop(policy_mount);
+        }
         Ok(())
     }
 

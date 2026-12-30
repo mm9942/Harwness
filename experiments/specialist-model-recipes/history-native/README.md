@@ -660,3 +660,13 @@ Only final in-memory try_send occurs inside that fence; no job mutation
 lock or row I/O. If the visit or owner has retired, drop closes the ticket.
 The worker still has to recheck original physical scope and lease on use.
 This is the same-process ingress only, no wire/TUI route or model activation.
+
+### Actual direct worker policy-mount custody
+Only a direct ordinary job whose physical profile witness matches the
+renewed claim receives a weak review-mount witness. The dispatcher has no
+source-reading side effect; the Gate's scoped blocking visitor uses the
+exact original issuer, matching physical mount and retained verifier.
+No worker can acquire a different mount, fork or retain a strong owner.
+Detached, personal, parts and ordinary defaults still have none. The
+existing actual dispatcher fixture now also visits the mount and refuses
+a reopened same-path store. No model or approval is automatically invoked.

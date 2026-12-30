@@ -4,6 +4,8 @@
 use harw_runtime::EntryKind;
 use harw_session_host::{LocalJobOperatorVisit, SessionHost};
 use harw_session_store::JobStore;
+use harw_job_runtime::{JobClaim, JobScope, LeaseToken};
+use harw_session_store::job_store::IssuedWorkerClaim;
 use harw_session_store::job_store::job_owned_policy::{
     JobOwnedPolicyRefusal, JobOwnedPolicyResponse, PendingJobOwnedPolicy,
     broker::{JobOwnedPolicyBroker, JobOwnedPolicyNotice, JobOwnedPolicyTicket},
@@ -101,7 +103,42 @@ pub(crate) fn bind(
     Ok(owner)
 }
 
+/// Weak job-attempt custody; only the ordinary dispatcher may produce it
+/// while it still holds the exact profile permit and renewed claim.
+pub(super) struct ReviewClaim {
+    owner: Weak<Review>,
+    token: LeaseToken,
+    scope: JobScope,
+}
+impl ReviewClaim {
+    pub(super) fn visit<T>(
+        &self, store:&Arc<JobStore>, issued:&IssuedWorkerClaim, live:&dyn Fn()->bool,
+        use_owner:impl for<'a> FnOnce(&'a Review,&'a dyn Fn()->bool)->T,
+    )->Option<T>{
+        let owner=self.owner.upgrade()?;
+        let current=||live() && Arc::ptr_eq(&owner.store,store)
+            && issued.claim_for(store).is_some_and(|claim|
+                claim.token==self.token && claim.scope==self.scope)
+            && owner.running();
+        if !current(){return None;}
+        let result=use_owner(&owner,&current);
+        current().then_some(result)
+    }
+}
+
 impl Review {
+    /// No source reads in the dispatcher. Full physical mount checks occur
+    /// on the already admitted blocking source visit.
+    pub(super) fn for_claim(self:&Arc<Self>,store:&Arc<JobStore>,claim:&JobClaim,
+        proof:&super::profile::ProfileReviewWitness)->Option<ReviewClaim>{
+        if !self.live_without_io() || !Arc::ptr_eq(&self.store,store)
+            || claim.scope.tenant()!=&self.tenant || claim.scope.workspace()!=&self.workspace
+            || !proof.matches_renewed(store,claim) {
+            return None;
+        }
+        Some(ReviewClaim{owner:Arc::downgrade(self),token:claim.token.clone(),scope:claim.scope.clone()})
+    }
+
     pub(super) fn start(&self, store: &Arc<JobStore>, shutdown: watch::Receiver<bool>) -> bool {
         if !Arc::ptr_eq(&self.store, store) || self.shutdown.set(shutdown).is_err() {
             return false;
@@ -194,6 +231,13 @@ impl JobPolicyReviews {
 }
 
 #[cfg(test)]
+pub(super) fn fixture_idle_host(root:&Path)->Result<Arc<SessionHost>,harw_session_host::HostError>{
+    SessionHost::open(harw_session_host::HostConfig::new(root.to_path_buf()),Arc::new(tests::IdleDriver),
+        Arc::new(harw_session_host::replay::MemoryTranscripts::new()),
+        Arc::new(harw_session_host::approvals::MemoryApprovals::new())).map(Arc::new)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
@@ -201,7 +245,7 @@ mod tests {
         Setting, TurnDriver, TurnInput, TurnOutcome};
     use harw_types::SessionId;
 
-    struct IdleDriver;
+    pub(super) struct IdleDriver;
     impl TurnDriver for IdleDriver {
         fn prepare_execution(&self, _: &SessionId, _: ExecutionAdmission) -> DriverFuture<'_, ()> {
             Box::pin(async { Ok(()) })

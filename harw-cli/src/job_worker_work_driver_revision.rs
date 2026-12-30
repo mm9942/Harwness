@@ -75,6 +75,8 @@ pub(super) struct Gate {
     personal: bool,
     profile_review:Option<crate::job_worker::profile::ProfileReviewWitness>,
     #[cfg(target_os = "linux")]
+    job_policy_review:Option<crate::job_worker::job_policy_owner::ReviewClaim>,
+    #[cfg(target_os = "linux")]
     review_verifier:Option<JobReviewVerifierOwner>,
 }
 
@@ -85,6 +87,8 @@ impl Gate {
         cwd: &Path,
         personal: bool,
         profile_review:Option<crate::job_worker::profile::ProfileReviewWitness>,
+        #[cfg(target_os = "linux")]
+        job_policy_review:Option<crate::job_worker::job_policy_owner::ReviewClaim>,
         verifier_owner:Option<&crate::verify_sandbox::SandboxVerifier>,
     ) -> Arc<Self> {
         #[cfg(target_os = "linux")]
@@ -107,6 +111,8 @@ impl Gate {
             input: record.input.clone(),
             personal,
             profile_review,
+            #[cfg(target_os = "linux")]
+            job_policy_review,
             #[cfg(target_os = "linux")]
             review_verifier,
         })
@@ -321,6 +327,21 @@ impl Gate {
             let result=visit(issued,&bound.sandbox,&verifier,&live);
             live().then_some(result)
         }).flatten()
+    }
+
+    /// Optional exact mount visitor, inside the actual physical issuer and
+    /// verifier custody. No Arc mount leaves the operation; no default path
+    /// inherits it. A future deterministic declaration may only publish
+    /// while this visitor is live; nothing starts a model here.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub(super) fn visit_job_policy_mount<T>(&self,
+        visit:impl for<'a> FnOnce(&'a crate::job_worker::job_policy_owner::Review,
+            &'a harw_session_store::job_store::IssuedWorkerClaim,&'a dyn Fn()->bool)->T)->Option<T>{
+        let parent=self.goals.parent.as_ref()?;
+        let mounted=self.job_policy_review.as_ref()?;
+        self.visit_job_review_sources(|issuer,_,_,live|
+            mounted.visit(&parent.jobs,issuer,live,|owner,mount_live|visit(owner,issuer,mount_live))).flatten()
     }
 
     /// Policy preparation may visit the issuer without obtaining raw

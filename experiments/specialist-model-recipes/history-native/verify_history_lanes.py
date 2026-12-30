@@ -139,6 +139,11 @@ LANES = {
         "verify_sandbox::tests::profile_verifier_storage_requires_exact_owned_profile_ledger",
         "harw-cli/src/verify_sandbox.rs",
     ),
+    "job-policy-claim-custody": (
+        "harw-cli", None,
+        "job_worker::profile::custody_tests::ordinary_profile_dispatch_supplies_revocable_review_witness",
+        "harw-cli/src/job_worker/profile.rs",
+    ),
     "physical-review-dispatch": (
         "harw-cli", None,
         "job_worker::profile::custody_tests::ordinary_profile_dispatch_supplies_revocable_review_witness",
