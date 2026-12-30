@@ -48,6 +48,24 @@ impl NativeClaimDirectory {
         Ok(pinned)
     }
 
+    /// Local physical identity for comparing descriptive observations. This
+    /// is not a storage-node identity, a grant or an authenticated signature.
+    pub(crate) fn observation_custody(&self) -> io::Result<harw_types::ContentDigest> {
+        use std::os::unix::ffi::OsStrExt;
+        self.check_current()?;
+        let root = self.root.metadata()?;
+        let facts = self.facts.metadata()?;
+        let path = self.root_path.as_os_str().as_bytes();
+        let mut bytes = b"harw.memory.local-feedback-custody/v1".to_vec();
+        bytes.extend_from_slice(&(path.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(path);
+        for value in [root.dev(), root.ino(), facts.dev(), facts.ino()] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        self.check_current()?;
+        Ok(harw_types::ContentDigest::of(&bytes))
+    }
+
     pub(crate) fn check_current(&self) -> io::Result<()> {
         harw_fsutil::ensure_owned_directory(&self.root)?;
         harw_fsutil::ensure_owned_directory(&self.facts)?;

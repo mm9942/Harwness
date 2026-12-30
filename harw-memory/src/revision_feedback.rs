@@ -4,7 +4,7 @@
 //! snapshot before and immediately before publishing a counter update.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{self, Read},
     os::fd::AsFd,
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::{
-    facts::{FactScope, FactStore},
+    facts::{FactScope, FactStore, FactType},
     routing::mounted_facts::{ClaimFileVersion, NativeClaimDirectory},
 };
 
@@ -256,31 +256,132 @@ pub fn history(store: &FactStore) -> io::Result<Vec<RevisionFeedback>> {
     Ok(decode(read_file(&dir)?.as_deref(), store.scope())?.rows)
 }
 
-/// Only rows whose exact revision is currently normal and recallable. Read
-/// each named fact at most once, not once for every historical revision.
-pub fn current(store: &FactStore) -> io::Result<Vec<RevisionFeedback>> {
-    let dir = NativeClaimDirectory::open(store)?;
-    let rows = decode(read_file(&dir)?.as_deref(), store.scope())?.rows;
-    let mut selected = HashMap::new();
-    let mut result = Vec::new();
-    for row in rows {
-        let revision = selected.entry(row.name.clone()).or_insert_with(|| {
-            let path = PathBuf::from(format!("{}.md", row.name));
-            dir.read(&path).ok().and_then(|(_, bytes, _)| store.recall_revision_from_bytes(&row.name, &bytes))
-        });
-        if *revision == Some(row.revision) { result.push(row); }
-    }
-    dir.check_current()?;
-    Ok(result)
+/// Coverage is over stored historical rows, not all facts in the store.
+/// Rows partition exactly into these categories. A present replacement
+/// without a row is separately counted as an unobserved current name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionCoverage {
+    pub historical_rows: usize,
+    pub current_rows: usize,
+    pub superseded_rows: usize,
+    pub missing_rows: usize,
+    pub not_recallable_rows: usize,
+    pub unavailable_rows: usize,
+    pub unobserved_current_names: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RevisionRecord {
+    pub fact_type: FactType,
+    pub feedback: RevisionFeedback,
+}
+
+/// A local observation with explicit coverage. Absence of the counter file
+/// is not a recorded zero. Scope and revision identify observations, not a
+/// disclosure right, independent corroboration or evidence of causality.
+pub struct RevisionObservationSnapshot {
+    pub scope: FactScope,
+    pub custody: ContentDigest,
+    pub file_revision: Option<ContentDigest>,
+    pub coverage: RevisionCoverage,
+    pub records: Vec<RevisionRecord>,
+}
+
+#[derive(PartialEq, Eq)]
+enum SourceState {
+    Present {
+        dev: u64, ino: u64, version: ClaimFileVersion, bytes: ContentDigest,
+        recall: Option<(ContentDigest, FactType)>,
+    },
+    Missing,
+    Unavailable,
+}
+
+fn probe_name(dir: &NativeClaimDirectory, store: &FactStore, name: &str) -> SourceState {
+    let path = PathBuf::from(format!("{name}.md"));
+    match dir.read(&path) {
+        Ok((file, bytes, version)) => match file.metadata() {
+            Ok(meta) => SourceState::Present {
+                dev: meta.dev(), ino: meta.ino(), version,
+                bytes: ContentDigest::of(&bytes),
+                recall: store.recall_metadata_from_bytes(name, &bytes),
+            },
+            Err(_) => SourceState::Unavailable,
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => SourceState::Missing,
+        Err(_) => SourceState::Unavailable,
+    }
+}
+
+/// Inspect the exact bounded counter file and each represented name twice,
+/// keeping only descriptor identity, versions and digests, not the fact
+/// bodies or a directory-wide collection of open file handles. Refuse a
+/// changed read window. Unknown names remain explicitly unavailable. This
+/// is not an atomic guarantee beyond the final observation.
+pub fn observe(store: &FactStore) -> io::Result<RevisionObservationSnapshot> {
+    let dir = NativeClaimDirectory::open(store)?;
+    let custody = dir.observation_custody()?;
+    let raw = read_file(&dir)?;
+    let file_revision = raw.as_ref().map(|bytes| ContentDigest::of(bytes));
+    let rows = decode(raw.as_deref(), store.scope())?.rows;
+    let mut states = BTreeMap::new();
+    let mut coverage = RevisionCoverage { historical_rows: rows.len(), ..Default::default() };
+    let mut records = Vec::new();
+    for row in rows {
+        let state = states.entry(row.name.clone()).or_insert_with(|| probe_name(&dir, store, &row.name));
+        match state {
+            SourceState::Present { recall: Some((revision, fact_type)), .. } if *revision == row.revision => {
+                coverage.current_rows += 1;
+                records.push(RevisionRecord { fact_type: *fact_type, feedback: row });
+            }
+            SourceState::Present { recall: Some(_), .. } => coverage.superseded_rows += 1,
+            SourceState::Present { recall: None, .. } => coverage.not_recallable_rows += 1,
+            SourceState::Missing => coverage.missing_rows += 1,
+            SourceState::Unavailable => coverage.unavailable_rows += 1,
+        }
+    }
+    let current_names: HashSet<_> = records.iter().map(|record| record.feedback.name.as_str()).collect();
+    coverage.unobserved_current_names = states.iter().filter(|(name, state)|
+        matches!(state, SourceState::Present { recall: Some(_), .. })
+            && !current_names.contains(name.as_str())).count();
+    drop(current_names);
+    for (name, state) in states {
+        if state != SourceState::Unavailable && probe_name(&dir, store, &name) != state {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+    }
+    if read_file(&dir)? != raw { return Err(io::ErrorKind::Interrupted.into()); }
+    if dir.observation_custody()? != custody { return Err(io::ErrorKind::Interrupted.into()); }
+    records.sort_by(|a, b| a.feedback.name.cmp(&b.feedback.name)
+        .then_with(|| a.feedback.revision.cmp(&b.feedback.revision)));
+    Ok(RevisionObservationSnapshot { scope: store.scope(), custody, file_revision, coverage, records })
+}
+
+/// Strict consumer view (including retention). An unreadable represented
+/// source is not equivalent to no delivered observations.
+pub fn current(store: &FactStore) -> io::Result<Vec<RevisionFeedback>> {
+    let snapshot = observe(store)?;
+    if snapshot.coverage.unavailable_rows != 0 { return Err(io::ErrorKind::PermissionDenied.into()); }
+    Ok(snapshot.records.into_iter().map(|record| record.feedback).collect())
+}
+
+/// Single-name retention lookup without reading unrelated fact files.
 pub(crate) fn current_for_name(store: &FactStore, name: &str) -> io::Result<Option<RevisionFeedback>> {
     if !FactStore::is_valid_name(name) { return Ok(None); }
     let dir = NativeClaimDirectory::open(store)?;
-    let rows = decode(read_file(&dir)?.as_deref(), store.scope())?.rows;
+    let raw = read_file(&dir)?;
+    let rows = decode(raw.as_deref(), store.scope())?.rows;
     if !rows.iter().any(|row| row.name == name) { return Ok(None); }
-    let Ok((_, bytes, _)) = dir.read(Path::new(&format!("{name}.md"))) else { return Ok(None) };
-    let Some(revision) = store.recall_revision_from_bytes(name, &bytes) else { return Ok(None) };
+    let state = probe_name(&dir, store, name);
+    let revision = match &state {
+        SourceState::Present { recall: Some((revision, _)), .. } => *revision,
+        SourceState::Missing | SourceState::Present { recall: None, .. } => return Ok(None),
+        SourceState::Unavailable => return Err(io::ErrorKind::PermissionDenied.into()),
+    };
+    if probe_name(&dir, store, name) != state || read_file(&dir)? != raw {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     Ok(rows.into_iter().find(|row| row.name == name && row.revision == revision))
 }
 
@@ -338,6 +439,37 @@ mod tests {
         assert!(store.delete("same-name").map_err(ctx("delete fact"))?);
         assert!(history(&store).map_err(ctx("deleted revision history"))?.is_empty());
         assert!(store.feedback("same-name").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_separates_replaced_missing_restricted_and_unavailable_records() -> TestResult {
+        let (root, store, mut fact, first) = fixture()?;
+        let absent = observe(&store).map_err(ctx("absent"))?;
+        assert!(absent.file_revision.is_none());
+        let writer = RevisionFeedbackWriter::pin(Arc::clone(&store)).ok_or(TestError::Missing("writer"))?;
+        writer.record(&[(fact.name.as_str(), first)], Observation::Delivery, || true).map_err(ctx("delivery"))?;
+        let initial = observe(&store).map_err(ctx("initial"))?;
+        assert_eq!((initial.coverage.historical_rows, initial.coverage.current_rows), (1, 1));
+        assert!(initial.file_revision.is_some());
+        fact.body = "new unobserved body".into();
+        store.write(&fact).map_err(ctx("replace"))?;
+        let changed = observe(&store).map_err(ctx("changed"))?;
+        assert_eq!((changed.coverage.superseded_rows, changed.coverage.unobserved_current_names), (1, 1));
+        assert!(changed.records.is_empty());
+        store.write_with_terms(&fact, FactTerms { sensitivity: Sensitivity::Sensitive, valid_until: None })
+            .map_err(ctx("restricted"))?;
+        let restricted = observe(&store).map_err(ctx("restricted observation"))?;
+        assert_eq!(restricted.coverage.not_recallable_rows, 1);
+        assert_eq!(restricted.coverage.unavailable_rows, 0);
+        let path = root.path().join("facts/same-name.md");
+        std::fs::remove_file(&path).map_err(ctx("missing fixture"))?;
+        assert_eq!(observe(&store).map_err(ctx("missing"))?.coverage.missing_rows, 1);
+        std::os::unix::fs::symlink(root.path().join("absent-target"), &path).map_err(ctx("symlink fixture"))?;
+        let unknown = observe(&store).map_err(ctx("unknown source"))?;
+        assert_eq!(unknown.coverage.unavailable_rows, 1);
+        assert_eq!(unknown.coverage.missing_rows, 0);
+        assert!(current(&store).is_err(), "strict retention must not treat unreadable as zero");
         Ok(())
     }
 

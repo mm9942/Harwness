@@ -421,8 +421,11 @@ pub struct FeedbackReport {
     pub revision_tool_ok: u64,
     pub revision_tool_errors: u64,
     pub revision_without_mentions: usize,
-    /// A failed current-revision read is not an empty observation set.
+    /// A failed or partial current-revision read is not an empty observation set.
     pub revision_unavailable: bool,
+    pub revision_totals_overflow: bool,
+    pub revision_source_present: bool,
+    pub revision_coverage: Option<crate::revision_feedback::RevisionCoverage>,
 }
 
 impl FeedbackReport {
@@ -443,13 +446,18 @@ impl FeedbackReport {
         let precision = self
             .precision()
             .map_or_else(|| "n/a".to_owned(), |p| format!("{:.0}%", p * 100.0));
-        let current = if self.revision_unavailable {
-            "revisionsgebundene Rückmeldung nicht lesbar".to_owned()
-        } else {
-            format!("{} aktuelle Revisionen: {} Lieferungen, {} Erwähnungen, {} Korrekturhinweise, {} ohne Treffer, {} Tool-OK / {} Fehler",
-                self.revision_facts, self.revision_delivered, self.revision_mentions,
-                self.revision_correction_hints, self.revision_without_mentions,
-                self.revision_tool_ok, self.revision_tool_errors)
+        let current = match &self.revision_coverage {
+            None => "revisionsgebundene Rückmeldung nicht lesbar".to_owned(),
+            Some(_) if !self.revision_source_present => "keine revisionsgebundene Quelle".to_owned(),
+            Some(c) if self.revision_totals_overflow => format!(
+                "{} von {} gespeicherten Revisionszeilen aktuell; Zählersumme nicht darstellbar",
+                c.current_rows, c.historical_rows),
+            Some(c) => format!(
+                "{} von {} gespeicherten Revisionszeilen aktuell ({} ersetzt, {} fehlend, {} nicht abrufbar, {} unbekannt, {} neue Revisionen unbeobachtet): {} beobachtete Lieferungen, {} Erwähnungen, {} Korrekturhinweise, {} ohne Treffer, {} Tool-OK / {} Fehler",
+                c.current_rows, c.historical_rows, c.superseded_rows, c.missing_rows,
+                c.not_recallable_rows, c.unavailable_rows, c.unobserved_current_names,
+                self.revision_delivered, self.revision_mentions, self.revision_correction_hints,
+                self.revision_without_mentions, self.revision_tool_ok, self.revision_tool_errors),
         };
         format!(
             "Legacy (nur Name): {} Fakten, Erwähnungsquote {precision} ({}/{}), {} Korrekturhinweise, {} ohne Treffer, {} Tool-OK / {} Fehler; {current} (keine Kausalitätsaussage)",
@@ -479,18 +487,29 @@ pub fn report(store: &FactStore) -> FeedbackReport {
         report.outcome_ok += ok;
         report.outcome_err += err;
     }
-    match crate::revision_feedback::current(store) {
-        Ok(rows) => for row in rows {
-            report.revision_facts += 1;
-            report.revision_delivered = report.revision_delivered.saturating_add(row.delivered);
-            report.revision_mentions = report.revision_mentions.saturating_add(row.mentions);
-            report.revision_correction_hints = report.revision_correction_hints.saturating_add(row.correction_hints);
-            report.revision_tool_ok = report.revision_tool_ok.saturating_add(row.tool_ok);
-            report.revision_tool_errors = report.revision_tool_errors.saturating_add(row.tool_errors);
-            if row.delivered >= crate::facts::FEEDBACK_MIN_DELIVERIES && row.mentions == 0 {
-                report.revision_without_mentions += 1;
+    match crate::revision_feedback::observe(store) {
+        Ok(snapshot) => {
+            report.revision_source_present = snapshot.file_revision.is_some();
+            report.revision_unavailable = snapshot.coverage.unavailable_rows != 0;
+            report.revision_coverage = Some(snapshot.coverage);
+            for record in snapshot.records {
+                let row = record.feedback;
+                report.revision_facts += 1;
+                for (total, add) in [
+                    (&mut report.revision_delivered, row.delivered),
+                    (&mut report.revision_mentions, row.mentions),
+                    (&mut report.revision_correction_hints, row.correction_hints),
+                    (&mut report.revision_tool_ok, row.tool_ok),
+                    (&mut report.revision_tool_errors, row.tool_errors),
+                ] {
+                    if let Some(sum) = total.checked_add(add) { *total = sum; }
+                    else { report.revision_totals_overflow = true; }
+                }
+                if row.delivered >= crate::facts::FEEDBACK_MIN_DELIVERIES && row.mentions == 0 {
+                    report.revision_without_mentions += 1;
+                }
             }
-        },
+        }
         Err(_) => report.revision_unavailable = true,
     }
     report

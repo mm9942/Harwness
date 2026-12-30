@@ -1752,6 +1752,12 @@ impl FactStore {
     pub(crate) fn recall_revision_from_bytes(&self, name: &str, bytes: &[u8])
         -> Option<harw_types::ContentDigest>
     {
+        self.recall_metadata_from_bytes(name, bytes).map(|(revision, _)| revision)
+    }
+
+    pub(crate) fn recall_metadata_from_bytes(&self, name: &str, bytes: &[u8])
+        -> Option<(harw_types::ContentDigest, FactType)>
+    {
         let (fact, _) = decode_auto_recall(self.scope, name, bytes, OffsetDateTime::now_utc())?;
         if self.scope == FactScope::Project
             && let Some(origin) = self.origin_label()
@@ -1760,7 +1766,7 @@ impl FactStore {
         {
             return None;
         }
-        Some(harw_types::ContentDigest::of(bytes))
+        Some((harw_types::ContentDigest::of(bytes), fact.fact_type))
     }
 
     /// One bounded read per record for automatic context selection, newest

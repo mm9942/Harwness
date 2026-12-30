@@ -4173,11 +4173,11 @@ fn print_memory_precision_check(home: &Path) {
         return;
     };
     let report = harw_memory::feedback::report(&store);
-    if report.delivered == 0 && report.revision_delivered == 0 && !report.revision_unavailable {
+    if report.delivered == 0 && !report.revision_source_present && !report.revision_unavailable {
         return;
     }
     let label = if report.useless.is_empty() && report.revision_without_mentions == 0
-        && !report.revision_unavailable
+        && !report.revision_unavailable && !report.revision_totals_overflow
     {
         "PASS"
     } else {

@@ -4832,7 +4832,11 @@ impl RuntimeAssemblyBuilder {
                 global_facts.clone(),
             ).with_revision_access(move || {
                 !released.as_ref().is_some_and(|reads| reads.is_reader())
-                    && crate::project_memory::may_write(Some(&context), "revision feedback")
+                    && if context.memory.state() == harw_home::ProjectMemoryState::Isolated {
+                        context.memory.recheck_pinned_policy().is_ok()
+                    } else {
+                        crate::project_memory::may_write(Some(&context), "revision feedback")
+                    }
             }))
         });
 
