@@ -66,7 +66,7 @@ impl HostedTurnOwner<'_> {
         let (max_events,max_entries,max_bytes)=source_budget(held.source_limits())?;
         let limits=GoalHistoryLimits {max_events,max_entries,max_bytes};
         let result=self.encode_history(product,&bound,permits,WorkTurn::take_goal_history_advice,held.deadline(),|source,row,gate| {
-            let observation=source.local_goal_history(self.claim,row,limits,gate).map_err(H::GoalSource)?;
+            let observation=source.local_goal_history(self.issued,row,limits,gate).map_err(H::GoalSource)?;
             let input=GoalHistoryInput::from_observation(&observation).ok_or(H::InvalidProjection)?;
             Ok((observation.source_commitment(),input))
         });
@@ -91,7 +91,7 @@ impl HostedTurnOwner<'_> {
         let (max_events,max_entries,max_bytes)=source_budget(held.source_limits())?;
         let limits=PlanHistoryLimits {max_events,max_entries,max_bytes};
         let result=self.encode_history(product,&bound,permits,WorkTurn::take_plan_history_advice,held.deadline(),|source,row,gate| {
-            let observation=source.local_plan_history(self.claim,row,limits,gate).map_err(H::PlanSource)?;
+            let observation=source.local_plan_history(self.issued,row,limits,gate).map_err(H::PlanSource)?;
             let input=PlanHistoryInput::from_observation(&observation).ok_or(H::InvalidProjection)?;
             Ok((observation.source_commitment(),input))
         });

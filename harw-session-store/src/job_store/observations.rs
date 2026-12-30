@@ -325,11 +325,12 @@ impl JobStore {
         first.set((row, pin)).ok()
     }
 
-    /// Observe an exact live first claim, without renewing it. The caller
-    /// independently verifies admission, turn ownership and source. No pin
-    /// can be obtained later from a replayed claim or journal history.
+    /// Internal publisher-side pin, not a public attach operation. Only
+    /// observe_driver_start (the live Ready watcher) may create this pin
+    /// during actual claim publication. Parent-module tests exercise expiry
+    /// and journal fencing independently.
     #[must_use]
-    pub fn pin_driver_first_claim(&self, first: &StoredJob) -> Option<Arc<DriverJournalPin>> {
+    pub(super) fn pin_driver_first_claim(&self, first: &StoredJob) -> Option<Arc<DriverJournalPin>> {
         let work = &first.job.id;
         let store = self.existing_store().ok()??;
         let _lock = store.lock(work.as_str()).ok()?;

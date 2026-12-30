@@ -18,6 +18,7 @@ pub struct HostedTurnOwner<'a> {
     handle: &'a TurnHandle,
     jobs: &'a JobStore,
     claim: &'a JobClaim,
+    issued: &'a harw_session_store::job_store::IssuedWorkerClaim,
     work: Arc<WorkTurn>,
     embedded: Option<harw_agent_artifact::ArtifactDigest>,
 }
@@ -66,6 +67,7 @@ impl<'a> HostedTurnOwner<'a> {
             handle,
             jobs,
             claim,
+            issued,
             work,
             embedded: None,
         };
@@ -74,8 +76,8 @@ impl<'a> HostedTurnOwner<'a> {
         if !source.owns_store(jobs) { return None; }
         // Capture at revision 1 only. A host may drop this borrow while it
         // verifies commands. The pin remains with the same live control.
-        if source.claimed(claim).is_some() && owner.approval().is_some() {
-            source.pin_first_claim(claim)?;
+        if source.claimed(issued).is_some() && owner.approval().is_some() {
+            source.pin_first_claim(issued)?;
         }
         owner.current()?;
         Some(owner)
@@ -312,18 +314,18 @@ impl<'a> HostedTurnOwner<'a> {
         -> Option<(StoredJob, Option<ContentDigest>)>
     {
         if !work.owns_store(self.jobs) { return None; }
-        if let Some(first) = work.claimed(self.claim) { return Some((first, None)); }
+        if let Some(first) = work.claimed(self.issued) { return Some((first, None)); }
         let grant = self.approval()?;
         let row = self.jobs.get(&self.claim.token.work_id).ok()?;
         // This is the shared journal continuity check, not model
         // admission. Each concrete purpose has an independent product gate.
         if !grant.contains_revision(row.revision) { return None; }
         let entries = self.jobs.driver_observations(&row).ok()?;
-        if work.continued(self.claim, &entries)? != row { return None; }
+        if work.continued(self.issued, &entries)? != row { return None; }
         let (_, digest) = harw_ops::work_driver::observations::claimed_history(
             self.jobs, &row, &self.claim.token, goal, plan,
         )?;
-        if work.continued(self.claim, &entries)? != row { return None; }
+        if work.continued(self.issued, &entries)? != row { return None; }
         self.current_control()?;
         Some((row, Some(digest)))
     }
