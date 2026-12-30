@@ -4,14 +4,18 @@
 //! AcceptedContextWork ticket across all borrowed local observations.
 //! A mailbox, its revision, or the shared ticket never grants a data source.
 
-use harw_core::turn_loop::accepted_context::{AcceptedContextPort,AcceptedContextWork};
+use harw_core::turn_loop::accepted_context::{AcceptedContextDrain,AcceptedContextPort,AcceptedContextWork};
 use harw_types::SessionId;
 use std::{sync::{Arc,Weak,Mutex},time::Duration};
 use tokio::sync::mpsc;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum MailboxRefusal { Busy,Closed,Invalid }
-enum MailboxState { Available(Option<Weak<AcceptedContextPort>>),Closed }
+struct RegisteredMailbox {
+    port:Weak<AcceptedContextPort>,
+    drain:AcceptedContextDrain,
+}
+enum MailboxState { Available(Option<RegisteredMailbox>),Closed }
 
 pub(super) struct RootAcceptedMailbox(Mutex<MailboxState>);
 impl Default for RootAcceptedMailbox {
@@ -25,12 +29,19 @@ impl RootAcceptedMailbox {
         ->Result<(Arc<AcceptedContextPort>,mpsc::Receiver<AcceptedContextWork>),MailboxRefusal> {
         let mut state=self.0.try_lock().map_err(|_|MailboxRefusal::Busy)?;
         let MailboxState::Available(current)=&mut *state else { return Err(MailboxRefusal::Closed); };
-        if current.as_ref().and_then(Weak::upgrade).is_some_and(|port|!port.is_retired()) {
+        // Retirement invalidates observations but is not native cleanup.
+        // Even a dropped last port handle must not hide a physically
+        // outstanding accepted event from the next root mailbox.
+        if current.as_ref().is_some_and(|previous|
+            previous.port.upgrade().is_some_and(|port|!port.is_retired())
+            // Read occupancy AFTER observing retirement. An offer that
+            // crossed the previous live check already holds the token.
+            || previous.drain.occupied()) {
             return Err(MailboxRefusal::Busy);
         }
         let (port,receiver)=AcceptedContextPort::new(session.clone(),timeout,max_offers).ok_or(MailboxRefusal::Invalid)?;
         let port=Arc::new(port);
-        *current=Some(Arc::downgrade(&port));
+        *current=Some(RegisteredMailbox {port:Arc::downgrade(&port),drain:port.drain_witness()});
         Ok((port,receiver))
     }
 
@@ -39,7 +50,7 @@ impl RootAcceptedMailbox {
     pub(super) fn owns(&self,port:&Arc<AcceptedContextPort>)->bool {
         let Ok(state)=self.0.try_lock() else { return false; };
         let MailboxState::Available(Some(current))=&*state else { return false; };
-        !port.is_retired() && current.upgrade().is_some_and(|actual|Arc::ptr_eq(&actual,port))
+        !port.is_retired() && current.port.upgrade().is_some_and(|actual|Arc::ptr_eq(&actual,port))
     }
 
     /// Root closure seals the whole response surface before later hooks;
@@ -47,7 +58,7 @@ impl RootAcceptedMailbox {
     pub(super) fn close(&self) {
         let mut state=self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let MailboxState::Available(Some(current))=&*state
-            && let Some(port)=current.upgrade() { port.close(); }
+            && let Some(port)=current.port.upgrade() { port.close(); }
         *state=MailboxState::Closed;
     }
 }

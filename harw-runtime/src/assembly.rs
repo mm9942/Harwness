@@ -17442,6 +17442,17 @@ requires = ["fs.read"]"#,
             let held=held?;
             assert!(!held.is_live());
             assert!(receiver.try_recv().is_err());
+            // The original turn retired its mailbox, but the host still
+            // physically holds the old event. Dropping every other port
+            // handle cannot make the root issue a replacement early.
+            let drain=core.drain_witness();
+            assert!(drain.occupied());
+            drop(core);drop(memory);drop(wb);drop(receiver);
+            assert!(matches!(assembly.open_local_memory_response_port(memory_product,1),
+                Err(LocalMemoryFeatureRefusal::Busy)));
+            drop(held);
+            assert!(!drain.occupied());
+            assert!(assembly.open_local_memory_response_port(memory_product,1).is_ok());
             assert!(reviewer.calls.load(Ordering::SeqCst)>=1);
             assert!(!world.home.join("context-ledger").exists());
         }

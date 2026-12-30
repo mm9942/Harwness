@@ -18,6 +18,14 @@ impl Drop for Hold {
     fn drop(&mut self) { self.0.store(false,Ordering::Release); }
 }
 
+/// Read-only physical drain witness retained by the original root owner.
+/// It neither keeps an abandoned mailbox alive nor allows an observer to
+/// allocate, release, or fabricate an AcceptedContextWork ticket.
+pub struct AcceptedContextDrain(Arc<AtomicBool>);
+impl AcceptedContextDrain {
+    pub fn occupied(&self)->bool { self.0.load(Ordering::Acquire) }
+}
+
 /// Independently installed host mailbox. It is intentionally not a session
 /// service or model-facing function. One physical outstanding ticket even
 /// when a round becomes stale; no automatic retries or backlog.
@@ -68,6 +76,12 @@ impl AcceptedContextPort {
     pub fn close(&self) { self.retire(); }
 
     pub fn is_retired(&self)->bool { self.retired.load(Ordering::Acquire) }
+
+    /// The original root retains this witness even if the last mailbox
+    /// handle goes away before a blocking CPU worker drops its held event.
+    pub fn drain_witness(&self)->AcceptedContextDrain {
+        AcceptedContextDrain(Arc::clone(&self.occupied))
+    }
 
 
     pub(crate) fn begin(&self,session:&AgentSession,handle:&TurnHandle,cancel:&CancelToken)->Option<u64> {
