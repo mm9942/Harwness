@@ -39,6 +39,16 @@ class ReceiptTest(unittest.TestCase):
             self.assertIn("--offline", command)
             self.assertNotIn("--features", command)
 
+    def test_job_policy_declaration_and_local_human_custody_are_distinct(self):
+        for lane, package, name in [
+            ("job-owned-policy-wire", "harw-types", "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt"),
+            ("job-owned-policy-custody", "harw-session-store", "job_store::tests::job_owned_policy_requires_exact_human_review_and_spends_before_source"),
+        ]:
+            self.assertEqual(command_for(lane, True), [
+                "cargo", "test", "--locked", "--offline", "-p", package, "--lib",
+                name, "--", "--exact",
+            ])
+
     def test_job_owned_review_wire_and_real_coverage_source_are_separate(self):
         for lane, package, name in [
             ("job-owned-review-wire", "harw-types", "job_owned_review::tests::job_owned_review_rejects_hosted_or_different_attempt_scope_and_product"),

@@ -144,6 +144,19 @@ fn add(items: &mut Vec<Obligation>, kind: Kind, task: Option<&TaskId>, criterion
 }
 
 impl Source {
+    /// Stable direct Goal/Plan target commitment, independent of evidence-only
+    /// Goal revisions. No released or Plan-only data is eligible. A different
+    /// Goal objective, obligations or admitted Plan baseline requires another
+    /// declaration; the caller must still check actual live source revisions.
+    pub fn job_owned_target_commitment(&self) -> Option<ContentDigest> {
+        if self.released.is_some() { return None; }
+        let goal = self.goal.as_ref()?;
+        let plan = self.plan.as_ref()?;
+        Some(ContentDigest::of(&serde_json::to_vec(&(
+            "harw.job-owned-command-target/v1", &goal.id, goal.contract, plan, &self.obligations,
+        )).ok()?))
+    }
+
     /// The caller checks the admitted job revision and the matching scope.
     /// A plan-only target has no Goal. Never manufacture one from plan prose.
     pub fn capture(goal: Option<&Goal>, plan: Option<&Plan>) -> Option<Self> {
@@ -846,10 +859,8 @@ pub fn claimed_command_coverage(jobs: &JobStore, row: &StoredJob, token: &LeaseT
         work: row.job.id.clone(), job_revision: row.revision,
         attempt: row.job.attempts.checked_add(1)?, epoch: token.epoch,
         lease_commitment: token.endpoint_commitment(),
-        scope_commitment: ContentDigest::of(&serde_json::to_vec(&(
-            "harw.job-owned-command-scope/v1", jobs.root(), &row.job.id, row.submitted_at,
-            &row.scope, &row.input, &row.job.kind, &row.job.budget, &row.job.retry,
-        )).ok()?),
+        scope_commitment: jobs.job_owned_review_scope(row).ok()?,
+        target_commitment: source.job_owned_target_commitment()?,
         goal_revision: goal.revision, plan_revision: plan.revision.value(),
         coverage_digest: digest, observations: u16::try_from(records.len()).ok()?,
         };
@@ -1063,6 +1074,15 @@ mod tests {
                 assert_eq!(key.job_revision, live.revision);
                 assert_eq!(key.lease_commitment, claim.token.endpoint_commitment());
                 assert_eq!(key.coverage_digest, coverage.digest());
+                assert_eq!(key.scope_commitment, jobs.job_owned_review_scope(&live).map_err(ctx("scope commitment"))?);
+                assert_eq!(Some(key.target_commitment), source.job_owned_target_commitment());
+                let mut next_goal = goal.clone();
+                next_goal.revision += 1;
+                let next_source = Source::capture(Some(&next_goal),Some(&plan)).ok_or(TestError::Missing("next goal source"))?;
+                assert_eq!(next_source.job_owned_target_commitment(), Some(key.target_commitment));
+                next_goal.statement.push_str(" changed objective");
+                let different = Source::capture(Some(&next_goal),Some(&plan)).ok_or(TestError::Missing("different target"))?;
+                assert_ne!(different.job_owned_target_commitment(), Some(key.target_commitment));
                 assert_eq!(key.observations, if exit.is_some() { 1 } else { 0 });
                 let rows=coverage.input().rows();
                 assert_eq!(rows.len(),2);

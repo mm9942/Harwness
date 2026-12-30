@@ -290,3 +290,36 @@ existing deterministic WorkDriver history veto also rechecks the exact
 live row after the source comparison without renewal. Any later job-owned
 model admission must independently authenticate the review and reserve the
 selected product rather than reusing a hosted turn grant.
+
+
+## Job-owned bounded policy and prospective review custody
+
+The job-level declaration binds the original immutable scope/input and a
+stable Goal objective/obligations plus admitted Plan baseline commitment.
+Evidence-only Goal revisions may advance within the explicit range; a
+changed objective or plan, another attempt/epoch, or another product has
+no match. Each material selection still carries its own exact job/source
+revision. The typed declaration contains call, per-call and cumulative
+wall ceilings, observation/source-byte ceilings and expiry.
+
+The store can prepare one ephemeral local policy request on the original
+issued direct claim, using the immutable scope recorded at claim
+publication. A future authenticated local TUI ingress must display the
+notice and independently supply an explicit ApprovedOnce decision for its
+exact request/digest and actual human owner scope; model/other human,
+scope substitution, foreign reopened store, rejection or retired owner
+cannot resolve it. It is not a hosted-turn witness and is not stored for
+recovery. One original attempt may prepare at most one policy. The local
+owner deducts a requested invocation and its full wall allocation before
+the actual source read, retains a bounded monotonic/lease deadline and
+allows one active reservation by mutable borrow. Failure is not refunded.
+Revocation and exact current source selection/readback remain distinct;
+the request derived from a reservation is still a descriptor, not a
+model invocation. The host must enforce the source limits at the actual
+reader, independently check its measured bytes and rare material point,
+link the product and reserve its resource pool before inference. No UI
+route, provider, source reader or model is automatically installed here.
+`job-owned-policy-wire` and `job-owned-policy-custody` cover declarative
+and operator/owner/counter boundaries, including an intervening ordinary
+lease renewal before the job policy resolution and refusal of stale
+per-source revision afterward.

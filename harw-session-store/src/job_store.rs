@@ -30,6 +30,7 @@
 
 mod driver_approval;
 mod driver_control;
+pub mod job_owned_policy;
 mod observed_control;
 mod observations;
 pub use observations::{DriverJournalPin, DriverObservation, DriverStartWatch};
@@ -189,6 +190,8 @@ pub struct IssuedWorkerClaim {
     claim:JobClaim,
     startup_taken: std::sync::atomic::AtomicBool,
     startup_live: Arc<std::sync::atomic::AtomicBool>,
+    job_policy_taken: std::sync::atomic::AtomicBool,
+    job_policy_scope: Option<ContentDigest>,
 }
 
 impl Drop for IssuedWorkerClaim {
@@ -824,6 +827,17 @@ impl JobStore {
         })
     }
 
+    /// Pure commitment to the immutable job-owned review admission. This
+    /// does not authorize or renew the row; trusted callers must compare it
+    /// against an actual live claim from this store. Keep native paths and
+    /// raw job inputs on the host side.
+    pub fn job_owned_review_scope(&self, row: &StoredJob) -> SessionStoreResult<ContentDigest> {
+        Ok(ContentDigest::of(&serde_json::to_vec(&(
+            "harw.job-owned-command-scope/v1", self.root(), &row.job.id, row.submitted_at,
+            &row.scope, &row.input, &row.job.kind, &row.job.budget, &row.job.retry,
+        ))?))
+    }
+
     pub fn get(&self, work_id: &WorkId) -> SessionStoreResult<StoredJob> {
         validate_id(work_id.as_str())?;
         match self.existing_store()? {
@@ -934,10 +948,13 @@ impl JobStore {
         request:&ClaimRequest,
         still_current:impl FnOnce()->bool,
     )->SessionStoreResult<IssuedWorkerClaim> {
+        let job_policy_scope = matches!(&expected.job.kind, harw_job_core::JobKind::Custom(kind) if kind=="work_driver")
+            .then(|| self.job_owned_review_scope(expected).ok()).flatten();
         let claim=self.claim_worker_exact(expected,request,still_current)?;
         Ok(IssuedWorkerClaim {store:Arc::downgrade(self),claim,
             startup_taken: std::sync::atomic::AtomicBool::new(false),
-            startup_live: Arc::new(std::sync::atomic::AtomicBool::new(true))})
+            startup_live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            job_policy_taken: std::sync::atomic::AtomicBool::new(false),job_policy_scope})
     }
 
     /// Read the original immutable observation from this ledger after a
@@ -2848,6 +2865,121 @@ mod tests {
         assert_eq!(journal.len(), 1);
         assert_eq!(journal[0].revision, renewed.revision + 1);
         assert!(original.continued_driver_row(&row.job.id, pin, &journal).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn job_owned_policy_requires_exact_human_review_and_spends_before_source() -> TestResult {
+        use harw_types::job_owned_review::{JobOwnedReviewPolicy,JobOwnedReviewPurpose,JobOwnedReviewSource};
+        use harw_types::ReviewDecision;
+        use job_owned_policy::{JobOwnedPolicyRefusal as E,JobOwnedPolicyResponse};
+        let human=Principal::trusted_ingress(PrincipalKind::Human,"test-operator",IngressSurface::Tui,PermissionTier::Operator);
+        let model=Principal::trusted_ingress(PrincipalKind::Model,"test-operator",IngressSurface::Tui,PermissionTier::Operator);
+        let wrong=Principal::trusted_ingress(PrincipalKind::Human,"other",IngressSurface::Tui,PermissionTier::Operator);
+        let tenant=TenantId::from_str("test-tenant");
+        let workspace=WorkspaceId::from_str("test-workspace");
+        let digest=ContentDigest::of(b"fixture policy");
+        let other=ContentDigest::of(b"wrong");
+        for case in ["model","wrong-human","wrong-workspace","wrong-digest","rejected","retired","approved","revoked"] {
+            let temp=tempfile::tempdir()?;
+            let jobs=Arc::new(JobStore::new(temp.path()));
+            let reopened=Arc::new(JobStore::new(temp.path()));
+            let mut row=record(case)?;
+            row.job.kind=JobKind::Custom("work_driver".into());
+            row.input=serde_json::json!({"goal_id":"g","plan_id":"p","requested_by":"test-operator","tenant":"test-tenant"});
+            jobs.admit(&row)?;
+            let issued=jobs.claim_worker_exact_issued(&row,&ClaimRequest {
+                worker_id:"fixture".into(),lease_ttl:SignedDuration::from_secs(60),now:Timestamp::now(),
+            },||true)?;
+            let token=issued.claim_for(&jobs).ok_or(TestError::Missing("issued"))?.token.clone();
+            let policy=JobOwnedReviewPolicy {
+                purpose:JobOwnedReviewPurpose::EncodeCommandEvidenceV1,work:row.job.id.clone(),
+                scope_commitment:jobs.job_owned_review_scope(&row)?,target_commitment:digest,
+                epoch:token.epoch,attempt:1,from_goal_revision:2,through_goal_revision:5,plan_revision:3,
+                asset:digest,release:digest,partition:digest,max_calls:2,max_millis_each:10_000,
+                max_total_millis:15_000,max_observations:8,max_source_bytes:4096,
+                expires_at:Timestamp::now().checked_add(SignedDuration::from_secs(120)).map_err(ctx("expiry"))?,
+            };
+            assert!(matches!(reopened.prepare_job_owned_policy(&issued,policy.clone()),Err(E::ForeignOwner)));
+            let mut bad_scope=policy.clone();bad_scope.scope_commitment=other;
+            assert!(matches!(jobs.prepare_job_owned_policy(&issued,bad_scope),Err(E::InvalidDeclaration)));
+            let pending=jobs.prepare_job_owned_policy(&issued,policy.clone()).map_err(ctx("pending"))?;
+            assert!(pending.notice().is_some());
+            assert!(matches!(jobs.prepare_job_owned_policy(&issued,policy.clone()),Err(E::AlreadyPrepared)));
+            let request=pending.request().clone();
+            let expected_digest=pending.digest();
+            let wrong_workspace=WorkspaceId::from_str("other-workspace");
+            let response=JobOwnedPolicyResponse {
+                request:&request,digest:if case=="wrong-digest"{other}else{expected_digest},
+                decision:if case=="rejected"{ReviewDecision::Rejected}else{ReviewDecision::ApprovedOnce},
+                principal:if case=="model"{&model}else if case=="wrong-human"{&wrong}else{&human},
+                tenant:&tenant,workspace:if case=="wrong-workspace"{&wrong_workspace}else{&workspace},
+            };
+            if case=="retired" {
+                let before=jobs.get(&row.job.id)?;
+                drop(issued);
+                assert!(matches!(pending.resolve(&jobs,response),Err(E::Revoked)));
+                assert_eq!(jobs.get(&row.job.id)?,before);
+                continue;
+            }
+            if case=="approved" {
+                // Honest intervening renewal changes the job revision, not
+                // the reviewed immutable policy. Later selection is exact.
+                drop(jobs.hold_live_lease(&token)?);
+            }
+            let before=jobs.get(&row.job.id)?;
+            let approved=pending.resolve(&jobs,response);
+            if !matches!(case,"approved"|"revoked") {
+                assert!(approved.is_err());
+                assert_eq!(jobs.get(&row.job.id)?,before);
+                continue;
+            }
+            let mut owner=approved.map_err(ctx("approved policy"))?;
+            assert_eq!(owner.review_digest(),expected_digest);
+            let stop=owner.revocation();
+            let mut source=JobOwnedReviewSource {
+                work:row.job.id.clone(),job_revision:before.revision,attempt:1,epoch:token.epoch,
+                lease_commitment:token.endpoint_commitment(),scope_commitment:policy.scope_commitment,
+                target_commitment:policy.target_commitment,goal_revision:4,plan_revision:3,
+                coverage_digest:digest,observations:2,
+            };
+            {
+                let mut held=owner.reserve(&jobs,5000).map_err(ctx("reserve"))?;
+                assert_eq!(held.source_limits(),(8,4096));
+                if case=="revoked" {
+                    stop.revoke();
+                    assert!(!held.live());
+                    assert!(matches!(held.select(&jobs,&source,512),Err(E::Revoked)));
+                } else {
+                    let review=held.select(&jobs,&source,512).map_err(ctx("select"))?;
+                    assert!(held.recheck_selected(&jobs,&review,&source).is_ok());
+                    assert!(matches!(held.select(&jobs,&source,512),Err(E::AlreadySelected)));
+                    source.coverage_digest=other;
+                    assert!(held.recheck_selected(&jobs,&review,&source).is_err());
+                    source.coverage_digest=digest;
+                    // Current exact-source decision is never valid after
+                    // a separate job revision even under the same policy.
+                    drop(jobs.hold_live_lease(&token)?);
+                    assert!(held.recheck_selected(&jobs,&review,&source).is_err());
+                }
+            }
+            assert_eq!(owner.remaining(),(1,10000));
+            if case=="revoked" {
+                assert!(matches!(owner.reserve(&jobs,1000),Err(E::Revoked)));
+                assert_eq!(jobs.get(&row.job.id)?,before);
+            } else {
+                let current=jobs.get(&row.job.id)?;
+                source.job_revision=current.revision;
+                {
+                    let mut held=owner.reserve(&jobs,3000).map_err(ctx("second reservation"))?;
+                    assert!(matches!(held.select(&jobs,&source,4097),Err(E::InvalidSource)));
+                    assert!(matches!(held.select(&jobs,&source,512),Err(E::AlreadySelected)));
+                }
+                assert_eq!(owner.remaining(),(0,7000));
+                assert!(matches!(owner.reserve(&jobs,1000),Err(E::Exhausted)));
+                assert_eq!(jobs.get(&row.job.id)?,current);
+            }
+        }
         Ok(())
     }
 
