@@ -47,8 +47,12 @@ absence vs observed empty vs unavailable, large counts and malformed
 packages. The Rust fixtures use the same synthetic format through the
 verified NativeModel factory. No trained weights, native latency, executed
 Rust parity, downstream learning quality or actual product installation are
-asserted. A separate compiler purpose, reviewed resource budget, exact
-job-scoped owner and evaluated weights are still required.
+asserted. The compiler now binds the distinct LocalDreamFeedbackEncoding purpose
+and InternalInformation plane, a separate reviewed dream_feedback_budget
+(slots, wall and represented-row ceiling) and exact HWDREAM1 layout.
+The independent CLI feature native-local-dream-feedback links the actual
+verified factory; it does not admit a source or start the job. A concrete
+job-scoped compute owner and evaluated weights are still required.
 
 ```sh
 python3 -m unittest -v test_dream_feedback_cpu_v1.py

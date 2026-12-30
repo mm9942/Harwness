@@ -10,6 +10,8 @@ use harw_native_model::{Engine,Error,PackagePin,VerifiedPackage};
 use harw_native_model_bridge::work_state::command_evidence_cpu::{self,CommandEvidenceCpu};
 #[cfg(feature="native-local-memory-features")]
 use harw_native_model_bridge::local_memory_cpu::{self,LocalMemoryCpu};
+#[cfg(feature="native-local-dream-feedback")]
+use harw_native_model_bridge::dream_feedback_cpu::{self,DreamFeedbackCpu};
 use harw_native_model_bridge::{tool_selection,
     verification::evidence_relation::{self,Observation,RelationAdvice}};
 
@@ -48,7 +50,7 @@ impl<E:Engine<Request=Observation,Response=RelationAdvice>> AdviceFactory<E> {
             Purpose::EvidenceMemory=>evidence_relation::Purpose::MemoryReview,
             Purpose::EvidenceDream=>evidence_relation::Purpose::DreamReview,
             Purpose::EvidenceWork=>evidence_relation::Purpose::WorkReview,
-            Purpose::ToolSelection|Purpose::CommandEvidenceEncoding|Purpose::LocalMemoryFeatureEncoding=>return Err(LinkError::Interface),
+            Purpose::ToolSelection|Purpose::CommandEvidenceEncoding|Purpose::LocalMemoryFeatureEncoding|Purpose::LocalDreamFeedbackEncoding=>return Err(LinkError::Interface),
         };
         self.link_checked(build,ir,manifest,evidence_relation::interface(purpose))
     }
@@ -289,6 +291,20 @@ pub mod local_memory_owner {
     }
 }
 
+/// Distinct verified local Dream feedback processor. The linker does not
+/// grant Dream job access or an anonymous cohort read.
+#[cfg(feature="native-local-dream-feedback")]
+pub fn link_local_dream_feedback(build:AdviceBuild<'static>,ir:&[u8],manifest:&[u8],
+    implementation:ArtifactDigest)->Result<LinkedAdvice<DreamFeedbackCpu>,LinkError> {
+    if build.purpose!=Purpose::LocalDreamFeedbackEncoding { return Err(LinkError::Interface); }
+    let factory=AdviceFactory {
+        interface:dream_feedback_cpu::DREAM_FEEDBACK_INTERFACE_V1,
+        implementation,
+        construct:dream_feedback_cpu::dream_feedback_cpu_v1_factory,
+    };
+    factory.link_checked(build,ir,manifest,dream_feedback_cpu::DREAM_FEEDBACK_INTERFACE_V1)
+}
+
 impl<E:Engine> LinkedAdvice<E> {
     pub fn purpose(&self)->Purpose { self.checked.purpose() }
     pub fn owner(&self)->ArtifactDigest { self.checked.owner() }
@@ -299,6 +315,9 @@ impl<E:Engine> LinkedAdvice<E> {
     }
     pub fn memory_budget(&self)->Option<harw_agent_compiler::model_pack::advisory_pack::MemoryFeatureBudgetSpec> {
         self.checked.memory_budget()
+    }
+    pub fn dream_feedback_budget(&self)->Option<harw_agent_compiler::model_pack::advisory_pack::DreamFeedbackBudgetSpec> {
+        self.checked.dream_feedback_budget()
     }
     pub fn signal_profile(&self)->&BoundProfile { self.checked.signal_profile() }
     pub fn plane_graph(&self)->PlaneGraph { self.checked.plane_graph() }
@@ -444,7 +463,7 @@ mod tests {
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
-            pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None };
+            pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,dream_feedback_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights:WEIGHTS,storage:Storage::Embedded };
         Ok((build,serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?))
@@ -485,7 +504,7 @@ mod tests {
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
-            pack:pack.digest()?,review:Requirement::Required,command_budget:Some(harw_agent_compiler::model_pack::advisory_pack::CommandEvidenceBudgetSpec { slots:2,max_millis:250 }),memory_budget:None };
+            pack:pack.digest()?,review:Requirement::Required,command_budget:Some(harw_agent_compiler::model_pack::advisory_pack::CommandEvidenceBudgetSpec { slots:2,max_millis:250 }),memory_budget:None,dream_feedback_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
@@ -516,7 +535,7 @@ mod tests {
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
             pack:pack.digest()?,review:Requirement::Required,command_budget:None,
-            memory_budget:Some(harw_agent_compiler::model_pack::advisory_pack::MemoryFeatureBudgetSpec { slots:2,max_millis:250 }) };
+            memory_budget:Some(harw_agent_compiler::model_pack::advisory_pack::MemoryFeatureBudgetSpec { slots:2,max_millis:250 }),dream_feedback_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
@@ -528,6 +547,38 @@ mod tests {
         assert_eq!(linked.weights(),weights);
         let (foreign,ir,pack)=documents(Purpose::EvidenceMemory)?;
         assert_eq!(link_local_memory_features(foreign,&ir,&pack,ArtifactDigest::of(SOURCE)).err(),
+            Some(LinkError::Interface));
+        Ok(())
+    }
+    #[cfg(feature="native-local-dream-feedback")]
+    #[test]
+    fn dream_feedback_links_only_own_concrete_factory_and_budget()->Result<(),Box<dyn std::error::Error>> {
+        let purpose=Purpose::LocalDreamFeedbackEncoding;
+        let mut bytes=b"HWDREAM1".to_vec();
+        bytes.resize(2984,0);
+        let weights:&'static [u8]=Box::leak(bytes.into_boxed_slice());
+        let pack=AdvicePack { schema:PackSchema::V1,purpose,
+            product:harw_agent_dsl::ids::DefinitionId::parse("fixture.model.dream-feedback@1")?,
+            version:serde_json::from_str(r#""1.0.0""#)?,target:"fixture-target".into(),
+            interface:ArtifactDigest::of(purpose.interface()),implementation:ArtifactDigest::of(SOURCE),
+            weights:Weights { storage:Storage::Embedded,digest:ArtifactDigest::of(weights) },
+        };
+        let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
+            partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
+            pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,
+            dream_feedback_budget:Some(harw_agent_compiler::model_pack::advisory_pack::DreamFeedbackBudgetSpec {
+                slots:2,max_millis:250,max_rows:64 }) };
+        let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
+            release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
+        let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
+        let linked=link_local_dream_feedback(build,&i,&p,ArtifactDigest::of(SOURCE))?;
+        assert_eq!(linked.dream_feedback_budget(),ir.dream_feedback_budget);
+        assert_eq!(linked.purpose(),purpose);
+        assert_eq!(linked.installed().kind,StrandKind::LocalDreamFeedbackEncoding);
+        assert_eq!(linked.factory().interface,dream_feedback_cpu::DREAM_FEEDBACK_INTERFACE_V1);
+        assert_eq!(linked.weights(),weights);
+        let (foreign,ir,pack)=documents(Purpose::EvidenceDream)?;
+        assert_eq!(link_local_dream_feedback(foreign,&ir,&pack,ArtifactDigest::of(SOURCE)).err(),
             Some(LinkError::Interface));
         Ok(())
     }

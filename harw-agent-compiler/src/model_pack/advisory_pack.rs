@@ -10,7 +10,7 @@ use serde::{Deserialize,Serialize};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="kebab-case")]
-pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection,CommandEvidenceEncoding,LocalMemoryFeatureEncoding }
+pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection,CommandEvidenceEncoding,LocalMemoryFeatureEncoding,LocalDreamFeedbackEncoding }
 impl Purpose {
     /// Pin exactly the existing typed bridge interface; not a new codec.
     pub const fn interface(self)->&'static [u8] {
@@ -21,11 +21,12 @@ impl Purpose {
             Self::ToolSelection=>b"harw/native/tool-selection/advice/v1",
             Self::CommandEvidenceEncoding=>b"harwness.command-evidence/v1:CommandEvidenceInput->CommandEvidenceEmbeddings;factory/v1:VerifiedPackage->CommandEvidenceCpu",
             Self::LocalMemoryFeatureEncoding=>b"harwness.local-memory-features/v1:LocalMemoryFeatureInput->LocalMemoryEmbeddings;factory/v1:VerifiedPackage->LocalMemoryCpu",
+            Self::LocalDreamFeedbackEncoding=>b"harwness.local-dream-feedback/v1:DreamFeedbackFeatures->DreamFeedbackEmbeddings;factory/v1:VerifiedPackage->DreamFeedbackCpu",
         }
     }
     pub const fn plane(self)->Plane {
         match self {
-            Self::EvidenceMemory|Self::EvidenceDream|Self::LocalMemoryFeatureEncoding=>Plane::InternalInformation,
+            Self::EvidenceMemory|Self::EvidenceDream|Self::LocalMemoryFeatureEncoding|Self::LocalDreamFeedbackEncoding=>Plane::InternalInformation,
             Self::EvidenceWork|Self::CommandEvidenceEncoding=>Plane::InternalSystem,
             Self::ToolSelection=>Plane::Cognition,
         }
@@ -38,6 +39,7 @@ impl Purpose {
             Self::ToolSelection=>(StrandKind::ToolSelection,HostBudgetKind::ToolSelectionReviewV1,b"harwness.signal-graph/tool-selection"),
             Self::CommandEvidenceEncoding=>(StrandKind::CommandEvidenceEncoding,HostBudgetKind::CommandEvidenceEncodingV1,b"harwness.signal-graph/command-evidence"),
             Self::LocalMemoryFeatureEncoding=>(StrandKind::LocalMemoryFeatureEncoding,HostBudgetKind::LocalMemoryFeatureEncodingV1,b"harwness.signal-graph/local-memory-features"),
+            Self::LocalDreamFeedbackEncoding=>(StrandKind::LocalDreamFeedbackEncoding,HostBudgetKind::LocalDreamFeedbackEncodingV1,b"harwness.signal-graph/local-dream-feedback"),
         }
     }
 }
@@ -79,6 +81,23 @@ impl MemoryFeatureBudgetSpec {
 fn present_memory_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<MemoryFeatureBudgetSpec>,D::Error> {
     MemoryFeatureBudgetSpec::deserialize(d).map(Some)
 }
+/// Independent reviewed Dream CPU budget and represented cohort ceiling.
+/// The actual admitted Dream owner can only narrow these values.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DreamFeedbackBudgetSpec {
+    pub slots:u16,
+    pub max_millis:u32,
+    pub max_rows:u16,
+}
+impl DreamFeedbackBudgetSpec {
+    pub fn valid(self)->bool {
+        (1..=256).contains(&self.slots) && self.max_millis!=0 && (1..=256).contains(&self.max_rows)
+    }
+}
+fn present_dream_feedback_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<DreamFeedbackBudgetSpec>,D::Error> {
+    DreamFeedbackBudgetSpec::deserialize(d).map(Some)
+}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdviceIr {
@@ -89,6 +108,8 @@ pub struct AdviceIr {
     pub command_budget:Option<CommandEvidenceBudgetSpec>,
     #[serde(default,deserialize_with="present_memory_budget",skip_serializing_if="Option::is_none")]
     pub memory_budget:Option<MemoryFeatureBudgetSpec>,
+    #[serde(default,deserialize_with="present_dream_feedback_budget",skip_serializing_if="Option::is_none")]
+    pub dream_feedback_budget:Option<DreamFeedbackBudgetSpec>,
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,6 +138,7 @@ impl<'a> CheckedAdvice<'a> {
     pub fn release(&self)->ArtifactDigest { self.release }
     pub fn command_budget(&self)->Option<CommandEvidenceBudgetSpec> { self.contract.command_budget }
     pub fn memory_budget(&self)->Option<MemoryFeatureBudgetSpec> { self.contract.memory_budget }
+    pub fn dream_feedback_budget(&self)->Option<DreamFeedbackBudgetSpec> { self.contract.dream_feedback_budget }
     pub fn pack(&self)->&AdvicePack { &self.pack }
     pub fn weights(&self)->&'a [u8] { self.weights }
     pub fn signal_profile(&self)->&BoundProfile { &self.signal_profile }
@@ -139,9 +161,13 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
         return Err(LinkError::Contract);
     }
     if match contract.purpose {
-        Purpose::CommandEvidenceEncoding => contract.memory_budget.is_some() || !contract.command_budget.is_some_and(|budget|budget.valid()),
-        Purpose::LocalMemoryFeatureEncoding => contract.command_budget.is_some() || !contract.memory_budget.is_some_and(|budget|budget.valid()),
-        _ => contract.command_budget.is_some() || contract.memory_budget.is_some(),
+        Purpose::CommandEvidenceEncoding => contract.memory_budget.is_some() || contract.dream_feedback_budget.is_some()
+            || !contract.command_budget.is_some_and(|budget|budget.valid()),
+        Purpose::LocalMemoryFeatureEncoding => contract.command_budget.is_some() || contract.dream_feedback_budget.is_some()
+            || !contract.memory_budget.is_some_and(|budget|budget.valid()),
+        Purpose::LocalDreamFeedbackEncoding => contract.command_budget.is_some() || contract.memory_budget.is_some()
+            || !contract.dream_feedback_budget.is_some_and(|budget|budget.valid()),
+        _ => contract.command_budget.is_some() || contract.memory_budget.is_some() || contract.dream_feedback_budget.is_some(),
     } { return Err(LinkError::Contract); }
     let pack:AdvicePack=decode(manifest).ok_or(LinkError::Manifest)?;
     if pack.digest()?!=contract.pack { return Err(LinkError::Manifest); }
@@ -167,6 +193,9 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
         && !valid_local_memory_weights(build.weights) {
         return Err(LinkError::Weights);
     }
+    if build.purpose==Purpose::LocalDreamFeedbackEncoding && !valid_dream_feedback_weights(build.weights) {
+        return Err(LinkError::Weights);
+    }
     let (kind,budget,domain)=build.purpose.strand();
     let installed=Installed::single_abi(kind,domain,build.purpose.interface(),pack.digest()?,Processing::Unspecified);
     let signal_profile=BoundProfile::from_product(build.owner,&[ProductStrand {
@@ -190,6 +219,16 @@ fn valid_command_evidence_weights(weights:&[u8])->bool {
 // Independent compiler check; the concrete native factory checks again.
 fn valid_local_memory_weights(weights:&[u8])->bool {
     weights.len()==1608 && weights.starts_with(b"HWMEM001")
+        && weights[8..].chunks_exact(4).all(|chunk| {
+            let Ok(raw)=<[u8;4]>::try_from(chunk) else { return false; };
+            let value=f32::from_le_bytes(raw);
+            value.is_finite() && value.abs()<=10_000.0
+        })
+}
+
+// Independent package format check; the native factory validates again.
+fn valid_dream_feedback_weights(weights:&[u8])->bool {
+    weights.len()==2984 && weights.starts_with(b"HWDREAM1")
         && weights[8..].chunks_exact(4).all(|chunk| {
             let Ok(raw)=<[u8;4]>::try_from(chunk) else { return false; };
             let value=f32::from_le_bytes(raw);
