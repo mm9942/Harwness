@@ -244,6 +244,35 @@ pub fn observe_job_history(store:&FsJobRecordStore,expected:&StoredJob,scope:&Jo
         |source,gate|project(expected,scope,limits,source,gate))
 }
 
+/// The process coordinator's actual store and configured scope are the
+/// source authority boundary; do not reopen by path or accept a caller's
+/// substitute store. The external gate must be the independently installed
+/// observation policy/reservation, never a model argument. It must not
+/// re-enter the job's physical record lock.
+impl<Backend:super::Executor> super::Coordinator<FsJobRecordStore,Backend> {
+    pub fn observe_local_job_history(&self,expected:&StoredJob,limits:JobHistoryLimits,
+        mut live:impl FnMut()->bool)->R<JobHistoryObservation> {
+        let config=self.config();
+        if !limits.valid() || expected.scope!=config.scope || !live() {
+            return Err(E::Denied);
+        }
+        let current_lease=|| {
+            let now=jiff::Timestamp::now();
+            expected.lease.as_ref().is_none_or(|lease|
+                lease.holder==config.runner_id.as_str()
+                && lease.acquired_at<=now && lease.heartbeat_at<=now && now<lease.expires_at)
+        };
+        if !current_lease() {return Err(E::Stale);}
+        // Exact record and attempt-sidecar readback are enforced under the
+        // physical store lock; the callback checks the original policy and
+        // the pinned lease wall window without locking the record again.
+        let observation=observe_job_history(self.store(),expected,&config.scope,limits,
+            ||live() && current_lease())?;
+        if !live() || !current_lease() {return Err(E::Stale);}
+        Ok(observation)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -272,6 +272,26 @@ async fn echo_succeeds_and_is_recorded() -> TestResult {
     assert!(attempt.identity.is_some(), "identity was persisted");
     let stored = store.load_job(&job_id).map_err(ctx("completed record"))?;
     assert!(attempt.matches_completion(&stored, &stored.scope, &runner, &attempt_id));
+    // Real process result, original Coordinator and store, not a fixture
+    // envelope or a separately reopened ledger.
+    {
+        use super::attempt_history::JobHistoryLimits;
+        use harw_job_store::attempt_observation::{AttemptHistoryLimits,AttemptObservationRefusal};
+        let limits=JobHistoryLimits {source:AttemptHistoryLimits {max_slots:16,max_record_bytes:65536,
+            max_attempt_bytes:65536,max_total_bytes:1048576},max_transitions_per_attempt:16};
+        let history=coordinator.observe_local_job_history(&stored,limits,||true)
+            .map_err(|why|TestError::Unexpected(format!("process history: {why:?}")))?;
+        assert_eq!(history.features().at_fence.observed,1);
+        assert_eq!(history.features().at_fence.exit_observations[1],1);
+        assert_eq!(history.features().terminal_record_agrees,Some(true));
+        assert_eq!(coordinator.observe_local_job_history(&stored,limits,||false).err(),Some(AttemptObservationRefusal::Denied));
+        let mut unrelated=stored.clone();unrelated.revision=stored.revision.saturating_add(1);
+        assert_eq!(coordinator.observe_local_job_history(&unrelated,limits,||true).err(),Some(AttemptObservationRefusal::Stale));
+        let unrelated_coordinator=fixture.coordinator(&self::runner("other-owner")?,
+            LinuxExecutorOptions::default(),Duration::from_secs(3))?;
+        assert_eq!(unrelated_coordinator.observe_local_job_history(&stored,limits,||true).err(),Some(AttemptObservationRefusal::Denied));
+    }
+
     let mut changed = stored.clone();
     changed.lease_epoch += 1;
     assert!(!attempt.matches_completion(&changed, &stored.scope, &runner, &attempt_id));
