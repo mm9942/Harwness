@@ -43,6 +43,8 @@ pub use hosted::HostedTurnOwner;
 #[cfg(feature="native-command-evidence")]
 pub use hosted::CommandEvidenceSelection;
 pub use hosted::relations;
+#[cfg(all(unix,any(feature="native-local-goal-history",feature="native-local-plan-history")))]
+pub use hosted::history;
 
 /// Non-wire correlation only. The lease field is the token's endpoint commitment.
 #[derive(Clone, PartialEq, Eq)]

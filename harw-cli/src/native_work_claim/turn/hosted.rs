@@ -1,6 +1,8 @@
 //! An in-process join only. The detached worker has neither the driver's
 //! original control nor the borrowed running session. No factory is installed.
 pub mod relations;
+#[cfg(all(unix,any(feature="native-local-goal-history",feature="native-local-plan-history")))]
+pub mod history;
 use super::*;
 use harw_core::turn_loop::work_turn::WorkTurn;
 use harw_job_runtime::JobClaim;

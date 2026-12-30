@@ -40,8 +40,8 @@ native-local-memory-features = ["native-advisory", "harw-native-model-bridge/loc
 native-local-dream-feedback = ["native-advisory", "harw-native-model-bridge/local-dream-feedback"]
 native-local-diary-density = ["native-advisory", "harw-native-model-bridge/local-diary-density"]
 native-local-workbench-density = ["native-advisory", "harw-native-model-bridge/local-workbench-density"]
-native-local-goal-history = ["native-advisory", "harw-native-model-bridge/local-goal-history-source"]
-native-local-plan-history = ["native-advisory", "harw-native-model-bridge/local-plan-history-source"]
+native-local-goal-history = ["native-advisory", "native-work-advice", "harw-native-model-bridge/local-goal-history-source"]
+native-local-plan-history = ["native-advisory", "native-work-advice", "harw-native-model-bridge/local-plan-history-source"]
 native-local-job-history = ["native-advisory", "harw-native-model-bridge/local-job-history-source"]
 # Linux release/source-install profile. The listener and launcher policies
 # still require explicit provisioning. Other EOP roles are separate builds.
