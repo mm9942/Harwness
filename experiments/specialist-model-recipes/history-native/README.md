@@ -155,3 +155,19 @@ behavior. The separate capability has no general status/stop/reader
 service. This is not a production GatewayCoreFactory installation, a
 worker claim or a native model run. The independent Goal/Plan readbacks do
 not provide a cross-store atomic transaction.
+
+`hosted-enqueue-assembly` is an explicit isolated runtime composition lane.
+The requested owner must be the identical allocation of the child ledger
+before and after profile binding, with an explicit named root IR and enabled
+persistent plan tooling; the assembly opens the actual resolved project's
+FilePlanStore/FileGoalStore/FindingsStore and refuses substituted services.
+No released or private/personal/remote context and no generic job service. The separately
+selected narrow operation retains only the original always-approved model
+surface, without status or stop; a direct command or model call outside
+the original approval executor scope still refuses. The actual registered
+resume fixture also uses the restricted registry for narrow cases.
+The builder does not start a scheduler, authenticate a new host connection,
+prove physical profile capacity or install the service in a production
+GatewayCoreFactory. The newly mounted planning services are exposed only
+to the same root model-tool surface; previous ordinary PlanServices are
+unchanged. No new cross-store transaction is claimed.

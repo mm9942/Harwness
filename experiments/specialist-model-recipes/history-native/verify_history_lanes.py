@@ -59,6 +59,11 @@ LANES = {
         "job_store::tests::checked_direct_driver_admission_refuses_without_publishing_or_reusing_metadata",
         "harw-session-store/src/job_store.rs",
     ),
+    "hosted-enqueue-assembly": (
+        "harw-runtime", None,
+        "assembly::tests::hosted_enqueue_assembly_requires_exact_profile_owner_and_model_surface",
+        "harw-runtime/src/assembly.rs",
+    ),
     "hosted-ledger-separation": (
         "harw-runtime", None,
         "assembly::tests::an_agent_job_store_is_never_published_as_a_service",

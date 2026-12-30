@@ -149,6 +149,12 @@ impl HostedWorkEnqueueStore {
         Some(Self { jobs, session, sandbox, principal })
     }
 
+    /// Identity check only, no store access, reopening or grant.
+    #[must_use]
+    pub fn owns_store(&self, jobs: &JobStore) -> bool {
+        std::ptr::eq(self.jobs.as_ref(), jobs)
+    }
+
     fn matches(&self, ctx: &OpContext, principal: &Principal) -> bool {
         ctx.session_id() == &self.session && ctx.sandbox() == &self.sandbox
             && ctx.tenant() == Some(self.sandbox.workspace().tenant())
@@ -156,6 +162,50 @@ impl HostedWorkEnqueueStore {
     }
 }
 
+
+/// Retain the one actual enqueue operation for the opt-in hosted surface.
+/// Its original schema, role ceiling and mandatory approval are preserved;
+/// Web exposure and the unrelated WorkDriver status / stop operations are
+/// not offered. Other already configured operations are unchanged.
+#[must_use]
+pub fn restrict_hosted_enqueue_registry(original: &harw_operations::registry::OperationRegistry)
+    -> harw_operations::registry::OperationRegistry {
+    use harw_operations::{Surface, ApprovalPolicy, registry::OperationRegistry};
+    let mut scoped=OperationRegistry::new();
+    for op in original.iter() {
+        match op.meta().name {
+            "work_driver.status" | "work_driver.stop" => continue,
+            "work_driver.enqueue" => {
+                let mut meta=op.meta().clone();
+                meta.surfaces.retain(|surface| matches!(surface, Surface::ModelTool {
+                    readonly:false, approval:ApprovalPolicy::Always,
+                }));
+                if meta.surfaces.len()!=1 { continue; }
+                scoped.register(Arc::new(HostedEnqueueOperation { meta, inner:Arc::clone(op) }));
+            }
+            _ => scoped.register(Arc::clone(op)),
+        }
+    }
+    scoped
+}
+
+struct HostedEnqueueOperation {
+    meta: harw_operations::OperationMeta,
+    inner: Arc<dyn harw_operations::Operation>,
+}
+
+impl harw_operations::Operation for HostedEnqueueOperation {
+    fn meta(&self)->&harw_operations::OperationMeta { &self.meta }
+    fn run<'a>(&'a self, ctx:&'a OpContext, input:harw_operations::OpInput)->harw_operations::OpFuture<'a> {
+        Box::pin(async move {
+            if !input.invocation.is_model_tool() || ctx.service::<Arc<JobStore>>().is_some()
+                || ctx.service::<Arc<HostedWorkEnqueueStore>>().is_none() {
+                return Err(OpError::NotAvailable("hosted WorkDriver admission is unavailable".into()));
+            }
+            self.inner.run(ctx,input).await
+        })
+    }
+}
 
 /// `JobKind::Custom` discriminator of a WorkDriver job. Must equal
 /// `harw_runtime::job_ledger::WORK_DRIVER_JOB_KIND` (see module docs).

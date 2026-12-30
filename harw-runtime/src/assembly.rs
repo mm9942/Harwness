@@ -751,6 +751,13 @@ fn resolve_plan_services(
     if !matches!(entry, EntryKind::Tui) {
         return Ok(None);
     }
+    open_configured_plan_services(section, project_home)
+}
+
+// One local owner path for both the ordinary TUI and the separately
+// declared hosted root. The caller has already selected the permitted entry.
+fn open_configured_plan_services(section:&PlanSection, project_home:&ProjectHome)
+    -> RuntimeResult<Option<PlanServices>> {
     if !section.enabled {
         return Ok(None);
     }
@@ -1620,6 +1627,8 @@ pub struct RuntimeAssemblyBuilder {
     /// Job-Speicher allein für den Kind-Ausführer
     /// ([`Self::agent_job_store`]); nie ein Dienst.
     agent_job_store: Option<Arc<JobStore>>,
+    /// Explicit separately selected owner for a hosted root enqueue lane.
+    hosted_enqueue_jobs: Option<Arc<JobStore>>,
     plan_services: Option<PlanServices>,
     memory: Option<Arc<dyn Memory>>,
     session_controller: Option<SharedSessionController>,
@@ -1680,6 +1689,7 @@ impl std::fmt::Debug for RuntimeAssemblyBuilder {
             .field("model", &self.model)
             .field("stores", &self.stores)
             .field("agent_job_store", &self.agent_job_store.is_some())
+            .field("hosted_enqueue_jobs", &self.hosted_enqueue_jobs.is_some())
             .field("plan_services", &self.plan_services.is_some())
             .field("memory", &self.memory.is_some())
             .field("session_controller", &self.session_controller.is_some())
@@ -1875,6 +1885,19 @@ impl RuntimeAssemblyBuilder {
     #[must_use]
     pub fn agent_job_store(mut self, store: Arc<JobStore>) -> Self {
         self.agent_job_store = Some(store);
+        self
+    }
+
+    /// Explicitly choose the same original scheduler-owned allocation for the
+    /// narrow hosted enqueue service. The trusted caller supplies both this
+    /// and `agent_job_store`, plus a named root with persistent plan tooling.
+    /// The assembly opens the actual project Plan/Goal stores itself; an
+    /// injected substitute is not accepted for this narrow lane. This is not a worker claim or proof that a scheduler runs; the
+    /// assembly only verifies identity and eligible composition. No default
+    /// or directory-based fallback. Generic job services remain absent.
+    #[must_use]
+    pub fn hosted_work_enqueue_store(mut self, jobs: Arc<JobStore>) -> Self {
+        self.hosted_enqueue_jobs = Some(jobs);
         self
     }
 
@@ -2220,6 +2243,7 @@ impl RuntimeAssemblyBuilder {
             model,
             stores,
             agent_job_store,
+            hosted_enqueue_jobs,
             plan_services,
             memory,
             session_controller,
@@ -2401,6 +2425,28 @@ impl RuntimeAssemblyBuilder {
         let stores = stores.ok_or_else(|| RuntimeError::Store {
             detail: "no stores were given to the runtime builder".to_owned(),
         })?;
+        // Refuse ambiguous, generic, remote or detached compositions before
+        // opening an alternate ledger or constructing any new service.
+        let hosted_enqueue_refusal = || RuntimeError::Trust {
+            detail: "hosted WorkDriver enqueue requires its exact explicit local root and owner".into(),
+        };
+        if let Some(owner) = &hosted_enqueue_jobs {
+            use harw_types::{IngressSurface, PermissionTier, PrincipalKind};
+            if spec.entry != EntryKind::SessionHost || isolated_context || personal_work.is_some()
+                || spec.embedded.is_some() || spec.child_backend.is_some() || embedded_transport.is_some()
+                || root_session_id.is_none() || spec.active_agent.is_none()
+                || spec.principal.kind() != PrincipalKind::Human
+                || spec.principal.tier() < PermissionTier::Operator
+                || !matches!(spec.principal.surface(), IngressSurface::Gateway | IngressSurface::Tui)
+                || stores.job_store.is_some() || stores.approval_store.is_some()
+                || !agent_job_store.as_ref().is_some_and(|child| Arc::ptr_eq(child, owner))
+                || plan_services.is_some()
+                || remote_tools.is_some() || mixed_workspace.is_some() || !mixed_remote_tools.is_empty()
+            { return Err(hosted_enqueue_refusal()); }
+            #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+            if remote_child_dispatch.is_some() { return Err(hosted_enqueue_refusal()); }
+        }
+
         #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
         if let Some(dispatch) = remote_child_dispatch.as_ref() {
             if embedded_transport != Some(crate::deployment::TransportProfile::DualPlane)
@@ -2977,7 +3023,17 @@ impl RuntimeAssemblyBuilder {
             crate::project_memory::job_store_root(&home_context)
                 .map(|root| Arc::new(JobStore::new(&root)))
         };
+        if let Some(owner) = &hosted_enqueue_jobs {
+            if isolated_project || released_reads.is_some()
+                || !home_context.memory.reads().sources.is_empty()
+                || !crate::project_memory::ledger_matches(&home_context, owner)
+                || home_context.memory.write_root().is_none()
+            { return Err(hosted_enqueue_refusal()); }
+        }
         let agent_job_store = agent_job_store.and_then(own_ledger);
+        if let Some(owner) = &hosted_enqueue_jobs
+            && !agent_job_store.as_ref().is_some_and(|child| Arc::ptr_eq(child, owner))
+        { return Err(hosted_enqueue_refusal()); }
         let stores = RuntimeStores {
             job_store: stores.job_store.and_then(own_ledger),
             // Vor Diensten, Spawner und Werkzeugen, damit alle denselben
@@ -3190,6 +3246,12 @@ impl RuntimeAssemblyBuilder {
         } else {
             with_root_target_denials(root_activation(agent_ir.as_ref()), uia_ir.as_ref())
         };
+        if hosted_enqueue_jobs.is_some() && (
+            !config.harness.tools.plan.enabled || !config.harness.tools.plan.persist
+            || !agent_ir.as_ref().is_some_and(|ir| ir.role()==AgentRoleId::RootOrchestrator && ir.work_driver.is_some())
+            || spawner_policy != SpawnerPolicy::BuiltinRoles
+            || !activation.is_tool_enabled(&ToolName::new("work_driver.enqueue")))
+        { return Err(hosted_enqueue_refusal()); }
         // #22 Welle 1B: die Wurzel (explizit gewählter Agent, sonst die UIA)
         // bringt ihr Kontextprogramm mit wie jedes Kind — geprüft gegen die
         // Wurzeldecke mit derselben Regel wie die Kind-Admission.
@@ -3817,7 +3879,15 @@ impl RuntimeAssemblyBuilder {
         //     nicht ausdrücklich abweicht (Plan Schritt 1, G-010/F-154,
         //     G-024/G-098). Ohne Schreibwurzel gibt es keine Pläne; ein
         //     isoliertes Projekt nimmt nur Dienste über seinem eigenen Teil.
-        let plan_services = if isolated_context || home_context.memory.write_root().is_none() {
+        let plan_services = if hosted_enqueue_jobs.is_some() {
+            // No reopened arbitrary PlanServices or in-memory fallback: the
+            // exact resolved project's normal durable stores are the source.
+            if isolated_context || home_context.memory.write_root().is_none()
+                || plan_services.is_some() || !config.harness.tools.plan.enabled
+                || !config.harness.tools.plan.persist { return Err(hosted_enqueue_refusal()); }
+            Some(open_configured_plan_services(&config.harness.tools.plan,&home_project)?
+                .ok_or_else(hosted_enqueue_refusal)?)
+        } else if isolated_context || home_context.memory.write_root().is_none() {
             None
         } else {
             if isolated_project
@@ -3845,6 +3915,8 @@ impl RuntimeAssemblyBuilder {
                 &operations,
                 personal_driver.as_ref(),
             )
+        } else if hosted_enqueue_jobs.is_some() {
+            harw_ops::work_driver::restrict_hosted_enqueue_registry(&operations)
         } else {
             operations
         };
@@ -4530,7 +4602,23 @@ impl RuntimeAssemblyBuilder {
             )),
             (None, None) => None,
         };
+        let hosted_enqueue = if let Some(owner) = hosted_enqueue_jobs {
+            if !hosted_agent_jobs || !agent_job_ledger.as_ref().is_some_and(|jobs| Arc::ptr_eq(jobs,&owner))
+                || !matches!(spawn_context.organizational_role, AgentRoleId::RootOrchestrator | AgentRoleId::UserInterface)
+                || !config.harness.tools.plan.enabled || !config.harness.tools.plan.persist
+                || work_driver_caller.is_none() || !activation.is_tool_enabled(&ToolName::new("work_driver.enqueue"))
+                || spawner_policy != SpawnerPolicy::BuiltinRoles
+                || operations.find_by_name("work_driver.enqueue").is_none()
+            { return Err(hosted_enqueue_refusal()); }
+            Some(Arc::new(harw_ops::work_driver::HostedWorkEnqueueStore::new(
+                owner, root_session_id.clone(), sandbox.clone(), spec.principal.clone(),
+            ).ok_or_else(hosted_enqueue_refusal)?))
+        } else { None };
         let services = services.with_work_driver_caller(work_driver_caller.map(Arc::new));
+        let services = match hosted_enqueue {
+            Some(enqueue) => services.with_hosted_work_enqueue(enqueue),
+            None => services,
+        };
         let services = Arc::new(services);
 
         // 12. Modell-Tool-Fläche der Operationen — **nur** für
@@ -9850,6 +9938,7 @@ impl RuntimeAssembly {
             model: None,
             stores: None,
             agent_job_store: None,
+            hosted_enqueue_jobs: None,
             plan_services: None,
             memory: None,
             session_controller: None,
@@ -13487,7 +13576,9 @@ requires = ["fs.read"]"#,
     }
 
     fn hosted_job_store(fixture: &BuildFixture) -> Arc<JobStore> {
-        Arc::new(JobStore::new(&fixture._dir.path().join("hosted-jobs")))
+        // This fixture represents the profile's actual scheduler ledger, not
+        // an arbitrary directory replaced by own_ledger during assembly.
+        Arc::new(JobStore::new(&fixture.home.join("profiles/default")))
     }
 
     fn root_submitter(
@@ -13614,11 +13705,115 @@ requires = ["fs.read"]"#,
             .agent_job_ledger()
             .ok_or(TestError::Missing("ledger of the child jobs"))?;
         assert!(Arc::ptr_eq(ledger, &jobs));
-        for surface in [ServiceSurface::Slash, ServiceSurface::ModelTool] {
+        for surface in ServiceSurface::ALL {
             let map = assembly.services().service_map(surface);
             assert!(map.get::<Arc<JobStore>>().is_none());
             assert!(map.get::<Arc<JobExecutionRegistry>>().is_none());
+            assert!(map.get::<Arc<harw_ops::work_driver::HostedWorkEnqueueStore>>().is_none());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hosted_enqueue_assembly_requires_exact_profile_owner_and_model_surface() -> TestResult {
+        use harw_ops::work_driver::{HostedWorkEnqueueStore, WorkDriverCaller};
+        let fixture = build_fixture()?;
+        let jobs = hosted_job_store(&fixture);
+        let foreign_same_path = hosted_job_store(&fixture);
+        assert!(!Arc::ptr_eq(&jobs,&foreign_same_path));
+        let root = SessionId::new();
+        // A named root IR with an explicit driver contract, not the generic
+        // SessionHost fallback. Use the existing root definition's legal
+        // delegation graph, not a fixture-only authority grant.
+        let definition = fixture.home.join("profiles/default/agents/fixture-driven-root");
+        std::fs::create_dir_all(&definition)?;
+        let content = include_str!("../../harw-registry-defaults/agents/root-orchestrator.toml")
+            .replace("harwness.agent.root-orchestrator@1", "harwness.agent.fixture-driven-root@1")
+            .replace("specialization = \"root-orchestrator\"", "specialization = \"fixture-driven-root\"")
+            .replace("name = \"Root Orchestrator\"", "name = \"Fixture Driven Root\"");
+        std::fs::write(definition.join("definition.toml"), format!("{content}\n[work_driver]\nworker_role = \"analyst\"\nmax_iterations = 2\nmax_parallel_workers = 1\ntoken_budget = 1000\nwall_budget_secs = 60\n"))?;
+        let project_root = discover_home_project(&fixture.project, &[]).map_err(ctx("project root"))?;
+        let plans = resolve_plan_services(EntryKind::Tui, None, &PlanSection::default(), &ProjectHome::at(&project_root))?
+            .ok_or(TestError::Missing("explicit durable plans"))?;
+        let build = |owner: Arc<JobStore>, child: Arc<JobStore>| {
+            let mut builder = hosted_builder(&fixture, &child)
+                .root_session_id(root.clone()).hosted_work_enqueue_store(owner);
+            builder.spec.active_agent = Some("harwness.agent.fixture-driven-root@1".into());
+            builder
+        };
+        // Same directory is not the same owner. No fallback to a reopened
+        // or automatically substituted store is allowed for this capability.
+        assert!(build(foreign_same_path, jobs.clone()).build().is_err());
+        let wrong = Arc::new(JobStore::new(&fixture._dir.path().join("foreign-jobs")));
+        assert!(build(wrong.clone(),wrong).build().is_err());
+        let mut no_root = build(jobs.clone(),jobs.clone());
+        no_root.root_session_id = None;
+        assert!(no_root.build().is_err());
+        // Even a separately opened ordinary planning service is not the
+        // hosted composition's own Plan/Goal allocation.
+        let mut injected_plan = build(jobs.clone(),jobs.clone());
+        injected_plan.plan_services = Some(plans.clone());
+        assert!(injected_plan.build().is_err());
+        let mut no_driver = build(jobs.clone(),jobs.clone());
+        no_driver.spec.active_agent = None;
+        assert!(no_driver.build().is_err());
+        let mut observer = build(jobs.clone(),jobs.clone());
+        observer.spec.principal=harw_types::Principal::trusted_ingress(
+            harw_types::PrincipalKind::Human,"r0",harw_types::IngressSurface::Tui,
+            harw_types::PermissionTier::Observer);
+        assert!(observer.build().is_err());
+        let config_path=fixture.home.join("profiles/default/config.toml");
+        let config_text=std::fs::read_to_string(&config_path)?;
+        std::fs::write(&config_path,format!("{config_text}\n[tools.plan]\nenabled = false\n"))?;
+        assert!(build(jobs.clone(),jobs.clone()).build().is_err());
+        std::fs::write(&config_path,config_text)?;
+        let generic = build(jobs.clone(),jobs.clone()).stores(RuntimeStores {
+            state_store: Arc::new(harw_core::InMemoryStateStore::new()),
+            job_store: Some(jobs.clone()), approval_store: None,
+        });
+        assert!(generic.build().is_err());
+        let assembly = build(jobs.clone(),jobs.clone()).build()?;
+        assert!(assembly.job_store().is_none());
+        let operation=assembly.operations().find_by_name("work_driver.enqueue")
+            .ok_or(TestError::Missing("hosted enqueue operation"))?;
+        assert_eq!(operation.meta().surfaces.len(),1);
+        assert!(matches!(operation.meta().surfaces.first(),Some(harw_operations::Surface::ModelTool {
+            readonly:false,approval:harw_operations::ApprovalPolicy::Always,
+        })));
+        assert!(assembly.operations().find_by_name("work_driver.status").is_none());
+        assert!(assembly.operations().find_by_name("work_driver.stop").is_none());
+        let ledger = assembly.agent_job_ledger().ok_or(TestError::Missing("shared owner"))?;
+        assert!(Arc::ptr_eq(ledger,&jobs));
+        for surface in ServiceSurface::ALL {
+            let services = assembly.services().service_map(surface);
+            assert!(services.get::<Arc<JobStore>>().is_none());
+            assert!(services.get::<Arc<JobExecutionRegistry>>().is_none());
+            let capability = services.get::<Arc<HostedWorkEnqueueStore>>();
+            if surface == ServiceSurface::ModelTool {
+                assert!(services.get::<Arc<WorkDriverCaller>>().is_some());
+                assert!(capability.is_some_and(|cap| cap.owns_store(&jobs)));
+                assert!(services.get::<Arc<dyn PlanStore>>().is_some());
+                assert!(services.get::<Arc<dyn GoalStore>>().is_some());
+            } else {
+                assert!(capability.is_none());
+                assert!(services.get::<Arc<dyn PlanStore>>().is_none());
+                assert!(services.get::<Arc<dyn GoalStore>>().is_none());
+            }
+        }
+        // A service map and a structurally valid request alone cannot create
+        // the approved executor task scope or admit a durable job.
+        let op_ctx = harw_operations::OpContext::new(root, harw_types::TurnId::new(),
+            assembly.sandbox().clone(), assembly.services().service_map(ServiceSurface::ModelTool))
+            .with_tenant(assembly.sandbox().workspace().tenant().clone());
+        let args=serde_json::json!({"goal_id":"fixture-goal", "expected_goal_revision":1,
+            "plan_id":"fixture-plan", "frozen_scope":{"plan_revision":1,"scope_summary":"fixture"},
+            "hosted_review":{"purpose":"encode_goal_history_v1","asset":"a".repeat(64),
+                "release":"b".repeat(64),"partition":"c".repeat(64),"through_revision":3}});
+        assert!(matches!(operation.run(&op_ctx, harw_operations::OpInput::model_tool(args)).await,
+            Err(harw_operations::OpError::NotAvailable(_))));
+        assert!(matches!(operation.run(&op_ctx, harw_operations::OpInput::command("/work",vec![])).await,
+            Err(harw_operations::OpError::NotAvailable(_))));
+        assert!(jobs.list(&harw_session_store::job_store::JobListQuery::default()).map_err(ctx("job list"))?.jobs.is_empty());
         Ok(())
     }
 

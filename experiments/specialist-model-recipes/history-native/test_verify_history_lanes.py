@@ -39,6 +39,13 @@ class ReceiptTest(unittest.TestCase):
             self.assertIn("--offline", command)
             self.assertNotIn("--features", command)
 
+    def test_hosted_opt_in_assembly_owner_and_surface_fixture(self):
+        self.assertEqual(command_for("hosted-enqueue-assembly", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-runtime", "--lib",
+            "assembly::tests::hosted_enqueue_assembly_requires_exact_profile_owner_and_model_surface",
+            "--", "--exact",
+        ])
+
     def test_checked_admission_lanes_use_real_publication_fixtures(self):
         for lane, package, name in [
             ("checked-record-create", "harw-job-store", "tests::checked_once_creation_refuses_after_staging_and_keeps_quarantine_fence"),

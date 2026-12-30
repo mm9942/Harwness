@@ -170,6 +170,8 @@ async fn actual_workdriver_enqueue_reaches_original_durable_resume_visitor()
         // ToolExecutionContext, not a fake WorkDriver ToolExecutor.
         let mut operations = OperationRegistry::new();
         assert!(harw_ops::register_work_driver_tools(&mut operations, &config) > 0);
+        let operations=if narrow { harw_ops::work_driver::restrict_hosted_enqueue_registry(&operations) }
+            else { operations };
         let operation = operations.find_by_name(ENQUEUE)
             .ok_or("registered enqueue")?.clone();
         let bound_session = Arc::new(OnceLock::new());
