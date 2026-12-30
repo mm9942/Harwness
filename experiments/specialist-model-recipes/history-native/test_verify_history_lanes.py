@@ -39,6 +39,13 @@ class ReceiptTest(unittest.TestCase):
             self.assertIn("--offline", command)
             self.assertNotIn("--features", command)
 
+    def test_hosted_child_ledger_is_not_a_job_service(self):
+        self.assertEqual(command_for("hosted-ledger-separation", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-runtime", "--lib",
+            "assembly::tests::an_agent_job_store_is_never_published_as_a_service",
+            "--", "--exact",
+        ])
+
     def test_start_watch_requires_exact_fixture(self):
         self.assertEqual(command_for("driver-start-watch", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",

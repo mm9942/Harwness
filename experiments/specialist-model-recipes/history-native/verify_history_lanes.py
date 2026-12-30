@@ -49,6 +49,11 @@ LANES = {
         "job_store::tests::issued_worker_claim_is_bound_to_original_store_and_real_publication",
         "harw-session-store/src/job_store.rs",
     ),
+    "hosted-ledger-separation": (
+        "harw-runtime", None,
+        "assembly::tests::an_agent_job_store_is_never_published_as_a_service",
+        "harw-runtime/src/assembly.rs",
+    ),
     "driver-start-watch": (
         "harw-session-store", None,
         "job_store::tests::driver_start_watch_requires_its_original_issued_claim_and_store",

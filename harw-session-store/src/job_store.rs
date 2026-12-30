@@ -2536,7 +2536,7 @@ mod tests {
             now: Timestamp::now(),
         };
         let issued = original.claim_worker_exact_issued(&row, &request, || true)?;
-        let (seen, _) = watch.observed(&original, &issued).ok_or(TestError::Missing("observed"))?;
+        let (seen, pin) = watch.observed(&original, &issued).ok_or(TestError::Missing("observed"))?;
         assert_eq!(seen, &original.get(&row.job.id)?);
         assert!(watch.observed(&reopened, &issued).is_none());
         assert!(foreign_watch.observed(&original, &issued).is_none());
@@ -2547,6 +2547,23 @@ mod tests {
         let other_issued = reopened.claim_worker_exact_issued(&other, &request, || true)?;
         assert!(watch.observed(&original, &other_issued).is_none());
         assert!(watch.observed(&reopened, &other_issued).is_none());
+        // The actual DurableJobRunner::run_existing_claim startup uses
+        // hold_live_lease, not a read-only replay. That standalone renewal
+        // must not be reclassified as a journal observation.
+        let claim = issued.claim_for(&original).ok_or(TestError::Missing("claim"))?;
+        let held = original.hold_live_lease(&claim.token)?;
+        held.still_live()?;
+        drop(held);
+        let renewed = original.get(&row.job.id)?;
+        assert_eq!(renewed.revision, seen.revision + 1);
+        assert!(original.driver_observations(&renewed)?.is_empty());
+        assert!(original.pin_driver_first_claim(&renewed).is_none());
+        original.append_driver_observation(&claim.token, b"after startup", |_| Ok(()))?;
+        let after = original.get(&row.job.id)?;
+        let journal = original.driver_observations(&after)?;
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].revision, renewed.revision + 1);
+        assert!(original.continued_driver_row(&row.job.id, pin, &journal).is_none());
         Ok(())
     }
 

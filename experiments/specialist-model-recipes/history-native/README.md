@@ -103,3 +103,26 @@ different job. The existing `approved-work-source` lane also refuses both
 first-revision Goal and Plan reads without the pre-claim watcher. Neither
 receipt alone demonstrates physical profile admission or a live scheduler
 to hosted-turn handoff; detached execution is still excluded.
+
+### Production handoff: two separate boundaries
+
+`GatewayCoreFactory::build_authorized` in `harw-cli/src/session_serve.rs`
+mounts `RuntimeStores.job_store: None` and the separate `agent_job_store`.
+The latter is for child execution, not a model-tool job service.
+`work_driver.enqueue` in `harw-ops/src/work_driver.rs` requires the ordinary
+`Arc<JobStore>` service. The real hosted assembly maintains this separation
+(`hosted-ledger-separation` checks its existing regression). Exposing the
+entire child ledger to all operations would defeat that contract. A future
+explicit hosted enqueue capability needs its own typed service, actual
+authenticated root control, and exact original owner and worker store.
+
+There is a second, independent boundary in `DurableJobRunner::run_existing_claim`:
+`hold_live_lease` durably renews before the execution callback and
+`mechanics::renew` increments the record revision. The startup renewal is
+not a WorkDriver journal append. The `driver-start-watch` lane now also
+checks that the real standalone renewal and a later append do not allow
+reconstruction of uninterrupted history. A future handoff must either
+observe the exact physically admitted first claim before that transition or
+record a separately typed, publisher-bound startup transition with its own
+continuity contract; do not broaden acceptance to arbitrary heartbeats.
+There is no production native activation from this lane.
