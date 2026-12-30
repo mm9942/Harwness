@@ -448,3 +448,160 @@ fn a_recurring_reminder_reserves_one_small_receipt_per_planned_run() -> TestResu
     }
     Ok(())
 }
+
+// Reproduce the v1 routing check before opening the body. An old binary
+// sees the original file, never a missing path on which it could start over.
+fn legacy_read(dir: &File, scope: ContentDigest) -> Result<State, HostError> {
+    let mut file = data(dir)?.ok_or_else(unavailable)?;
+    let (header, prefix) = routing(&mut file)?;
+    if header.version != 1 {
+        return Err(unavailable());
+    }
+    let mut sealed = Vec::new();
+    file.read_to_end(&mut sealed)?;
+    let aad = serde_json::to_vec(&(
+        "harw.personal-uia.notebook/v1",
+        scope,
+        ContentDigest::of(&prefix),
+    ))
+    .map_err(|_| unavailable())?;
+    let body = custody::open(dir, PURPOSE, &aad, &sealed)?;
+    serde_json::from_slice(&body).map_err(|_| unavailable())
+}
+
+#[test]
+fn survey_upgrade_is_atomic_and_persists_after_the_last_withdrawal() -> TestResult {
+    use super::super::scheduler::tests::{attach_survey, survey_fixture};
+    use harw_knowledge::workbench::topic::{
+        HypothesisStatus, HypothesisText, HypothesisUpdate, TopicChange, TopicContent,
+    };
+
+    let (root, dir) = private_root()?;
+    let path = root.path().join(DATA);
+    let scope = ContentDigest::of(b"scope");
+    let now = Timestamp::now();
+    let (mut notes, run) = survey_fixture(now)?;
+    let legacy = WorkId::try_from_str("historical")?;
+    let hypothesis = WorkId::try_from_str("cheap")?;
+    let content = TopicContent {
+        title: "Prior offers".into(),
+        objective: "Compare prices".into(),
+        questions: vec![],
+        hypotheses: vec![HypothesisText {
+            id: hypothesis.clone(),
+            statement: "The first one is cheap".into(),
+        }],
+        baseline: None,
+        gaps: vec![],
+        next_review_at: None,
+        stopping: vec![],
+    };
+    notes.change_topic(&legacy, 0, TopicChange::Save { content }, now)?;
+    notes.propose_update(
+        &legacy,
+        1,
+        HypothesisUpdate {
+            hypothesis,
+            status: HypothesisStatus::Supported,
+            reason: "Two prices agree".into(),
+            source_work: WorkId::try_from_str("shared-work")?,
+        },
+        now,
+    )?;
+    let before = notes.topics().get(&legacy).ok_or("legacy")?.clone();
+    let mut session = Session::open(&dir, scope)?;
+    session.state.notes = notes;
+    session.save(Timestamp::MAX)?;
+    drop(session);
+    let previous = fs::read(&path)?;
+    let old = legacy_read(&dir, scope)?;
+    assert_eq!(old.notes.topics().get(&legacy), Some(&before));
+    assert!(!serde_json::to_string(&old.notes)?.contains("\"surveys\""));
+
+    let mut session = Session::open(&dir, scope)?;
+    attach_survey(&mut session, "check", now, run.clone())?;
+    assert!(session.save_guarded(Timestamp::MAX, None, || false).is_err());
+    drop(session);
+    assert_eq!(fs::read(&path)?, previous);
+
+    let mut session = Session::open(&dir, scope)?;
+    assert!(session.first_revision.is_none());
+    let snapshot = Snapshot::capture(&dir)?;
+    attach_survey(&mut session, "check", now, run)?;
+    session.save(Timestamp::MAX)?;
+    drop(session);
+    assert!(snapshot.confirm(&dir).is_err());
+    let upgraded = fs::read(&path)?;
+    assert_eq!(routing(&mut data(&dir)?.ok_or("file")?)?.0.version, 2);
+    assert!(legacy_read(&dir, scope).is_err());
+    assert_eq!(fs::read(&path)?, upgraded);
+
+    let mut session = Session::open(&dir, scope)?;
+    assert_eq!(session.first_revision.map(NonZeroU64::get), Some(2));
+    assert_eq!(session.survey_sources.len(), 1);
+    session.state.agenda.entries[0].stop(Status::Revoked);
+    session.save(Timestamp::MAX)?;
+    drop(session);
+    let session = Session::open(&dir, scope)?;
+    assert_eq!(session.revision, 3);
+    assert_eq!(session.first_revision.map(NonZeroU64::get), Some(2));
+    assert!(session.survey_sources.is_empty());
+    assert_eq!(session.state.notes.topics().get(&legacy), Some(&before));
+    drop(session);
+    assert!(legacy_read(&dir, scope).is_err());
+    Ok(())
+}
+
+#[test]
+fn survey_schema_rejects_downgrade_or_orphan_without_rewriting() -> TestResult {
+    use super::super::scheduler::tests::{attach_survey, survey_fixture};
+
+    let (root, dir) = private_root()?;
+    let path = root.path().join(DATA);
+    let scope = ContentDigest::of(b"scope");
+    let now = Timestamp::now();
+    let (notes, run) = survey_fixture(now)?;
+    let mut session = Session::open(&dir, scope)?;
+    session.state.notes = notes;
+    attach_survey(&mut session, "check", now, run)?;
+    session.save(Timestamp::MAX)?;
+    drop(session);
+
+    let mut file = data(&dir)?.ok_or("file")?;
+    let (mut header, prefix) = routing(&mut file)?;
+    let mut sealed = Vec::new();
+    file.read_to_end(&mut sealed)?;
+    assert!(custody::open(&dir, PURPOSE, &context(scope, LEGACY, &prefix)?, &sealed).is_err());
+    let body = custody::open(&dir, PURPOSE, &context(scope, WITH_SURVEYS, &prefix)?, &sealed)?;
+    let mut value: NotebookV2<State> = serde_json::from_slice(&body)?;
+    let rejected = |header: &Header, bytes: &[u8]| -> TestResult {
+        let prefix = serde_json::to_vec(header)?;
+        let aad = context(scope, header.version, &prefix)?;
+        let sealed = custody::seal(&dir, PURPOSE, &aad, bytes)?;
+        let mut image = u32::try_from(prefix.len())?.to_be_bytes().to_vec();
+        image.extend_from_slice(&prefix);
+        image.extend_from_slice(&sealed);
+        fs::write(&path, &image)?;
+        assert!(Session::open(&dir, scope).is_err());
+        assert_eq!(fs::read(&path)?, image);
+        Ok(())
+    };
+    header.version = LEGACY;
+    rejected(&header, &serde_json::to_vec(&value.state)?)?;
+    header.version = WITH_SURVEYS;
+    rejected(&header, &serde_json::to_vec(&value.state)?)?;
+    value.first_revision = NonZeroU64::new(2).ok_or("revision")?;
+    rejected(&header, &serde_json::to_vec(&value)?)?;
+    value.first_revision = NonZeroU64::MIN;
+    value.binding_count = 0;
+    rejected(&header, &serde_json::to_vec(&value)?)?;
+    value.binding_count = 1;
+    let duplicate = value.state.agenda.entries[0].runs[0].clone();
+    value.state.agenda.entries[0].runs.push(duplicate);
+    rejected(&header, &serde_json::to_vec(&value)?)?;
+    value.state.agenda.entries[0].runs.truncate(1);
+    value.state.agenda.entries[0].stop(Status::Revoked);
+    header.wake = value.state.wake();
+    rejected(&header, &serde_json::to_vec(&value)?)?;
+    Ok(())
+}

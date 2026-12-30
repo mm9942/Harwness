@@ -426,7 +426,21 @@ impl Notebook {
         now: Timestamp,
     ) -> Result<TopicReceipt, TopicRefusal> {
         self.topics
-            .propose(self.scope, topic, expected, update, now)
+            .propose(self.scope, topic, expected, update, None, now)
+    }
+
+    /// Host-only survey association, included in the proposal receipt.
+    /// The digest conveys no authority and cannot change an owner decision.
+    pub fn propose_survey_update(
+        &mut self,
+        topic: &WorkId,
+        expected: u64,
+        update: HypothesisUpdate,
+        source: ContentDigest,
+        now: Timestamp,
+    ) -> Result<TopicReceipt, TopicRefusal> {
+        self.topics
+            .propose(self.scope, topic, expected, update, Some(source), now)
     }
 
     /// Follow withdrawn and removed runs, given by schedule and run ID. The
@@ -436,7 +450,18 @@ impl Notebook {
         now: Timestamp,
         state: impl Fn(&WorkId, &WorkId) -> Availability,
     ) {
-        self.topics.settle(now, state);
+        self.topics.settle(now, state, &Default::default());
+    }
+
+    /// The encrypted host transaction compares accepted survey origins
+    /// before and after edits. Coalesce both kinds of loss in one revision.
+    pub fn settle_topic_sources(
+        &mut self,
+        now: Timestamp,
+        state: impl Fn(&WorkId, &WorkId) -> Availability,
+        lost_surveys: &std::collections::BTreeSet<ContentDigest>,
+    ) {
+        self.topics.settle(now, state, lost_surveys);
     }
 }
 

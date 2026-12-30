@@ -237,6 +237,10 @@ pub struct ResearchTopic {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
     receipts: Vec<Receipt>,
+    /// One host-issued origin per currently pending survey suggestion.
+    /// Older unbound suggestions cannot be retired by a work ID lookup.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    surveys: std::collections::BTreeMap<String, ContentDigest>,
 }
 
 /// Owner-local review for one hypothesis ID. References survive statement
@@ -313,6 +317,19 @@ impl EvidenceReview {
 }
 
 impl ResearchTopic {
+    /// The host checks this count against distinct reconstructed origins
+    /// before opening or writing the encrypted notebook.
+    #[must_use]
+    pub fn survey_binding_count(&self) -> usize {
+        self.surveys.len()
+    }
+
+    /// Compare against a host reconstruction without disclosing the stored pin.
+    #[must_use]
+    pub fn matches_survey(&self, hypothesis: &WorkId, source: ContentDigest) -> bool {
+        self.surveys.get(hypothesis.as_str()) == Some(&source)
+    }
+
     /// Read the owner's stored topic. External measurements enter only via
     /// add_evidence with an owner stance. Settlement gates their availability.
     /// Survey proposals and owner reviews are displayed separately. Neither
@@ -390,6 +407,7 @@ impl ResearchTopic {
             evidence: Vec::new(),
             links: Vec::new(),
             receipts: Vec::new(),
+            surveys: Default::default(),
         }
     }
 
@@ -434,6 +452,7 @@ impl ResearchTopic {
                 row.history.truncate(HISTORY);
                 row.proposal = None;
                 row.reopened = false;
+                self.surveys.remove(hypothesis.as_str());
                 Ok(())
             }
             TopicChange::SetState { state } => {
@@ -455,6 +474,7 @@ impl ResearchTopic {
             let mut row = previous.remove(index);
             if row.statement != text.statement {
                 row.statement = text.statement;
+                self.surveys.remove(row.id.as_str());
                 row.proposal = None;
                 row.reopened = row.reviewed();
             }
@@ -685,15 +705,25 @@ impl Topics {
         id: &WorkId,
         expected: u64,
         update: HypothesisUpdate,
+        survey: Option<ContentDigest>,
         now: Timestamp,
     ) -> Result<TopicReceipt, TopicRefusal> {
-        let receipt = command(
-            "harw.assistant.topic-proposal/v1",
-            scope,
-            id,
-            expected,
-            &update,
-        )?;
+        let receipt = match survey {
+            Some(source) => command(
+                "harw.assistant.topic-survey/v1",
+                scope,
+                id,
+                expected,
+                &(source, &update),
+            )?,
+            None => command(
+                "harw.assistant.topic-proposal/v1",
+                scope,
+                id,
+                expected,
+                &update,
+            )?,
+        };
         self.commit(id, expected, receipt, now, Reach::Open, |topic, at| {
             if topic.state != TopicState::Active {
                 return Err(TopicRefusal::Refused("Das Forschungsthema ist pausiert."));
@@ -702,6 +732,7 @@ impl Topics {
             if !valid_work(&update.source_work) {
                 return Err(TopicRefusal::Refused("Ungültiger Arbeitsbeleg."));
             }
+            let previous = topic.surveys.get(update.hypothesis.as_str()).copied();
             let row = topic.hypothesis_mut(&update.hypothesis)?;
             // A different survey replaces an unreviewed suggestion. It can
             // never discharge an outstanding review of an owner decision.
@@ -709,7 +740,9 @@ impl Topics {
                 && row
                     .proposal
                     .as_ref()
-                    .is_some_and(|old| old.source_work != update.source_work)
+                    .is_some_and(|old| {
+                        old.source_work != update.source_work || previous != survey
+                    })
             {
                 row.reopened = false;
             }
@@ -719,6 +752,12 @@ impl Topics {
                 source_work: update.source_work,
                 at,
             });
+            let key = update.hypothesis.as_str();
+            if let Some(source) = survey {
+                topic.surveys.insert(key.to_owned(), source);
+            } else {
+                topic.surveys.remove(key);
+            }
             Ok(())
         })
     }
@@ -831,9 +870,27 @@ impl Topics {
         &mut self,
         now: Timestamp,
         state: impl Fn(&WorkId, &WorkId) -> Availability,
+        lost_surveys: &std::collections::BTreeSet<ContentDigest>,
     ) {
         for topic in &mut self.0 {
             let mut changed = false;
+            for row in &mut topic.hypotheses {
+                if row.proposal.is_some()
+                    && topic
+                        .surveys
+                        .get(row.id.as_str())
+                        .is_some_and(|pin| lost_surveys.contains(pin))
+                {
+                    topic.surveys.remove(row.id.as_str());
+                    row.proposal = None;
+                    // Preserve every decision, history entry and outstanding
+                    // owner review. Only an unreviewed suggestion's mark goes.
+                    if !row.reviewed() {
+                        row.reopened = false;
+                    }
+                    changed = true;
+                }
+            }
             for row in &mut topic.evidence {
                 if row.state != Availability::Available {
                     continue;

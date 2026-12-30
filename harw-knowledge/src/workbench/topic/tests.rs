@@ -579,3 +579,47 @@ fn editing_a_pending_statement_clears_only_its_suggestion_and_context_mark() -> 
     assert_eq!(assessment(&book)?.withdrawn, 1);
     Ok(())
 }
+
+#[test]
+fn survey_receipt_binds_origin_and_loss_cannot_replay_or_erase_a_replacement() -> TestResult {
+    let mut book = created()?;
+    let id = work(TOPIC);
+    let first_pin = ContentDigest::of(b"first approved occurrence");
+    let second_pin = ContentDigest::of(b"second approved occurrence");
+    let update = suggestion(HypothesisStatus::Supported);
+    let available = |_: &WorkId, _: &WorkId| Availability::Available;
+    let lost = std::collections::BTreeSet::from([first_pin]);
+    book.propose_survey_update(&id, 1, update.clone(), first_pin, at(2)?)
+        .map_err(crate::test_support::ctx("accept"))?;
+    assert!(matches!(
+        book.propose_survey_update(&id, 1, update.clone(), second_pin, at(3)?),
+        Err(TopicRefusal::Conflict { current: Some(2) })
+    ));
+    let mut replacement = book.clone();
+    replacement
+        .propose_update(&id, 2, update.clone(), at(3)?)
+        .map_err(crate::test_support::ctx("replace with unbound proposal"))?;
+    let before = topic(&replacement)?.clone();
+    replacement.settle_topic_sources(at(4)?, available, &lost);
+    assert_eq!(topic(&replacement)?, &before);
+    assert!(!serde_json::to_string(&replacement)?.contains("\"surveys\""));
+
+    let mut reviewed = book.clone();
+    let decision = review("h1", HypothesisStatus::Rejected, "Checked by owner");
+    change(&mut reviewed, 2, decision, 3)?;
+    let before = topic(&reviewed)?.clone();
+    reviewed.settle_topic_sources(at(4)?, available, &lost);
+    assert_eq!(topic(&reviewed)?, &before);
+
+    book.settle_topic_sources(at(4)?, available, &lost);
+    assert!(first(&book)?.proposal.is_none());
+    let after = topic(&book)?.clone();
+    assert_eq!(after.revision, 3);
+    let replay = book
+        .propose_survey_update(&id, 1, update, first_pin, at(5)?)
+        .map_err(crate::test_support::ctx("replay"))?;
+    assert!(replay.replay && replay.current_revision == 3);
+    book.settle_topic_sources(at(6)?, available, &lost);
+    assert_eq!(topic(&book)?, &after);
+    Ok(())
+}
