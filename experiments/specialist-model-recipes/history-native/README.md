@@ -39,6 +39,12 @@ real ApprovalStore and TranscriptStateStore with a synthetic tool executor,
 not an actual WorkDriver scheduler claim. `plan-wal-cancel` exercises
 withdrawal at every decoder gate (including after a complete prior frame)
 and `plan-source-cancel` repeats that check through the real selected
-FilePlanStore WAL. None of these receipts asserts that the detached
+FilePlanStore WAL. `issued-claim` checks the real claim publication against
+the original JobStore allocation, rejected publication and same-directory
+reopen. `approved-work-source` checks actual selected Goal/Plan stores under
+an issued claim and the pre-claim Ready watch; late pins, missing/forged
+journal prefixes, unrelated claims and foreign store receipts are refused.
+The turn-arbitration and core-resume fixtures include the live-borrow
+retirement boundary. None of these receipts asserts that the detached
 WorkDriver has an in-process live originating UIA turn. The wrapper does
 not compile until explicitly invoked and never uploads logs or starts training.

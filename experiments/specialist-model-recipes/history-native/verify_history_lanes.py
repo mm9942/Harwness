@@ -44,6 +44,16 @@ LANES = {
         "harw-core", None, "turn_loop::work_turn::tests::approved_enqueue_is_turn_local_and_revoked_by_stop_or_new_evidence",
         "harw-core/src/turn_loop/work_turn.rs",
     ),
+    "issued-claim": (
+        "harw-session-store", None,
+        "job_store::tests::issued_worker_claim_is_bound_to_original_store_and_real_publication",
+        "harw-session-store/src/job_store.rs",
+    ),
+    "approved-work-source": (
+        "harw-ops", None,
+        "work_driver::approved_work::tests::continuation_requires_a_live_first_pin_and_the_complete_original_journal",
+        "harw-ops/src/work_driver/approved_work.rs",
+    ),
     "core-resume": (
         "harw-core", None,
         "turn_loop::work_turn::tests::actual_core_resume_visits_only_after_persisted_success_and_human_witness",
@@ -136,7 +146,7 @@ def run_one(args: argparse.Namespace) -> dict:
     if sys.platform != "linux" and args.lane == "job-owner":
         return receipt | {"blocker": "linux_runner_required"}
     if sys.platform not in ("linux", "darwin") and args.lane in (
-            "goal-source-cpu", "plan-source-cpu", "plan-source-cancel", "goal-plan-link"):
+            "goal-source-cpu", "plan-source-cpu", "plan-source-cancel", "goal-plan-link", "approved-work-source"):
         return receipt | {"blocker": "linux_or_macos_runner_required"}
     if shutil.which("cargo") is None or shutil.which("rustc") is None:
         return receipt | {"blocker": "rust_toolchain_unavailable"}
