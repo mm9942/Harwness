@@ -4825,10 +4825,15 @@ impl RuntimeAssemblyBuilder {
         let feedback_tracker = (config.harness.memory.enabled
             && (project_facts.is_some() || global_facts.is_some()))
         .then(|| {
+            let context = Arc::clone(&home_context);
+            let released = released_reads.clone();
             Arc::new(harw_memory::feedback::FeedbackTracker::new(
                 project_facts.clone(),
                 global_facts.clone(),
-            ))
+            ).with_revision_access(move || {
+                !released.as_ref().is_some_and(|reads| reads.is_reader())
+                    && crate::project_memory::may_write(Some(&context), "revision feedback")
+            }))
         });
 
         // 12c. Gedächtnis-Fakten-Recall (Addendum B, §2/§4). Registriert nur,
@@ -7434,9 +7439,12 @@ impl MemoryFactsContextProvider {
         if !crate::project_memory::may_write(self.home_context.as_deref(), "fact usage") {
             return;
         }
-        if let (Some(tracker), Some((turn, round))) = (&self.feedback, response)
-            && !tracker.note_response_delivery(session_id, turn, round, &delivered)
-        {
+        if let Some((turn, round)) = response {
+            if let Some(tracker) = &self.feedback {
+                let _ = tracker.note_response_delivery(session_id, turn, round, &delivered);
+            }
+            // The independently pinned feedback writer owns the versioned
+            // lane. No tracker or refused revision is not legacy usage.
             return;
         }
         for (scope_name, scope, store) in [
@@ -7527,6 +7535,7 @@ impl MemoryFactsContextProvider {
                     scope: delivered_scope(label),
                     name: fact.name.clone(),
                     description: fact.description.clone(),
+                    revision: Some(*digest),
                 });
             }
             snapshots.push((label, facts));
@@ -7548,6 +7557,7 @@ impl MemoryFactsContextProvider {
                         scope: delivered_scope(label),
                         name: fact.name,
                         description: fact.description,
+                        revision: Some(digest),
                     });
                 }
             }
@@ -16190,7 +16200,7 @@ requires = ["fs.read"]"#,
                 0.9,
             ), recall_terms())
             .map_err(ctx("write fact"))?;
-        let tracker = Arc::new(harw_memory::feedback::FeedbackTracker::new(None, Some(Arc::clone(&store))));
+        let tracker = Arc::new(harw_memory::feedback::FeedbackTracker::new(None, Some(Arc::clone(&store))).with_revision_access(|| true));
         let provider = MemoryFactsContextProvider::new(None, Some(Arc::clone(&store)), None)
             .with_feedback(Some(tracker));
         let input = harw_extension_api::TurnInputContext::default();
@@ -16249,11 +16259,13 @@ requires = ["fs.read"]"#,
             harw_memory::file_index::FileKnowledgeIndex::open(project_dir.path())
                 .map_err(ctx("open index"))?,
         );
+        let tracker = Arc::new(harw_memory::feedback::FeedbackTracker::new(
+            Some(Arc::clone(&project)), Some(Arc::clone(&global))).with_revision_access(|| true));
         let provider = MemoryFactsContextProvider::new(
             Some(project),
             Some(Arc::clone(&global)),
             Some(Arc::clone(&index)),
-        );
+        ).with_feedback(Some(tracker));
         let input = TurnInputContext::default();
         let request = memory_request(&input);
 
@@ -16271,7 +16283,9 @@ requires = ["fs.read"]"#,
             return Err(TestError::Missing("memory revision"));
         };
         let facts = [ContextOutput::legacy("memory.facts.preferences")];
-        provider.observe_context_response(&request, &harw_types::ItemId::new(), revision, &facts);
+        let round = harw_types::ItemId::new();
+        provider.begin_context_response(&input.session_id, &input.turn_id, &round);
+        provider.observe_context_response(&request, &round, revision, &facts);
         assert_eq!(
             global.usage("globale-regel").map(|(count, _)| count),
             Some(1)
@@ -16291,8 +16305,12 @@ requires = ["fs.read"]"#,
         let changed = provider.context_revision(&request);
         assert!(matches!(changed, ContextSourceRevision::Current(_)));
         assert_ne!(changed, probed);
-        provider.observe_context_response(&request, &harw_types::ItemId::new(), revision, &facts);
-        assert_eq!(global.usage("globale-regel").map(|(count, _)| count), Some(1));
+        let round = harw_types::ItemId::new();
+        provider.begin_context_response(&input.session_id, &input.turn_id, &round);
+        provider.observe_context_response(&request, &round, revision, &facts);
+        assert!(global.usage("globale-regel").is_none());
+        let history = harw_memory::revision_feedback::history(&global).map_err(ctx("revision history"))?;
+        assert_eq!(history.iter().find(|row| row.name == "globale-regel").map(|row| row.delivered), Some(1));
 
         index
             .upsert(harw_memory::file_index::extract_file_knowledge(

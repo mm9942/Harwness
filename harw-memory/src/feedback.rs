@@ -3,7 +3,8 @@
 //! # Verantwortungsbereich
 //! Der Kontext-Provider liefert Fakten in den Prompt ([`FeedbackTracker::note_delivery`]).
 //! Am Turn-Ende erfährt der Tracker den Text der Nutzernachricht und der
-//! Assistentenantwort und verbucht daraus in `usage.json`:
+//! Assistentenantwort und verbucht daraus getrennte Beobachtungszähler:
+//! Legacy in `usage.json`, versionierte Rückmeldung in `revision_feedback.json`.
 //!
 //! - **genutzt**, wenn die Antwort einen gelieferten Fakt erkennbar aufgreift
 //!   ([`mentions`]);
@@ -24,7 +25,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::facts::FactStore;
-use harw_types::{ItemId, TurnId};
+use harw_types::{ContentDigest, ItemId, TurnId};
+use crate::revision_feedback::{Observation, RevisionFeedbackWriter};
 use crate::learning::score_correction;
 
 /// Ab diesem Korrektur-Gewicht (`score_correction`, 0–100) gilt eine
@@ -54,6 +56,9 @@ pub struct DeliveredFact {
     pub name: String,
     /// Einzeilige Beschreibung, wie sie im Prompt stand.
     pub description: String,
+    /// Exact canonical fact bytes for versioned deliveries. None belongs
+    /// only to the explicitly legacy diagnostic path.
+    pub revision: Option<ContentDigest>,
 }
 
 const STOPWORDS: &[&str] = &[
@@ -137,6 +142,9 @@ fn entry_for<'a>(
 pub struct FeedbackTracker {
     project: Option<Arc<FactStore>>,
     global: Option<Arc<FactStore>>,
+    project_revision: Option<RevisionFeedbackWriter>,
+    global_revision: Option<RevisionFeedbackWriter>,
+    revision_access: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     sessions: Mutex<HashMap<String, SessionDeliveries>>,
 }
 
@@ -150,11 +158,21 @@ impl FeedbackTracker {
     /// Tracker über den beiden Fakt-Speichern (jeder optional).
     #[must_use]
     pub fn new(project: Option<Arc<FactStore>>, global: Option<Arc<FactStore>>) -> Self {
+        let project_revision = project.clone().and_then(RevisionFeedbackWriter::pin);
+        let global_revision = global.clone().and_then(RevisionFeedbackWriter::pin);
         Self {
-            project,
-            global,
+            project, global, project_revision, global_revision,
+            revision_access: None,
             sessions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Install the trusted runtime's live write/read boundary. A matching
+    /// record digest, or merely opening a local store, grants no authority.
+    #[must_use]
+    pub fn with_revision_access(mut self, current: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.revision_access = Some(Arc::new(current));
+        self
     }
 
     /// Merkt die Lieferung des laufenden Turns; die bisherige wird zur
@@ -166,6 +184,8 @@ impl FeedbackTracker {
         let entry = entry_for(&mut sessions, session_id);
         // Compatibility callers do not own an active versioned round.
         if entry.live.is_none() {
+            // A direct legacy contribute is not a versioned response.
+            let facts = facts.into_iter().map(|mut fact| { fact.revision = None; fact }).collect();
             entry.previous = std::mem::replace(&mut entry.current, facts);
         }
     }
@@ -201,15 +221,27 @@ impl FeedbackTracker {
     #[must_use]
     pub fn note_response_delivery(&self, session_id: &str, turn: &TurnId, round: &ItemId,
         facts: &[DeliveredFact]) -> bool {
+        {
+            let Ok(mut sessions) = self.sessions.lock() else { return false };
+            let Some(entry) = sessions.get_mut(session_id) else { return false };
+            let Some(live) = entry.live.as_mut() else { return false };
+            if &live.turn != turn || &live.round != round || live.closed || live.accepted {
+                return false;
+            }
+            live.accepted = true;
+            entry.current.clear();
+        }
+        // The selected facts are recorded only against their exact current
+        // physical store and revision. No legacy counter is incremented.
+        let accepted = self.record_revisions(facts, Observation::Delivery);
         let Ok(mut sessions) = self.sessions.lock() else { return false };
         let Some(entry) = sessions.get_mut(session_id) else { return false };
-        let Some(live) = entry.live.as_mut() else { return false };
-        if &live.turn != turn || &live.round != round || live.closed || live.accepted {
+        let Some(live) = entry.live.as_ref() else { return false };
+        if &live.turn != turn || &live.round != round || live.closed {
             return false;
         }
-        live.accepted = true;
-        entry.current.clear();
-        for fact in facts.iter().take(MAX_FACTS_PER_TURN) {
+        for fact in facts.iter().filter(|fact| fact.revision.is_some_and(|revision|
+            accepted.contains(&(fact.scope, fact.name.clone(), revision)))).take(MAX_FACTS_PER_TURN) {
             if !entry.current.contains(fact) {
                 entry.current.push(fact.clone());
             }
@@ -255,7 +287,7 @@ impl FeedbackTracker {
                 Self::matching_pool(&entry.current, answer, false)
             }
         };
-        self.apply(&targets, |store, names| store.record_used(names));
+        self.apply(&targets, Observation::Mention, |store, names| store.record_used(names));
     }
 
     /// Verbucht das Ergebnis eines Werkzeugaufrufs für die Fakten, die im
@@ -271,7 +303,7 @@ impl FeedbackTracker {
                 .map(|entry| entry.current.clone())
                 .unwrap_or_default()
         };
-        self.apply(&targets, |store, names| {
+        self.apply(&targets, Observation::ToolResult { is_error }, |store, names| {
             store.record_outcome(names, is_error)
         });
     }
@@ -298,7 +330,7 @@ impl FeedbackTracker {
                 Self::matching_pool(&pool, message, false)
             }
         };
-        self.apply(&targets, |store, names| store.record_corrected(names));
+        self.apply(&targets, Observation::CorrectionHint, |store, names| store.record_corrected(names));
     }
 
     fn matching_pool(pool: &[DeliveredFact], text: &str, strict: bool) -> Vec<DeliveredFact> {
@@ -307,18 +339,42 @@ impl FeedbackTracker {
             // If one name changed description across this turn, do not
             // guess which version the text mentioned.
             .filter(|fact| !strict || !pool.iter().any(|other|
-                other.scope == fact.scope && other.name == fact.name && other.description != fact.description))
+                other.scope == fact.scope && other.name == fact.name
+                    && (other.description != fact.description || other.revision != fact.revision)))
             .filter(|fact| mentions(&fact.name, &fact.description, text))
             .filter(|fact| seen.insert((fact.scope, fact.name.clone())))
             .cloned()
             .collect()
     }
 
+    fn record_revisions(&self, facts: &[DeliveredFact], observation: Observation)
+        -> HashSet<(DeliveredScope, String, ContentDigest)>
+    {
+        let mut accepted = HashSet::new();
+        let Some(current) = &self.revision_access else { return accepted };
+        for (scope, writer) in [(DeliveredScope::Project, &self.project_revision),
+            (DeliveredScope::Global, &self.global_revision)]
+        {
+            let Some(writer) = writer else { continue };
+            let selected: Vec<_> = facts.iter().filter(|fact| fact.scope == scope)
+                .filter_map(|fact| Some((fact.name.as_str(), fact.revision?)))
+                .take(MAX_FACTS_PER_TURN).collect();
+            match writer.record(&selected, observation, || current()) {
+                Ok(rows) => accepted.extend(rows.into_iter().map(|(name, revision)| (scope, name, revision))),
+                Err(_) => tracing::warn!("memory.feedback.revision_observation_unavailable"),
+            }
+        }
+        accepted
+    }
+
     fn apply(
         &self,
         facts: &[DeliveredFact],
+        observation: Observation,
         record: impl Fn(&FactStore, &[&str]) -> crate::error::MemoryResult<()>,
     ) {
+        // Never reinterpret a refused typed observation as a legacy name update.
+        let _ = self.record_revisions(facts, observation);
         for (scope, store) in [
             (DeliveredScope::Project, &self.project),
             (DeliveredScope::Global, &self.global),
@@ -326,7 +382,7 @@ impl FeedbackTracker {
             let Some(store) = store else { continue };
             let names: Vec<&str> = facts
                 .iter()
-                .filter(|fact| fact.scope == scope)
+                .filter(|fact| fact.scope == scope && fact.revision.is_none())
                 .map(|fact| fact.name.as_str())
                 .collect();
             if names.is_empty() {
@@ -357,6 +413,16 @@ pub struct FeedbackReport {
     pub outcome_ok: u64,
     /// Werkzeugaufrufe nach Lieferung: fehlgeschlagen.
     pub outcome_err: u64,
+    /// Separate counts for currently recallable exact fact revisions.
+    pub revision_facts: usize,
+    pub revision_delivered: u64,
+    pub revision_mentions: u64,
+    pub revision_correction_hints: u64,
+    pub revision_tool_ok: u64,
+    pub revision_tool_errors: u64,
+    pub revision_without_mentions: usize,
+    /// A failed current-revision read is not an empty observation set.
+    pub revision_unavailable: bool,
 }
 
 impl FeedbackReport {
@@ -377,15 +443,18 @@ impl FeedbackReport {
         let precision = self
             .precision()
             .map_or_else(|| "n/a".to_owned(), |p| format!("{:.0}%", p * 100.0));
+        let current = if self.revision_unavailable {
+            "revisionsgebundene Rückmeldung nicht lesbar".to_owned()
+        } else {
+            format!("{} aktuelle Revisionen: {} Lieferungen, {} Erwähnungen, {} Korrekturhinweise, {} ohne Treffer, {} Tool-OK / {} Fehler",
+                self.revision_facts, self.revision_delivered, self.revision_mentions,
+                self.revision_correction_hints, self.revision_without_mentions,
+                self.revision_tool_ok, self.revision_tool_errors)
+        };
         format!(
-            "{} Fakten geliefert, heuristische Erwähnungsquote {precision} ({}/{}), {} Korrekturhinweise, {} ohne Treffer, Werkzeugresultate danach {} ok / {} Fehler (keine Kausalitätsaussage)",
-            self.facts,
-            self.used,
-            self.delivered,
-            self.corrected,
-            self.useless.len(),
-            self.outcome_ok,
-            self.outcome_err
+            "Legacy (nur Name): {} Fakten, Erwähnungsquote {precision} ({}/{}), {} Korrekturhinweise, {} ohne Treffer, {} Tool-OK / {} Fehler; {current} (keine Kausalitätsaussage)",
+            self.facts, self.used, self.delivered, self.corrected, self.useless.len(),
+            self.outcome_ok, self.outcome_err
         )
     }
 }
@@ -410,6 +479,20 @@ pub fn report(store: &FactStore) -> FeedbackReport {
         report.outcome_ok += ok;
         report.outcome_err += err;
     }
+    match crate::revision_feedback::current(store) {
+        Ok(rows) => for row in rows {
+            report.revision_facts += 1;
+            report.revision_delivered = report.revision_delivered.saturating_add(row.delivered);
+            report.revision_mentions = report.revision_mentions.saturating_add(row.mentions);
+            report.revision_correction_hints = report.revision_correction_hints.saturating_add(row.correction_hints);
+            report.revision_tool_ok = report.revision_tool_ok.saturating_add(row.tool_ok);
+            report.revision_tool_errors = report.revision_tool_errors.saturating_add(row.tool_errors);
+            if row.delivered >= crate::facts::FEEDBACK_MIN_DELIVERIES && row.mentions == 0 {
+                report.revision_without_mentions += 1;
+            }
+        },
+        Err(_) => report.revision_unavailable = true,
+    }
     report
 }
 
@@ -425,6 +508,7 @@ mod tests {
             scope: DeliveredScope::Project,
             name: name.to_owned(),
             description: description.to_owned(),
+            revision: None,
         }
     }
 
@@ -565,9 +649,22 @@ mod tests {
     #[test]
     fn versioned_rounds_separate_current_outcomes_previous_corrections_and_late_results() -> TestResult {
         let (store, root) = store_with("rounds", "prefer-nextest")?;
-        let tracker = FeedbackTracker::new(Some(Arc::clone(&store)), None);
-        let a = delivered("prefer-nextest", "Tests mit cargo nextest ausführen");
-        let b = delivered("prefer-bazel", "Builds mit bazel durchführen");
+        let terms = crate::facts::FactTerms { sensitivity: crate::facts::Sensitivity::Normal, valid_until: None };
+        let mut fact = store.read("prefer-nextest").map_err(ctx("read"))?
+            .ok_or(TestError::Missing("first fact"))?;
+        store.write_with_terms(&fact, terms).map_err(ctx("normal first"))?;
+        fact.name = "prefer-bazel".into();
+        fact.description = "Builds mit bazel durchführen".into();
+        store.write_with_terms(&fact, terms).map_err(ctx("normal second"))?;
+        let tracker = FeedbackTracker::new(Some(Arc::clone(&store)), None).with_revision_access(|| true);
+        let mut a = delivered("prefer-nextest", "Tests mit cargo nextest ausführen");
+        let mut b = delivered("prefer-bazel", "Builds mit bazel durchführen");
+        for (fact, revision) in store.auto_recall_facts(FactScope::Project).map_err(ctx("fixtures"))? {
+            if fact.name == a.name { a.revision = Some(revision); }
+            if fact.name == b.name { b.revision = Some(revision); }
+        }
+        let read_a = || crate::revision_feedback::history(&store).map_err(ctx("history"))?
+            .into_iter().find(|row| row.name == "prefer-nextest").ok_or(TestError::Missing("revision"));
         let turn = TurnId::new();
         let first = ItemId::new();
         let second = ItemId::new();
@@ -575,7 +672,7 @@ mod tests {
         assert!(tracker.note_response_delivery("s", &turn, &first, &[a.clone()]));
         assert!(!tracker.note_response_delivery("s", &turn, &first, &[a.clone()]));
         tracker.on_tool_outcome("s", false);
-        assert_eq!(store.outcomes_all(), vec![("prefer-nextest".to_owned(), 1, 0)]);
+        assert_eq!((read_a()?.tool_ok, read_a()?.tool_errors), (1, 0));
         // The following dispatch omitted all facts. No co-occurrence credit
         // survives the round boundary, even when the previous delivery was valid.
         tracker.begin_response("s", &turn, &second);
@@ -583,12 +680,12 @@ mod tests {
         assert!(!tracker.note_response_delivery("s", &turn, &first, &[a.clone()]));
         assert!(tracker.note_response_delivery("s", &turn, &second, &[b.clone()]));
         tracker.on_user_message("s", "Das ist falsch, nutze nicht cargo nextest dafür!");
-        assert_eq!(store.feedback("prefer-nextest").map(|f| f.corrected), Some(0));
+        assert_eq!(read_a()?.correction_hints, 0);
         tracker.on_assistant_message("s", "Ich starte die Tests mit cargo nextest.");
-        assert_eq!(store.feedback("prefer-nextest").map(|f| f.used), Some(1));
+        assert_eq!(read_a()?.mentions, 1);
         tracker.finish_turn("s");
         tracker.on_tool_outcome("s", true);
-        assert_eq!(store.outcomes_all(), vec![("prefer-nextest".to_owned(), 1, 0)]);
+        assert_eq!((read_a()?.tool_ok, read_a()?.tool_errors), (1, 0));
         assert!(!tracker.note_response_delivery("s", &turn, &second, &[a.clone()]));
 
         let next = TurnId::new();
@@ -600,13 +697,14 @@ mod tests {
         for _ in 0..2 {
             tracker.on_user_message("s", "Das ist falsch, nutze nicht cargo nextest dafür!");
         }
-        assert_eq!(store.feedback("prefer-nextest").map(|f| f.corrected), Some(1));
+        assert_eq!(read_a()?.correction_hints, 1);
         tracker.finish_turn("s"); // no complete answer: do not promote inputs
         tracker.begin_response("s", &TurnId::new(), &ItemId::new());
         tracker.on_user_message("s", "Das ist falsch, nutze nicht cargo nextest dafür!");
-        assert_eq!(store.feedback("prefer-nextest").map(|f| f.corrected), Some(1));
+        assert_eq!(read_a()?.correction_hints, 1);
         tracker.forget_session("s");
         assert!(!tracker.note_response_delivery("s", &next, &round, &[a]));
+        assert!(store.feedback_all().is_empty(), "versioned path never writes name-only feedback");
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }

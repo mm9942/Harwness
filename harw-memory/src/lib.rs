@@ -76,6 +76,7 @@ pub mod llm_extract;
 pub mod outcome_tracker;
 pub mod project_part;
 pub mod promote;
+pub mod revision_feedback;
 pub mod routing;
 pub mod short_term;
 pub mod store;

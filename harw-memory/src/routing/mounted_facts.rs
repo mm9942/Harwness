@@ -25,13 +25,13 @@ pub struct MountedFactSource<'store> {
 
 /// Keep the actual directory descriptors alive across the selective read.
 /// The resolver still owns authorization and the ancestry of the root.
-struct NativeClaimDirectory {
+pub(crate) struct NativeClaimDirectory {
     root_path: PathBuf,
-    root: File,
+    pub(crate) root: File,
     facts: File,
 }
 impl NativeClaimDirectory {
-    fn open(store: &FactStore) -> io::Result<Self> {
+    pub(crate) fn open(store: &FactStore) -> io::Result<Self> {
         let path = store.path_for("native-claim-mount")
             .map_err(|_| io::ErrorKind::InvalidInput)?;
         let root_path = path.parent().and_then(Path::parent)
@@ -48,7 +48,7 @@ impl NativeClaimDirectory {
         Ok(pinned)
     }
 
-    fn check_current(&self) -> io::Result<()> {
+    pub(crate) fn check_current(&self) -> io::Result<()> {
         harw_fsutil::ensure_owned_directory(&self.root)?;
         harw_fsutil::ensure_owned_directory(&self.facts)?;
         let current = File::from(harw_fsutil::open_dir_nofollow(&self.root_path)?);
@@ -74,7 +74,7 @@ impl NativeClaimDirectory {
         Ok(())
     }
 
-    fn read(&self, relative: &Path) -> io::Result<(File, Vec<u8>, ClaimFileVersion)> {
+    pub(crate) fn read(&self, relative: &Path) -> io::Result<(File, Vec<u8>, ClaimFileVersion)> {
         self.check_current()?;
         let record = harw_fsutil::open_beneath(
             self.facts.as_fd(), relative, harw_fsutil::OpenMode::read_only(),
@@ -83,7 +83,7 @@ impl NativeClaimDirectory {
         Ok((record, bytes, version))
     }
 
-    fn read_snapshot(&self, relative: &Path, mut record: &File)
+    pub(crate) fn read_snapshot(&self, relative: &Path, mut record: &File)
         -> io::Result<(Vec<u8>, ClaimFileVersion)>
     {
         self.check_record(relative, record)?;
@@ -106,7 +106,7 @@ impl NativeClaimDirectory {
 /// Include change and modification times, and compare the bounded bytes too.
 /// This fences the two observation points, not all future filesystem writes.
 #[derive(PartialEq, Eq)]
-struct ClaimFileVersion {
+pub(crate) struct ClaimFileVersion {
     len: u64,
     modified: (i64, i64),
     changed: (i64, i64),

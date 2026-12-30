@@ -4173,10 +4173,12 @@ fn print_memory_precision_check(home: &Path) {
         return;
     };
     let report = harw_memory::feedback::report(&store);
-    if report.delivered == 0 {
+    if report.delivered == 0 && report.revision_delivered == 0 && !report.revision_unavailable {
         return;
     }
-    let label = if report.useless.is_empty() {
+    let label = if report.useless.is_empty() && report.revision_without_mentions == 0
+        && !report.revision_unavailable
+    {
         "PASS"
     } else {
         "WARN"

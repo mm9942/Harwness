@@ -1277,7 +1277,8 @@ impl NativeRecallSnapshot {
 /// <root>/
 ///   facts/<name>.md   ← ein Fakt je Datei
 ///   MEMORY.md         ← generierter Index (write_index)
-///   usage.json        ← Nutzungszähler (record_usage/usage/decay)
+///   usage.json        ← Legacy-Nutzungszähler ohne Revision
+///   revision_feedback.json ← Beobachtungszähler je exakter Fakt-Revision
 /// ```
 pub struct FactStore {
     /// Speicherwurzel (Projekt- oder Global-Verzeichnis).
@@ -1745,6 +1746,23 @@ impl FactStore {
             .map_err(|reason| MemoryError::FrontmatterInvalid { path, reason })
     }
 
+    /// Check the exact same canonical, normal, current origin rules used by
+    /// automatic recall. The owner supplies a bounded descriptor snapshot;
+    /// this returns no content or permission.
+    pub(crate) fn recall_revision_from_bytes(&self, name: &str, bytes: &[u8])
+        -> Option<harw_types::ContentDigest>
+    {
+        let (fact, _) = decode_auto_recall(self.scope, name, bytes, OffsetDateTime::now_utc())?;
+        if self.scope == FactScope::Project
+            && let Some(origin) = self.origin_label()
+            && (!matches!(origin, OriginLabel::Project(_))
+                || self.origin_of(&fact, |_| false) != Origin::from(origin))
+        {
+            return None;
+        }
+        Some(harw_types::ContentDigest::of(bytes))
+    }
+
     /// One bounded read per record for automatic context selection, newest
     /// first. Each revision covers the same bytes as its fact and terms.
     /// The caller owns authorization of the store and its ancestry,
@@ -1902,9 +1920,22 @@ impl FactStore {
     /// [`MemoryError::Io`] bei Lösch-/Lesefehlern.
     pub fn delete(&self, name: &str) -> MemoryResult<bool> {
         let path = self.path_for(name)?;
+        let revision_path = self.root.join(crate::revision_feedback::REVISION_FEEDBACK_FILE);
+        let forget_revisions = || {
+            if matches!(fs::symlink_metadata(&revision_path),
+                Err(error) if error.kind() == io::ErrorKind::NotFound) { return Ok(()); }
+            crate::revision_feedback::forget_name(self, name).map_err(|source| MemoryError::Io {
+                path: revision_path.clone(), source,
+            })
+        };
         match fs::symlink_metadata(&path) {
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A failed post-delete accounting cleanup can be retried.
+                self.remove_usage_entry(name)?;
+                forget_revisions()?;
+                return Ok(false);
+            }
             Err(e) => {
                 return Err(MemoryError::Io {
                     path: path.clone(),
@@ -1917,6 +1948,7 @@ impl FactStore {
             source: e,
         })?;
         self.remove_usage_entry(name)?;
+        forget_revisions()?;
         self.write_index()?;
         Ok(true)
     }
@@ -2182,6 +2214,13 @@ impl FactStore {
     /// geloggt — kein Panic, kein Bubble-up für einen reinen Lesehelfer).
     #[must_use]
     pub fn usage(&self, name: &str) -> Option<(u64, OffsetDateTime)> {
+        // Retention uses current revision delivery first; name-only legacy
+        // counters stay separate and are only the compatibility fallback.
+        if fs::symlink_metadata(self.root.join(crate::revision_feedback::REVISION_FEEDBACK_FILE)).is_ok()
+            && let Ok(Some(row)) = crate::revision_feedback::current_for_name(self, name)
+        {
+            return Some((row.delivered, row.last_delivered));
+        }
         match self.read_usage_map() {
             Ok(map) => map.get(name).map(|e| (e.count, e.last_used)),
             Err(err) => {
@@ -2189,6 +2228,25 @@ impl FactStore {
                 None
             }
         }
+    }
+
+    /// Retention-only snapshot. Exact current delivery rows take priority;
+    /// legacy name-only retention counters remain a separate fallback. Read
+    /// the two files once for a maintenance pass, not per fact.
+    pub(crate) fn usage_snapshot(&self) -> MemoryResult<HashMap<String, (u64, OffsetDateTime)>> {
+        let mut usage: HashMap<_, _> = self.read_usage_map()?.into_iter()
+            .map(|(name, entry)| (name, (entry.count, entry.last_used))).collect();
+        let path = self.root.join(crate::revision_feedback::REVISION_FEEDBACK_FILE);
+        if matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+            return Ok(usage);
+        }
+        let current = crate::revision_feedback::current(self).map_err(|source| MemoryError::Io {
+            path, source,
+        })?;
+        for row in current {
+            usage.insert(row.name, (row.delivered, row.last_delivered));
+        }
+        Ok(usage)
     }
 
     /// Verdrängung nach Design §5.4 mit Standardfrist
@@ -2232,16 +2290,14 @@ impl FactStore {
             return Err(expired());
         }
         let facts = self.list()?;
-        let usage_map = self.read_usage_map()?;
+        let usage_map = self.usage_snapshot()?;
         // Phase 1: Plan (Fakt, Pfad, Originalbytes), ohne zu schreiben.
         let mut plan: Vec<(Fact, PathBuf, Vec<u8>)> = Vec::new();
         for mut fact in facts {
             if Instant::now() >= deadline {
                 return Err(expired());
             }
-            let (count, last_used) = usage_map
-                .get(&fact.name)
-                .map_or((0, fact.updated), |e| (e.count, e.last_used));
+            let (count, last_used) = usage_map.get(&fact.name).copied().unwrap_or((0, fact.updated));
             // The configured age-based retention policy remains separate.
             // A mention, a missing mention or a correction heuristic is
             // not a verified outcome of this fact revision.
