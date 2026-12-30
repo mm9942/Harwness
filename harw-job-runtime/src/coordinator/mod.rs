@@ -34,6 +34,8 @@
 //! - [`OutputCapture`]: bounded head + tail capture of stdout/stderr.
 
 pub mod attempt;
+#[cfg(unix)]
+pub mod attempt_history;
 pub mod capture;
 #[cfg(target_os = "macos")]
 pub mod darwin;

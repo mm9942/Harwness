@@ -4460,6 +4460,7 @@ version = "0.11.0"
 dependencies = [
  "cap-std",
  "fs4",
+ "harw-fsutil",
  "harw-job-core",
  "harw-types",
  "jiff 0.2.37",

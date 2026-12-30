@@ -35,6 +35,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+pub mod attempt_observation;
 pub mod capacity;
 pub mod error;
 mod fsops;
