@@ -717,3 +717,16 @@ result, which remains advisory. There is no automatic scheduling trigger
 or default TUI transport. The linked synthetic fixture verifies explicit
 mount/default absence, exact product allocation and duplicate refusal;
 Rust execution is not established by the Python receipt mapping.
+
+### Actual direct WorkDriver anomaly trigger
+Only after the central verifier's exact journal append succeeds and the
+normal current-source gate rechecks, a committed command expectation
+violation or truncated output may arm the optional installed product once.
+A skipped/unbound append or successful untruncated command does not
+trigger it. The exact before-source target is rechecked by nomination;
+only the opaque committed event digest and reason enter the latch. This
+may publish one human review notice inside the already blocking observer,
+never waits for the operator and never starts a model. Refusal is
+nonfatal/terminal for this claim; ordinary WorkDriver continues. The
+waiting nomination lives only in the claim Gate, no durable grant.
+The later safe-boundary pump is still required to poll/encode or retire.

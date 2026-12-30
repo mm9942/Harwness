@@ -86,6 +86,14 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_job_policy_trigger_only_after_committed_anomaly(self):
+        self.assertEqual(command_for("job-policy-command-trigger", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "--features", "native-command-evidence",
+            "job_worker::work_driver_job::revision::job_policy_cycle::tests::committed_anomalies_arm_only_once",
+            "--", "--exact",
+        ])
+
     def test_exact_feature_and_lib_target(self):
         self.assertEqual(command_for("job-owner", False), [
             "cargo", "test", "--locked", "-p", "harw-cli", "--lib",

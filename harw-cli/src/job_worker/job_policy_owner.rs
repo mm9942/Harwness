@@ -156,6 +156,12 @@ impl ReviewClaim {
     /// No directory or job reads on a model thread. Full physical mount
     /// currentness still fences the outer scoped source visit pre/post.
     #[cfg(feature="native-command-evidence")]
+    pub(super) fn command_available(&self)->bool{
+        self.owner.upgrade().is_some_and(|owner|
+            owner.live_without_io() && owner.command_product().is_some())
+    }
+
+    #[cfg(feature="native-command-evidence")]
     pub(super) fn abort_probe(&self)->Arc<dyn Fn()->bool+Send+Sync>{
         let owner=self.owner.clone();
         Arc::new(move||owner.upgrade().is_none_or(|owner|!owner.live_without_io()))

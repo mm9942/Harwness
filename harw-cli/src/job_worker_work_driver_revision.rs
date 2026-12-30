@@ -7,6 +7,13 @@ use super::*;
 use harw_core::{ToolCallAdmissionFuture, ToolCallMeter};
 use harw_job_runtime::{JobState, StoredJob};
 
+#[cfg(all(target_os="linux",feature="native-command-evidence"))]
+use harw_types::ContentDigest;
+
+#[cfg(all(target_os="linux",feature="native-command-evidence"))]
+#[path = "job_worker_work_driver_policy_cycle.rs"]
+mod job_policy_cycle;
+
 const CHANGED: &str =
     "The approved WorkDriver target, launch or lease changed. Review the current revision.";
 
@@ -76,6 +83,8 @@ pub(super) struct Gate {
     profile_review:Option<crate::job_worker::profile::ProfileReviewWitness>,
     #[cfg(target_os = "linux")]
     job_policy_review:Option<crate::job_worker::job_policy_owner::ReviewClaim>,
+    #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+    job_policy_cycle:std::sync::Mutex<job_policy_cycle::Cycle>,
     #[cfg(target_os = "linux")]
     review_verifier:Option<JobReviewVerifierOwner>,
 }
@@ -113,6 +122,8 @@ impl Gate {
             profile_review,
             #[cfg(target_os = "linux")]
             job_policy_review,
+            #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+            job_policy_cycle:std::sync::Mutex::new(job_policy_cycle::Cycle::default()),
             #[cfg(target_os = "linux")]
             review_verifier,
         })
@@ -355,7 +366,7 @@ impl Gate {
     #[cfg(all(target_os="linux",feature="native-command-evidence"))]
     #[allow(dead_code)]
     pub(super) fn nominate_job_owned_command(
-        &self,
+        &self,expected:harw_ops::work_driver::observations::JobOwnedPolicyTarget,
     )->Result<crate::native_advisory::job_owned_command::CommandPolicyNomination,
         harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal>{
         use crate::native_advisory::job_owned_command::{CommandPolicyNomination,SelectedCommandProduct};
@@ -372,7 +383,7 @@ impl Gate {
             // model read or the optional policy's bounded history scan.
             let target=self.observation_source().map_err(|_|E::InvalidSource)?
                 .job_owned_policy_target().ok_or(E::InvalidSource)?;
-            if !live() || parent.goal_revision.lock().ok().is_none_or(|pin|*pin!=Some(target.goal_revision())){
+            if target!=expected || !live() || parent.goal_revision.lock().ok().is_none_or(|pin|*pin!=Some(target.goal_revision())){
                 return Err(E::Revoked);
             }
             let policy=selected.policy(&parent.jobs,issued,&row,target,limits,Timestamp::now())
@@ -530,13 +541,45 @@ impl Gate {
         origin.ok_or_else(|| CHANGED.into())
     }
 
+    #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+    fn command_trigger_possible(&self)->bool{
+        self.job_policy_review.as_ref().is_some_and(|mount|mount.command_available())
+            && self.job_policy_cycle.lock().is_ok_and(|cycle|cycle.idle())
+    }
+
+    /// One deterministic arming point after a committed real observation,
+    /// outside the journal mutation lock. No waiting for an answer or
+    /// invoking a model. Optional review failure cannot fail ordinary work.
+    #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+    fn note_command_policy_trigger(&self, before:&Source,
+        report:&harw_plan_bridge::verify_exec::StepReport,event:Option<ContentDigest>,round:u32){
+        if !self.command_trigger_possible(){return;}
+        let Some(event)=event else{return;};
+        let Some(target)=before.job_owned_policy_target() else{return;};
+        let Some(observation)=report.native_command_observation() else{return;};
+        let Some(trigger)=job_policy_cycle::Trigger::committed(Some(event),&observation,round) else{return;};
+        if !self.job_policy_cycle.lock().is_ok_and(|mut cycle|cycle.begin(trigger)){return;}
+        // This is a short blocking control operation, never a wait for a
+        // human. Only the exact declared product/target can reach its inbox.
+        let result=self.nominate_job_owned_command(target);
+        if let Err(refusal)=&result{
+            tracing::debug!(event=%trigger.event,round=trigger.round,reason=?trigger.reason,
+                ?refusal,"optional job-owned policy nomination refused");
+        }
+        if let Ok(mut cycle)=self.job_policy_cycle.lock(){cycle.finish_prepare(trigger,result);}
+    }
+
     fn persist_observation(&self, before: &Source, steps: &[VerificationStep],
         report: &harw_plan_bridge::verify_exec::StepReport, task: Option<&TaskId>, round: u32) -> Result<(), String>
     {
         if &self.observation_source()? != before { return Err(CHANGED.into()); }
         let parent = self.goals.parent.as_ref().ok_or(CHANGED)?;
+        #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+        let committed=std::cell::Cell::new(None);
+        #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+        let trigger_possible=self.command_trigger_possible();
         before.record(steps, report, task, round, |payload| {
-            parent.jobs.append_effective_driver_observation(&parent.token, payload, effective_driver, |row| {
+            let result=parent.jobs.append_effective_driver_observation(&parent.token, payload, effective_driver, |row| {
                 if row.scope != parent.scope || row.input != self.input
                     || self.observation_source().as_ref().ok() != Some(before)
                 {
@@ -550,10 +593,16 @@ impl Gate {
                     });
                 }
                 Ok(())
-            }).map_err(|_| CHANGED.to_owned())
+            }).map_err(|_| CHANGED.to_owned());
+            #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+            if trigger_possible && result.is_ok(){committed.set(Some(ContentDigest::of(payload)));}
+            result
         })?;
         if let Some(project) = &self.goals.project { project.check()?; }
-        self.current()
+        self.current()?;
+        #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+        self.note_command_policy_trigger(before,report,committed.get(),round);
+        Ok(())
     }
 
     fn current_checks(&self, goal: &Goal, plan: &Plan) -> Result<Option<Vec<HistoricalCheck>>, String> {
