@@ -42,7 +42,7 @@ impl CommandEvidenceEmbeddings {
 
 /// Selected package factory, not a live owner or inference authorization.
 pub fn command_evidence_cpu_v1_factory(
-    package: VerifiedPackage<'static>,
+    package: VerifiedPackage<'_>,
 ) -> Result<CommandEvidenceCpu, Error> {
     if package.interface() != COMMAND_EVIDENCE_INTERFACE_V1 {
         return Err(Error::PackageMismatch);

@@ -35,6 +35,7 @@ native-work-advice = ["dep:harw-native-model", "dep:harw-native-model-bridge", "
 # Purpose-specific Memory/Dream review adapter; does not activate a model.
 native-memory-context = ["dep:harw-native-model", "dep:harw-native-model-bridge", "harw-native-model-bridge/session-context"]
 native-advisory = ["dep:harw-native-model", "dep:harw-native-model-bridge", "harw-native-model-bridge/verification", "harw-native-model-bridge/tool-selection"]
+native-command-evidence = ["native-advisory", "harw-native-model-bridge/work-state"]
 # Linux release/source-install profile. The listener and launcher policies
 # still require explicit provisioning. Other EOP roles are separate builds.
 linux-product = ["onion-terminal", "onion-fleet-process", "eop-client"]

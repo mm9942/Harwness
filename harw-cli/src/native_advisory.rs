@@ -6,6 +6,8 @@ use harw_agent_compiler::model_pack::{LinkError,
     signal_graph::{BoundProfile,Installed,StrandKind},signal_planes::{Plane,PlaneGraph,JunctionCandidate,JunctionKind}};
 use harw_core::turn_loop::capabilities::tool_suggestion::Choice;
 use harw_native_model::{Engine,Error,PackagePin,VerifiedPackage};
+#[cfg(feature="native-command-evidence")]
+use harw_native_model_bridge::work_state::command_evidence_cpu::{self,CommandEvidenceCpu};
 use harw_native_model_bridge::{tool_selection,
     verification::evidence_relation::{self,Observation,RelationAdvice}};
 
@@ -44,7 +46,7 @@ impl<E:Engine<Request=Observation,Response=RelationAdvice>> AdviceFactory<E> {
             Purpose::EvidenceMemory=>evidence_relation::Purpose::MemoryReview,
             Purpose::EvidenceDream=>evidence_relation::Purpose::DreamReview,
             Purpose::EvidenceWork=>evidence_relation::Purpose::WorkReview,
-            Purpose::ToolSelection=>return Err(LinkError::Interface),
+            Purpose::ToolSelection|Purpose::CommandEvidenceEncoding=>return Err(LinkError::Interface),
         };
         self.link_checked(build,ir,manifest,evidence_relation::interface(purpose))
     }
@@ -56,6 +58,20 @@ impl<E:Engine<Request=tool_selection::Request,Response=Choice>> AdviceFactory<E>
         self.link_checked(build,ir,manifest,tool_selection::INTERFACE)
     }
 }
+/// Distinct typed CPU encoder selection. Even a verified WorkReview pack
+/// cannot be reinterpreted as this input/output or spend its budget.
+#[cfg(feature="native-command-evidence")]
+pub fn link_command_evidence(build:AdviceBuild<'static>,ir:&[u8],manifest:&[u8],
+    implementation:ArtifactDigest)->Result<LinkedAdvice<CommandEvidenceCpu>,LinkError> {
+    if build.purpose!=Purpose::CommandEvidenceEncoding { return Err(LinkError::Interface); }
+    let factory=AdviceFactory {
+        interface:command_evidence_cpu::COMMAND_EVIDENCE_INTERFACE_V1,
+        implementation,
+        construct:command_evidence_cpu::command_evidence_cpu_v1_factory,
+    };
+    factory.link_checked(build,ir,manifest,command_evidence_cpu::COMMAND_EVIDENCE_INTERFACE_V1)
+}
+
 impl<E:Engine> LinkedAdvice<E> {
     pub fn purpose(&self)->Purpose { self.checked.purpose() }
     pub fn owner(&self)->ArtifactDigest { self.checked.owner() }
@@ -229,6 +245,35 @@ mod tests {
         let mismatch=AdviceFactory::<NeverEvidence> { interface:Purpose::EvidenceDream.interface(),
             implementation:ArtifactDigest::of(SOURCE),construct:|_|panic!("no load") };
         assert_eq!(mismatch.link_evidence(build,&ir,&pack).err(),Some(LinkError::Interface));
+        Ok(())
+    }
+    #[cfg(feature="native-command-evidence")]
+    #[test]
+    fn command_encoder_links_exact_native_factory_without_dispatch()->Result<(),Box<dyn std::error::Error>> {
+        let purpose=Purpose::CommandEvidenceEncoding;
+        let mut bytes=b"HWCEV001".to_vec();
+        bytes.resize(1576,0);
+        let weights:&'static [u8]=Box::leak(bytes.into_boxed_slice());
+        let pack=AdvicePack { schema:PackSchema::V1,purpose,
+            product:harw_agent_dsl::ids::DefinitionId::parse("fixture.model.command-encoding@1")?,
+            version:serde_json::from_str(r#""1.0.0""#)?,target:"fixture-target".into(),
+            interface:ArtifactDigest::of(purpose.interface()),implementation:ArtifactDigest::of(SOURCE),
+            weights:Weights { storage:Storage::Embedded,digest:ArtifactDigest::of(weights) },
+        };
+        let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
+            partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
+            pack:pack.digest()?,review:Requirement::Required };
+        let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
+            release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
+        let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
+        let linked=link_command_evidence(build,&i,&p,ArtifactDigest::of(SOURCE))?;
+        assert_eq!(linked.purpose(),purpose);
+        assert_eq!(linked.installed().kind,StrandKind::CommandEvidenceEncoding);
+        assert_eq!(linked.factory().interface,command_evidence_cpu::COMMAND_EVIDENCE_INTERFACE_V1);
+        assert_eq!(linked.weights(),weights);
+        let (foreign,ir,pack)=documents(Purpose::EvidenceWork)?;
+        assert_eq!(link_command_evidence(foreign,&ir,&pack,ArtifactDigest::of(SOURCE)).err(),
+            Some(LinkError::Interface));
         Ok(())
     }
     #[test]

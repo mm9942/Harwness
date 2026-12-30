@@ -58,3 +58,43 @@ fn purpose_mismatch_is_not_a_valid_install_even_if_reviewed_bytes_match()->Resul
     assert_eq!(assemble_advice(build,&serde_json::to_vec(&ir)?,&serde_json::to_vec(&pack)?).err(),Some(LinkError::Interface));
     Ok(())
 }
+
+#[test]
+fn command_encoder_has_its_own_layout_purpose_and_budget()->Result<(),Box<dyn std::error::Error>> {
+    use harw_agent_compiler::model_pack::signal_graph::{BudgetPolicy,HostBudget,HostBudgetKind};
+    let purpose=Purpose::CommandEvidenceEncoding;
+    let source=b"synthetic implementation";
+    let mut valid=b"HWCEV001".to_vec();
+    valid.resize(1576,0);
+    // A correctly pinned malformed pack must still fail before native load.
+    let mut nonfinite=valid.clone();
+    nonfinite[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
+    let mut wrong_magic=valid.clone();
+    wrong_magic[0]=b'X';
+    for (weights,accept) in [(&valid[..],true),(&valid[..1575],false),
+        (&nonfinite[..],false),(&wrong_magic[..],false)] {
+        let pack=AdvicePack { schema:PackSchema::V1,purpose,
+            product:harw_agent_dsl::ids::DefinitionId::parse("fixture.model.command-encoding@1")?,
+            version:serde_json::from_str(r#""1.0.0""#)?,target:"fixture-target".into(),
+            interface:pin(purpose.interface()),implementation:pin(source),
+            weights:Weights { storage:Storage::Embedded,digest:pin(weights) },
+        };
+        let ir=AdviceIr { schema:IrSchema::V1,owner:pin(b"owner"),partition:pin(b"partition"),
+            plane:Plane::InternalSystem,purpose,pack:pack.digest()?,review:Requirement::Required };
+        let build=|| AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
+            release:ir.digest().unwrap(),target:"fixture-target",implementation:source,
+            weights,storage:Storage::Embedded };
+        let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
+        if accept {
+            let checked=assemble_advice(build(),&i,&p)?;
+            assert_eq!(checked.installed().kind,StrandKind::CommandEvidenceEncoding);
+            assert_eq!(checked.signal_profile().graph().strands[0].budget,
+                BudgetPolicy::Inherited(HostBudget { inherit:HostBudgetKind::CommandEvidenceEncodingV1 }));
+            assert_eq!(assemble_advice(AdviceBuild { purpose:Purpose::EvidenceWork,..build() },&i,&p).err(),
+                Some(LinkError::Contract));
+        } else {
+            assert_eq!(assemble_advice(build(),&i,&p).err(),Some(LinkError::Weights));
+        }
+    }
+    Ok(())
+}

@@ -10,7 +10,7 @@ use serde::{Deserialize,Serialize};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="kebab-case")]
-pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection }
+pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection,CommandEvidenceEncoding }
 impl Purpose {
     /// Pin exactly the existing typed bridge interface; not a new codec.
     pub const fn interface(self)->&'static [u8] {
@@ -19,12 +19,13 @@ impl Purpose {
             Self::EvidenceDream=>b"harw/native/evidence-relation/dream/v1",
             Self::EvidenceWork=>b"harw/native/evidence-relation/work/v1",
             Self::ToolSelection=>b"harw/native/tool-selection/advice/v1",
+            Self::CommandEvidenceEncoding=>b"harwness.command-evidence/v1:CommandEvidenceInput->CommandEvidenceEmbeddings;factory/v1:VerifiedPackage->CommandEvidenceCpu",
         }
     }
     pub const fn plane(self)->Plane {
         match self {
             Self::EvidenceMemory|Self::EvidenceDream=>Plane::InternalInformation,
-            Self::EvidenceWork=>Plane::InternalSystem,
+            Self::EvidenceWork|Self::CommandEvidenceEncoding=>Plane::InternalSystem,
             Self::ToolSelection=>Plane::Cognition,
         }
     }
@@ -34,6 +35,7 @@ impl Purpose {
             Self::EvidenceDream=>(StrandKind::EvidenceDreamReview,HostBudgetKind::EvidenceDreamReviewV1,b"harwness.signal-graph/evidence-dream"),
             Self::EvidenceWork=>(StrandKind::EvidenceWorkReview,HostBudgetKind::EvidenceWorkReviewV1,b"harwness.signal-graph/evidence-work"),
             Self::ToolSelection=>(StrandKind::ToolSelection,HostBudgetKind::ToolSelectionReviewV1,b"harwness.signal-graph/tool-selection"),
+            Self::CommandEvidenceEncoding=>(StrandKind::CommandEvidenceEncoding,HostBudgetKind::CommandEvidenceEncodingV1,b"harwness.signal-graph/command-evidence"),
         }
     }
 }
@@ -113,10 +115,27 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
     if build.weights.len()>MAX_MODEL_WEIGHTS_BYTES { return Err(LinkError::Weights); }
     check_product_inputs(&pack.product,&pack.version,&pack.target,build.target,
         Some(pack.weights),Some((build.storage,build.weights)))?;
+    // The independently pinned bytes must also be a valid CPU layout.
+    // Generic evidence/tool packages retain their original format rules.
+    if build.purpose==Purpose::CommandEvidenceEncoding
+        && !valid_command_evidence_weights(build.weights) {
+        return Err(LinkError::Weights);
+    }
     let (kind,budget,domain)=build.purpose.strand();
     let installed=Installed::single_abi(kind,domain,build.purpose.interface(),pack.digest()?,Processing::Unspecified);
     let signal_profile=BoundProfile::from_product(build.owner,&[ProductStrand {
         installed,requirement:contract.review,budget_owner:budget,
     }]).map_err(|_|LinkError::Contract)?;
     Ok(CheckedAdvice { contract,release:build.release,pack,weights:build.weights,installed,signal_profile })
+}
+
+// This format check is deliberately independent of the runtime crate. The
+// native factory validates the same layout again before constructing itself.
+fn valid_command_evidence_weights(weights:&[u8])->bool {
+    weights.len()==1576 && weights.starts_with(b"HWCEV001")
+        && weights[8..].chunks_exact(4).all(|chunk| {
+            let Ok(raw)=<[u8;4]>::try_from(chunk) else { return false; };
+            let value=f32::from_le_bytes(raw);
+            value.is_finite() && value.abs()<=10_000.0
+        })
 }

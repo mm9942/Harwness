@@ -70,8 +70,16 @@ Eight ASCII magic bytes, then 392 little-endian binary32 values,
 row-major output rows in the above layer order, each bias first.
 Total 1,576 bytes; finite weight magnitude <= 10,000. Accumulate in
 binary64. Cooperative stop checks per bounded row and before return.
-There are no default weights, registry entry, installed product, owner
-dispatch or trained downstream consumer.
+There are no default weights, installed runtime product, live owner
+dispatch or trained downstream consumer. The compiler now recognizes
+CommandEvidenceEncoding as its own opt-in advisory purpose and semantic
+strand in InternalSystem, with separate inherited CommandEvidenceEncodingV1
+budget, exact interface/owner/partition/release and CPU layout validation.
+The separately enabled `native-command-evidence` CLI feature links the
+concrete factory without loading it; existing advisory-only builds need not
+include the WorkState backend.
+It cannot reuse a WorkReview or WorkAdvice package. The actual owner
+must separately reserve resources and authorize source/inference.
 
 `command_evidence_cpu_v1.py` is an explicit-weight reference/exporter, with
 synthetic tests for distinct revision paths, absent vs unavailable, conflict
@@ -82,11 +90,13 @@ current/prior projections. Run when a Rust toolchain/build slot is available:
 ```sh
 cargo test --locked --offline -p harw-plan-bridge command_evidence
 cargo test --locked --offline -p harw-native-model-bridge --features work-state command_evidence
+cargo test --locked --offline -p harw-agent-compiler --test advisory_pack command_encoder
+cargo test --locked --offline -p harw-cli --features native-command-evidence command_encoder_links
 cargo test --locked --offline -p harw-ops successor_keeps_only_committed_expectations_without_a_worker_summary
 ```
 
 Actual cross-language parity on non-integer weights, positive receipt-backed
-coverage in a running owner, capability/purpose-specific compiler integration,
+coverage in a running owner, actual product installation,
 real resource reservation and trained downstream evaluations remain open.
 Do not promote journal claims or learned embeddings to independent evidence,
 and do not silently reuse the V1 model grant.
