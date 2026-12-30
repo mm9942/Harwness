@@ -746,6 +746,20 @@ impl LocalProjectFactSource {
         (self.phase.load(Ordering::Acquire) == Self::LIVE).then_some(revision)
     }
 
+    /// Separate selected local Memory metadata/feedback read. No general
+    /// source grant follows from the custody revision; the host must authorize
+    /// this exact purpose and selection independently before and after read.
+    pub(crate) fn read_selected_memory_features(&self,expected:harw_types::ContentDigest,
+        name:&str,selection:harw_memory::routing::mounted_facts::LocalMemoryFactSelection,
+        mut current:impl FnMut()->bool)
+        ->Option<harw_memory::routing::mounted_facts::LocalMemoryFactObservation> {
+        let mut live=|| self.current_revision()==Some(expected) && current()
+            && self.current_revision()==Some(expected);
+        if !live() { return None; }
+        let value=self.mount.read_selected_memory_features(name,selection,|_,_|live())?;
+        live().then_some(value)
+    }
+
     fn checked_revision(&self) -> Option<harw_types::ContentDigest> {
         use harw_memory::{PartId, PartState, ProjectPartStore};
         let memory = &self.context.memory;

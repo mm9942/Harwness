@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 use crate::{FactStore, MemoryError};
 
+mod local_features;
+pub use local_features::{LocalMemoryFactSelection,LocalMemoryFactObservation,LocalMemoryFeatureInput};
+
 use super::{
     MemoryProcessingDenial, MemoryProcessingMode, MemorySpaceRef, MemoryStorageScope,
     ProcessorDestination, RemoteProcessingAuthority, validate_memory_processing,

@@ -124,6 +124,8 @@ use harw_types::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+mod local_memory_features;
+pub use local_memory_features::{LocalMemoryFeatureSelection,LocalMemoryFeatureSnapshot,LocalMemoryProductPin};
 mod personal_uia;
 use personal_uia::PersonalAssemblySelection;
 pub use personal_uia::data as personal_data;
@@ -17272,12 +17274,44 @@ requires = ["fs.read"]"#,
         )]);
         let turn_revision = assembly.local_project_fact_turn_revision(&root.session, &turn)
             .ok_or(TestError::Missing("live isolated turn observation"))?;
+        // Exercise the real isolated root/mount/ledger path, with an explicit
+        // synthetic Memory-purpose authorization callback, not model dispatch.
+        let origin=crate::project_memory::fact_label(&crate::project_memory::write_origin(assembly.home_context()))
+            .ok_or(TestError::Missing("isolated fact origin"))?;
+        let store=harw_memory::FactStore::open_existing(&assembly.home_context().project_home.memories_dir(),
+            harw_memory::FactScope::Project).map_err(ctx("local feature store"))?.with_origin(origin);
+        let fact=harw_memory::Fact { name:"feature-fixture".into(),description:"PRIVATE_NOTE".into(),
+            body:"PRIVATE_BODY".into(),fact_type:harw_memory::FactType::Fact,scope:harw_memory::FactScope::Project,
+            created:time::OffsetDateTime::UNIX_EPOCH,updated:time::OffsetDateTime::UNIX_EPOCH,
+            confidence:0.5,sources:vec![],tags:vec![] };
+        store.write_with_terms(&fact,harw_memory::facts::FactTerms {
+            sensitivity:harw_memory::facts::Sensitivity::Normal,valid_until:None,
+        }).map_err(ctx("selected normal fact"))?;
+        let revision=ContentDigest::of(&std::fs::read(store.path_for("feature-fixture").map_err(ctx("fact path"))?)
+            .map_err(ctx("selected bytes"))?);
+        let selection=LocalMemoryFeatureSelection {
+            product:LocalMemoryProductPin { owner:ContentDigest::of(b"fixture owner"),
+                release:ContentDigest::of(b"fixture release"),partition:ContentDigest::of(b"fixture partition") },
+            name:"feature-fixture",fact:harw_memory::routing::mounted_facts::LocalMemoryFactSelection {
+                revision,feedback:false,
+            },
+            source_revision:assembly.local_project_fact_source_revision().ok_or(TestError::Missing("source"))?,
+            turn_revision,include_context:true,reference_time:time::OffsetDateTime::now_utc(),
+        };
+        assert!(assembly.read_local_memory_feature_snapshot(&root.session,&turn,&selection,|_|false).is_none());
+        let snapshot=assembly.read_local_memory_feature_snapshot(&root.session,&turn,&selection,|_|true)
+            .ok_or(TestError::Missing("selected features"))?;
+        assert_eq!(snapshot.features().context(),Some([1,0,0]));
+        assert_eq!(snapshot.features().feedback(),harw_memory::revision_feedback::SelectedFeedback::NotSelected);
+        let wire=serde_json::to_string(snapshot.features()).map_err(ctx("anonymous row"))?;
+        assert!(!wire.contains("PRIVATE_")&&!wire.contains("feature-fixture")&&!wire.contains(&revision.to_string()));
         assert!(!world.home.join("context-ledger").exists());
         ledger.record(&[harw_context_ledger::LedgerEntry::new(
             root.session.id().as_str(), turn.turn_id.as_str(),
             harw_context_ledger::LedgerKind::Used, "isolated name",
         )]);
         assert_ne!(assembly.local_project_fact_turn_revision(&root.session, &turn), Some(turn_revision));
+        assert!(assembly.read_local_memory_feature_snapshot(&root.session,&turn,&selection,|_|true).is_none());
         let foreign = harw_core::TurnHandle {
             session_id: SessionId::new(), turn_id: turn.turn_id.clone(),
         };

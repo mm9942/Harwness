@@ -249,6 +249,48 @@ pub(crate) fn forget_name(store: &FactStore, name: &str) -> io::Result<()> {
     }
 }
 
+/// Anonymous feedback counts for a single already authorized fact revision.
+/// These are descriptive co-occurrences, not evidence, confidence or truth.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum SelectedFeedback {
+    NotSelected,
+    FileMissing,
+    NoRevisionRow,
+    Observed { delivered:u64, mentions:u64, correction_hints:u64, tool_ok:u64, tool_errors:u64 },
+    Unavailable,
+}
+
+/// Host-only counter file identity. Never forwarded to a neural feature row.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) struct SelectedFeedbackSnapshot {
+    pub(crate) state:SelectedFeedback,
+    pub(crate) file_revision:Option<ContentDigest>,
+}
+
+/// Read only the original bounded sidecar on the captured store directory.
+/// No fact inventory scan, old name-based counters, other names or prior
+/// revisions become model inputs. A corrupt/unavailable read is not zero.
+pub(crate) fn selected_feedback(directory:&NativeClaimDirectory,scope:FactScope,
+    name:&str,revision:ContentDigest)->SelectedFeedbackSnapshot {
+    let raw=match read_file(directory) {
+        Ok(Some(bytes))=>bytes,
+        Ok(None)=>return SelectedFeedbackSnapshot {
+            state:SelectedFeedback::FileMissing,file_revision:None },
+        Err(_)=>return SelectedFeedbackSnapshot {
+            state:SelectedFeedback::Unavailable,file_revision:None },
+    };
+    let file_revision=Some(ContentDigest::of(&raw));
+    let state=match decode(Some(&raw),scope) {
+        Ok(file)=>file.rows.into_iter().find(|row|row.name==name && row.revision==revision)
+            .map(|r|SelectedFeedback::Observed { delivered:r.delivered,mentions:r.mentions,
+                correction_hints:r.correction_hints,tool_ok:r.tool_ok,tool_errors:r.tool_errors })
+            .unwrap_or(SelectedFeedback::NoRevisionRow),
+        Err(_)=>SelectedFeedback::Unavailable,
+    };
+    SelectedFeedbackSnapshot { state,file_revision }
+}
+
 /// Read the local diagnostic history, including old revisions. The returned
 /// data is descriptive only, with no inference or disclosure grant.
 pub fn history(store: &FactStore) -> io::Result<Vec<RevisionFeedback>> {
