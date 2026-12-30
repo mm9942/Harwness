@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Run ONE explicit, feature-on Rust test and emit a small local receipt.
+
+This is an opt-in CLI, not an automation, a CI trigger, or a model experiment.
+It never installs a toolchain, changes the checkout, or uploads a log.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+
+# Exact narrow first tests. Their assertions establish source/owner/function
+# behavior, not model quality or all-feature production readiness.
+LANES = {
+    "job-owner": (
+        "harw-cli", "native-local-job-history",
+        "actual_process_history_links_and_encodes_once",
+        "harw-cli/src/native_advisory/job_history_owner.rs",
+    ),
+    "goal-plan-link": (
+        "harw-cli", "native-local-goal-history,native-local-plan-history",
+        "readback_shares_original_source_byte_ceiling",
+        "harw-cli/src/native_work_claim/turn/hosted/history.rs",
+    ),
+    "turn-arbitration": (
+        "harw-core", None, "approved_enqueue_is_turn_local_and_revoked_by_stop_or_new_evidence",
+        "harw-core/src/turn_loop/work_turn.rs",
+    ),
+    "human-witness": (
+        "harw-session-store", None, "history_and_encoding_require_their_exact_live_human_witness",
+        "harw-session-store/src/approval.rs",
+    ),
+    "render": (
+        "harw-agent-compiler", None, "history_products_render_exact_distinct_entrypoints_without_build",
+        "harw-agent-compiler/src/backend/native/local_history.rs",
+    ),
+}
+
+def command_for(lane: str, offline: bool) -> list[str]:
+    package, features, test, _ = LANES[lane]
+    command = ["cargo", "test", "--locked"]
+    if offline:
+        command.append("--offline")
+    command += ["-p", package, "--lib"]
+    if features:
+        command += ["--features", features]
+    command += [test]
+    return command
+
+class HarnessEvidence:
+    """Collect only test-harness facts, not a private raw compiler log."""
+    def __init__(self, name: str):
+        self.name = name
+        self.running: list[int] = []
+        self.named: list[str] = []
+        self.summaries: list[tuple[int, int, int]] = []
+
+    def feed(self, line: str) -> None:
+        line = line.strip()
+        m = re.fullmatch(r"running (\d+) tests?", line)
+        if m:
+            self.running.append(int(m.group(1)))
+        m = re.fullmatch(r"test ([A-Za-z0-9_:]+) \s*\.\.\. (ok|FAILED|ignored.*)", line)
+        if m and m.group(1).split("::")[-1] == self.name:
+            self.named.append(m.group(2))
+        m = re.match(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", line)
+        if m:
+            self.summaries.append(tuple(map(int, m.groups())))
+
+    def verdict(self, returncode: int) -> str:
+        # A filtered-out or ignored fixture, a similarly named test and any
+        # multi-test run are not the requested one-test execution receipt.
+        if returncode == 0 and self.running == [1] and self.named == ["ok"] and self.summaries == [(1, 0, 0)]:
+            return "passed"
+        if returncode != 0 and self.named == ["FAILED"]:
+            return "test_failed"
+        if returncode != 0 and not self.running:
+            return "compile_or_dependency_blocked"
+        return "not_verified"
+
+def capture(command: list[str], cwd: Path, env: dict | None = None) -> str:
+    return subprocess.check_output(command, cwd=cwd, env=env, text=True, stderr=subprocess.PIPE).strip()
+
+def run_one(args: argparse.Namespace) -> dict:
+    receipt = {"schema": "harwness.history-test-receipt/v1", "lane": args.lane,
+               "expected_head": args.expect_head, "command": command_for(args.lane, args.offline),
+               "outcome": "not_verified", "executed_tests": 0}
+    if not re.fullmatch("[0-9a-f]{40}", args.expect_head):
+        return receipt | {"blocker": "expect_head_must_be_full_lowercase_commit_sha"}
+    root = Path(args.checkout).resolve()
+    try:
+        # Exact checkout and clean tracked and non-ignored untracked material.
+        head = capture(["git", "rev-parse", "HEAD"], root)
+        receipt["head"] = head
+        if head != args.expect_head:
+            return receipt | {"blocker": "head_changed"}
+        if capture(["git", "status", "--porcelain", "--untracked-files=normal"], root):
+            return receipt | {"blocker": "checkout_not_clean"}
+        capture(["git", "cat-file", "-e", f"HEAD:{LANES[args.lane][3]}"], root)
+    except (OSError, subprocess.SubprocessError):
+        return receipt | {"blocker": "checkout_or_fixture_unavailable"}
+    if sys.platform != "linux" and args.lane == "job-owner":
+        return receipt | {"blocker": "linux_runner_required"}
+    if shutil.which("cargo") is None or shutil.which("rustc") is None:
+        return receipt | {"blocker": "rust_toolchain_unavailable"}
+    # Resolve the repository's exact pin before invoking any rustup-proxied
+    # Cargo/rustc command. toolchain list is inventory, not installation.
+    env = os.environ | {"CARGO_TERM_COLOR": "never"}
+    try:
+        channel = tomllib.loads((root / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        if not isinstance(channel, str) or not re.fullmatch(r"\d+\.\d+\.\d+", channel):
+            return receipt | {"blocker": "exact_toolchain_pin_required"}
+        receipt["pinned_toolchain"] = channel
+        if shutil.which("rustup"):
+            installed = capture(["rustup", "toolchain", "list"], root)
+            names = [line.split()[0] for line in installed.splitlines() if line.strip()]
+            candidates = [name for name in names if name == channel or name.startswith(channel + "-")]
+            explicit = env.get("RUSTUP_TOOLCHAIN")
+            chosen = explicit if explicit in candidates else candidates[0] if len(candidates) == 1 else None
+            if chosen is None:
+                return receipt | {"blocker": "pinned_toolchain_missing_or_ambiguous"}
+            env["RUSTUP_TOOLCHAIN"] = chosen
+            receipt["active_toolchain"] = chosen
+        receipt["cargo"] = capture(["cargo", "--version"], root, env)
+        receipt["rustc"] = capture(["rustc", "--version"], root, env)
+        if receipt["rustc"].split()[1] != channel:
+            return receipt | {"blocker": "rustc_version_does_not_match_pin"}
+        receipt.setdefault("active_toolchain", receipt["rustc"])
+    except (OSError, subprocess.SubprocessError, IndexError, KeyError, ValueError):
+        return receipt | {"blocker": "toolchain_version_unavailable"}
+
+    evidence = HarnessEvidence(LANES[args.lane][2])
+    start = time.monotonic()
+    try:
+        proc = subprocess.Popen(receipt["command"], cwd=root, env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                errors="replace", bufsize=1)
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            # Print the local log for the operator; receipt keeps count only.
+            sys.stderr.write(line)
+            evidence.feed(line)
+        code = proc.wait()
+    except OSError:
+        return receipt | {"blocker": "cargo_could_not_start"}
+    receipt |= {"exit_code": code, "elapsed_seconds": round(time.monotonic() - start, 3),
+                "executed_tests": sum(result in ("ok", "FAILED") for result in evidence.named),
+                "observed_harness_count": evidence.running, "named_results": evidence.named,
+                "harness_summaries": evidence.summaries, "outcome": evidence.verdict(code)}
+    # Refuse a receipt if the checked source moved during the run.
+    try:
+        if capture(["git", "rev-parse", "HEAD"], root) != head or capture(
+                ["git", "status", "--porcelain", "--untracked-files=normal"], root):
+            receipt |= {"outcome": "not_verified", "blocker": "checkout_changed_during_test"}
+    except (OSError, subprocess.SubprocessError):
+        receipt |= {"outcome": "not_verified", "blocker": "final_checkout_check_unavailable"}
+    return receipt
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkout", default=".")
+    parser.add_argument("--expect-head", required=True)
+    parser.add_argument("--lane", choices=LANES, default="job-owner")
+    parser.add_argument("--offline", action="store_true", help="use only cached dependencies")
+    parser.add_argument("--receipt", type=Path, help="optionally create a new local JSON receipt")
+    args = parser.parse_args()
+    # Reserve the named receipt before expensive work; never overwrite it.
+    if args.receipt is not None:
+        with args.receipt.open("x", encoding="utf-8") as output:
+            result = run_one(args)
+            output.write(json.dumps(result, indent=2) + "\n")
+    else:
+        result = run_one(args)
+    print(json.dumps(result, indent=2))
+    return 0 if result["outcome"] == "passed" else 1
+
+if __name__ == "__main__":
+    raise SystemExit(main())
