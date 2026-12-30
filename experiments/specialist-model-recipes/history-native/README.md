@@ -12,10 +12,13 @@ with the repository-pinned Rust toolchain already installed. The narrow
 first test is:
 
 ```sh
-cargo test --locked -p harw-cli --lib --features native-local-job-history actual_process_history_links_and_encodes_once
+cargo test --locked -p harw-cli --lib --features native-local-job-history \
+  native_advisory::job_history_owner::tests::actual_process_history_links_and_encodes_once -- --exact
 ```
 
-A default-feature workspace pass or a run of zero tests is not this receipt.
+A default-feature workspace pass, a run of zero tests, or another module
+using the same test basename is not this receipt. V2 receipts require the
+fully qualified Rust test and the exact libtest count and outcome.
 The optional wrapper in this directory executes one explicit lane and
 requires a full expected SHA; use a receipt file outside the checkout:
 
@@ -31,5 +34,11 @@ owner/encoding/readback seam, not learned quality. Other narrow lanes verify
 the real durable Goal/Plan-to-CPU projections (goal-source-cpu and
 plan-source-cpu), source-byte split, single-use turn arbitration, human
 witness and compiler rendering separately. The source-to-CPU fixtures do not
-exercise an entire live HostedTurn. The wrapper does not compile until explicitly invoked
-and never uploads logs or starts training.
+exercise an entire live HostedTurn. The new `core-resume` lane exercises the
+real ApprovalStore and TranscriptStateStore with a synthetic tool executor,
+not an actual WorkDriver scheduler claim. `plan-wal-cancel` exercises
+withdrawal at every decoder gate (including after a complete prior frame)
+and `plan-source-cancel` repeats that check through the real selected
+FilePlanStore WAL. None of these receipts asserts that the detached
+WorkDriver has an in-process live originating UIA turn. The wrapper does
+not compile until explicitly invoked and never uploads logs or starts training.

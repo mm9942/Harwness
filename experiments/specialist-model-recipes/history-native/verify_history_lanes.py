@@ -22,34 +22,49 @@ import tomllib
 LANES = {
     "job-owner": (
         "harw-cli", "native-local-job-history",
-        "actual_process_history_links_and_encodes_once",
+        "native_advisory::job_history_owner::tests::actual_process_history_links_and_encodes_once",
         "harw-cli/src/native_advisory/job_history_owner.rs",
     ),
     "goal-source-cpu": (
         "harw-native-model-bridge", "local-goal-history-source",
-        "actual_scoped_goal_history_reaches_its_own_cpu_abi",
+        "goal_history_cpu::tests::actual_scoped_goal_history_reaches_its_own_cpu_abi",
         "harw-native-model-bridge/src/goal_history_cpu.rs",
     ),
     "plan-source-cpu": (
         "harw-native-model-bridge", "local-plan-history-source",
-        "actual_plan_wal_epoch_bands_reach_own_cpu_abi",
+        "plan_history_cpu::tests::actual_plan_wal_epoch_bands_reach_own_cpu_abi",
         "harw-native-model-bridge/src/plan_history_cpu.rs",
     ),
     "goal-plan-link": (
         "harw-cli", "native-local-goal-history,native-local-plan-history",
-        "readback_shares_original_source_byte_ceiling",
+        "native_work_claim::turn::hosted::history::tests::readback_shares_original_source_byte_ceiling",
         "harw-cli/src/native_work_claim/turn/hosted/history.rs",
     ),
     "turn-arbitration": (
-        "harw-core", None, "approved_enqueue_is_turn_local_and_revoked_by_stop_or_new_evidence",
+        "harw-core", None, "turn_loop::work_turn::tests::approved_enqueue_is_turn_local_and_revoked_by_stop_or_new_evidence",
         "harw-core/src/turn_loop/work_turn.rs",
     ),
+    "core-resume": (
+        "harw-core", None,
+        "turn_loop::work_turn::tests::actual_core_resume_visits_only_after_persisted_success_and_human_witness",
+        "harw-core/src/turn_loop/work_turn.rs",
+    ),
+    "plan-wal-cancel": (
+        "harw-plan", None,
+        "file_wal::tests::guarded_read_withdrawal_never_returns_prior_or_partial_frames",
+        "harw-plan/src/file_wal.rs",
+    ),
+    "plan-source-cancel": (
+        "harw-plan", None,
+        "plan_history_density::tests::actual_wal_current_and_prior_epochs_are_separate",
+        "harw-plan/src/plan_history_density.rs",
+    ),
     "human-witness": (
-        "harw-session-store", None, "history_and_encoding_require_their_exact_live_human_witness",
+        "harw-session-store", None, "approval::tests::history_and_encoding_require_their_exact_live_human_witness",
         "harw-session-store/src/approval.rs",
     ),
     "render": (
-        "harw-agent-compiler", None, "history_products_render_exact_distinct_entrypoints_without_build",
+        "harw-agent-compiler", None, "backend::native::local_history::tests::history_products_render_exact_distinct_entrypoints_without_build",
         "harw-agent-compiler/src/backend/native/local_history.rs",
     ),
 }
@@ -62,7 +77,7 @@ def command_for(lane: str, offline: bool) -> list[str]:
     command += ["-p", package, "--lib"]
     if features:
         command += ["--features", features]
-    command += [test]
+    command += [test, "--", "--exact"]
     return command
 
 class HarnessEvidence:
@@ -79,7 +94,7 @@ class HarnessEvidence:
         if m:
             self.running.append(int(m.group(1)))
         m = re.fullmatch(r"test ([A-Za-z0-9_:]+) \s*\.\.\. (ok|FAILED|ignored.*)", line)
-        if m and m.group(1).split("::")[-1] == self.name:
+        if m and m.group(1) == self.name:
             self.named.append(m.group(2))
         m = re.match(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", line)
         if m:
@@ -90,7 +105,7 @@ class HarnessEvidence:
         # multi-test run are not the requested one-test execution receipt.
         if returncode == 0 and self.running == [1] and self.named == ["ok"] and self.summaries == [(1, 0, 0)]:
             return "passed"
-        if returncode != 0 and self.named == ["FAILED"]:
+        if returncode != 0 and self.running == [1] and self.named == ["FAILED"] and self.summaries == [(0, 1, 0)]:
             return "test_failed"
         if returncode != 0 and not self.running:
             return "compile_or_dependency_blocked"
@@ -100,7 +115,8 @@ def capture(command: list[str], cwd: Path, env: dict | None = None) -> str:
     return subprocess.check_output(command, cwd=cwd, env=env, text=True, stderr=subprocess.PIPE).strip()
 
 def run_one(args: argparse.Namespace) -> dict:
-    receipt = {"schema": "harwness.history-test-receipt/v1", "lane": args.lane,
+    receipt = {"schema": "harwness.history-test-receipt/v2", "lane": args.lane,
+               "exact_test": LANES[args.lane][2],
                "expected_head": args.expect_head, "command": command_for(args.lane, args.offline),
                "outcome": "not_verified", "executed_tests": 0}
     if not re.fullmatch("[0-9a-f]{40}", args.expect_head):
@@ -119,6 +135,9 @@ def run_one(args: argparse.Namespace) -> dict:
         return receipt | {"blocker": "checkout_or_fixture_unavailable"}
     if sys.platform != "linux" and args.lane == "job-owner":
         return receipt | {"blocker": "linux_runner_required"}
+    if sys.platform not in ("linux", "darwin") and args.lane in (
+            "goal-source-cpu", "plan-source-cpu", "plan-source-cancel", "goal-plan-link"):
+        return receipt | {"blocker": "linux_or_macos_runner_required"}
     if shutil.which("cargo") is None or shutil.which("rustc") is None:
         return receipt | {"blocker": "rust_toolchain_unavailable"}
     # Resolve the repository's exact pin before invoking any rustup-proxied

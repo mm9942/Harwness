@@ -3,7 +3,7 @@ from verify_history_lanes import HarnessEvidence, command_for
 
 class ReceiptTest(unittest.TestCase):
     def evidence(self, lines):
-        evidence = HarnessEvidence("fixture")
+        evidence = HarnessEvidence("native::tests::fixture")
         for line in lines:
             evidence.feed(line)
         return evidence
@@ -11,7 +11,9 @@ class ReceiptTest(unittest.TestCase):
     def test_exact_feature_and_lib_target(self):
         self.assertEqual(command_for("job-owner", False), [
             "cargo", "test", "--locked", "-p", "harw-cli", "--lib",
-            "--features", "native-local-job-history", "actual_process_history_links_and_encodes_once",
+            "--features", "native-local-job-history",
+            "native_advisory::job_history_owner::tests::actual_process_history_links_and_encodes_once",
+            "--", "--exact",
         ])
         self.assertIn("--offline", command_for("job-owner", True))
         goal = command_for("goal-source-cpu", False)
@@ -20,6 +22,25 @@ class ReceiptTest(unittest.TestCase):
         self.assertNotIn("local-plan-history-source", goal)
         self.assertIn("local-plan-history-source", plan)
         self.assertNotIn("local-goal-history-source", plan)
+
+    def test_named_new_resume_and_wal_lanes(self):
+        for lane, package, module in [
+            ("core-resume", "harw-core", "turn_loop::work_turn::tests::"),
+            ("plan-wal-cancel", "harw-plan", "file_wal::tests::"),
+            ("plan-source-cancel", "harw-plan", "plan_history_density::tests::"),
+        ]:
+            command = command_for(lane, True)
+            self.assertEqual(command[command.index("-p") + 1], package)
+            self.assertEqual(command[-2:], ["--", "--exact"])
+            self.assertTrue(command[-3].startswith(module))
+            self.assertIn("--offline", command)
+            self.assertNotIn("--features", command)
+
+    def test_other_module_same_basename_is_not_proof(self):
+        ev = self.evidence(["running 1 test", "test unrelated::tests::fixture ... ok",
+            "test result: ok. 1 passed; 0 failed; 0 ignored;"])
+        self.assertEqual(ev.verdict(0), "not_verified")
+        self.assertEqual(ev.named, [])
 
     def test_named_one_pass(self):
         ev = self.evidence(["running 1 test", "test native::tests::fixture ... ok",
@@ -30,15 +51,15 @@ class ReceiptTest(unittest.TestCase):
         for lines in [
             ["running 0 tests", "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured;"],
             ["running 1 test", "test native::other_fixture ... ok", "test result: ok. 1 passed; 0 failed; 0 ignored;"],
-            ["running 1 test", "test native::fixture ... ignored", "test result: ok. 0 passed; 0 failed; 1 ignored;"],
-            ["running 2 tests", "test native::fixture ... ok", "test result: ok. 2 passed; 0 failed; 0 ignored;"],
+            ["running 1 test", "test native::tests::fixture ... ignored", "test result: ok. 0 passed; 0 failed; 1 ignored;"],
+            ["running 2 tests", "test native::tests::fixture ... ok", "test result: ok. 2 passed; 0 failed; 0 ignored;"],
         ]:
             self.assertEqual(self.evidence(lines).verdict(0), "not_verified")
 
     def test_failure_families(self):
         self.assertEqual(self.evidence(["error: could not compile harw-cli"]).verdict(101),
                          "compile_or_dependency_blocked")
-        self.assertEqual(self.evidence(["running 1 test", "test x::fixture ... FAILED",
+        self.assertEqual(self.evidence(["running 1 test", "test native::tests::fixture ... FAILED",
             "test result: FAILED. 0 passed; 1 failed; 0 ignored;"]).verdict(101), "test_failed")
 
 if __name__ == "__main__":
