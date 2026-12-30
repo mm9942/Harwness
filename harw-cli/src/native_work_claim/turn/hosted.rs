@@ -183,7 +183,11 @@ impl TurnOwner for HostedTurnOwner<'_> {
     fn admits_product(&self, product: &LinkedWorkProduct, bound: &TurnBinding) -> bool {
         // A history-only request cannot silently spend its single review
         // on revision one. Preserve the legacy path for plain enqueues.
-        if bound.job_revision.get() == 1 { return self.work.operator_review().is_none(); }
+        if bound.job_revision.get() == 1 {
+            return self.current().as_ref() == Some(bound)
+                && self.work.plain_enqueue_review()
+                && self.current().as_ref() == Some(bound);
+        }
         self.approval().is_some_and(|grant| grant.permits(
             product.owner.as_bytes(), product.release.as_bytes(), bound.job_revision.get(),
         )) && self.current().as_ref() == Some(bound)

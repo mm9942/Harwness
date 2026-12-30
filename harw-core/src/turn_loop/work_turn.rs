@@ -103,17 +103,35 @@ impl WorkTurn {
         self.enqueue.get().is_some() && self.bound.set(()).is_ok()
     }
 
-    /// Exact decision, used only inside a revalidated current_work scope.
-    #[must_use]
-    pub fn operator_review(&self) -> Option<&serde_json::Value> {
+    /// Revalidate the original operator, approval and observed revision.
+    /// A failed read is distinct from an explicitly omitted review request.
+    fn checked_operator_enqueue(&self) -> Option<&Enqueue> {
         let e = self.enqueue.get()?;
         let harw_types::ApprovalActor::Operator { id } = &e.decision.actor else { return None };
         if id.trim().is_empty() || e.origin.pending.actor != e.decision.actor
             || (e.principal.kind() != harw_types::PrincipalKind::Human && e.principal.id() == id.as_str())
             || !e.origin.live()
             || (self.verify)(&e.origin.pending, &e.origin.turn, &e.principal)? != e.decision
+            || !e.origin.live()
         { return None; }
-        e.origin.pending.call.arguments.get("hosted_review")
+        Some(e)
+    }
+
+    /// Exact decision, used only inside a revalidated current_work scope.
+    #[must_use]
+    pub fn operator_review(&self) -> Option<&serde_json::Value> {
+        self.checked_operator_enqueue()?.origin.pending.call.arguments.get("hosted_review")
+    }
+
+    /// The original approved object expressly omitted the history-review
+    /// field. Unknown, invalid, null or unavailable is never plain enqueue.
+    /// This is a purpose observation, not an independently usable grant.
+    #[must_use]
+    pub fn plain_enqueue_review(&self) -> bool {
+        self.checked_operator_enqueue().is_some_and(|e| {
+            e.origin.pending.call.arguments.as_object()
+                .is_some_and(|args| !args.contains_key("hosted_review"))
+        })
     }
 
     /// Typed, process-local admission. Use only after current_work succeeds.
@@ -228,6 +246,7 @@ pub fn observe_enqueue<T: Any + Send + Sync>(
 mod tests {
     use super::*;
     use crate::cancel::CancelReason;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use crate::session::SpawnContext;
     use harw_agent_dsl::roles::AgentRoleId;
     use harw_authority::{PermissionSet, WorkspaceRegistration, WorkspaceRegistry};
@@ -242,7 +261,7 @@ mod tests {
     #[tokio::test]
     async fn approved_enqueue_is_turn_local_and_revoked_by_stop_or_new_evidence()
     -> Result<(), Box<dyn std::error::Error>> {
-        for invalidation in 0..3 {
+        for (invalidation, history) in [(0, false), (1, false), (2, false), (0, true), (2, true)] {
             let dir = tempfile::tempdir()?;
             let tenant = TenantId::from_str("test-tenant");
             let workspace = WorkspaceId::from_str("test-workspace");
@@ -296,7 +315,14 @@ mod tests {
                 call: ToolCall {
                     id: ToolCallId::new(),
                     name: ToolName::new("work_driver.enqueue"),
-                    arguments: serde_json::json!({}),
+                    arguments: if history {
+                        serde_json::json!({"hosted_review": {
+                            "purpose": "review_command_history_v1",
+                            "asset": "a".repeat(64),
+                            "release": "b".repeat(64),
+                            "through_revision": 5
+                        }})
+                    } else { serde_json::json!({}) },
                 },
                 actor: actor.clone(),
                 request: ItemId::new(),
@@ -313,9 +339,11 @@ mod tests {
                 resolved_at: now,
                 tenant: Some(tenant),
             };
+            let available = Arc::new(AtomicBool::new(true));
+            let verifies = available.clone();
             let work = Arc::new(WorkTurn::new(
                 NonZeroU64::MIN,
-                Box::new(move |_, _, _| Some(decision.clone())),
+                Box::new(move |_, _, _| verifies.load(Ordering::Acquire).then(|| decision.clone())),
             ));
             let control = TurnControl::new().with_work_turn(Some(work));
             control.start();
@@ -342,6 +370,15 @@ mod tests {
             .await;
             let captured = read().ok_or("missing observation")?;
             assert_eq!(captured.observation::<u32>().map(|v| *v.0), Some(2));
+            assert_eq!(captured.operator_review().is_some(), history);
+            assert_eq!(captured.plain_enqueue_review(), !history);
+            // Intermittent approval read failure is not omission. Even an
+            // already captured observation cannot silently switch purposes.
+            available.store(false, Ordering::Release);
+            assert!(captured.operator_review().is_none());
+            assert!(!captured.plain_enqueue_review());
+            available.store(true, Ordering::Release);
+            assert_eq!(captured.plain_enqueue_review(), !history);
             assert!(captured.take_advice());
             assert!(!captured.take_advice());
             match invalidation {
