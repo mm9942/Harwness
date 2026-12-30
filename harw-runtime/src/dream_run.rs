@@ -63,6 +63,12 @@ use crate::project_memory::{
 mod local_feedback;
 #[cfg(unix)]
 mod local_diary_source;
+#[cfg(unix)]
+mod local_diary_owner;
+#[cfg(unix)]
+pub use local_diary_owner::{LocalDiaryObserver, LocalDiaryPolicy, LocalDiaryProduct,
+    DiaryObservationLimits, DiaryObservationRequirement, DreamDiaryJob,
+    DreamDiaryReservation, DreamDiaryComputeLease};
 pub use local_feedback::{LocalDreamFeedbackPolicy,LocalDreamFeedbackProduct,LocalDreamFeedbackObserver,
     DreamFeedbackRequirement,DreamFeedbackLimits,DreamFeedbackJob,DreamJobFeedbackSnapshot,
     DreamFeedbackReservation,DreamFeedbackComputeLease,DreamComputeRefusal};
@@ -621,6 +627,8 @@ pub struct RuntimeDreamLauncher {
     /// Projektgedächtnisses.
     scope: Option<DreamScope>,
     local_feedback:Option<local_feedback::LocalDreamFeedbackOwner>,
+    #[cfg(unix)]
+    local_diary:Option<local_diary_owner::LocalDiaryOwner>,
 }
 
 impl std::fmt::Debug for RuntimeDreamLauncher {
@@ -732,6 +740,8 @@ impl RuntimeDreamLauncher {
             settings,
             scope: None,
             local_feedback:None,
+            #[cfg(unix)]
+            local_diary:None,
         }
     }
 
@@ -801,13 +811,42 @@ struct AdmittedDream<'a> {
     excluded: HashSet<SessionId>,
 }
 
+impl RuntimeDreamLauncher {
+    /// Preserve the original single-lane contract exactly. Only when both
+    /// independently installed owners exist does a new aggregate pin bind
+    /// them to the same actual Dream admission.
+    fn local_observation_contract(&self)->Option<harw_types::ContentDigest> {
+        let feedback=self.local_feedback.as_ref().map(|owner|owner.contract);
+        #[cfg(unix)]
+        let diary=self.local_diary.as_ref().map(|owner|owner.contract);
+        #[cfg(not(unix))]
+        let diary=None;
+        match (feedback,diary) {
+            (Some(feedback),Some(diary))=>{
+                let mut bytes=Vec::with_capacity(96);
+                bytes.extend_from_slice(b"harw.dream.local-observations/v1");
+                bytes.extend_from_slice(feedback.as_bytes());
+                bytes.extend_from_slice(diary.as_bytes());
+                Some(harw_types::ContentDigest::of(&bytes))
+            }
+            (Some(single),None)|(None,Some(single))=>Some(single),
+            (None,None)=>None,
+        }
+    }
+}
+
 impl DreamReasoner for AdmittedDream<'_> {
     fn local_observation_contract(&self)->Option<harw_types::ContentDigest> {
-        self.host.local_feedback.as_ref().map(|owner|owner.contract)
+        self.host.local_observation_contract()
     }
 
     fn observe_admitted<'a>(&'a self,fence:&'a DreamExecutionFence<'_>)->DreamFuture<'a,Result<(),String>> {
-        Box::pin(async move { local_feedback::observe(self,fence).await })
+        Box::pin(async move {
+            local_feedback::observe(self,fence).await?;
+            #[cfg(unix)]
+            local_diary_owner::observe(self,fence).await?;
+            Ok(())
+        })
     }
 
     fn reflect<'a>(&'a self, label: &'a str, prompt: &'a str)
@@ -1990,6 +2029,83 @@ mod tests {
         launcher.revoke_local_feedback_observer();
         assert!(launcher.launch(DreamTrigger::Manual).await.is_err());
         assert_eq!(observer.calls.load(Ordering::SeqCst),1);
+        Ok(())
+    }
+
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_diary_owner_uses_actual_job_and_requires_returned_lease()->TestResult {
+        use harw_knowledge::{AgentId,AgentRoleRef,VisibilityScope};
+        use harw_knowledge::diary::{DiaryEntry,DiaryTrigger,append};
+        use harw_types::ContentDigest;
+        use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+        struct Probe { product:LocalDiaryProduct, limits:DiaryObservationLimits,
+            calls:AtomicUsize, skip:AtomicBool }
+        impl LocalDiaryObserver for Probe {
+            fn product(&self)->LocalDiaryProduct { self.product }
+            fn limits(&self)->DiaryObservationLimits { self.limits }
+            fn observe<'a>(&'a self,source:&'a DreamDiaryJob<'_>)->DreamFuture<'a,Result<(),String>> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1,Ordering::SeqCst);
+                    if self.skip.load(Ordering::Acquire) { return Ok(()); }
+                    let mut reservation=source.reserve(self.limits)?;
+                    assert_eq!(reservation.input().rows(),1);
+                    assert_eq!(reservation.input().triggers(),&[1,0,0,0]);
+                    assert_eq!(reservation.input().gaps(),&[0;5]);
+                    assert!(source.reserve(self.limits).is_err());
+                    let lease=reservation.take_compute().ok_or("physical slot missing")?;
+                    let lease=tokio::task::spawn_blocking(move || {
+                        assert!(lease.is_live());
+                        lease // no model inference in this source/lease fixture
+                    }).await.map_err(|_|"fixture worker failed")?;
+                    assert!(reservation.accepts(&lease));
+                    reservation.finish(lease)?;
+                    Ok(())
+                })
+            }
+        }
+        let world=World::new()?;
+        let (_,own)=world.isolated("diary-density-fixture",Reads::default())?;
+        prepare_project_home(&own)?;
+        let part=part_root(&own)?;
+        let knowledge=knowledge_store(&own).ok_or(TestError::Missing("own knowledge"))?;
+        let agent=AgentId::new("source-agent");
+        let reader=AgentRoleRef::new("local-diary-review");
+        let at:Timestamp="2026-12-29T00:00:00Z".parse().map_err(ctx("fixture timestamp"))?;
+        append(&knowledge,&DiaryEntry { agent_id:agent.clone(),recorded_at:at,
+            trigger:DiaryTrigger::EndOfSession,
+            visibility:VisibilityScope::ExplicitlyGranted(vec![reader.clone()]),
+            body:"SYNTHETIC_DIARY_DO_NOT_SEND".into() }).map_err(ctx("actual Diary append"))?;
+        let reasoner=Arc::new(RecordingReasoner::default());
+        let jobs=Arc::new(JobStore::new(&part));
+        let launcher=RuntimeDreamLauncher::with_reasoner(reasoner.clone(),Arc::new(knowledge),
+            Some(Arc::clone(&jobs)),world.sessions(),DreamSettings::default())
+            .with_scope(DreamScope::for_context(&own));
+        let scope=launcher.local_feedback_scope().ok_or(TestError::Missing("diary scope"))?;
+        let product=LocalDiaryProduct {owner:ContentDigest::of(b"diary-owner"),
+            release:ContentDigest::of(b"diary-release"),partition:ContentDigest::of(b"diary-partition")};
+        let limits=DiaryObservationLimits {slots:1,max_millis:5000,max_rows:8,max_bytes_per_file:65536};
+        let probe=Arc::new(Probe { product,limits,calls:AtomicUsize::new(0),skip:AtomicBool::new(false) });
+        let launcher=launcher.with_local_diary_observer(LocalDiaryPolicy {
+            scope,product,agent,date:"2026-12-29".into(),reader,limits,
+            requirement:DiaryObservationRequirement::Required,
+        },probe.clone()).map_err(ctx("install Diary owner"))?;
+        assert!(launcher.launch(DreamTrigger::Schedule).await.is_err());
+        assert_eq!(probe.calls.load(Ordering::SeqCst),0);
+        let outcome=launcher.launch(DreamTrigger::Manual).await.map_err(ctx("actual Diary Dream"))?;
+        let row=jobs.get(&harw_types::WorkId::from_str(&outcome.work_id)).map_err(ctx("actual job"))?;
+        assert_eq!(row.job.state,harw_job_core::JobState::Completed);
+        assert!(row.input["local_observation"].is_string());
+        assert_eq!(probe.calls.load(Ordering::SeqCst),1);
+        assert!(!reasoner.0.lock().map_err(|_|TestError::Unexpected("reasoner lock".into()))?
+            .join("\n").contains("SYNTHETIC_DIARY_DO_NOT_SEND"));
+        probe.skip.store(true,Ordering::Release);
+        assert!(launcher.launch(DreamTrigger::Manual).await.is_err());
+        assert_eq!(probe.calls.load(Ordering::SeqCst),2);
+        launcher.revoke_local_diary_observer();
+        assert!(launcher.launch(DreamTrigger::Manual).await.is_err());
+        assert_eq!(probe.calls.load(Ordering::SeqCst),2);
         Ok(())
     }
 

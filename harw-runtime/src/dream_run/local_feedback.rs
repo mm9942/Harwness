@@ -108,7 +108,8 @@ impl<'job> DreamFeedbackJob<'job> {
             && self.owner.observer.limits()==self.owner.reviewed
             && self.mount.is_current()
             && self.host.jobs.as_deref().is_some_and(|jobs|
-                self.fence.checked_observation_for(jobs,self.owner.contract)==Some(self.binding))
+                self.host.local_observation_contract().is_some_and(|contract|
+                    self.fence.checked_observation_for(jobs,contract)==Some(self.binding)))
             && !self.owner.revoked.load(Ordering::Acquire)
     }
 
@@ -270,7 +271,8 @@ pub(super) async fn observe(admitted:&AdmittedDream<'_>,fence:&DreamExecutionFen
             || host.local_feedback_scope()!=Some(owner.policy.scope) {
             return Err("Traum-Beobachtungsfreigabe verändert".into());
         }
-        let binding=fence.checked_observation_for(host.jobs.as_deref().ok_or("Traum-Ledger fehlt")?,owner.contract)
+        let contract=host.local_observation_contract().ok_or("Traum-Beobachtungsvertrag fehlt")?;
+        let binding=fence.checked_observation_for(host.jobs.as_deref().ok_or("Traum-Ledger fehlt")?,contract)
             .ok_or("Traum-Job nicht aktuell")?;
         let root=context.project_home.memories_dir();
         let origin=crate::project_memory::fact_label(&crate::project_memory::write_origin(context))
