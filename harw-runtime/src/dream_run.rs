@@ -1904,4 +1904,91 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn local_dream_feedback_owner_reserves_actual_isolated_job_and_exact_cohort()->TestResult {
+        use harw_memory::{Fact,FactStore,FactScope,FactType,
+            facts::{FactTerms,Sensitivity},feedback::{FeedbackTracker,DeliveredFact,DeliveredScope}};
+        use harw_types::{ContentDigest,ItemId,TurnId};
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        struct Probe { product:LocalDreamFeedbackProduct,limits:DreamFeedbackLimits,calls:AtomicUsize }
+        impl LocalDreamFeedbackObserver for Probe {
+            fn product(&self)->LocalDreamFeedbackProduct { self.product }
+            fn limits(&self)->DreamFeedbackLimits { self.limits }
+            fn observe<'a>(&'a self,source:&'a DreamFeedbackJob<'_>)->DreamFuture<'a,Result<(),String>> {
+                Box::pin(async move {
+                    assert!(source.current());
+                    assert!(source.product()==self.product);
+                    let mut reservation=source.reserve(self.limits).map_err(|why|format!("{why:?}"))?;
+                    assert_eq!(reservation.input().coverage(),&[1,1,0,0,0,0,0]);
+                    assert_eq!(reservation.input().categories()[1],[1,1,0,0,0,0]);
+                    assert!(reservation.input().file_present());
+                    let serialized=serde_json::to_string(reservation.input()).map_err(|e|e.to_string())?;
+                    assert!(!serialized.contains("DO_NOT_SEND")&&!serialized.contains("private-dream-feedback"));
+                    assert!(matches!(source.reserve(self.limits),Err(DreamComputeRefusal::Busy)));
+                    let lease=reservation.take_compute().ok_or("physical slot missing")?;
+                    let lease=tokio::task::spawn_blocking(move || {
+                        assert!(lease.is_live());
+                        // A synthetic no-inference worker tests only the
+                        // actual admission, transfer, return and slot fence.
+                        lease
+                    }).await.map_err(|_|"fixture worker failed")?;
+                    assert!(reservation.accepts(&lease));
+                    assert!(matches!(source.reserve(self.limits),Err(DreamComputeRefusal::Busy)));
+                    drop(lease);
+                    drop(reservation);
+                    self.calls.fetch_add(1,Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        }
+        let world=World::new()?;
+        let (_,own)=world.isolated("dream-feedback-fixture",Reads::default())?;
+        prepare_project_home(&own)?;
+        let part=part_root(&own)?;
+        let sessions=world.sessions();
+        let root=own.project_home.memories_dir();
+        let origin=crate::project_memory::fact_label(&crate::project_memory::write_origin(&own))
+            .ok_or(TestError::Missing("feedback origin"))?;
+        let facts=Arc::new(FactStore::open(&root,FactScope::Project).map_err(ctx("fact store"))?.with_origin(origin));
+        let fact=Fact { name:"private-dream-feedback".into(),description:"DO_NOT_SEND_DESCRIPTION".into(),
+            body:"DO_NOT_SEND_BODY".into(),fact_type:FactType::Decision,scope:FactScope::Project,
+            created:time::OffsetDateTime::UNIX_EPOCH,updated:time::OffsetDateTime::UNIX_EPOCH,
+            confidence:0.6,sources:vec![],tags:vec![] };
+        facts.write_with_terms(&fact,FactTerms { sensitivity:Sensitivity::Normal,valid_until:None })
+            .map_err(ctx("fixture fact"))?;
+        let revision=ContentDigest::of(&std::fs::read(facts.path_for(&fact.name).map_err(ctx("fact path"))?)
+            .map_err(ctx("exact bytes"))?);
+        let tracker=FeedbackTracker::new(Some(facts),None).with_revision_access(||true);
+        let turn=TurnId::new();let round=ItemId::new();
+        tracker.begin_response("fixture",&turn,&round);
+        assert!(tracker.note_response_delivery("fixture",&turn,&round,&[DeliveredFact {
+            scope:DeliveredScope::Project,name:fact.name,description:fact.description,revision:Some(revision),
+        }]));
+        let knowledge=knowledge_store(&own).ok_or(TestError::Missing("own knowledge"))?;
+        let reasoner=Arc::new(RecordingReasoner::default());
+        let jobs=Arc::new(JobStore::new(&part));
+        let launcher=RuntimeDreamLauncher::with_reasoner(reasoner.clone(),Arc::new(knowledge),
+            Some(Arc::clone(&jobs)),sessions,DreamSettings::default()).with_scope(DreamScope::for_context(&own));
+        let scope=launcher.local_feedback_scope().ok_or(TestError::Missing("feedback policy scope"))?;
+        let product=LocalDreamFeedbackProduct { owner:ContentDigest::of(b"owner"),
+            release:ContentDigest::of(b"release"),partition:ContentDigest::of(b"partition") };
+        let limits=DreamFeedbackLimits { slots:1,max_millis:5000,max_rows:4 };
+        let observer=Arc::new(Probe { product,limits,calls:AtomicUsize::new(0) });
+        let policy=LocalDreamFeedbackPolicy { scope,product,slots:1,max_millis:5000,max_rows:4,
+            requirement:DreamFeedbackRequirement::Required };
+        let launcher=launcher.with_local_feedback_observer(policy,observer.clone()).map_err(ctx("install observer"))?;
+        assert!(launcher.launch(DreamTrigger::Schedule).await.is_err());
+        assert_eq!(observer.calls.load(Ordering::SeqCst),0);
+        let result=launcher.launch(DreamTrigger::Manual).await.map_err(ctx("manual actual Dream"))?;
+        assert_eq!(observer.calls.load(Ordering::SeqCst),1);
+        let row=jobs.get(&harw_types::WorkId::from_str(&result.work_id)).map_err(ctx("actual job"))?;
+        assert_eq!(row.job.state,harw_job_core::JobState::Completed);
+        assert!(row.input["local_observation"].is_string());
+        assert!(!reasoner.0.lock().map_err(|_|TestError::Unexpected("reasoner lock".into()))?.join("\n").contains("DO_NOT_SEND"));
+        launcher.revoke_local_feedback_observer();
+        assert!(launcher.launch(DreamTrigger::Manual).await.is_err());
+        assert_eq!(observer.calls.load(Ordering::SeqCst),1);
+        Ok(())
+    }
+
 }
