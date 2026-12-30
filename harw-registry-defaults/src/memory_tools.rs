@@ -946,6 +946,24 @@ impl ToolMemory {
         self.own_knowledge(store)
     }
 
+    /// Workbench neural observation is limited to the exact original
+    /// active isolated project's own knowledge store. No released/shared
+    /// project read, Diary grant, or general profile is accepted here.
+    pub(crate) fn native_workbench_origin(&self, store:&KnowledgeStore)
+        ->Result<harw_knowledge::OriginProjectId,String> {
+        self.check_knowledge_read(store)?;
+        self.recheck()?;
+        if !self.is_isolated() { return Err("WorkBench source is not isolated".into()); }
+        self.require_active_part()?;
+        let project=self.own_project()
+            .and_then(|id|harw_knowledge::OriginProjectId::parse(id.as_str()))
+            .ok_or_else(||"unknown WorkBench project origin".to_owned())?;
+        if store.write_origin()!=&KnowledgeOrigin::Project(project.clone()) {
+            return Err("unbound WorkBench origin".into());
+        }
+        Ok(project)
+    }
+
     /// Native experience processing is restricted to the currently bound
     /// project's own explicitly labelled knowledge. Do not reuse the much
     /// broader shared/released project-read filter for this purpose.
