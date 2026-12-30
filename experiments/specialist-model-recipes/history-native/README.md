@@ -135,3 +135,12 @@ JobStore publication, refusing launch/checkpoint/approval metadata and
 withdrawn publication authority. This is a storage primitive only; the
 trusted hosted pre-admission review and scope gate must still supply the
 predicate. Existing ordinary admission is unchanged; no host is mounted.
+
+`core-resume` and `turn-arbitration` now also exercise the independent
+prepublication gate. The original Core executor scope, root role,
+authenticated principal, exact arguments and current witnessed review are
+required before borrowing it. The callback cannot transfer its authority
+and the final publication spend is separate from the single-use native
+advice spend. Withdrawal and failure cannot refund the attempt. The
+actual Core fixture uses the real approval store; the executor is still
+synthetic. No generic JobStore is exposed or new host activated here.

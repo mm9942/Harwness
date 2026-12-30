@@ -34,6 +34,7 @@ pub struct WorkTurn {
     verify: Box<Verify>,
     enqueue: OnceLock<Enqueue>,
     bound: OnceLock<()>,
+    hosted_admission: OnceLock<()>,
     visitor:Option<Arc<HostedWorkVisitor>>,
     visited:OnceLock<()>,
     retired:RetiredFlag,
@@ -43,6 +44,7 @@ pub struct WorkTurn {
 struct Origin {
     session: SessionId,
     session_owner:Weak<()>,
+    hosted_root: bool,
     turn: TurnId,
     pending: PendingApproval,
     sandbox: SandboxSpec,
@@ -113,6 +115,7 @@ impl WorkTurn {
             verify,
             enqueue: OnceLock::new(),
             bound: OnceLock::new(),
+            hosted_admission: OnceLock::new(),
             visitor:None,
             visited:OnceLock::new(),
             retired:RetiredFlag::new(false),
@@ -303,6 +306,8 @@ impl Origin {
             Self {
                 session: handle.session_id.clone(),
                 session_owner:session.native_work_lifetime(),
+                hosted_root: session.parent_session_id().is_none() && matches!(spawn.organizational_role,
+                    harw_agent_dsl::roles::AgentRoleId::UserInterface | harw_agent_dsl::roles::AgentRoleId::RootOrchestrator),
                 turn: handle.turn_id.clone(),
                 pending: pending.clone(),
                 sandbox: spawn.sandbox.clone(),
@@ -328,6 +333,100 @@ pub(super) fn approved<F: std::future::Future>(
             None => call.await,
         }
     }
+}
+
+// This is an independent, narrower prepublication route. The existing
+// generic enqueue and its optional post-commit observation are unchanged.
+fn hosted_review_decision(control: &TurnControl, origin: &Origin, principal: &Principal)
+    -> Option<ApprovalResolutionRecord> {
+    use harw_types::{ApprovalActor, IngressSurface, PermissionTier, PrincipalKind, ReviewDecision};
+    let work = control.work_turn.as_ref()?;
+    if !origin.hosted_root || work.is_retired() || work.enqueue.get().is_some()
+        || principal.kind() != PrincipalKind::Human || principal.id().trim().is_empty()
+        || principal.tier() < PermissionTier::Operator
+        || !matches!(principal.surface(), IngressSurface::Gateway | IngressSurface::Tui)
+        || !origin.live() || !control.work_live()
+        || !matches!(&origin.pending.actor, ApprovalActor::Operator { id } if !id.trim().is_empty())
+    { return None; }
+    // Missing/null/malformed/foreign-purpose selector is never the new route.
+    harw_types::hosted_work_review::HostedReview::from_arguments(&origin.pending.call.arguments)?;
+    // Production WorkTurn verification is the live SessionHost + durable
+    // human witness check. No decision is accepted from tool arguments.
+    let decision = (work.verify)(&origin.pending, &origin.turn, principal)?;
+    if decision.request != origin.pending.request || decision.session != origin.session
+        || decision.call_id != origin.pending.call.id || decision.actor != origin.pending.actor
+        || decision.decision != ReviewDecision::Approved
+        || decision.tenant.as_ref() != Some(origin.sandbox.workspace().tenant())
+        || decision.resolved_at < origin.pending.requested_at
+        || decision.resolved_at >= origin.pending.timeout_at
+        || decision.resolved_at > jiff::Timestamp::now()
+        || !origin.live() || !control.work_live() || work.is_retired()
+    { return None; }
+    Some(decision)
+}
+
+/// Borrowed gate for one explicitly selected hosted enqueue. It is not a
+/// wire grant, a claim, a generic job service or an owned authorization.
+/// Only the original approved executor task can use it synchronously.
+pub struct HostedEnqueueReview<'a> {
+    control: &'a TurnControl,
+    origin: &'a Origin,
+    principal: &'a Principal,
+    decision: ApprovalResolutionRecord,
+    refused: std::cell::Cell<bool>,
+    publication_spent: std::cell::Cell<bool>,
+    _local: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl HostedEnqueueReview<'_> {
+    /// Recheck during preparation. A failed check is terminal for this
+    /// attempt; no later revival. This alone is not the final publication.
+    #[must_use]
+    pub fn still_current(&self) -> bool {
+        if self.refused.get() { return false; }
+        let same_scope = APPROVED.try_with(|scope| {
+            let (control, origin) = scope.as_ref();
+            std::ptr::eq(control, self.control) && std::ptr::eq(origin, self.origin)
+        }).unwrap_or(false);
+        let current = same_scope && hosted_review_decision(self.control, self.origin, self.principal)
+            .as_ref() == Some(&self.decision);
+        if !current { self.refused.set(true); }
+        current
+    }
+
+    /// Consume exactly once at the final no-clobber publication boundary,
+    /// after temp sync. A failed check or write is not refunded.
+    #[must_use]
+    pub fn take_publication(&self) -> bool {
+        !self.publication_spent.replace(true) && self.still_current()
+    }
+}
+
+/// Inspect the real original approved WorkDriver call and borrow a single
+/// narrow gate. The downstream typed argument decoder must compare the exact
+/// original immutable arguments before it accepts the gate. The callback
+/// cannot carry the gate away or use it from another task. The attempt is not
+/// refunded, including on an unsuccessful publication. Existing generic
+/// admission does not call this method; no hosted route is installed here.
+pub fn with_hosted_enqueue_review<R>(
+    session: &SessionId, turn: &TurnId, sandbox: &SandboxSpec, principal: &Principal,
+    matches_arguments: impl FnOnce(&serde_json::Value) -> bool,
+    publish: impl for<'a, 'b> FnOnce(&'a HostedEnqueueReview<'b>) -> R,
+) -> Option<R> {
+    APPROVED.try_with(|scope| {
+        let (control, origin) = scope.as_ref();
+        let work = control.work_turn.as_ref()?;
+        if session != &origin.session || turn != &origin.turn || sandbox != &origin.sandbox
+            || work.hosted_admission.get().is_some() { return None; }
+        let decision = hosted_review_decision(control, origin, principal)?;
+        if !matches_arguments(&origin.pending.call.arguments)
+            || work.hosted_admission.set(()).is_err() { return None; }
+        let gate = HostedEnqueueReview { control, origin, principal, decision,
+            refused: std::cell::Cell::new(false), publication_spent: std::cell::Cell::new(false),
+            _local: std::marker::PhantomData };
+        if !gate.still_current() { return None; }
+        Some(publish(&gate))
+    }).ok().flatten()
 }
 
 /// Called only after the durable no-clobber enqueue succeeds. Failure loses
@@ -394,15 +493,28 @@ mod tests {
     struct ResumeFixture {
         human: Principal,
         succeeds: bool,
+        attested: bool,
     }
 
     impl harw_tools::ToolExecutor for ResumeFixture {
         fn execute<'a>(
             &'a self,
             ctx: &'a harw_tools::ToolExecutionContext,
-            _call: &'a ToolCall,
+            call: &'a ToolCall,
         ) -> harw_tools::ToolExecutorFuture<'a> {
             Box::pin(async move {
+                let request = |matches: bool| with_hosted_enqueue_review(
+                    ctx.session_id(),ctx.turn_id(),ctx.sandbox(),&self.human,
+                    |original| matches && original==&call.arguments,
+                    |gate| {
+                        let allowed=gate.take_publication();
+                        assert!(!gate.take_publication());
+                        allowed
+                    });
+                assert_eq!(request(false),None);
+                assert_eq!(request(true),self.attested.then_some(true));
+                // A failed or complete publish attempt never grants another.
+                assert_eq!(request(true),None);
                 // Capture even on failure to make the unsuccessful-result
                 // exclusion observable independently of capture eligibility.
                 observe_enqueue(ctx.session_id(),ctx.turn_id(),ctx.sandbox(),&self.human,
@@ -427,7 +539,7 @@ mod tests {
 
         fn executor(&self,name:&ToolName)->Option<Arc<dyn harw_tools::ToolExecutor>> {
             (name.as_str()=="work_driver.enqueue").then(||Arc::new(Self {
-                human:self.human.clone(),succeeds:self.succeeds,
+                human:self.human.clone(),succeeds:self.succeeds,attested:self.attested,
             }) as Arc<dyn harw_tools::ToolExecutor>)
         }
     }
@@ -466,7 +578,7 @@ mod tests {
             let (events,_receiver)=tokio::sync::mpsc::unbounded_channel();
             let mut session=AgentSession::new(AgentRole::Assistant,None,
                 ExtensionRegistryBuilder::default().tool_provider(
-                    Arc::new(ResumeFixture {human:human.clone(),succeeds})).build(),events)
+                    Arc::new(ResumeFixture {human:human.clone(),succeeds,attested})).build(),events)
                 .with_activation(SessionActivation::new(ToolProfile::Full))
                 .with_spawn_context(spawn).with_context_ledger(Some(ledger.clone()));
             let handle=session.try_start_turn().map_err(|_|"turn")?;
@@ -702,7 +814,21 @@ mod tests {
             assert!(read().is_none());
             assert!(!visit_after_enqueue(&session,&handle,&control,&pending));
             assert_eq!(visits.load(Ordering::Acquire),0);
+            let acquire = || with_hosted_enqueue_review(session.id(),&handle.turn_id,sandbox,&principal,
+                |original| original == &pending.call.arguments,
+                |gate| {
+                    assert!(gate.still_current());
+                    available.store(false,Ordering::Release);
+                    assert!(!gate.still_current());
+                    available.store(true,Ordering::Release);
+                    assert!(!gate.still_current());
+                    assert!(!gate.take_publication());
+                });
+            // A direct call cannot synthesize the original executor scope.
+            assert!(acquire().is_none());
             approved(&session, &handle, &pending, async {
+                assert_eq!(acquire().is_some(),history);
+                assert!(acquire().is_none());
                 note(2);
                 note(3);
             })
