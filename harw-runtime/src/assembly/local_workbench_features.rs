@@ -301,6 +301,19 @@ impl RuntimeAssembly {
         if let Some(root)=&self.local_workbench_root { root.tracker.revoke(); }
     }
 
+    /// Exact separately installed Workbench lane window. A longer shared
+    /// mailbox does not extend this product's accepted-response lifetime.
+    pub(super) fn local_workbench_response_window(&self,product:LocalWorkbenchProductPin)
+        ->Result<Duration,LocalWorkbenchDensityRefusal> {
+        let gate=self.local_workbench_gate.get().and_then(Option::as_ref)
+            .ok_or(LocalWorkbenchDensityRefusal::Disabled)?;
+        let scope=self.local_workbench_density_policy_scope().ok_or(LocalWorkbenchDensityRefusal::Stale)?;
+        if !gate.live() || gate.policy.product!=product || gate.policy.scope!=scope {
+            return Err(LocalWorkbenchDensityRefusal::Denied);
+        }
+        Ok(Duration::from_millis(u64::from(gate.policy.limits.max_millis)).min(Duration::from_secs(60)))
+    }
+
     /// Open the original root's sole live response mailbox. Another local
     /// owner can bind this same port; opening a competing queue is refused.
     pub fn open_local_workbench_response_port(&self,product:LocalWorkbenchProductPin,max_offers:u32)
@@ -344,7 +357,8 @@ impl RuntimeAssembly {
         self.local_context_ledger.as_ref()?;
         let live=|| Arc::ptr_eq(gate,&port.gate) && gate.live()
             && self.local_accepted_mailbox.owns(&port.core) && port.core.owns(work)
-            && work.session_id()==&self.root_session_id && work.is_live()
+            && work.session_id()==&self.root_session_id
+            && work.deadline_within(Duration::from_millis(u64::from(gate.policy.limits.max_millis))).is_some()
             && gate.policy.scope==port.scope && self.local_workbench_density_policy_scope()==Some(port.scope)
             && root.current_revision()==Some(port.source);
         if !live() { return None; }
@@ -371,8 +385,8 @@ impl RuntimeAssembly {
         if !limits.within(reviewed) { return Err(LocalWorkbenchDensityRefusal::Denied); }
         let witness=self.accepted_workbench_witness(port,work).ok_or(LocalWorkbenchDensityRefusal::Stale)?;
         port.gate.once(work)?;
-        let deadline=Instant::now().checked_add(Duration::from_millis(u64::from(limits.max_millis)))
-            .ok_or(LocalWorkbenchDensityRefusal::Stale)?.min(work.deadline());
+        let deadline=work.deadline_within(Duration::from_millis(u64::from(limits.max_millis)))
+            .ok_or(LocalWorkbenchDensityRefusal::Stale)?;
         let permit=Arc::clone(&port.gate.slots).try_acquire_owned().map_err(|_|LocalWorkbenchDensityRefusal::Busy)?;
         let state=Arc::new(ComputeState {gate:Arc::clone(&port.gate),deadline,cancelled:AtomicBool::new(false),
             original_abort:Arc::new(work.abort_probe())});

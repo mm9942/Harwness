@@ -52,6 +52,43 @@ impl RootAcceptedMailbox {
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum SharedDensityPortRefusal {
+    Memory(super::LocalMemoryFeatureRefusal),
+    Workbench(super::LocalWorkbenchDensityRefusal),
+    Busy,
+    Closed,
+    Invalid,
+}
+
+#[cfg(unix)]
+impl super::RuntimeAssembly {
+    /// Explicit host entry for independently installed Memory and Workbench
+    /// products. The common event lasts no longer than the larger reviewed
+    /// policy window and the remaining original turn. Each lane computes
+    /// its shorter absolute cap from the same observation instant.
+    pub fn open_shared_local_density_port(&self,memory:super::LocalMemoryProductPin,
+        workbench:super::LocalWorkbenchProductPin,max_offers:u32)
+        ->Result<(super::LocalMemoryResponsePort,super::LocalWorkbenchResponsePort,
+            mpsc::Receiver<AcceptedContextWork>),SharedDensityPortRefusal> {
+        use SharedDensityPortRefusal as E;
+        let memory_window=self.local_memory_response_window(memory).map_err(E::Memory)?;
+        let workbench_window=self.local_workbench_response_window(workbench).map_err(E::Workbench)?;
+        let (core,receiver)=self.local_accepted_mailbox.open(&self.root_session_id,
+            memory_window.max(workbench_window),max_offers).map_err(|why|match why {
+                MailboxRefusal::Busy=>E::Busy,MailboxRefusal::Closed=>E::Closed,MailboxRefusal::Invalid=>E::Invalid,
+            })?;
+        let bind=(|| {
+            let memory=self.bind_local_memory_response_port(memory,&core).map_err(E::Memory)?;
+            let workbench=self.bind_local_workbench_response_port(workbench,&core).map_err(E::Workbench)?;
+            Ok((memory,workbench,receiver))
+        })();
+        if bind.is_err() { core.close(); }
+        bind
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

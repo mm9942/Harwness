@@ -306,6 +306,20 @@ impl RuntimeAssembly {
         if let Some(Some(gate))=self.local_memory_feature_gate.get() { gate.revoke(); }
     }
 
+    /// The shared mailbox owner reads only an independently installed,
+    /// currently valid product window. No source read or reservation.
+    #[cfg(unix)]
+    pub(super) fn local_memory_response_window(&self,product:LocalMemoryProductPin)
+        ->Result<Duration,LocalMemoryFeatureRefusal> {
+        let gate=self.local_memory_feature_gate.get().and_then(Option::as_ref)
+            .ok_or(LocalMemoryFeatureRefusal::Disabled)?;
+        let scope=self.local_memory_feature_policy_scope().ok_or(LocalMemoryFeatureRefusal::Stale)?;
+        if !gate.live() || gate.policy.product!=product || gate.policy.scope!=scope {
+            return Err(LocalMemoryFeatureRefusal::Denied);
+        }
+        Ok(Duration::from_millis(u64::from(gate.policy.max_millis)).min(Duration::from_secs(60)))
+    }
+
     /// The independent host first installs a local Memory policy. Only its
     /// actual issued root can create a response mailbox for a selected
     /// product. Defaults remain off; the host wires this into TurnControl.
@@ -352,7 +366,8 @@ impl RuntimeAssembly {
         ->Option<(ContentDigest,TurnActivity)> {
         let gate=self.local_memory_feature_gate.get()?.as_ref()?;
         let live=|| Arc::ptr_eq(gate,&port.gate) && gate.live() && self.local_accepted_mailbox.owns(&port.core) && port.core.owns(work)
-            && work.session_id()==&self.root_session_id && work.is_live()
+            && work.session_id()==&self.root_session_id
+            && work.deadline_within(Duration::from_millis(u64::from(gate.policy.max_millis))).is_some()
             && gate.policy.scope==port.scope && self.local_memory_feature_policy_scope()==Some(port.scope)
             && self.local_project_fact_source_revision()==Some(port.source_revision);
         self.local_context_ledger.as_ref()?;
@@ -416,12 +431,11 @@ impl RuntimeAssembly {
         reviewed_slots:u16,reviewed_millis:u32)->Result<AcceptedLocalMemoryReservation<'a>,LocalMemoryFeatureRefusal> {
         if !port.gate.policy.admits(&selected,port.scope) || selected.delivery_round!=Some(work.round_id())
             || selected.source_revision!=port.source_revision { return Err(LocalMemoryFeatureRefusal::Denied); }
-        let started=Instant::now();
         if self.accepted_memory_turn_snapshot(port,work).map(|(revision,_)|revision)!=Some(selected.turn_revision) {
             return Err(LocalMemoryFeatureRefusal::Stale);
         }
-        let deadline=started.checked_add(Duration::from_millis(u64::from(port.gate.policy.max_millis)))
-            .ok_or(LocalMemoryFeatureRefusal::Stale)?.min(work.deadline());
+        let deadline=work.deadline_within(Duration::from_millis(u64::from(port.gate.policy.max_millis)))
+            .ok_or(LocalMemoryFeatureRefusal::Stale)?;
         let permit=port.gate.hold(reviewed_slots,reviewed_millis)?;
         let live=|| port.gate.live() && work.is_live() && Instant::now()<deadline;
         let snapshot=self.read_accepted_local_memory_projection(port,work,&selected,|_|live())

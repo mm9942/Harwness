@@ -127,6 +127,8 @@ use tokio::sync::mpsc::UnboundedSender;
 mod local_memory_features;
 mod local_accepted_observation;
 #[cfg(unix)]
+pub use local_accepted_observation::SharedDensityPortRefusal;
+#[cfg(unix)]
 mod local_workbench_features;
 #[cfg(unix)]
 pub use local_workbench_features::{LocalWorkbenchProductPin,LocalWorkbenchDensityPolicy,
@@ -17367,7 +17369,7 @@ requires = ["fs.read"]"#,
                 release:ContentDigest::of(b"workbench-product"),partition:ContentDigest::of(b"workbench-partition")};
             assembly.install_local_memory_feature_policy(LocalMemoryFeaturePolicy {
                 scope:assembly.local_memory_feature_policy_scope().ok_or(TestError::Missing("Memory scope"))?,
-                product:memory_product,allow_revision_feedback:false,allow_turn_context:true,slots:1,max_millis:5000,
+                product:memory_product,allow_revision_feedback:false,allow_turn_context:true,slots:1,max_millis:4000,
             }).map_err(|why|TestError::Unexpected(format!("Memory policy: {why:?}")))?;
             let limits=LocalWorkbenchDensityLimits {slots:1,max_millis:5000,max_rows:8,max_bytes_per_file:65536};
             assembly.install_local_workbench_density_policy(LocalWorkbenchDensityPolicy {
@@ -17375,11 +17377,12 @@ requires = ["fs.read"]"#,
                 product:wb_product,manifest_author:operator.clone(),hypotheses_author:model_author,
                 allow_complete_projection:true,limits,
             }).map_err(|why|TestError::Unexpected(format!("Workbench policy: {why:?}")))?;
-            let (memory,mut receiver)=assembly.open_local_memory_response_port(memory_product,1)
-                .map_err(|why|TestError::Unexpected(format!("Memory port: {why:?}")))?;
+            let (memory,wb,mut receiver)=assembly.open_shared_local_density_port(memory_product,wb_product,1)
+                .map_err(|why|TestError::Unexpected(format!("independent shared ports: {why:?}")))?;
             let core=memory.turn_port();
-            let wb=assembly.bind_local_workbench_response_port(wb_product,&core)
-                .map_err(|why|TestError::Unexpected(format!("Workbench shared port: {why:?}")))?;
+            assert!(Arc::ptr_eq(&core,&wb.turn_port()));
+            assert_eq!(assembly.local_memory_response_window(memory_product),Ok(Duration::from_secs(4)));
+            assert_eq!(assembly.local_workbench_response_window(wb_product),Ok(Duration::from_secs(5)));
             let ledger=root.session.context_ledger().cloned().ok_or(TestError::Missing("real context ledger"))?;
             let control=TurnControl::new().with_accepted_context_port(Arc::clone(&core));
             let model=Script {rounds:AtomicUsize::new(0),selected:case!=Case::Omitted};
@@ -17387,6 +17390,12 @@ requires = ["fs.read"]"#,
             let owner=async {
                 let work=receiver.recv().await.ok_or(TestError::Missing("actual accepted ticket"))?;
                 assert!(core.owns(&work) && work.is_live());
+                let memory_deadline=work.deadline_within(Duration::from_secs(4))
+                    .ok_or(TestError::Missing("original Memory deadline"))?;
+                let wb_deadline=work.deadline_within(Duration::from_secs(5))
+                    .ok_or(TestError::Missing("original Workbench deadline"))?;
+                assert!(memory_deadline<=wb_deadline && wb_deadline<=work.deadline());
+                assert!(work.deadline_within(Duration::ZERO).is_none());
                 assert!(work.snapshot_for(&ledger).is_some());
                 let selected=assembly.select_accepted_local_memory_features(&memory,&work)
                     .ok_or(TestError::Missing("original Memory response selection"))?;
@@ -17395,12 +17404,14 @@ requires = ["fs.read"]"#,
                 let mem=assembly.reserve_accepted_local_memory_features(&memory,&work,row.selection(),1,5000)
                     .map_err(|why|TestError::Unexpected(format!("Memory reservation: {why:?}")))?;
                 assert!(mem.current());
+                assert_eq!(mem.deadline(),memory_deadline);
                 match case {
                     Case::Omitted=>assert!(matches!(assembly.reserve_accepted_local_workbench(&wb,&work,limits),
                         Err(LocalWorkbenchDensityRefusal::Stale))),
                     _=>{
                         let mut reservation=assembly.reserve_accepted_local_workbench(&wb,&work,limits)
                             .map_err(|why|TestError::Unexpected(format!("Workbench reservation: {why:?}")))?;
+                        assert_eq!(reservation.deadline(),wb_deadline);
                         assert_eq!(reservation.features().presence(),&[true,true]);
                         assert_eq!(reservation.features().pins(),1);
                         assert_eq!(reservation.features().annotated_pins(),1);

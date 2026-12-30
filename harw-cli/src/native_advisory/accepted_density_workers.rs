@@ -1,11 +1,11 @@
 //! Optional explicit local host coordinator. One real accepted response,
 //! independently installed and bound Memory and Workbench products. There
 //! is no synthetic ticket, second turn, permission transfer or provider call.
-use super::{LinkedAdvice,LocalMemoryCpu};
+use super::{LinkedAdvice,LocalMemoryCpu,Purpose};
 use super::local_memory_owner::{self,EncodeRefusal,ResolvedLocalMemoryBatch};
 use super::workbench_density_owner::NativeWorkbenchDensityObserver;
 use harw_core::turn_loop::accepted_context::{AcceptedContextPort,AcceptedContextWork};
-use harw_runtime::assembly::{LocalMemoryResponsePort,LocalWorkbenchResponsePort,RuntimeAssembly};
+use harw_runtime::assembly::{LocalMemoryFeatureRefusal,LocalMemoryResponsePort,LocalWorkbenchResponsePort,RuntimeAssembly,SharedDensityPortRefusal};
 use std::sync::Arc;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -26,6 +26,21 @@ pub enum MemoryWorkerRefusal {
 pub struct AcceptedDensityOutcomes {
     pub memory:Result<ResolvedLocalMemoryBatch,MemoryWorkerRefusal>,
     pub workbench:Result<(),String>,
+}
+
+/// The host explicitly selects both verified products, then obtains the
+/// one receiver and independent bindings. Policies must already be
+/// installed through the respective owners.
+pub fn open_shared_response_ports(assembly:&RuntimeAssembly,
+    memory:&LinkedAdvice<LocalMemoryCpu>,workbench:&NativeWorkbenchDensityObserver,max_offers:u32)
+    ->Result<(LocalMemoryResponsePort,LocalWorkbenchResponsePort,
+        tokio::sync::mpsc::Receiver<AcceptedContextWork>),SharedDensityPortRefusal> {
+    let denied=||SharedDensityPortRefusal::Memory(LocalMemoryFeatureRefusal::Denied);
+    if memory.purpose()!=Purpose::LocalMemoryFeatureEncoding || memory.memory_budget().is_none() {
+        return Err(denied());
+    }
+    let product=local_memory_owner::pin(memory).ok_or_else(denied)?;
+    assembly.open_shared_local_density_port(product,workbench.product(),max_offers)
 }
 
 fn same_mailbox(first:&Arc<AcceptedContextPort>,second:&Arc<AcceptedContextPort>)

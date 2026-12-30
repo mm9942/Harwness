@@ -100,7 +100,7 @@ impl AcceptedContextPort {
         if Instant::now()>=deadline || !live() { return OfferStatus::Stale; }
         let work=AcceptedContextWork {
             session:self.session.clone(),turn:handle.turn_id.clone(),round:round.clone(),
-            epoch,clock:Arc::clone(&self.epoch),retired:Arc::clone(&self.retired),cancel:cancel.clone(),deadline,
+            epoch,clock:Arc::clone(&self.epoch),retired:Arc::clone(&self.retired),cancel:cancel.clone(),observed_at:started,deadline,
             ledger:Arc::downgrade(ledger),snapshot,_hold:hold,
         };
         // At most one offer attempt per actual dispatch generation.
@@ -129,6 +129,7 @@ pub struct AcceptedContextWork {
     clock:Arc<AtomicU64>,
     retired:Arc<AtomicBool>,
     cancel:CancelToken,
+    observed_at:Instant,
     deadline:Instant,
     ledger:Weak<dyn LedgerSink>,
     snapshot:(TurnActivity,NonZeroU64),
@@ -139,6 +140,14 @@ impl AcceptedContextWork {
     pub fn turn_id(&self)->&TurnId { &self.turn }
     pub fn round_id(&self)->&ItemId { &self.round }
     pub fn deadline(&self)->Instant { self.deadline }
+    /// A shared mailbox may be open for the longest independently admitted
+    /// lane. Each lane still has its own wall window measured from the
+    /// original accepted response, not from a later worker launch/retry.
+    pub fn deadline_within(&self,window:Duration)->Option<Instant> {
+        if window.is_zero() || !self.is_live() { return None; }
+        let deadline=self.observed_at.checked_add(window.min(MAX_TIME))?.min(self.deadline);
+        (Instant::now()<deadline && self.is_live()).then_some(deadline)
+    }
     pub fn is_live(&self)->bool {
         !self.retired.load(Ordering::Acquire) && self.clock.load(Ordering::Acquire)==self.epoch
             && !self.cancel.is_cancelled() && Instant::now()<self.deadline

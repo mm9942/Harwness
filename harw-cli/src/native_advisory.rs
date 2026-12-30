@@ -126,7 +126,7 @@ pub mod local_memory_owner {
         pub fn observation(&self)->ContentDigest { self.observation }
         pub fn embeddings(&self)->&LocalMemoryEmbeddings { &self.embeddings }
     }
-    fn pin(product:&LinkedAdvice<LocalMemoryCpu>)->Option<LocalMemoryProductPin> {
+    pub(super) fn pin(product:&LinkedAdvice<LocalMemoryCpu>)->Option<LocalMemoryProductPin> {
         Some(LocalMemoryProductPin {
             owner:product.owner().to_hex().parse().ok()?,
             release:product.release().to_hex().parse().ok()?,
