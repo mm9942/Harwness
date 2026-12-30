@@ -96,11 +96,51 @@ impl WorkTurn {
         }
     }
 
-    /// Consume at most once. A stopped or dropped native claim must not be
-    /// restarted on the same control, even if its lease is still live.
+    /// Legacy work-only token. Encoder reviews cannot be spent by this
+    /// compatibility entry. The actual hosted path uses the exact pin
+    /// comparison below. No regrant after a stopped or failed native claim.
     #[must_use]
     pub fn take_advice(&self) -> bool {
-        self.enqueue.get().is_some() && self.bound.set(()).is_ok()
+        use harw_types::hosted_work_review::{HostedReview,ReviewPurpose};
+        let allowed=|| self.plain_enqueue_review() || self.operator_review()
+            .and_then(|wire|serde_json::from_value::<HostedReview>(wire.clone()).ok())
+            .is_some_and(|grant|grant.valid()&&grant.purpose==ReviewPurpose::ReviewCommandHistoryV1);
+        allowed() && self.bound.set(()).is_ok() && allowed()
+    }
+
+    /// The original turn has ONE advice consumption, across all purposes.
+    /// A failed model or revoked decision after consumption never refunds it.
+    #[must_use]
+    pub fn take_work_advice(&self,asset:&[u8;32],release:&[u8;32],revision:u64)->bool {
+        use harw_types::hosted_work_review::HostedReview;
+        if asset==&[0;32] || release==&[0;32] {return false;}
+        let allowed=|| if revision==1 {self.plain_enqueue_review()} else {
+            self.operator_review().and_then(|wire|serde_json::from_value::<HostedReview>(wire.clone()).ok())
+                .is_some_and(|grant|grant.permits(asset,release,revision))
+        };
+        allowed() && self.bound.set(()).is_ok() && allowed()
+    }
+
+    #[must_use]
+    pub fn take_command_evidence_advice(&self,asset:&[u8;32],release:&[u8;32],partition:&[u8;32],revision:u64)->bool {
+        self.take_encoder_advice(asset,release,partition,revision,harw_types::hosted_work_review::HostedReview::permits_encoding)
+    }
+    #[must_use]
+    pub fn take_goal_history_advice(&self,asset:&[u8;32],release:&[u8;32],partition:&[u8;32],revision:u64)->bool {
+        self.take_encoder_advice(asset,release,partition,revision,harw_types::hosted_work_review::HostedReview::permits_goal_history)
+    }
+    #[must_use]
+    pub fn take_plan_history_advice(&self,asset:&[u8;32],release:&[u8;32],partition:&[u8;32],revision:u64)->bool {
+        self.take_encoder_advice(asset,release,partition,revision,harw_types::hosted_work_review::HostedReview::permits_plan_history)
+    }
+    fn take_encoder_advice(&self,asset:&[u8;32],release:&[u8;32],partition:&[u8;32],revision:u64,
+        permits:fn(&harw_types::hosted_work_review::HostedReview,&[u8;32],&[u8;32],&[u8;32],u64)->bool)->bool {
+        use harw_types::hosted_work_review::HostedReview;
+        let allowed=|| self.operator_review().and_then(|wire|serde_json::from_value::<HostedReview>(wire.clone()).ok())
+            .is_some_and(|grant|permits(&grant,asset,release,partition,revision));
+        // Rechecking after the CAS is deliberate: a revocation racing the
+        // spend denies the action but leaves the token permanently consumed.
+        allowed() && self.bound.set(()).is_ok() && allowed()
     }
 
     /// Revalidate the original operator, approval and observed revision.
@@ -389,7 +429,35 @@ mod tests {
             assert!(!captured.plain_enqueue_review());
             available.store(true, Ordering::Release);
             assert_eq!(captured.plain_enqueue_review(), !history);
-            assert!(captured.take_advice());
+            // Same original control, not four fabricated independent tokens.
+            // Every nonselected purpose must fail BEFORE the selected route
+            // spends the single token; even startup failure cannot refund it.
+            let asset:harw_types::ContentDigest="a".repeat(64).parse()?;
+            let release:harw_types::ContentDigest="b".repeat(64).parse()?;
+            let partition:harw_types::ContentDigest="c".repeat(64).parse()?;
+            let work=|| captured.take_work_advice(asset.as_bytes(),release.as_bytes(),if history {2} else {1});
+            let command=|| captured.take_command_evidence_advice(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),2);
+            let goal=|| captured.take_goal_history_advice(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),2);
+            let plan=|| captured.take_plan_history_advice(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),2);
+            let selected=match purpose {
+                None|Some("review_command_history_v1")=>0,
+                Some("encode_command_evidence_v1")=>1,
+                Some("encode_goal_history_v1")=>2,
+                Some("encode_plan_history_v1")=>3,
+                _=>return Err("unexpected fixture purpose".into()),
+            };
+            let routes:[&dyn Fn()->bool;4]=[&work,&command,&goal,&plan];
+            for (index,route) in routes.iter().enumerate() {
+                if index!=selected {assert!(!route());}
+            }
+            if selected!=0 {assert!(!captured.take_advice());}
+            assert!(!captured.take_goal_history_advice(asset.as_bytes(),release.as_bytes(),asset.as_bytes(),2));
+            assert!(!captured.take_plan_history_advice(asset.as_bytes(),release.as_bytes(),asset.as_bytes(),2));
+            available.store(false,Ordering::Release);
+            assert!(!routes[selected]());
+            available.store(true,Ordering::Release);
+            assert!(routes[selected]());
+            for route in routes {assert!(!route());}
             assert!(!captured.take_advice());
             match invalidation {
                 0 => { control.cancel_token().cancel(CancelReason::User); },

@@ -30,6 +30,7 @@ impl From<WorkRefusal> for HistoryEncodingRefusal {
 }
 type R<T>=Result<T,H>;
 type Permits=fn(&HostedReview,&[u8;32],&[u8;32],&[u8;32],u64)->bool;
+type Spend=fn(&WorkTurn,&[u8;32],&[u8;32],&[u8;32],u64)->bool;
 fn refused(why:ReservationRefusal)->H {
     H::Work(match why {
         ReservationRefusal::Disabled=>WorkRefusal::Model(Error::Disabled),
@@ -64,7 +65,7 @@ impl HostedTurnOwner<'_> {
             bound.job_revision.get(),reviewed).map_err(refused)?;
         let (max_events,max_entries,max_bytes)=source_budget(held.source_limits())?;
         let limits=GoalHistoryLimits {max_events,max_entries,max_bytes};
-        let result=self.encode_history(product,&bound,permits,held.deadline(),|source,row,gate| {
+        let result=self.encode_history(product,&bound,permits,WorkTurn::take_goal_history_advice,held.deadline(),|source,row,gate| {
             let observation=source.local_goal_history(self.claim,row,limits,gate).map_err(H::GoalSource)?;
             let input=GoalHistoryInput::from_observation(&observation).ok_or(H::InvalidProjection)?;
             Ok((observation.source_commitment(),input))
@@ -89,7 +90,7 @@ impl HostedTurnOwner<'_> {
             bound.job_revision.get(),reviewed).map_err(refused)?;
         let (max_events,max_entries,max_bytes)=source_budget(held.source_limits())?;
         let limits=PlanHistoryLimits {max_events,max_entries,max_bytes};
-        let result=self.encode_history(product,&bound,permits,held.deadline(),|source,row,gate| {
+        let result=self.encode_history(product,&bound,permits,WorkTurn::take_plan_history_advice,held.deadline(),|source,row,gate| {
             let observation=source.local_plan_history(self.claim,row,limits,gate).map_err(H::PlanSource)?;
             let input=PlanHistoryInput::from_observation(&observation).ok_or(H::InvalidProjection)?;
             Ok((observation.source_commitment(),input))
@@ -119,7 +120,7 @@ impl HostedTurnOwner<'_> {
 
     /// Private common mechanics, never a public polymorphic grant. Both
     /// entrypoints have distinct typed products, pools and source readers.
-    fn encode_history<E:Engine>(&self,product:&LinkedAdvice<E>,bound:&TurnBinding,permits:Permits,
+    fn encode_history<E:Engine>(&self,product:&LinkedAdvice<E>,bound:&TurnBinding,permits:Permits,spend:Spend,
         reserved_until:Instant,mut read:impl FnMut(&ApprovedWork,&StoredJob,&mut dyn FnMut()->bool)
             ->R<(ContentDigest,E::Request)>)->R<E::Response>
         where E::Request:Clone+PartialEq
@@ -145,7 +146,8 @@ impl HostedTurnOwner<'_> {
         if !current() {return Err(WorkRefusal::Stale.into());}
         // One admitted original turn only. A model startup failure cannot
         // be retried under the same token; no detached worker fallback.
-        if !self.work.take_advice() {return Err(WorkRefusal::Denied.into());}
+        if !spend(&self.work,product.owner().as_bytes(),product.release().as_bytes(),
+            product.partition().as_bytes(),bound.job_revision.get()) {return Err(WorkRefusal::Denied.into());}
         let scope=bound.admission.scope();
         let pin=product.package_pin();
         let factory=product.factory();

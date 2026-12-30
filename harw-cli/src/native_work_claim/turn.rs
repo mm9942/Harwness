@@ -165,6 +165,11 @@ fn review_resources_match(
 pub trait TurnOwner: Sync {
     /// A hosted owner pins its exact in-process references as well as IDs.
     fn take_advice(&self, jobs: &JobStore) -> bool;
+    /// Preserve diagnostic fixture implementations; the actual hosted owner
+    /// overrides this with exact original WorkTurn purpose/pins and readback.
+    fn take_admitted_product(&self,jobs:&JobStore,product:&LinkedWorkProduct,bound:&TurnBinding)->bool {
+        self.admits_product(product,bound) && self.take_advice(jobs)
+    }
     fn admits_session(&self, session: &AgentSession) -> bool;
     /// Read the authenticated consumer artifact independently of the pack.
     fn artifact(&self) -> Option<harw_agent_artifact::ArtifactDigest>;
@@ -217,7 +222,7 @@ impl<'a> NativeTurnClaim<'a> {
             || bound.live_job(jobs, token).is_none()
             || owner.current().as_ref() != Some(&bound)
             || Timestamp::now() >= bound.expires_at
-            || !owner.take_advice(jobs)
+            || !owner.take_admitted_product(jobs,&product,&bound)
         {
             return Err(WorkRefusal::Denied);
         }

@@ -249,7 +249,8 @@ impl<'a> HostedTurnOwner<'a> {
         }
         // Spend exactly once only after the actual resource and latest
         // source are admitted. A failed/late load cannot be retried.
-        if !self.work.take_advice() { return Err(WorkRefusal::Denied); }
+        if !self.work.take_command_evidence_advice(product.owner().as_bytes(),product.release().as_bytes(),
+            product.partition().as_bytes(),binding.job_revision.get()) {return Err(WorkRefusal::Denied);}
         let scope=binding.admission.scope();
         let pin=product.package_pin();
         let factory=product.factory();
@@ -337,6 +338,13 @@ impl TurnOwner for HostedTurnOwner<'_> {
     fn take_advice(&self, jobs: &JobStore) -> bool {
         std::ptr::eq(self.jobs, jobs) && self.work.take_advice()
     }
+    fn take_admitted_product(&self,jobs:&JobStore,product:&LinkedWorkProduct,bound:&TurnBinding)->bool {
+        std::ptr::eq(self.jobs,jobs) && self.current().as_ref()==Some(bound)
+            && self.admits_product(product,bound) && self.artifact()==Some(product.owner)
+            && self.work.take_work_advice(product.owner.as_bytes(),product.release.as_bytes(),bound.job_revision.get())
+            && self.current().as_ref()==Some(bound) && self.artifact()==Some(product.owner)
+    }
+
 
     fn admits_product(&self, product: &LinkedWorkProduct, bound: &TurnBinding) -> bool {
         // A history-only request cannot silently spend its single review
