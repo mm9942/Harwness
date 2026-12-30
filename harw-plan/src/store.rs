@@ -137,6 +137,17 @@ pub(crate) fn check_batch_target<'a>(
 /// `Send + Sync` — alle Methoden nehmen `&self` und sichern intern via `RwLock`
 /// oder vergleichbare Mechanismen.
 pub trait PlanStore: Send + Sync {
+    /// Optional anonymous history projection through this exact store.
+    /// No default path reopen, generic history fallback, or authorization.
+    /// The caller must supply an already authorized, still-live selection.
+    /// The callback must not re-enter this store or acquire its mutation lock.
+    #[cfg(unix)]
+    fn observe_local_history(&self,_selection:crate::plan_history_density::PlanHistorySelection<'_>,
+        _limits:crate::plan_history_density::PlanHistoryLimits,_live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanHistoryObservation,crate::plan_history_density::PlanHistoryRefusal> {
+        Err(crate::plan_history_density::PlanHistoryRefusal::Unavailable)
+    }
+
     /// Read a durably committed, digest-pinned revision for review, even after archival.
     /// Ephemeral stores must leave this unsupported.
     /// A historical snapshot cannot authorize work or reconcile later progress.

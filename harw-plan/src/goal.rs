@@ -490,6 +490,17 @@ pub struct GoalEvent {
 /// # Concurrency
 /// `Send + Sync` — Implementierungen müssen thread-sicher sein.
 pub trait GoalStore: Send + Sync {
+    /// Optional anonymous history projection through this exact store.
+    /// No default path reopen, generic history fallback, or authorization.
+    /// The caller must supply an already authorized, still-live selection.
+    /// The callback must not re-enter this store or acquire its mutation lock.
+    #[cfg(unix)]
+    fn observe_local_history(&self,_selection:crate::goal_history_density::GoalHistorySelection<'_>,
+        _limits:crate::goal_history_density::GoalHistoryLimits,_live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalHistoryObservation,crate::goal_history_density::GoalHistoryRefusal> {
+        Err(crate::goal_history_density::GoalHistoryRefusal::Unavailable)
+    }
+
     /// Gibt das aktuelle Goal zurück.
     ///
     /// # Errors

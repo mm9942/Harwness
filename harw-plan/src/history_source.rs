@@ -110,3 +110,32 @@ impl Reader<'_> {
         Ok(result)
     }
 }
+
+/// A root captured while the ordinary persistent store is opened. Existing
+/// path-oriented writers are unchanged. The optional reader never follows
+/// a newly substituted root or repairs an absent mount. The descriptor is
+/// retained for the store lifetime; no history bytes are read here.
+#[derive(Debug)]
+pub(crate) struct HistoryAnchor {
+    path:std::path::PathBuf,
+    root:File,
+}
+impl HistoryAnchor {
+    pub(crate) fn capture(path:&Path)->Option<Self> {
+        if !path.is_absolute() { return None; }
+        let root=File::from(harw_fsutil::open_dir_nofollow(path).ok()?);
+        harw_fsutil::ensure_owned_directory(&root).ok()?;
+        let anchor=Self {path:path.to_path_buf(),root};
+        anchor.current().then_some(anchor)
+    }
+    pub(crate) fn current(&self)->bool {
+        let Ok(current)=harw_fsutil::open_dir_nofollow(&self.path).map(File::from) else {return false;};
+        if harw_fsutil::ensure_owned_directory(&current).is_err()
+            || harw_fsutil::ensure_owned_directory(&self.root).is_err() {return false;}
+        match (self.root.metadata(),current.metadata()) {
+            (Ok(a),Ok(b))=>(a.dev(),a.ino())==(b.dev(),b.ino()),
+            _=>false,
+        }
+    }
+    pub(crate) fn root(&self)->&File {&self.root}
+}

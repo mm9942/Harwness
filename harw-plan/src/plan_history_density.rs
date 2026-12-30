@@ -265,6 +265,36 @@ mod tests {
             snapshot:plan_snapshot_digest(plan).unwrap_or(ContentDigest::of(b"invalid")),meta:PlanMeta::default()}
     }
     #[test]
+    fn original_plan_store_projection_keeps_exact_owner_and_mount()
+        ->Result<(),Box<dyn std::error::Error>> {
+        use crate::tenant_scope::ScopedPlanStore;
+        let temp=tempfile::tempdir()?;
+        let path=temp.path().join("original");
+        let mut config=PlanToolConfig::enabled_defaults();config.persist=true;
+        let store=FilePlanStore::with_config(&path,config.clone())?;
+        let a=TenantId::from_str("fixture-a");
+        let b=TenantId::from_str("fixture-b");
+        store.create_for_tenant(PlanId::new("one"),"synthetic".into(),Some(a.clone()),"human:fixture")?;
+        let plan=store.current()?;
+        let selection=PlanHistorySelection {meta:store.plan_meta(&plan.id)?,..select(&plan)};
+        let own=ScopedPlanStore::new(&store,Some(a));
+        let foreign=ScopedPlanStore::new(&store,Some(b));
+        let erased:&dyn PlanStore=&own;
+        assert!(erased.observe_local_history(selection,LIMITS,&mut ||true).is_ok());
+        assert_eq!(foreign.observe_local_history(selection,LIMITS,&mut ||panic!("foreign scope read")).err(),Some(E::Denied));
+        let nested=ScopedPlanStore::new(&foreign,None);
+        assert_eq!(nested.observe_local_history(selection,LIMITS,&mut ||true).err(),Some(E::Denied));
+        let empty=crate::InMemoryPlanStore::new();
+        assert_eq!(empty.observe_local_history(selection,LIMITS,&mut ||true).err(),Some(E::Unavailable));
+        assert_eq!(erased.observe_local_history(selection,LIMITS,&mut ||false).err(),Some(E::Denied));
+        std::fs::rename(&path,temp.path().join("retired"))?;
+        let replacement=FilePlanStore::with_config(&path,config)?;
+        replacement.create_for_tenant(PlanId::new("one"),"synthetic".into(),plan.tenant.clone(),"human:fixture")?;
+        assert_eq!(erased.observe_local_history(selection,LIMITS,&mut ||true).err(),Some(E::Stale));
+        Ok(())
+    }
+
+    #[test]
     fn actual_wal_current_and_prior_epochs_are_separate()->Result<(),Box<dyn std::error::Error>> {
         let temp=tempfile::tempdir()?;
         let root=File::from(harw_fsutil::open_dir_nofollow(temp.path())?);

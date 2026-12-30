@@ -481,6 +481,8 @@ impl GoalStore for InMemoryGoalStore {
 /// ```
 #[derive(Debug)]
 pub struct FileGoalStore {
+    #[cfg(unix)]
+    history_anchor:Option<crate::history_source::HistoryAnchor>,
     inner: RwLock<FileInner>,
     live_reads: bool,
 }
@@ -690,9 +692,13 @@ impl FileGoalStore {
     }
 
     fn open_inner(root: PathBuf) -> PlanResult<Self> {
+        #[cfg(unix)]
+        let history_anchor=crate::history_source::HistoryAnchor::capture(&root);
         let _lock = Self::read_lock(&root)?;
         let (goal, next_revision, seal) = Self::load(&root)?;
         Ok(Self {
+            #[cfg(unix)]
+            history_anchor:history_anchor.filter(|anchor|anchor.current()),
             live_reads: false,
             inner: RwLock::new(FileInner {
                 goal,
@@ -913,6 +919,23 @@ impl FileGoalStore {
 /// [`apply_goal_action`]; dieser Block verantwortet Persistenz, Reload, Lock,
 /// Revisionsvergabe und Zeitstempel.
 impl GoalStore for FileGoalStore {
+    #[cfg(unix)]
+    fn observe_local_history(&self,selection:crate::goal_history_density::GoalHistorySelection<'_>,
+        limits:crate::goal_history_density::GoalHistoryLimits,live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalHistoryObservation,crate::goal_history_density::GoalHistoryRefusal> {
+        use crate::goal_history_density::GoalHistoryRefusal as E;
+        if !live() { return Err(E::Denied); }
+        let anchor=self.history_anchor.as_ref().ok_or(E::Unavailable)?;
+        if !anchor.current() { return Err(E::Stale); }
+        // The descriptor-bound reader takes the original physical store
+        // lock. Do not call the ordinary current()/history() from inside it.
+        let observed=crate::goal_history_density::observe_goal_history(anchor.root(),selection,limits,
+            ||live() && anchor.current())?;
+        if !anchor.current() { return Err(E::Stale); }
+        if !live() { return Err(E::Denied); }
+        Ok(observed)
+    }
+
     /// Interactive callers read the most recently committed sealed goal.
     fn current(&self) -> PlanResult<Goal> {
         if self.live_reads {

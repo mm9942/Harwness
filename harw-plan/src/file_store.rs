@@ -487,6 +487,8 @@ impl StagedWrite {
 /// }, "orchestrator").unwrap();
 /// ```
 pub struct FilePlanStore {
+    #[cfg(unix)]
+    history_anchor:Option<crate::history_source::HistoryAnchor>,
     inner: RwLock<Inner>,
     config: PlanToolConfig,
     indeterminate: AtomicBool,
@@ -825,6 +827,8 @@ impl FilePlanStore {
     }
 
     fn open_inner(root: PathBuf, config: PlanToolConfig, provision: bool) -> PlanResult<Self> {
+        #[cfg(unix)]
+        let history_anchor=crate::history_source::HistoryAnchor::capture(&root);
         let _lock = Self::lock_root(&root)?;
         let loaded = Self::load(&root)?;
         if provision {
@@ -841,6 +845,8 @@ impl FilePlanStore {
                 .map_err(PlanError::Config)?;
         }
         Ok(Self {
+            #[cfg(unix)]
+            history_anchor:history_anchor.filter(|anchor|anchor.current()),
             inner: RwLock::new(Inner {
                 plans: loaded.plans,
                 active: loaded.active,
@@ -1804,6 +1810,24 @@ impl FilePlanStore {
 }
 
 impl PlanStore for FilePlanStore {
+    #[cfg(unix)]
+    fn observe_local_history(&self,selection:crate::plan_history_density::PlanHistorySelection<'_>,
+        limits:crate::plan_history_density::PlanHistoryLimits,live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanHistoryObservation,crate::plan_history_density::PlanHistoryRefusal> {
+        use crate::plan_history_density::PlanHistoryRefusal as E;
+        if self.indeterminate.load(std::sync::atomic::Ordering::Acquire) { return Err(E::Unavailable); }
+        if !live() { return Err(E::Denied); }
+        let anchor=self.history_anchor.as_ref().ok_or(E::Unavailable)?;
+        if !anchor.current() { return Err(E::Stale); }
+        // The descriptor-bound reader takes the original physical store
+        // lock. Do not call the ordinary current()/history() from inside it.
+        let observed=crate::plan_history_density::observe_plan_history(anchor.root(),selection, &self.config,limits,
+            ||!self.indeterminate.load(std::sync::atomic::Ordering::Acquire) && live() && anchor.current())?;
+        if !anchor.current() { return Err(E::Stale); }
+        if !live() { return Err(E::Denied); }
+        Ok(observed)
+    }
+
     fn admission_snapshot(
         &self,
         admission: &crate::parent_progress::ParentAdmission,

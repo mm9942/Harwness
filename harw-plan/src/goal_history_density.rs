@@ -271,6 +271,39 @@ mod tests {
     }
 
     #[test]
+    fn original_goal_store_projection_does_not_follow_replaced_root_or_foreign_scope()
+        ->Result<(),Box<dyn std::error::Error>> {
+        use crate::tenant_scope::ScopedGoalStore;
+        let temp=tempfile::tempdir()?;
+        let path=temp.path().join("original");
+        let store=FileGoalStore::new(&path)?;
+        let a=TenantId::from_str("fixture-a");
+        let b=TenantId::from_str("fixture-b");
+        store.apply(GoalAction::Set{goal:Goal::draft(GoalId::new("one"),"synthetic".into(),Some(a.clone()))},"human:fixture")?;
+        let goal=store.current()?;
+        let own=ScopedGoalStore::new(&store,Some(a));
+        let foreign=ScopedGoalStore::new(&store,Some(b));
+        let erased:&dyn GoalStore=&own;
+        assert!(erased.observe_local_history(source(&goal),LIMITS,&mut ||true).is_ok());
+        assert_eq!(foreign.observe_local_history(source(&goal),LIMITS,&mut ||panic!("foreign scope read")).err(),Some(E::Denied));
+        let nested=ScopedGoalStore::new(&foreign,None);
+        assert_eq!(nested.observe_local_history(source(&goal),LIMITS,&mut ||true).err(),Some(E::Denied));
+        let empty=crate::InMemoryGoalStore::new();
+        assert_eq!(empty.observe_local_history(source(&goal),LIMITS,&mut ||true).err(),Some(E::Unavailable));
+        assert_eq!(erased.observe_local_history(source(&goal),LIMITS,&mut ||false).err(),Some(E::Denied));
+        // Even a byte-identical copied source is not the original directory.
+        let retired=temp.path().join("retired");
+        std::fs::rename(&path,&retired)?;
+        std::fs::create_dir(&path)?;
+        for entry in std::fs::read_dir(&retired)? {
+            let entry=entry?;
+            std::fs::copy(entry.path(),path.join(entry.file_name()))?;
+        }
+        assert_eq!(erased.observe_local_history(source(&goal),LIMITS,&mut ||true).err(),Some(E::Stale));
+        Ok(())
+    }
+
+    #[test]
     fn actual_goal_events_prior_set_and_uncommitted_tail()->Result<(),Box<dyn std::error::Error>> {
         let temp=tempfile::tempdir()?;
         let root=root(temp.path())?;

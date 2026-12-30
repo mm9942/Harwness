@@ -187,6 +187,19 @@ impl<'a> ScopedPlanStore<'a> {
 }
 
 impl PlanStore for ScopedPlanStore<'_> {
+    #[cfg(unix)]
+    fn observe_local_history(&self,selection:crate::plan_history_density::PlanHistorySelection<'_>,
+        limits:crate::plan_history_density::PlanHistoryLimits,live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanHistoryObservation,crate::plan_history_density::PlanHistoryRefusal> {
+        // Scope is checked before invoking the underlying store. Nested
+        // scopes compose, and the actual reader checks the exact tenant
+        // again inside its physical store lock.
+        if !scope_admits(self.scope.as_ref(),selection.tenant) || !live() {
+            return Err(crate::plan_history_density::PlanHistoryRefusal::Denied);
+        }
+        self.inner.observe_local_history(selection,limits,live)
+    }
+
     fn current(&self) -> PlanResult<Plan> {
         let plan = self.inner.current()?;
         if self.admits(&plan) {
@@ -486,6 +499,19 @@ impl<'a> ScopedGoalStore<'a> {
 }
 
 impl GoalStore for ScopedGoalStore<'_> {
+    #[cfg(unix)]
+    fn observe_local_history(&self,selection:crate::goal_history_density::GoalHistorySelection<'_>,
+        limits:crate::goal_history_density::GoalHistoryLimits,live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalHistoryObservation,crate::goal_history_density::GoalHistoryRefusal> {
+        // Scope is checked before invoking the underlying store. Nested
+        // scopes compose, and the actual reader checks the exact tenant
+        // again inside its physical store lock.
+        if !scope_admits(self.scope.as_ref(),selection.tenant) || !live() {
+            return Err(crate::goal_history_density::GoalHistoryRefusal::Denied);
+        }
+        self.inner.observe_local_history(selection,limits,live)
+    }
+
     fn current(&self) -> PlanResult<Goal> {
         let goal = self.inner.current()?;
         if self.admits(&goal) {
