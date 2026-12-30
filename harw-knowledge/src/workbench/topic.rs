@@ -5,6 +5,13 @@
 //! a schedule, wake time or run. Saving its text cannot settle a hypothesis.
 //! Only an owner review with a reason changes a status. A proposal of the
 //! assistant uses its own entry point and stays beside the status until then.
+//!
+//! The host admits external measurements via ObservedSource. AddEvidence
+//! attaches the owner's interpretation in internal information. The host's
+//! (schedule, run) lookup in settle controls availability only. System
+//! telemetry has no input here. A cognitive suggestion enters via propose
+//! and stays separate from the evidence. Any projection to a model requires
+//! separate admission outside this ledger.
 
 use harw_types::{ContentDigest, WorkId};
 use jiff::Timestamp;
@@ -152,7 +159,8 @@ pub struct Hypothesis {
     /// Previous decisions, newest first.
     pub history: Vec<Decision>,
     pub proposal: Option<Proposal>,
-    /// The basis of a reviewed status changed since that review.
+    /// The evidence context of an owner decision or still-pending suggestion
+    /// changed. This does not identify the source of a survey suggestion.
     pub reopened: bool,
 }
 
@@ -231,7 +239,138 @@ pub struct ResearchTopic {
     receipts: Vec<Receipt>,
 }
 
+/// Owner-local review for one hypothesis ID. References survive statement
+/// edits, so these counts describe attached annotations across versions.
+/// They cannot establish independent sources or verify the current claim.
+/// There is no wire format, authority transfer or automatic disposition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvidenceReview {
+    /// The owner's stances on currently available external measurements.
+    pub supporting: usize,
+    pub opposing: usize,
+    /// Host availability observations never count for either stance.
+    pub withdrawn: usize,
+    pub expired: usize,
+    pub changes: StanceChanges,
+    /// Kept separate from measurements and from one another.
+    pub reviewed_status: Option<HypothesisStatus>,
+    pub suggested_status: Option<HypothesisStatus>,
+    pub reopened: bool,
+}
+
+/// Each schedule contributes once, using its last two attached observations
+/// in measurement order. These are local stance changes, without a claim of
+/// common sampling windows or trends in an underlying numerical quantity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StanceChanges {
+    pub toward_support: usize,
+    pub toward_opposition: usize,
+    pub unchanged: usize,
+    pub unknown: usize,
+}
+
+impl StanceChanges {
+    fn observe(&mut self, rows: &mut [&EvidenceRef]) {
+        rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.observed_at));
+        let [latest, previous, older @ ..] = rows else {
+            self.unknown += 1;
+            return;
+        };
+        // Never bridge a lost observation or break a time tie by insertion
+        // order. Repeated matched content cannot show a fresh change.
+        if latest.state != Availability::Available
+            || previous.state != Availability::Available
+            || latest.observed_at == previous.observed_at
+            || older
+                .first()
+                .is_some_and(|row| row.observed_at == previous.observed_at)
+            || latest.url != previous.url
+            || latest.digest == previous.digest
+        {
+            self.unknown += 1;
+            return;
+        }
+        match (previous.stance, latest.stance) {
+            (Some(Stance::For), Some(Stance::Against)) => self.toward_opposition += 1,
+            (Some(Stance::Against), Some(Stance::For)) => self.toward_support += 1,
+            (Some(_), Some(_)) => self.unchanged += 1,
+            _ => self.unknown += 1,
+        }
+    }
+}
+
+impl EvidenceReview {
+    /// Review signals only. Opposing movements must not cancel in a net score.
+    #[must_use]
+    pub fn conflicting_stances(&self) -> bool {
+        self.supporting > 0 && self.opposing > 0
+    }
+
+    #[must_use]
+    pub fn opposing_changes(&self) -> bool {
+        self.changes.toward_support > 0 && self.changes.toward_opposition > 0
+    }
+}
+
 impl ResearchTopic {
+    /// Read the owner's stored topic. External measurements enter only via
+    /// add_evidence with an owner stance. Settlement gates their availability.
+    /// Survey proposals and owner reviews are displayed separately. Neither
+    /// memory links nor system events enter this tally. No model is invoked.
+    /// Unknown hypotheses and duplicate references yield None. No attached
+    /// evidence for a known hypothesis yields zero counts.
+    #[must_use]
+    pub fn evidence_review(&self, id: &WorkId) -> Option<EvidenceReview> {
+        if self.evidence.len() > MAX_EVIDENCE || self.hypotheses.len() > MAX_HYPOTHESES {
+            return None;
+        }
+        let mut matches = self.hypotheses.iter().filter(|row| &row.id == id);
+        let hypothesis = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let mut review = EvidenceReview {
+            supporting: 0,
+            opposing: 0,
+            withdrawn: 0,
+            expired: 0,
+            changes: StanceChanges::default(),
+            reviewed_status: hypothesis.reviewed().then_some(hypothesis.decision.status),
+            suggested_status: hypothesis.proposal.as_ref().map(|row| row.status),
+            reopened: hypothesis.reopened,
+        };
+        let mut series = std::collections::BTreeMap::<&str, Vec<&EvidenceRef>>::new();
+        for row in self
+            .evidence
+            .iter()
+            .filter(|row| row.hypothesis.as_ref() == Some(id))
+        {
+            let rows = series.entry(row.schedule.as_str()).or_default();
+            if rows.iter().any(|prior| prior.run == row.run) {
+                return None;
+            }
+            rows.push(row);
+            let stance = row.stance?;
+            match row.state {
+                Availability::Withdrawn => review.withdrawn += 1,
+                Availability::Expired => review.expired += 1,
+                Availability::Available => {
+                    if row.url.as_deref()?.is_empty() {
+                        return None;
+                    }
+                    match stance {
+                        Stance::For => review.supporting += 1,
+                        Stance::Against => review.opposing += 1,
+                    }
+                }
+            }
+        }
+        for rows in series.values_mut() {
+            review.changes.observe(rows);
+        }
+        Some(review)
+    }
+
     /// Not yet a valid topic. The first `Save` supplies its text.
     fn empty(id: WorkId, now: Timestamp) -> Self {
         Self {
@@ -317,7 +456,7 @@ impl ResearchTopic {
             if row.statement != text.statement {
                 row.statement = text.statement;
                 row.proposal = None;
-                row.reopened |= row.reviewed();
+                row.reopened = row.reviewed();
             }
             self.hypotheses.push(row);
         }
@@ -374,6 +513,20 @@ impl ResearchTopic {
         let source = source.ok_or(TopicRefusal::Refused(
             "Nur ein gemessener, nicht zurückgezogener Lauf dieses Gerätes ist als Beleg zulässig.",
         ))?;
+        if let (Some(id), Some(side)) = (&hypothesis, stance) {
+            let row = self.hypothesis_mut(id)?;
+            // Only a new, explicitly contrary annotation warrants a fresh
+            // review here. A later owner decision can account for both sides.
+            if row.reviewed()
+                && matches!(
+                    (row.decision.status, side),
+                    (HypothesisStatus::Supported, Stance::Against)
+                        | (HypothesisStatus::Rejected, Stance::For)
+                )
+            {
+                row.reopened = true;
+            }
+        }
         self.evidence.push(EvidenceRef {
             hypothesis,
             stance,
@@ -549,7 +702,18 @@ impl Topics {
             if !valid_work(&update.source_work) {
                 return Err(TopicRefusal::Refused("Ungültiger Arbeitsbeleg."));
             }
-            topic.hypothesis_mut(&update.hypothesis)?.proposal = Some(Proposal {
+            let row = topic.hypothesis_mut(&update.hypothesis)?;
+            // A different survey replaces an unreviewed suggestion. It can
+            // never discharge an outstanding review of an owner decision.
+            if !row.reviewed()
+                && row
+                    .proposal
+                    .as_ref()
+                    .is_some_and(|old| old.source_work != update.source_work)
+            {
+                row.reopened = false;
+            }
+            row.proposal = Some(Proposal {
                 status: update.status,
                 reason: update.reason,
                 source_work: update.source_work,
@@ -684,7 +848,12 @@ impl Topics {
                     row.url = None;
                 }
                 for hypothesis in &mut topic.hypotheses {
-                    if row.hypothesis.as_ref() == Some(&hypothesis.id) && hypothesis.reviewed() {
+                    // A measured run and a survey are different sources,
+                    // even if their work IDs happen to match. Flag changed
+                    // context, retaining both the suggestion and the decision.
+                    if row.hypothesis.as_ref() == Some(&hypothesis.id)
+                        && (hypothesis.reviewed() || hypothesis.proposal.is_some())
+                    {
                         hypothesis.reopened = true;
                     }
                 }
