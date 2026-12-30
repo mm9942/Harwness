@@ -62,7 +62,8 @@ use crate::project_memory::{
 
 mod local_feedback;
 pub use local_feedback::{LocalDreamFeedbackPolicy,LocalDreamFeedbackProduct,LocalDreamFeedbackObserver,
-    DreamFeedbackRequirement,DreamFeedbackJob,DreamJobFeedbackSnapshot};
+    DreamFeedbackRequirement,DreamFeedbackLimits,DreamFeedbackJob,DreamJobFeedbackSnapshot,
+    DreamFeedbackReservation,DreamFeedbackComputeLease,DreamComputeRefusal};
 
 /// Maximale Zahl dauerhafter Datensätze, die ein Traum-Kontext prüft; bei
 /// Überschreitung wird der Scan kontrolliert abgebrochen.

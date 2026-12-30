@@ -525,6 +525,19 @@ impl DreamExecutionFence<'_> {
         Some(contract)
     }
 
+    /// One combined exact read fence for a selected local observer.
+    /// The actual stored admission is immutable inside LedgerJob; avoid
+    /// repeated independent store locks for owner, contract and binding.
+    pub fn checked_observation_for(&self,jobs:&JobStore,contract:harw_types::ContentDigest)
+        ->Option<harw_types::ContentDigest> {
+        let job=self.ledger?;
+        if !std::ptr::eq(job.jobs,jobs)
+            || serde_json::from_value::<harw_types::ContentDigest>(job.admitted.input.get("local_observation")?.clone()).ok()!=Some(contract) {
+            return None;
+        }
+        self.observation_binding()
+    }
+
     /// Host-only job identity commitment. No endpoint lease secret or raw
     /// prompt, diary, transcript or goal text is exposed by this interface.
     pub fn observation_binding(&self)->Option<harw_types::ContentDigest> {
