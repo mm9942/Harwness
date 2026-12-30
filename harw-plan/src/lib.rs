@@ -64,6 +64,10 @@ pub mod goal;
 pub mod goal_store;
 #[cfg(unix)]
 pub mod goal_history_density;
+#[cfg(unix)]
+mod history_source;
+#[cfg(unix)]
+pub mod plan_history_density;
 pub mod graph;
 pub mod ids;
 pub mod memory_store;

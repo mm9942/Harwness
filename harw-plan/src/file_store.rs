@@ -1376,10 +1376,14 @@ impl FilePlanStore {
             .unwrap_or_default();
         let tmp_path = path.with_extension(format!("tmp-{}-{}", std::process::id(), nonce));
         let write_result = (|| -> PlanResult<()> {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut f = options.open(&tmp_path)?;
             f.write_all(content)?;
             f.flush()?;
             f.sync_all()?;
@@ -1432,10 +1436,14 @@ impl FilePlanStore {
             Some(receipt) => crate::file_wal::encode_progress(candidate, events, receipt)?,
             None => crate::file_wal::encode(candidate, events)?,
         };
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
         let original_len = file.metadata()?.len();
         // Job lease is already held by the caller. No job lock is acquired
         // here. This is the final check before the authoritative WAL append.

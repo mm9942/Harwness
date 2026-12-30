@@ -13,29 +13,12 @@
 
 use crate::file_store::{RootLock,seal};
 use crate::goal::{Goal,GoalAction,GoalEvent,GoalId,GoalStatus,apply_goal_action,validate_goal_action};
-use harw_fsutil::{OpenMode,EntryType,ensure_owned_directory,ensure_private_regular,entry_type_at,open_beneath,same_file_at};
+use harw_fsutil::{OpenMode,ensure_owned_directory,open_beneath,same_file_at};
 use harw_types::{ContentDigest,TenantId};
 use serde::Deserialize;
-use std::{collections::{BTreeMap,BTreeSet},fs::File,io::Read,os::{fd::AsFd,unix::fs::MetadataExt},path::Path};
+use std::{collections::{BTreeMap,BTreeSet},fs::File,os::fd::AsFd,path::Path};
 
-const MAX_EVENTS:u16=512;
-const MAX_ENTRIES:u16=2048;
-const MAX_BYTES:u32=64*1024*1024;
-
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct GoalHistoryLimits {
-    pub max_events:u16,
-    pub max_entries:u16,
-    /// Total bytes read, including explicit final readback.
-    pub max_bytes:u32,
-}
-impl GoalHistoryLimits {
-    pub const fn valid(self)->bool {
-        self.max_events>0 && self.max_events<=MAX_EVENTS && self.max_entries>0
-            && self.max_entries<=MAX_ENTRIES && self.max_bytes>0 && self.max_bytes<=MAX_BYTES
-    }
-}
-
+pub use crate::history_source::{HistoryLimits as GoalHistoryLimits,HistoryRefusal as GoalHistoryRefusal};
 /// Exact independently selected current cohort. None is the literal
 /// unscoped owner, never a wildcard for all tenants.
 #[derive(Clone,Copy)]
@@ -48,11 +31,6 @@ pub struct GoalHistorySelection<'a> {
 
 pub fn goal_snapshot_digest(goal:&Goal)->Option<ContentDigest> {
     serde_json::to_vec(goal).ok().map(|bytes|ContentDigest::of(&bytes))
-}
-
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum GoalHistoryRefusal {
-    Denied, Busy, Stale, Missing, Unsealed, UncommittedTail, Inconsistent, Budget, Unavailable,
 }
 
 /// Anonymous numerical observations for only the most recent committed Set
@@ -87,82 +65,8 @@ impl GoalHistoryObservation {
     pub fn features(&self)->&GoalHistoryFeatures { &self.features }
 }
 
-type R<T>=Result<T,GoalHistoryRefusal>;
+use crate::history_source::{Reader,R,private,io_error};
 use GoalHistoryRefusal as E;
-
-struct Reader<'a> {
-    root:&'a File,
-    remaining:u64,
-    live:&'a mut dyn FnMut()->bool,
-}
-fn io_error(error:std::io::Error)->E {
-    match error.kind() {
-        std::io::ErrorKind::NotFound=>E::Missing,
-        std::io::ErrorKind::PermissionDenied=>E::Denied,
-        _=>E::Unavailable,
-    }
-}
-fn private(file:&File)->R<std::fs::Metadata> {
-    ensure_private_regular(file).map_err(|_|E::Denied)?;
-    let meta=file.metadata().map_err(io_error)?;
-    if meta.nlink()!=1 { return Err(E::Denied); }
-    Ok(meta)
-}
-fn same_version(a:&std::fs::Metadata,b:&std::fs::Metadata)->bool {
-    (a.dev(),a.ino(),a.len(),a.mode(),a.uid(),a.nlink(),a.mtime(),a.mtime_nsec(),a.ctime(),a.ctime_nsec())
-        ==(b.dev(),b.ino(),b.len(),b.mode(),b.uid(),b.nlink(),b.mtime(),b.mtime_nsec(),b.ctime(),b.ctime_nsec())
-}
-impl Reader<'_> {
-    fn check(&mut self)->R<()> {
-        if (self.live)() { Ok(()) } else { Err(E::Denied) }
-    }
-    fn read(&mut self,name:&str)->R<Vec<u8>> {
-        self.check()?;
-        let path=Path::new(name);
-        let mut file=open_beneath(self.root.as_fd(),path,OpenMode::read_only()).map_err(io_error)?;
-        let before=private(&file)?;
-        if before.len()>self.remaining { return Err(E::Budget); }
-        let mut bytes=Vec::new();
-        let mut chunk=[0_u8;8192];
-        loop {
-            self.check()?;
-            let width=(self.remaining+1).min(chunk.len() as u64) as usize;
-            let n=file.read(&mut chunk[..width]).map_err(io_error)?;
-            if n==0 { break; }
-            self.remaining=self.remaining.checked_sub(n as u64).ok_or(E::Budget)?;
-            bytes.extend_from_slice(&chunk[..n]);
-        }
-        let after=private(&file)?;
-        if !same_version(&before,&after) || after.len()!=bytes.len() as u64
-            || !same_file_at(self.root.as_fd(),path,&file).map_err(io_error)? {
-            return Err(E::Stale);
-        }
-        self.check()?;
-        Ok(bytes)
-    }
-
-    fn snapshots(&mut self,limit:u16)->R<BTreeSet<u64>> {
-        self.check()?;
-        let mut result=BTreeSet::new();
-        let mut count=0_u16;
-        for entry in rustix::fs::Dir::read_from(self.root.as_fd()).map_err(|e|io_error(e.into()))? {
-            self.check()?;
-            let entry=entry.map_err(|e|io_error(e.into()))?;
-            let raw=entry.file_name().to_bytes();
-            if raw==b"." || raw==b".." { continue; }
-            count=count.checked_add(1).ok_or(E::Budget)?;
-            if count>limit { return Err(E::Budget); }
-            let Ok(name)=std::str::from_utf8(raw) else { continue; };
-            let Some(number)=name.strip_prefix("rev-").and_then(|s|s.strip_suffix(".json")) else { continue; };
-            let revision=number.parse::<u64>().map_err(|_|E::Inconsistent)?;
-            if revision==0 || name!=format!("rev-{revision}.json")
-                || entry_type_at(self.root.as_fd(),Path::new(name)).map_err(io_error)?!=Some(EntryType::File)
-                || !result.insert(revision) { return Err(E::Inconsistent); }
-        }
-        self.check()?;
-        Ok(result)
-    }
-}
 
 struct Frame {
     goal:Goal,
