@@ -59,6 +59,16 @@ LANES = {
         "job_store::tests::checked_direct_driver_admission_refuses_without_publishing_or_reusing_metadata",
         "harw-session-store/src/job_store.rs",
     ),
+    "job-owned-review-wire": (
+        "harw-types", None,
+        "job_owned_review::tests::job_owned_review_rejects_hosted_or_different_attempt_scope_and_product",
+        "harw-types/src/job_owned_review.rs",
+    ),
+    "job-owned-coverage-source": (
+        "harw-ops", None,
+        "work_driver::observations::tests::successor_keeps_only_committed_expectations_without_a_worker_summary",
+        "harw-ops/src/work_driver/observations.rs",
+    ),
     "live-claim-comparison": (
         "harw-session-store", None,
         "job_store::tests::live_claim_comparison_uses_the_locked_exact_row_without_renewal",

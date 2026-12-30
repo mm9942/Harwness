@@ -268,3 +268,25 @@ token; `sealed-wave-comparison` uses real GoalStore evidence attachment
 and a real claimed WorkDriver row, with wrong input, receipts, work ID
 and cancellation negative cases. This does not claim a cross-store
 atomic Goal/Plan transaction.
+
+
+## Independent job-owned review proposal
+
+A durable worker has no authenticated originating UIA turn. The new
+`job_owned_review` vocabulary therefore describes a prospective one-call
+local command-evidence encoding at a selected job revision, exact attempt,
+fence, scope and Goal/Plan revisions, retained-coverage digest, linked
+asset/release/partition and elapsed-time cap. A zero observation count is
+distinct from unknown or fabricated evidence. The retained-coverage
+publisher derives the optional descriptor from its existing validated
+direct-claim projection; legacy coverage is unchanged if the new
+descriptor cannot be represented. Identifiers and lease commitments stay
+on the host side, not in the model tensor. No human witness, approval,
+reservation, model invocation or new tool is installed by the vocabulary.
+The wire fixture rejects hosted, mixed, altered scope/product and stale
+attempt/revision proposals; the actual coverage fixture checks the key
+against real job/journal readback including unavailable receipts. The
+existing deterministic WorkDriver history veto also rechecks the exact
+live row after the source comparison without renewal. Any later job-owned
+model admission must independently authenticate the review and reserve the
+selected product rather than reusing a hosted turn grant.

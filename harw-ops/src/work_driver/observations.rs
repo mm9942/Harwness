@@ -762,9 +762,13 @@ pub fn claimed_retained_expectations(jobs:&JobStore,row:&StoredJob,token:&LeaseT
 pub struct RetainedCommandCoverage {
     digest: ContentDigest,
     input: harw_plan_bridge::native_work_state::command_evidence::CommandEvidenceInput,
+    job_source: Option<harw_types::job_owned_review::JobOwnedReviewSource>,
 }
 impl RetainedCommandCoverage {
     pub fn digest(&self) -> ContentDigest { self.digest }
+    /// Exact descriptor for a separate, prospective job-owned review.
+    /// This does not grant a model call or authenticate an approval.
+    pub fn job_source(&self) -> Option<&harw_types::job_owned_review::JobOwnedReviewSource> { self.job_source.as_ref() }
     pub fn input(&self) -> &harw_plan_bridge::native_work_state::command_evidence::CommandEvidenceInput {
         &self.input
     }
@@ -835,7 +839,23 @@ pub fn claimed_command_coverage(jobs: &JobStore, row: &StoredJob, token: &LeaseT
     })).ok()?;
     let digest = ContentDigest::of(&serde_json::to_vec(&("harw.driver.command-coverage/v1",
         before.digest, &records, &input)).ok()?);
-    Some(RetainedCommandCoverage { digest, input })
+    // An unrepresentable job-owned descriptor must not alter the previous
+    // hosted coverage path. It has no job-owned review source in that case.
+    let job_source = (|| {
+        let source = harw_types::job_owned_review::JobOwnedReviewSource {
+        work: row.job.id.clone(), job_revision: row.revision,
+        attempt: row.job.attempts.checked_add(1)?, epoch: token.epoch,
+        lease_commitment: token.endpoint_commitment(),
+        scope_commitment: ContentDigest::of(&serde_json::to_vec(&(
+            "harw.job-owned-command-scope/v1", jobs.root(), &row.job.id, row.submitted_at,
+            &row.scope, &row.input, &row.job.kind, &row.job.budget, &row.job.retry,
+        )).ok()?),
+        goal_revision: goal.revision, plan_revision: plan.revision.value(),
+        coverage_digest: digest, observations: u16::try_from(records.len()).ok()?,
+        };
+        source.valid().then_some(source)
+    })();
+    Some(RetainedCommandCoverage { digest, input, job_source })
 }
 
 fn project_local(entries: &[DriverObservation], source: &Source, plan: &Plan, start: &GoalPin,
@@ -1037,6 +1057,13 @@ mod tests {
             } else {
                 use harw_plan_bridge::native_work_state::command_evidence::{EvidenceCoverage, EvidenceRelation};
                 let coverage=coverage.ok_or(TestError::Missing("command coverage"))?;
+                let key = coverage.job_source().ok_or(TestError::Missing("job review source"))?;
+                assert!(key.valid());
+                assert_eq!(key.work, work);
+                assert_eq!(key.job_revision, live.revision);
+                assert_eq!(key.lease_commitment, claim.token.endpoint_commitment());
+                assert_eq!(key.coverage_digest, coverage.digest());
+                assert_eq!(key.observations, if exit.is_some() { 1 } else { 0 });
                 let rows=coverage.input().rows();
                 assert_eq!(rows.len(),2);
                 // Even a claimed matching exit without a process receipt is

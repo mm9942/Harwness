@@ -339,7 +339,11 @@ impl Gate {
         if self.observation_source()? != expected { return Err(CHANGED.into()); }
         let (checks, _) = claimed_history(&parent.jobs, &row, &parent.token, goal, plan)
             .ok_or(CHANGED)?;
-        if self.observation_source()? != expected { return Err(CHANGED.into()); }
+        if self.observation_source()? != expected
+            || !parent.jobs.check_live_claim_snapshot(&parent.token, |current| {
+                current == &row && !*parent.control.cancellation().borrow()
+            }).unwrap_or(false)
+        { return Err(CHANGED.into()); }
         Ok(Some(checks))
     }
 }
