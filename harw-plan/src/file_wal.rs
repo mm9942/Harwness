@@ -266,10 +266,30 @@ pub(crate) fn encode_progress(
 /// `base_revision` is the last validated history revision, not the snapshot
 /// revision. Events already covered by a checkpoint are still validated.
 pub(crate) fn read(
-    mut reader: impl BufRead,
+    reader: impl BufRead,
     plan_id: &PlanId,
     base_revision: RevisionId,
 ) -> PlanResult<WalRead> {
+    read_guarded(reader,plan_id,base_revision,||true)
+}
+
+// Interrupt only at cooperative boundaries. A single JSON decode or digest of
+// an already bounded frame is not preemptible; no partial parsed history is
+// returned after withdrawal, even at EOF or after a valid prior transaction.
+// Ordinary store recovery retains the existing read() semantics.
+pub(crate) fn read_guarded(
+    mut reader: impl BufRead,
+    plan_id: &PlanId,
+    base_revision: RevisionId,
+    mut live: impl FnMut()->bool,
+) -> PlanResult<WalRead> {
+    let mut check=|| -> PlanResult<()> {
+        if live() { Ok(()) } else {
+            Err(std::io::Error::new(std::io::ErrorKind::Interrupted,
+                "Plan-WAL observation withdrawn").into())
+        }
+    };
+    check()?;
     let mut result = WalRead {
         events: Vec::new(),
         receipts: Vec::new(),
@@ -282,11 +302,16 @@ pub(crate) fn read(
     loop {
         let mut line = Vec::new();
         loop {
+            check()?;
             let available = reader.fill_buf()?;
+            check()?;
             if available.is_empty() {
                 result.torn_tail = !line.is_empty();
                 return Ok(result);
             }
+            // Cursor::fill_buf may expose the entire remaining WAL. Limit a
+            // scan/copy step just as for an actual buffered file reader.
+            let available=&available[..available.len().min(64*1024)];
             let take = available
                 .iter()
                 .position(|byte| *byte == b'\n')
@@ -296,6 +321,7 @@ pub(crate) fn read(
             }
             line.extend_from_slice(&available[..take]);
             reader.consume(take);
+            check()?;
             if line.last() == Some(&b'\n') {
                 break;
             }
@@ -307,7 +333,9 @@ pub(crate) fn read(
                 .ok_or_else(|| invalid("Plan-WAL byte offset overflow"))?;
             continue;
         }
-        let value: serde_json::Value = serde_json::from_slice(&line)?;
+        let value=serde_json::from_slice::<serde_json::Value>(&line);
+        check()?;
+        let value=value?;
         if value.get("batch").is_some() {
             match value
                 .get("batch")
@@ -315,18 +343,27 @@ pub(crate) fn read(
                 .and_then(serde_json::Value::as_u64)
             {
                 Some(1) => {
-                    let frame: Frame = serde_json::from_slice(&line)?;
+                    let frame=serde_json::from_slice::<Frame>(&line);
+                    check()?;
+                    let frame=frame?;
                     if frame.batch.version != VERSION
                         || frame.batch.plan_id != *plan_id
                         || frame.batch.base_revision != result.last_revision
-                        || frame.digest != digest(&frame.batch)?
                     {
+                        return Err(invalid(
+                            "Invalid Plan-WAL frame identity, version, base or digest",
+                        ));
+                    }
+                    let expected_digest=digest(&frame.batch);
+                    check()?;
+                    if frame.digest != expected_digest? {
                         return Err(invalid(
                             "Invalid Plan-WAL frame identity, version, base or digest",
                         ));
                     }
                     let last = validate_events(&frame.batch.events, plan_id, result.last_revision)?;
                     validate_bootstrap(&frame.batch)?;
+                    check()?;
                     result.last_revision = last;
                     if let Some(bootstrap) = frame.batch.bootstrap {
                         result.bootstrap = Some(bootstrap);
@@ -336,14 +373,20 @@ pub(crate) fn read(
                 Some(2) => {
                     // Deserialize directly from bytes, not Value: duplicate
                     // fields must be rejected rather than silently normalized.
-                    let frame: Frame<ProgressPayload> = serde_json::from_slice(&line)?;
+                    let frame=serde_json::from_slice::<Frame<ProgressPayload>>(&line);
+                    check()?;
+                    let frame=frame?;
                     let payload = frame.batch;
                     if payload.version != 2
                         || payload.plan_id != *plan_id
                         || payload.base_revision != result.last_revision
                         || payload.base_revision.value() == 0
-                        || frame.digest != digest_with_domain(&payload, b"harw-plan-wal:v2\0")?
                     {
+                        return Err(invalid("Invalid progress WAL identity, base or digest"));
+                    }
+                    let expected_digest=digest_with_domain(&payload,b"harw-plan-wal:v2\0");
+                    check()?;
+                    if frame.digest != expected_digest? {
                         return Err(invalid("Invalid progress WAL identity, base or digest"));
                     }
                     let last = validate_events(&payload.events, plan_id, result.last_revision)?;
@@ -354,6 +397,7 @@ pub(crate) fn read(
                     {
                         return Err(invalid("Progress receipt disagrees with WAL transaction"));
                     }
+                    check()?;
                     result.last_revision = last;
                     result.events.extend(payload.events);
                     result.receipts.push(payload.receipt);
@@ -362,11 +406,15 @@ pub(crate) fn read(
             }
         } else {
             // Legacy history intentionally contains one event per line.
-            let event: PlanEvent = serde_json::from_slice(&line)?;
+            let event=serde_json::from_slice::<PlanEvent>(&line);
+            check()?;
+            let event=event?;
             result.last_revision =
                 validate_events(std::slice::from_ref(&event), plan_id, result.last_revision)?;
+            check()?;
             result.events.push(event);
         }
+        check()?;
         result.committed_revisions.push(result.last_revision);
         result.valid_len = result
             .valid_len
@@ -495,6 +543,41 @@ mod tests {
         assert_eq!(parsed.receipts, vec![receipt]);
         assert_eq!(parsed.committed_revisions, vec![plan.revision]);
         assert_eq!(parsed.valid_len, bytes.len() as u64);
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_read_withdrawal_never_returns_prior_or_partial_frames() -> TestResult {
+        let (mut plan,event)=created();
+        let mut bytes=encode(&plan,&[event])?;
+        plan.revision=RevisionId::new(3);
+        let receipt=progress_receipt(&plan);
+        bytes.extend(encode_progress(&plan,&[later(2),later(3)],&receipt)?);
+        let base=RevisionId::new(0);
+        let mut checks=0usize;
+        let result=read_guarded(bytes.as_slice(),&plan.id,base,||{checks+=1;true})?;
+        assert_eq!(result.events.len(),3);
+        assert_eq!(result.receipts,vec![receipt]);
+        assert_eq!(result.committed_revisions,vec![RevisionId::new(1),RevisionId::new(3)]);
+        // Withdraw at every actual gate including the one immediately before
+        // successful EOF. Prior complete frames must never escape as success.
+        for stop in 1..=checks {
+            let mut observed=0usize;
+            let result=read_guarded(bytes.as_slice(),&plan.id,base,||{
+                observed+=1;
+                observed<stop
+            });
+            assert!(matches!(result,Err(PlanError::Io(error)) if error.kind()==std::io::ErrorKind::Interrupted),
+                "withdrawal at gate {stop}");
+            assert_eq!(observed,stop);
+        }
+        // The large uncommitted suffix is scanned in bounded chunks as well.
+        let tail=vec![b' '; 256*1024];
+        let mut cursor=std::io::Cursor::new(tail);
+        let mut checks=0;
+        assert!(matches!(read_guarded(&mut cursor,&plan.id,base,||{checks+=1;checks<6}),
+            Err(PlanError::Io(error)) if error.kind()==std::io::ErrorKind::Interrupted));
+        assert!(cursor.position()>0 && cursor.position()<256*1024);
         Ok(())
     }
 

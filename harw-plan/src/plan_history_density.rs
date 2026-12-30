@@ -114,7 +114,9 @@ fn strict_frames(reader:&mut Reader<'_>,bytes:&[u8],limit:u16)->R<()> {
     for line in bytes[..bytes.len()-1].split(|byte|*byte==b'\n') {
         reader.check()?;
         if line.len()>=file_wal::MAX_RECORD_BYTES { return Err(E::Budget); }
-        let value:serde_json::Value=serde_json::from_slice(line).map_err(|_|E::Inconsistent)?;
+        let value=serde_json::from_slice::<serde_json::Value>(line);
+        reader.check()?;
+        let value=value.map_err(|_|E::Inconsistent)?;
         let batch=value.get("batch").ok_or(E::Unsealed)?;
         let rows=batch.get("events").and_then(serde_json::Value::as_array).ok_or(E::Inconsistent)?;
         if rows.is_empty() { return Err(E::Inconsistent); }
@@ -168,7 +170,11 @@ pub fn observe_plan_history(root:&File,selection:PlanHistorySelection<'_>,config
     let wal_digest=ContentDigest::of(&bytes);
     strict_frames(&mut reader,&bytes,limits.max_events)?;
     reader.check()?;
-    let wal=file_wal::read(Cursor::new(&bytes),selection.id,RevisionId::new(0)).map_err(|_|E::Inconsistent)?;
+    let wal=file_wal::read_guarded(Cursor::new(&bytes),selection.id,RevisionId::new(0),
+        ||reader.check().is_ok()).map_err(|error|match error {
+            crate::PlanError::Io(io) if io.kind()==std::io::ErrorKind::Interrupted=>E::Denied,
+            _=>E::Inconsistent,
+        })?;
     reader.check()?;
     if wal.torn_tail { return Err(E::UncommittedTail); }
     if wal.last_revision!=selection.revision || wal.valid_len!=bytes.len() as u64 { return Err(E::Stale); }
@@ -251,6 +257,7 @@ pub fn observe_plan_history(root:&File,selection:PlanHistorySelection<'_>,config
     let commitment=ContentDigest::of_domain_stream("harw.plan.history-density/v1",|writer|
         serde_json::to_writer(writer,&(selection.snapshot,wal_digest,checkpoint_digest,selection.meta)))
         .map_err(|_|E::Inconsistent)?;
+    reader.check()?;
     Ok(PlanHistoryObservation {source_commitment:commitment,features})
 }
 
@@ -308,6 +315,23 @@ mod tests {
         store.apply(PlanAction::Inspect,"human:fixture")?;
         let plan=store.current()?;
         let selected=observe_plan_history(&root,select(&plan),&config,LIMITS,||true).map_err(|why|format!("{why:?}"))?;
+        // A complete read determines the actual gate count for this source.
+        // Withdrawal at any gate returns no observation, including the
+        // framed parser's new inner checks. No file mutation or repair.
+        let mut gates=0usize;
+        let repeated=observe_plan_history(&root,select(&plan),&config,LIMITS,||{
+            gates+=1;
+            true
+        }).map_err(|why|format!("{why:?}"))?;
+        assert_eq!(repeated.source_commitment(),selected.source_commitment());
+        for stop in 1..=gates {
+            let mut observed=0usize;
+            assert_eq!(observe_plan_history(&root,select(&plan),&config,LIMITS,||{
+                observed+=1;
+                observed<stop
+            }).err(),Some(E::Denied),"withdraw at gate {stop}");
+            assert_eq!(observed,stop);
+        }
         let f=selected.features();
         assert_eq!(f.prior_epoch_count,1);
         assert_eq!(f.prior_epochs.rows,2);
