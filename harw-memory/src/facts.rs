@@ -59,9 +59,9 @@ const FACT_FILE_MODE: u32 = 0o600;
 /// Teilzustand ab (siehe [`FactStore::decay_with_deadline`]).
 pub const DECAY_DEFAULT_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
-/// Ab dieser Zahl Lieferungen ohne eine einzige Nutzung gilt ein Fakt als
-/// wirkungslos: die Verdrängung halbiert seine `confidence` (siehe
-/// [`FactStore::decay_with_deadline`]).
+/// Ab dieser Zahl Lieferungen ohne erkannten Worttreffer wird ein Fakt als
+/// möglicher Review-Kandidat angezeigt. Das ist keine Widerlegung und
+/// ändert nicht automatisch seine gespeicherte Konfidenz.
 pub const FEEDBACK_MIN_DELIVERIES: u64 = 5;
 
 /// Art eines Fakts — steuert laut Design §3/§4 die Ladepriorität
@@ -1112,13 +1112,13 @@ struct UsageEntry {
     /// Zeitpunkt der letzten Nutzung.
     #[serde(with = "time::serde::rfc3339")]
     last_used: OffsetDateTime,
-    /// Wie oft der gelieferte Fakt tatsächlich genutzt wurde (Antwort oder
-    /// Werkzeugaufruf bezog sich auf ihn). Ältere Dateien kennen das Feld
+    /// Wie oft der gelieferte Fakt heuristisch erwähnt wurde.
+    /// Ältere Dateien kennen das Feld
     /// nicht und lesen `0`.
     #[serde(default)]
     used: u64,
-    /// Wie oft eine Korrektur des Nutzers nach der Lieferung auf den Fakt
-    /// zurückging. Ältere Dateien lesen `0`.
+    /// Wie oft eine Korrekturheuristik nach Lieferung auf den Namen passte.
+    /// Ältere Dateien lesen `0`.
     #[serde(default)]
     corrected: u64,
     /// Werkzeugaufrufe nach der Lieferung, die erfolgreich endeten (nur
@@ -1142,7 +1142,8 @@ pub struct Feedback {
 }
 
 impl Feedback {
-    /// Anteil der genutzten Lieferungen (`None` ohne Lieferung).
+    /// Heuristische Erwähnungsquote (`None` ohne Lieferung), keine
+    /// verifizierte Richtigkeit oder Kausalität.
     #[must_use]
     pub fn precision(&self) -> Option<f64> {
         (self.delivered > 0).then(|| {
@@ -2069,8 +2070,8 @@ impl FactStore {
         self.write_usage_map(&map)
     }
 
-    /// Zeichnet auf, dass gelieferte Fakten **genutzt** wurden (Antwort oder
-    /// Werkzeugaufruf bezog sich auf sie). Unbekannte Namen werden wie bei
+    /// Zeichnet einen beobachteten Erwähnungstreffer auf, keinen Beleg der
+    /// tatsächlichen Nutzung. Unbekannte Namen werden wie bei
     /// [`Self::record_usage`] angelegt; `count` (Lieferungen) bleibt unberührt.
     ///
     /// # Errors
@@ -2079,8 +2080,7 @@ impl FactStore {
         self.update_feedback(names, |entry| entry.used = entry.used.saturating_add(1))
     }
 
-    /// Zeichnet auf, dass der Nutzer nach der Lieferung eines Fakts
-    /// korrigiert hat (der Fakt war wahrscheinlich falsch oder veraltet).
+    /// Zeichnet einen Korrekturhinweis nach Lieferung auf, keine Widerlegung.
     ///
     /// # Errors
     /// Wie [`Self::record_usage`].
@@ -2235,25 +2235,19 @@ impl FactStore {
         let usage_map = self.read_usage_map()?;
         // Phase 1: Plan (Fakt, Pfad, Originalbytes), ohne zu schreiben.
         let mut plan: Vec<(Fact, PathBuf, Vec<u8>)> = Vec::new();
-        let mut demoted_by_feedback: Vec<String> = Vec::new();
         for mut fact in facts {
             if Instant::now() >= deadline {
                 return Err(expired());
             }
-            let (count, last_used, used, corrected) = usage_map
+            let (count, last_used) = usage_map
                 .get(&fact.name)
-                .map_or((0, fact.updated, 0, 0), |e| {
-                    (e.count, e.last_used, e.used, e.corrected)
-                });
-            // Rückmeldungsregel: oft geliefert, nie genutzt, oder häufiger
-            // korrigiert als genutzt, dann ist der Fakt wirkungslos oder
-            // schädlich. Ein Zeitfenster braucht es nicht: die Evidenz sind
-            // die Zähler, die danach zurückgesetzt werden.
-            let useless = count >= FEEDBACK_MIN_DELIVERIES && used == 0;
-            let harmful = corrected > 0 && corrected > used;
+                .map_or((0, fact.updated), |e| (e.count, e.last_used));
+            // The configured age-based retention policy remains separate.
+            // A mention, a missing mention or a correction heuristic is
+            // not a verified outcome of this fact revision.
             let unused_for_too_long =
                 count == 0 && (now - last_used).whole_days() >= max_unused_days;
-            if !(useless || harmful || unused_for_too_long) {
+            if !unused_for_too_long {
                 continue;
             }
             let path = self.path_for(&fact.name)?;
@@ -2261,9 +2255,6 @@ impl FactStore {
                 continue;
             };
             fact.confidence *= 0.5;
-            if useless || harmful {
-                demoted_by_feedback.push(fact.name.clone());
-            }
             plan.push((fact, path, original));
         }
         if Instant::now() >= deadline {
@@ -2285,18 +2276,6 @@ impl FactStore {
             if fact.confidence < 0.2 {
                 fallen_below.push(fact.name.clone());
             }
-        }
-        // Die Zähler der per Rückmeldung herabgestuften Fakten zurücksetzen:
-        // die nächste Herabstufung braucht neue Evidenz.
-        if !demoted_by_feedback.is_empty() {
-            let mut map = self.read_usage_map()?;
-            for name in &demoted_by_feedback {
-                if let Some(entry) = map.get_mut(name) {
-                    entry.count = 0;
-                    entry.corrected = 0;
-                }
-            }
-            self.write_usage_map(&map)?;
         }
         self.write_index()?;
         Ok(fallen_below)
@@ -2916,7 +2895,7 @@ mod tests {
     }
 
     #[test]
-    fn decay_demotes_facts_that_are_delivered_often_but_never_used() -> TestResult {
+    fn decay_keeps_facts_with_no_heuristic_mentions() -> TestResult {
         let root = tmp_root("decay-useless");
         let store = FactStore::open(&root, FactScope::Project).map_err(ctx("FactStore::open"))?;
         for name in ["useless", "useful", "fresh"] {
@@ -2944,18 +2923,19 @@ mod tests {
                 .ok_or(TestError::Missing("fact"))?
                 .confidence)
         };
-        assert!((conf("useless")? - 0.4).abs() < 0.01, "demoted by feedback");
+        assert!((conf("useless")? - 0.8).abs() < 0.01, "no demotion from feedback");
         assert!((conf("useful")? - 0.8).abs() < 0.01, "used facts stay");
         assert!((conf("fresh")? - 0.8).abs() < 0.01, "too few deliveries");
-        // The evidence is spent: a second run does not halve again.
+        // Observation counters remain available for independent review.
         store.decay(90, now).map_err(ctx("decay again"))?;
-        assert!((conf("useless")? - 0.4).abs() < 0.01);
+        assert!((conf("useless")? - 0.8).abs() < 0.01);
+        assert_eq!(store.feedback("useless").map(|f| f.delivered), Some(FEEDBACK_MIN_DELIVERIES));
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 
     #[test]
-    fn decay_demotes_facts_corrected_more_often_than_used() -> TestResult {
+    fn decay_does_not_demote_from_correction_heuristics() -> TestResult {
         let root = tmp_root("decay-corrected");
         let store = FactStore::open(&root, FactScope::Project).map_err(ctx("FactStore::open"))?;
         store.write(&sample_fact("wrong")).map_err(ctx("write"))?;
@@ -2972,7 +2952,8 @@ mod tests {
             .read("wrong")
             .map_err(ctx("read"))?
             .ok_or(TestError::Missing("wrong"))?;
-        assert!((fact.confidence - 0.4).abs() < 0.01);
+        assert!((fact.confidence - 0.8).abs() < 0.01);
+        assert_eq!(store.feedback("wrong").map(|f| f.corrected), Some(1));
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }

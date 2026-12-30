@@ -1028,6 +1028,9 @@ fn run_consolidation(
         if should_run_daily_decay(memories_root, now)? {
             fact_store.decay(max_unused_days, now)?;
             crate::fact_outcomes::run_outcome_cycle(&fact_store, memories_root, now);
+            if let Err(error) = crate::fact_signals::write_feedback_review(&fact_store, memories_root, now) {
+                tracing::warn!(%error, "memory: feedback review snapshot failed");
+            }
             fact_store.write_index()?;
             write_last_consolidation_marker(memories_root, now)?;
         }
@@ -1082,22 +1085,17 @@ fn run_consolidation(
     }
 
     let mut report = apply_plan(&fact_store, &plan)?;
-    // X5: entgegengesetzte Rückmeldung zum selben Thema als Konflikt-Hinweis.
-    if let Ok(after) = fact_store.list() {
-        let hints =
-            crate::fact_signals::conflicts_from_feedback(&after, &fact_store.feedback_all());
-        if !hints.is_empty()
-            && let Err(err) = write_conflicts(memories_root, &hints, now)
-        {
-            tracing::warn!(error = %err, "memory: rückmeldungs-widersprüche nicht geschrieben");
-        }
+    // Name-based feedback is a separate, unverified review snapshot.
+    // Do not feed usage/mention/correction counts into the contradiction log.
+    if let Err(error) = crate::fact_signals::write_feedback_review(&fact_store, memories_root, now) {
+        tracing::warn!(%error, "memory: feedback review snapshot failed");
     }
     report.merged += dedupe.merged;
     report.written += dedupe.written;
     report.deleted += dedupe.deleted;
     report.conflicts += dedupe.conflicts;
-    // Outcome-Zyklus vor dem Verfall: bestätigte Fakten gewinnen Konfidenz, bevor
-    // der Verfall zählt; der Verfall demotet widerlegte.
+    // Review-Zyklus und zeitbasierte Wartung sind getrennt. Rückmeldung
+    // erzeugt hier keine Wahrheitsverdikte und keine Konfidenzänderung.
     crate::fact_outcomes::run_outcome_cycle(&fact_store, memories_root, now);
     fact_store.decay(max_unused_days, now)?;
     fact_store.write_index()?;

@@ -4182,12 +4182,13 @@ fn print_memory_precision_check(home: &Path) {
         "WARN"
     };
     let verdicts = harw_memory::fact_outcomes::verdict_stats(&dir);
+    let legacy = harw_memory::fact_outcomes::legacy_heuristic_verdict_stats(&dir);
     println!(
-        "check memory.precision: {label} — {}; Outcomes {} bestätigt / {} widerlegt / {} offen",
+        "check memory.precision: {label} — {}; {} abgeschlossene Reviews ohne geprüften Outcome; historische Heuristik {} positiv / {} negativ (unverifiziert)",
         report.summary(),
-        verdicts.confirmed,
-        verdicts.refuted,
-        verdicts.inconclusive
+        verdicts.inconclusive,
+        legacy.confirmed,
+        legacy.refuted
     );
 }
 

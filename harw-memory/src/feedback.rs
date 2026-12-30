@@ -11,8 +11,9 @@
 //!   ([`crate::learning::score_correction`]) und dabei einen gelieferten Fakt
 //!   aufgreift.
 //!
-//! Die Zähler speisen die Verdrängung (`FactStore::decay`): oft geliefert und
-//! nie genutzt, oder öfter korrigiert als genutzt, halbiert die Konfidenz.
+//! Die Zähler speisen nur die beobachtende Review-Diagnostik. Weder
+//! Worttreffer noch fehlende Worttreffer oder Korrekturheuristiken ändern
+//! die Fakten-Konfidenz automatisch.
 //!
 //! # Grenzen
 //! Die Erkennung ist eine **Heuristik** über Stichwörter, kein Verständnis:
@@ -231,7 +232,7 @@ impl FeedbackTracker {
     }
 }
 
-/// Präzisionsbericht über die Rückmeldung eines Fakten-Speichers
+/// Heuristischer Diagnosebericht über die Rückmeldung eines Fakten-Speichers
 /// (`harw doctor`, `/memory stats`). Nur Zähler und Namen, kein Inhalt.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FeedbackReport {
@@ -243,7 +244,7 @@ pub struct FeedbackReport {
     pub used: u64,
     /// Summe der Korrekturen.
     pub corrected: u64,
-    /// Fakten, die oft geliefert und nie genutzt wurden (Kandidaten für Verfall).
+    /// Fakten, die oft geliefert und nie genutzt wurden (unverifizierte Review-Kandidaten).
     pub useless: Vec<String>,
     /// Werkzeugaufrufe nach Lieferung: erfolgreich.
     pub outcome_ok: u64,
@@ -252,7 +253,7 @@ pub struct FeedbackReport {
 }
 
 impl FeedbackReport {
-    /// Gesamtpräzision `used / delivered` (`None` ohne Lieferung).
+    /// Heuristische Erwähnungsquote `used / delivered` (`None` ohne Lieferung).
     #[must_use]
     pub fn precision(&self) -> Option<f64> {
         crate::facts::Feedback {
@@ -270,7 +271,7 @@ impl FeedbackReport {
             .precision()
             .map_or_else(|| "n/a".to_owned(), |p| format!("{:.0}%", p * 100.0));
         format!(
-            "{} Fakten geliefert, Präzision {precision} (genutzt {}/{}), {} Korrekturen, {} ungenutzt, Werkzeuge danach {} ok / {} fehlgeschlagen",
+            "{} Fakten geliefert, heuristische Erwähnungsquote {precision} ({}/{}), {} Korrekturhinweise, {} ohne Treffer, Werkzeugresultate danach {} ok / {} Fehler (keine Kausalitätsaussage)",
             self.facts,
             self.used,
             self.delivered,
@@ -282,7 +283,7 @@ impl FeedbackReport {
     }
 }
 
-/// Baut den Präzisionsbericht eines Fakten-Speichers.
+/// Baut den heuristischen Diagnosebericht eines Fakten-Speichers.
 #[must_use]
 pub fn report(store: &FactStore) -> FeedbackReport {
     let mut report = FeedbackReport::default();
