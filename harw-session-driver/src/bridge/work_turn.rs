@@ -2,10 +2,18 @@
 //! runtime are weak references so an old control cannot retain its authority.
 use super::*;
 use harw_core::session::{PendingApproval, TurnHandle};
-use harw_core::turn_loop::work_turn::WorkTurn;
+use harw_core::turn_loop::work_turn::{WorkTurn,HostedWorkVisitor};
 use harw_types::PermissionTier;
 
 impl CoreTurnDriver {
+    /// Local host composition only. No visitor in the default driver.
+    /// Use weak references to the driver/runtime to avoid keeping old
+    /// controls or permissions alive through a reference cycle.
+    #[must_use]
+    pub fn with_hosted_work_visitor(mut self,visitor:Arc<HostedWorkVisitor>)->Self {
+        self.hosted_work_visitor=Some(visitor);
+        self
+    }
     pub(super) fn work_origin(
         &self,
         input: &TurnInput,
@@ -34,7 +42,7 @@ impl CoreTurnDriver {
                 }
                 Some(decision)
             }),
-        )))
+        ).with_visitor(self.hosted_work_visitor.clone())))
     }
 
     /// Re-read on every use. No store reads while holding the control table.

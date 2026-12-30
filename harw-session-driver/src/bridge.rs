@@ -509,6 +509,7 @@ pub struct CoreTurnDriver {
     command_evidence: Option<command_evidence::Pool>,
     goal_history:Option<local_history::Pool>,
     plan_history:Option<local_history::Pool>,
+    hosted_work_visitor:Option<Arc<harw_core::turn_loop::work_turn::HostedWorkVisitor>>,
 }
 
 impl std::fmt::Debug for CoreTurnDriver {
@@ -559,6 +560,7 @@ impl CoreTurnDriver {
             command_evidence: None,
             goal_history:None,
             plan_history:None,
+            hosted_work_visitor:None,
         })
     }
 

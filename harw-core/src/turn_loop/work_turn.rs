@@ -17,12 +17,24 @@ use std::{
 type Verify =
     dyn Fn(&PendingApproval, &TurnId, &Principal) -> Option<ApprovalResolutionRecord> + Send + Sync;
 
+/// Explicit trusted in-process host visitor, borrowed only on the originating
+/// Core turn after its successful enqueue result was durably persisted.
+/// It is not a job claim, permission, model invocation or subscription.
+/// A visitor must not wait for a claim, re-enter the session slot, spawn a
+/// borrowed turn, or hold the foreground turn beyond its own local budget.
+/// A missing ready claim is a normal omission, not a reason to poll here.
+pub type HostedWorkVisitor =
+    dyn Fn(&AgentSession,&TurnHandle)+Send+Sync;
+
+
 /// The host supplies a live check against its own execution and approval records.
 pub struct WorkTurn {
     generation: NonZeroU64,
     verify: Box<Verify>,
     enqueue: OnceLock<Enqueue>,
     bound: OnceLock<()>,
+    visitor:Option<Arc<HostedWorkVisitor>>,
+    visited:OnceLock<()>,
 }
 
 #[derive(Clone)]
@@ -93,7 +105,17 @@ impl WorkTurn {
             verify,
             enqueue: OnceLock::new(),
             bound: OnceLock::new(),
+            visitor:None,
+            visited:OnceLock::new(),
         }
+    }
+
+    /// Only the embedding host installs a visitor before this WorkTurn is
+    /// mounted. Default construction and all existing callers remain inert.
+    #[must_use]
+    pub fn with_visitor(mut self,visitor:Option<Arc<HostedWorkVisitor>>)->Self {
+        self.visitor=visitor;
+        self
     }
 
     /// Legacy work-only token. Encoder reviews cannot be spent by this
@@ -185,6 +207,35 @@ impl WorkTurn {
             e.origin.pending.timeout_at,
         ))
     }
+}
+
+/// The actual Core success path is the only caller. The Slot may be locked
+/// by the running/resumed turn, so borrowing the original session here is
+/// essential: an external lookup would either deadlock or reconstruct a
+/// different turn. No history/advice source is read by this hook itself.
+pub(super) fn visit_after_enqueue(session:&AgentSession,handle:&TurnHandle,
+    control:&TurnControl,pending:&PendingApproval)->bool {
+    let Some(work)=control.current_work(session,handle) else {return false;};
+    let Some(visitor)=work.visitor.as_ref() else {return false;};
+    let Some(enqueue)=work.enqueue.get() else {return false;};
+    let original=&enqueue.origin.pending;
+    if original.call.id!=pending.call.id || original.call.name!=pending.call.name
+        || original.call.arguments!=pending.call.arguments || original.request!=pending.request
+        || original.actor!=pending.actor || original.requested_at!=pending.requested_at
+        || original.timeout_at!=pending.timeout_at || pending.call.name.as_str()!="work_driver.enqueue" {
+        return false;
+    }
+    if work.visited.set(()).is_err() {return false;}
+    let current=||control.current_work(session,handle).is_some_and(|now|Arc::ptr_eq(&now,&work));
+    if !current() {return false;}
+    // An optional host observation must not change the durable tool result.
+    // Panic isolation is not a forced stop; all native work still needs its
+    // own cooperative cancellation, deadline and physical reservation.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(||visitor(session,handle))).is_err() {
+        tracing::warn!("optional hosted work visitor panicked");
+        return false;
+    }
+    current()
 }
 
 impl Origin {
@@ -390,10 +441,23 @@ mod tests {
             };
             let available = Arc::new(AtomicBool::new(true));
             let verifies = available.clone();
+            let visits=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let expected_session=session.id().clone();
+            let expected_turn=handle.turn_id.clone();
+            let visitor:Arc<HostedWorkVisitor>=Arc::new({
+                let visits=Arc::clone(&visits);
+                move |session,handle| {
+                    assert_eq!(session.id(),&expected_session);
+                    assert_eq!(handle.turn_id,expected_turn);
+                    assert_eq!(session.active_turn_control().and_then(|control|control.current_work(session,handle))
+                        .and_then(|work|work.observation::<u32>().map(|v|*v.0)),Some(2));
+                    visits.fetch_add(1,Ordering::AcqRel);
+                }
+            });
             let work = Arc::new(WorkTurn::new(
                 NonZeroU64::MIN,
                 Box::new(move |_, _, _| verifies.load(Ordering::Acquire).then(|| decision.clone())),
-            ));
+            ).with_visitor(Some(visitor)));
             let control = TurnControl::new().with_work_turn(Some(work));
             control.start();
             session.set_active_turn_control(control.clone());
@@ -412,6 +476,8 @@ mod tests {
             let read = || control.current_work(&session, &handle);
             note(1);
             assert!(read().is_none());
+            assert!(!visit_after_enqueue(&session,&handle,&control,&pending));
+            assert_eq!(visits.load(Ordering::Acquire),0);
             approved(&session, &handle, &pending, async {
                 note(2);
                 note(3);
@@ -422,6 +488,15 @@ mod tests {
             assert_eq!(captured.operator_review().is_some(), history);
             assert_eq!(captured.operator_review().and_then(|v|v.get("purpose")).and_then(|v|v.as_str()),purpose);
             assert_eq!(captured.plain_enqueue_review(), !history);
+            let mut unrelated=pending.clone();
+            unrelated.call.id=ToolCallId::new();
+            assert!(!visit_after_enqueue(&session,&handle,&control,&unrelated));
+            available.store(false,Ordering::Release);
+            assert!(!visit_after_enqueue(&session,&handle,&control,&pending));
+            available.store(true,Ordering::Release);
+            assert!(visit_after_enqueue(&session,&handle,&control,&pending));
+            assert!(!visit_after_enqueue(&session,&handle,&control,&pending));
+            assert_eq!(visits.load(Ordering::Acquire),1);
             // Intermittent approval read failure is not omission. Even an
             // already captured observation cannot silently switch purposes.
             available.store(false, Ordering::Release);

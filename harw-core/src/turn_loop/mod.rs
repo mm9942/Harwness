@@ -4228,6 +4228,8 @@ async fn resume_after_approval_with_store(
                         .await;
                     }
                     let (result_value, result_duration_ms, result_placement) = result;
+                    let work_enqueue_succeeded=pending.call.name.as_str()=="work_driver.enqueue"
+                        && result_value.is_success();
                     emit(
                         session,
                         TurnEvent::ToolCallCompleted {
@@ -4251,6 +4253,12 @@ async fn resume_after_approval_with_store(
                         result_duration_ms,
                     );
                     persist_last(session, store).await?;
+                    // Explicit optional original-turn host seam. The durable
+                    // tool result is fixed; a missing/revoked visitor never
+                    // changes it or waits for a new job claim.
+                    if work_enqueue_succeeded {
+                        work_turn::visit_after_enqueue(session,&handle,&control,&pending);
+                    }
                     discovery::record_exploration(
                         session, &pending.call, observed, result_placement.as_ref(), explorer_offer.as_ref(),
                     );
