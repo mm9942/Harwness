@@ -94,6 +94,16 @@ LANES = {
         "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt",
         "harw-types/src/job_owned_review.rs",
     ),
+    "goal-plan-history-sentinel": (
+        "harw-plan", None,
+        "history_source::tests::source_growth_cannot_read_past_remaining_allowance",
+        "harw-plan/src/history_source.rs",
+    ),
+    "attempt-history-sentinel": (
+        "harw-job-store", None,
+        "attempt_observation::tests::source_growth_charges_sentinel_inside_total_allowance",
+        "harw-job-store/src/attempt_observation.rs",
+    ),
     "bounded-job-policy": (
         "harw-session-store", None,
         "job_store::tests::bounded_job_policy_owns_one_source_budget_across_selection_and_readback",

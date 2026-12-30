@@ -100,17 +100,21 @@ impl Reader<'_> {
             Err(error)=>return Err(io_error(error)),
         };
         let before=private(&file)?;
-        let mut file_remaining=self.remaining.min(u64::from(limit));
-        if before.len()>file_remaining { return Err(E::Budget); }
+        let mut file_remaining=u64::from(limit);
+        if before.len()>file_remaining || before.len()>=self.remaining { return Err(E::Budget); }
         let mut bytes=Vec::new();
         let mut chunk=[0_u8;8192];
         loop {
             self.check()?;
-            let width=(file_remaining+1).min(chunk.len() as u64) as usize;
+            // The per-file growth sentinel is permitted only from the
+            // remaining aggregate allowance, and is charged even if the
+            // per-file check then refuses the document.
+            let width=self.remaining.min(file_remaining+1).min(chunk.len() as u64) as usize;
+            if width==0{return Err(E::Budget);}
             let n=file.read(&mut chunk[..width]).map_err(io_error)?;
-            if n==0 { break; }
-            file_remaining=file_remaining.checked_sub(n as u64).ok_or(E::Budget)?;
             self.remaining=self.remaining.checked_sub(n as u64).ok_or(E::Budget)?;
+            if n==0 {break;}
+            file_remaining=file_remaining.checked_sub(n as u64).ok_or(E::Budget)?;
             bytes.extend_from_slice(&chunk[..n]);
         }
         let after=private(&file)?;
@@ -230,5 +234,39 @@ impl FsJobRecordStore {
         }
         reader.check()?;
         Ok(projected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::OpenOptions,io::Write,os::unix::fs::OpenOptionsExt,cell::Cell};
+    #[test]
+    fn source_growth_charges_sentinel_inside_total_allowance()->crate::test_support::TestResult{
+        let temp=tempfile::tempdir()?;
+        let path=temp.path().join("payload");
+        let root=File::from(harw_fsutil::open_dir_nofollow(temp.path())?);
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(b"abc")?;
+        let mut live=||true;
+        let mut exact=Reader{remaining:3,live:&mut live};
+        assert_eq!(exact.read(&root,"payload",3),Err(E::Budget));
+        assert_eq!(exact.remaining,3);
+        let mut one_more=Reader{remaining:4,live:&mut live};
+        assert_eq!(one_more.read(&root,"payload",3),Ok(Some(b"abc".to_vec())));
+        assert_eq!(one_more.remaining,1);
+        for (total,per_file,remaining) in [(5,3,1),(4,64,0)]{
+            OpenOptions::new().write(true).truncate(true).open(&path)?.write_all(b"abc")?;
+            let calls=Cell::new(0);
+            let mut grow=||{
+                calls.set(calls.get()+1);
+                calls.get()!=3 || OpenOptions::new().append(true).open(&path)
+                    .and_then(|mut file|file.write_all(b"de")).is_ok()
+            };
+            let mut reader=Reader{remaining:total,live:&mut grow};
+            assert_eq!(reader.read(&root,"payload",per_file),Err(E::Budget));
+            assert_eq!(reader.remaining,remaining);
+            assert_eq!(std::fs::metadata(&path)?.len(),5);
+        }
+        Ok(())
     }
 }

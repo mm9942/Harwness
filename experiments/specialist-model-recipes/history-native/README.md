@@ -451,3 +451,14 @@ descriptive source is identical. Successful final readback yields a
 different RecheckedBoundedCommandReview type, not a model-quality verdict.
 External cancellation is checked alongside owner lifetime during reservation,
 policy rows, coverage, selection, and final readback.
+
+### Legacy history source sentinel ceiling
+
+`goal-plan-history-sentinel` and `attempt-history-sentinel` exercise the
+actual bounded history reader with a growing private document changed
+between payload reads. All read widths, including the EOF/growth probe,
+are inside the aggregate allowance. The per-attempt limit charges its
+growth sentinel before refusing it; no hidden extra byte or refund at the
+limit. A file exactly at the total cap is refused before payload I/O
+because a final EOF probe cannot fit. These are still separate historical
+reader budgets, not the new unified policy source allowance.

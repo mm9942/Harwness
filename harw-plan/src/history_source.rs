@@ -64,15 +64,18 @@ impl Reader<'_> {
         let path=Path::new(name);
         let mut file=open_beneath(root.as_fd(),path,OpenMode::read_only()).map_err(io_error)?;
         let before=private(&file)?;
-        if before.len()>self.remaining { return Err(E::Budget); }
+        // The EOF probe itself must fit the remaining total allowance.
+        // A growing document must never cause a read beyond that ceiling.
+        if before.len()>=self.remaining { return Err(E::Budget); }
         let mut bytes=Vec::new();
         let mut chunk=[0_u8;8192];
         loop {
             self.check()?;
-            let width=(self.remaining+1).min(chunk.len() as u64) as usize;
+            let width=self.remaining.min(chunk.len() as u64) as usize;
+            if width==0{return Err(E::Budget);}
             let n=file.read(&mut chunk[..width]).map_err(io_error)?;
-            if n==0 { break; }
             self.remaining=self.remaining.checked_sub(n as u64).ok_or(E::Budget)?;
+            if n==0 { break; }
             bytes.extend_from_slice(&chunk[..n]);
         }
         let after=private(&file)?;
@@ -138,4 +141,38 @@ impl HistoryAnchor {
         }
     }
     pub(crate) fn root(&self)->&File {&self.root}
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::{fs::OpenOptions,io::Write,os::unix::fs::OpenOptionsExt,cell::Cell};
+    #[test]
+    fn source_growth_cannot_read_past_remaining_allowance()->crate::test_support::TestResult{
+        let temp=tempfile::tempdir()?;
+        let path=temp.path().join("payload");
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(b"abc")?;
+        let root=File::from(harw_fsutil::open_dir_nofollow(temp.path())?);
+        let mut live=||true;
+        let mut exact=Reader{root:&root,remaining:3,live:&mut live};
+        assert_eq!(exact.read("payload"),Err(E::Budget));
+        assert_eq!(exact.remaining,3);
+        let mut one_more=Reader{root:&root,remaining:4,live:&mut live};
+        assert_eq!(one_more.read("payload"),Ok(b"abc".to_vec()));
+        assert_eq!(one_more.remaining,1);
+        // Initial size fits. Grow after the first real read, at the
+        // live gate before the next syscall. Exactly one further byte
+        // fits; the second growth byte must not be read.
+        let calls=Cell::new(0);
+        let mut grow=||{
+            calls.set(calls.get()+1);
+            calls.get()!=3 || OpenOptions::new().append(true).open(&path)
+                .and_then(|mut file|file.write_all(b"de")).is_ok()
+        };
+        let mut reader=Reader{root:&root,remaining:4,live:&mut grow};
+        assert_eq!(reader.read("payload"),Err(E::Budget));
+        assert_eq!(reader.remaining,0);
+        assert_eq!(std::fs::metadata(&path)?.len(),5);
+        Ok(())
+    }
 }

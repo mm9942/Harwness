@@ -154,6 +154,16 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_history_sentinel_is_inside_physical_read_ceiling(self):
+        for lane,package,name in [
+            ("goal-plan-history-sentinel","harw-plan","history_source::tests::source_growth_cannot_read_past_remaining_allowance"),
+            ("attempt-history-sentinel","harw-job-store","attempt_observation::tests::source_growth_charges_sentinel_inside_total_allowance"),
+        ]:
+            self.assertEqual(command_for(lane, True), [
+                "cargo", "test", "--locked", "--offline", "-p", package, "--lib",
+                name, "--", "--exact",
+            ])
+
     def test_bounded_job_policy_spends_before_actual_source_and_rejects_replaced_budget(self):
         self.assertEqual(command_for("bounded-job-policy", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",
