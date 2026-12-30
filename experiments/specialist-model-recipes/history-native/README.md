@@ -871,3 +871,20 @@ train an unrepresentable attribution target. Host receipts retain actual
 attribution; any joint feature has to be separately versioned. Compare
 future learned ranking against a mask-only baseline on held-out examples
 with identical eligible inspection kinds.
+
+### Move-only cognitive follow-up custody
+
+The explicitly approved two-stage policy owns one separate cognitive
+allowance. Only after the actual source-accounted bounded encoder
+reservation finishes its selected exact readback can it move this
+allowance into a non-cloneable prepared continuation for the exact
+descriptor, approval, junction and paired payload commitments. Legacy
+encoder-only or pre-readback requests are refused. The continuation is
+charged once, consumed once, checks the original physical issuer/current
+row, and narrows its own wall ceiling to the original policy/lease/job.
+The separate reservation exposes cooperative abort and exact final
+control readback; it has no source or job mutation API. A real linked
+cognitive owner must still check payload, product, pool and scoped
+consumer before using it. The original encoder-only physical mount
+still refuses combined policies until that explicit owner exists.
+Fixture expands the existing real bounded source job test, no model run.

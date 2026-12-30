@@ -94,6 +94,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_command_cognition_followup_custody(self):
+        self.assertEqual(command_for("command-cognition-custody", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",
+            "job_store::tests::bounded_job_policy_owns_one_source_budget_across_selection_and_readback",
+            "--", "--exact",
+        ])
+
     def test_command_cognition_followup_declaration(self):
         self.assertEqual(command_for("command-cognition-followup", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-types", "--lib",

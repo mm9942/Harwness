@@ -3,7 +3,7 @@
 //! The actual host must present the exact pending notice on an authenticated
 //! ingress, reserve a verified linked product and enforce source-read limits.
 use super::*;
-use harw_types::job_owned_review::{JobOwnedReview, JobOwnedReviewPolicy, JobOwnedReviewSource};
+use harw_types::job_owned_review::{JobOwnedReview, JobOwnedReviewPolicy, JobOwnedReviewSource, JobOwnedCognitionRequest};
 use harw_types::{ItemId, ReviewDecision};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Weak;
@@ -40,6 +40,7 @@ fn authenticated_local_tui(principal:&Principal)->bool{
         && principal.tier()>=PermissionTier::Operator && !principal.id().trim().is_empty()
 }
 
+#[derive(Clone)]
 struct Binding {
     store: Weak<JobStore>,
     source:Weak<RecordStore<StoredJob>>,
@@ -269,7 +270,7 @@ impl PendingJobOwnedPolicy {
         let remaining_calls=self.binding.policy.max_calls;
         let remaining_millis=self.binding.policy.max_total_millis;
         Ok(ApprovedJobOwnedPolicy{binding:self.binding,review_digest:self.digest,
-            remaining_calls,remaining_millis,revoked:Arc::new(AtomicBool::new(false))})
+            remaining_calls,remaining_millis,cognition_taken:false,revoked:Arc::new(AtomicBool::new(false))})
     }
 }
 
@@ -281,6 +282,7 @@ pub struct ApprovedJobOwnedPolicy {
     review_digest: ContentDigest,
     remaining_calls: u16,
     remaining_millis: u32,
+    cognition_taken: bool,
     revoked: Arc<AtomicBool>,
 }
 
@@ -298,6 +300,7 @@ impl ApprovedJobOwnedPolicy {
         JobOwnedPolicyRevocation(Arc::downgrade(&self.revoked))
     }
     pub fn remaining(&self)->(u16,u32) { (self.remaining_calls,self.remaining_millis) }
+    pub fn cognition_remaining(&self)->bool { self.binding.policy.cognition_followup.is_some() && !self.cognition_taken && !self.revoked.load(Ordering::Acquire) }
 
     /// Descriptive exact-owner check before consuming a pool slot or budget.
     /// Full row and physical source readback remain mandatory on reservation.
@@ -375,6 +378,99 @@ impl ApprovedJobOwnedPolicy {
             first_observed:false,attempted:false,selected:None,readback_observed:false,finished:false,
             probe_live:Arc::new(AtomicBool::new(true))})
     }
+}
+
+/// A consumed, move-only follow-up allowance, obtained only after the
+/// exact bounded encoder readback and an explicitly approved second
+/// stage. No source scanning or model authority. The linked cognitive
+/// owner must compare its actual paired payload and reserve a real slot
+/// before consuming this allowance for execution.
+#[cfg(unix)]
+#[must_use]
+pub struct PreparedCognitionFollowup {
+    binding:Binding,
+    revoked:Arc<AtomicBool>,
+    request:JobOwnedCognitionRequest,
+}
+
+#[cfg(unix)]
+fn cognition_current(binding:&Binding,revoked:&AtomicBool,request:&JobOwnedCognitionRequest,
+    jobs:&JobStore,issued:&IssuedWorkerClaim,external:&mut dyn FnMut()->bool)->R<StoredJob>{
+    if revoked.load(Ordering::Acquire) || !external(){return Err(E::Revoked);}
+    if !binding.matches_issued(jobs,issued){return Err(E::ForeignOwner);}
+    let row=binding.check(jobs)?;
+    if row.revision!=request.encoder_review.source.job_revision
+        || binding.original.token.endpoint_commitment()!=request.encoder_review.source.lease_commitment{
+        return Err(E::ClaimChanged);
+    }
+    if revoked.load(Ordering::Acquire) || !external(){return Err(E::Revoked);}
+    Ok(row)
+}
+
+#[cfg(unix)]
+impl PreparedCognitionFollowup{
+    pub fn request(&self)->&JobOwnedCognitionRequest{&self.request}
+
+    /// Consume the one already charged follow-up; no retry on failed
+    /// control check. The ceiling narrows to the current job/lease wall,
+    /// never extends the original pipeline expiry.
+    pub fn reserve(self,jobs:&JobStore,issued:&IssuedWorkerClaim,request:&JobOwnedCognitionRequest,
+        mut external:impl FnMut()->bool)->R<CognitionFollowupReservation>{
+        if request!=&self.request{return Err(E::ReviewMismatch);}
+        let row=cognition_current(&self.binding,&self.revoked,request,jobs,issued,&mut external)?;
+        let now=Timestamp::now();
+        let limit=now.checked_add(SignedDuration::from_millis(i64::from(request.max_millis))).map_err(|_|E::Expired)?;
+        let deadline=self.binding.row_deadline(&row,now)?.min(limit);
+        let window=Duration::try_from(deadline.duration_since(now)).map_err(|_|E::Expired)?;
+        if window.is_zero(){return Err(E::Expired);}
+        let monotonic=Instant::now().checked_add(window).ok_or(E::Expired)?;
+        if !external(){return Err(E::Revoked);}
+        Ok(CognitionFollowupReservation{binding:self.binding,revoked:self.revoked,
+            request:self.request,deadline,monotonic,phase:Arc::new(AtomicBool::new(true))})
+    }
+}
+
+/// One bounded second-stage accounting fence; not a linked product or
+/// model executor. No raw source, read budget, grant or job state change.
+#[cfg(unix)]
+#[must_use]
+pub struct CognitionFollowupReservation{
+    binding:Binding,
+    revoked:Arc<AtomicBool>,
+    request:JobOwnedCognitionRequest,
+    deadline:Timestamp,
+    monotonic:Instant,
+    phase:Arc<AtomicBool>,
+}
+#[cfg(unix)]
+impl CognitionFollowupReservation{
+    pub fn deadline(&self)->Instant{self.monotonic}
+    pub fn request(&self)->&JobOwnedCognitionRequest{&self.request}
+    pub fn abort_probe(&self)->Arc<dyn Fn()->bool+Send+Sync>{
+        let phase=Arc::downgrade(&self.phase);
+        let owner=self.binding.owner_live.clone();
+        let revoked=Arc::downgrade(&self.revoked);
+        let (deadline,monotonic)=(self.deadline,self.monotonic);
+        Arc::new(move||phase.upgrade().is_none_or(|v|!v.load(Ordering::Acquire))
+            || owner.upgrade().is_none_or(|v|!v.load(Ordering::Acquire))
+            || revoked.upgrade().is_none_or(|v|v.load(Ordering::Acquire))
+            || Timestamp::now()>=deadline || Instant::now()>=monotonic)
+    }
+    /// Final control-plane readback after model cleanup. The actual model
+    /// owner still checks the exact product, paired payload and typed output.
+    pub fn finish(self,jobs:&JobStore,issued:&IssuedWorkerClaim,request:&JobOwnedCognitionRequest,
+        mut external:impl FnMut()->bool)->R<()>{
+        if request!=&self.request{return Err(E::ReviewMismatch);}
+        let abort=self.abort_probe();
+        if abort(){return Err(E::Revoked);}
+        cognition_current(&self.binding,&self.revoked,request,jobs,issued,&mut external)?;
+        if abort() || !external(){return Err(E::Revoked);}
+        Ok(())
+    }
+}
+#[cfg(unix)]
+impl Drop for CognitionFollowupReservation{
+    fn drop(&mut self){self.phase.store(false,Ordering::Release);}
 }
 
 /// A job-local accounting fence, not a resource pool or model grant.
@@ -600,6 +696,27 @@ impl BoundedJobOwnedPolicyReservation<'_>{
             Ok(_)=>{self.retire();Err(E::Expired)}
             Err(error)=>{self.retire();Err(error)}
         }
+    }
+
+    /// Move the independently approved one-shot follow-up allowance only
+    /// after this exact bounded selection has completed its final readback.
+    /// Calling before recheck/with an encoder-only approval/with a foreign
+    /// request cannot mint custody. A successful move consumes the separate
+    /// stage even if later product/receiver/slot checks fail.
+    pub fn take_cognition_followup(&mut self,jobs:&JobStore,issued:&IssuedWorkerClaim,
+        request:JobOwnedCognitionRequest,mut external:impl FnMut()->bool)->R<PreparedCognitionFollowup>{
+        if self.owner.cognition_taken{return Err(E::Exhausted);}
+        if !self.finished || !self.readback_observed || self.selected.as_ref()!=Some(&request.encoder_review){
+            return Err(E::InvalidSource);
+        }
+        if !self.owner.binding.policy.permits_cognition_request(&request,self.owner.review_digest,Timestamp::now()){
+            return Err(E::Denied);
+        }
+        if Instant::now()>=self.monotonic || Timestamp::now()>=self.deadline{return Err(E::Expired);}
+        let row=cognition_current(&self.owner.binding,&self.owner.revoked,&request,jobs,issued,&mut external)?;
+        if row!=self.row{return Err(E::ClaimChanged);}
+        self.owner.cognition_taken=true;
+        Ok(PreparedCognitionFollowup{binding:self.owner.binding.clone(),revoked:self.owner.revoked.clone(),request})
     }
 
     /// One final exact post-selection source readback. A later source or

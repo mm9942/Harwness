@@ -3161,7 +3161,7 @@ mod tests {
         let tenant=TenantId::from_str("test-tenant");
         let workspace=WorkspaceId::from_str("test-workspace");
         let digest=ContentDigest::of(b"bounded fixture policy");
-        for case in ["success","short","replacement","no-read","revoked","changed"]{
+        for case in ["success","short","replacement","no-read","revoked","changed","cognition","cognition-revoked"]{
             let temp=tempfile::tempdir()?;
             let jobs=Arc::new(JobStore::new(temp.path()));
             let mut row=record(case)?;
@@ -3179,7 +3179,12 @@ mod tests {
                 scope_commitment:jobs.job_owned_review_scope(&row)?,target_commitment:digest,
                 epoch:token.epoch,attempt:1,from_goal_revision:2,through_goal_revision:5,plan_revision:3,
                 asset:digest,release:digest,partition:digest,max_calls:2,max_millis_each:10_000,
-                max_total_millis:15_000,max_observations:8,cognition_followup:None,max_source_bytes:if case=="short"{64}else{1024*1024},
+                max_total_millis:15_000,max_observations:8,
+                cognition_followup:case.starts_with("cognition").then(||harw_types::job_owned_review::JobOwnedCognitionFollowup{
+                    asset:ContentDigest::of(b"cognitive owner"),release:ContentDigest::of(b"cognitive release"),
+                    partition:ContentDigest::of(b"cognitive partition"),junction_spec:ContentDigest::of(b"junction"),
+                    program:ContentDigest::of(b"program"),max_millis:10_000,max_rows:8}),
+                max_source_bytes:if case=="short"{64}else{1024*1024},
                 expires_at:Timestamp::now().checked_add(SignedDuration::from_secs(120)).map_err(ctx("expiry"))?,
             };
             let pending=jobs.prepare_job_owned_policy(&issued,policy.clone()).map_err(ctx("pending"))?;
@@ -3246,7 +3251,34 @@ mod tests {
                             .map_err(ctx("bounded readback"))?;
                         assert!(again==entries);
                         assert!(held.used_source_bytes()>after_selection);
+                        let follow=policy.cognition_followup.clone().unwrap_or(harw_types::job_owned_review::JobOwnedCognitionFollowup{
+                            asset:ContentDigest::of(b"cognitive owner"),release:ContentDigest::of(b"cognitive release"),
+                            partition:ContentDigest::of(b"cognitive partition"),junction_spec:ContentDigest::of(b"junction"),
+                            program:ContentDigest::of(b"program"),max_millis:10_000,max_rows:8});
+                        let cognitive=harw_types::job_owned_review::JobOwnedCognitionRequest{
+                            encoder_review:selected.clone(),encoder_approval:review_digest,
+                            junction_spec:follow.junction_spec,program:follow.program,
+                            encoder_payload:ContentDigest::of(b"bare"),paired_payload:ContentDigest::of(b"paired"),
+                            asset:follow.asset,release:follow.release,partition:follow.partition,rows:1,max_millis:5000};
+                        assert!(matches!(held.take_cognition_followup(&jobs,&issued,cognitive.clone(),||true),Err(E::InvalidSource)));
                         held.recheck_selected(&jobs,&selected,&source).map_err(ctx("final exact source"))?;
+                        if case.starts_with("cognition"){
+                            let prepared=held.take_cognition_followup(&jobs,&issued,cognitive.clone(),||true).map_err(ctx("cognitive custody"))?;
+                            assert!(matches!(held.take_cognition_followup(&jobs,&issued,cognitive.clone(),||true),Err(E::Exhausted)));
+                            let reservation=prepared.reserve(&jobs,&issued,&cognitive,||true).map_err(ctx("cognitive reservation"))?;
+                            let abort=reservation.abort_probe();
+                            assert!(!abort());
+                            if case=="cognition-revoked"{
+                                stop.revoke();
+                                assert!(abort());
+                                assert!(reservation.finish(&jobs,&issued,&cognitive,||true).is_err());
+                            }else{
+                                reservation.finish(&jobs,&issued,&cognitive,||true).map_err(ctx("cognitive finish"))?;
+                            }
+                            assert!(abort());
+                        }else{
+                            assert!(matches!(held.take_cognition_followup(&jobs,&issued,cognitive,||true),Err(E::Denied)));
+                        }
                         assert!(!held.live());
                         assert!(matches!(held.recheck_selected(&jobs,&selected,&source),Err(E::AlreadySelected)));
                     }
