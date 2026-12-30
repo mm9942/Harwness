@@ -159,6 +159,16 @@ pub trait PlanStore: Send + Sync {
         Err(crate::plan_history_density::PlanHistoryRefusal::Unavailable)
     }
 
+    /// Read the actual current object and its validated source commitment
+    /// under the same retained store owner and original byte allowance.
+    #[cfg(unix)]
+    fn observe_current_with_budget(&self,_selection:crate::plan_history_density::PlanCurrentSelection<'_>,
+        _limits:crate::plan_history_density::PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,_live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanCurrentSource,crate::plan_history_density::PlanHistoryRefusal> {
+        budget.retire();
+        Err(crate::plan_history_density::PlanHistoryRefusal::Unavailable)
+    }
+
     /// Read a durably committed, digest-pinned revision for review, even after archival.
     /// Ephemeral stores must leave this unsupported.
     /// A historical snapshot cannot authorize work or reconcile later progress.

@@ -484,3 +484,19 @@ stores retire the allowance without a generic history fallback.
 This does not yet obtain current Goal/Plan objects at the job-owned
 policy boundary, mount a model, or prove host execution. The caller
 must own the original store, live gate and exact authorized selection.
+
+`current-goal-plan-source` exercises the separate host-only
+`observe_current_with_budget` methods on the actual scoped FileGoalStore
+and FilePlanStore. Current selections require the exact expected tenant,
+object ID and revision; they neither accept a caller-constructed Goal or
+Plan nor a caller-provided digest or PlanMeta. The Goal object comes
+from the verified latest sealed snapshot after cohort replay and final
+readback; Plan and PlanMeta come from the selected active catalog entry
+and validated checkpoint/framed WAL replay. The existing pinned
+anonymous API still validates its supplied digest and metadata and
+returns only numeric observations. A shared budget is required
+throughout, and unsupported or foreign sources retire it. The fixture
+checks equality with the old pinned projection, revision advancement
+and refusal of wrong scoped tenants without I/O. Both returned objects
+are host-only sources, not permission or truth attestations. No job
+policy call site, model context mount or weight inference is implied.

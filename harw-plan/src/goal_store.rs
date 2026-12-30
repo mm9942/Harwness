@@ -958,6 +958,30 @@ impl GoalStore for FileGoalStore {
         result
     }
 
+    /// Read the actual current object and its validated source commitment
+    /// under the same retained store owner and original byte allowance.
+    #[cfg(unix)]
+    fn observe_current_with_budget(&self,selection:crate::goal_history_density::GoalCurrentSelection<'_>,
+        limits:crate::goal_history_density::GoalHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalCurrentSource,crate::goal_history_density::GoalHistoryRefusal> {
+        use crate::goal_history_density::GoalHistoryRefusal as E;
+        let result=(||{
+        budget.check(live).map_err(|_|E::Denied)?;
+        if !live() { return Err(E::Denied); }
+        let anchor=self.history_anchor.as_ref().ok_or(E::Unavailable)?;
+        if !anchor.current() { return Err(E::Stale); }
+        // The descriptor-bound reader takes the original physical store
+        // lock. Do not call the ordinary current()/history() from inside it.
+        let observed=crate::goal_history_density::observe_goal_current_with_budget(anchor.root(),selection,limits,budget,
+            ||live() && anchor.current())?;
+        if !anchor.current() { return Err(E::Stale); }
+        budget.check(live).map_err(|_|E::Denied)?;
+        Ok(observed)
+        })();
+        if result.is_err(){budget.retire();}
+        result
+    }
+
     /// Interactive callers read the most recently committed sealed goal.
     fn current(&self) -> PlanResult<Goal> {
         if self.live_reads {

@@ -22,6 +22,28 @@ pub struct PlanHistorySelection<'a> {
     pub snapshot:ContentDigest,
     pub meta:PlanMeta,
 }
+/// Exact selection from a live job's admitted scope and revision. No
+/// caller-supplied snapshot or catalog metadata is accepted on this path.
+#[derive(Clone,Copy)]
+pub struct PlanCurrentSelection<'a> {
+    pub id:&'a PlanId,
+    pub tenant:Option<&'a TenantId>,
+    pub revision:RevisionId,
+}
+
+/// Host-only current object returned by the same validated history read.
+/// Not serializable, not a model input and not authorization to mutate.
+pub struct PlanCurrentSource {
+    plan:Plan,
+    meta:PlanMeta,
+    observation:PlanHistoryObservation,
+}
+impl PlanCurrentSource {
+    pub fn plan(&self)->&Plan {&self.plan}
+    pub fn meta(&self)->PlanMeta {self.meta}
+    pub fn observation(&self)->&PlanHistoryObservation {&self.observation}
+}
+
 pub fn plan_snapshot_digest(plan:&Plan)->Option<ContentDigest> {
     serde_json::to_vec(plan).ok().map(|bytes|ContentDigest::of(&bytes))
 }
@@ -89,7 +111,7 @@ fn fold_band(target:&mut PlanHistoryBand,source:&PlanHistoryBand)->R<()> {
     for (a,b) in target.status_changes.iter_mut().zip(source.status_changes) { add(a,usize::from(b))?; }
     Ok(())
 }
-fn exact_owner(plan:&Plan,selection:PlanHistorySelection<'_>)->bool {
+fn exact_owner(plan:&Plan,selection:PlanCurrentSelection<'_>)->bool {
     &plan.id==selection.id && plan.tenant.as_ref()==selection.tenant
 }
 fn checkpoint(reader:&mut Reader<'_>,dir:&File,revision:u64)->R<Plan> {
@@ -139,15 +161,23 @@ pub fn observe_plan_history(root:&File,selection:PlanHistorySelection<'_>,config
 
 pub(crate) fn observe_plan_history_with_budget(root:&File,selection:PlanHistorySelection<'_>,config:&PlanToolConfig,
     limits:PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:impl FnMut()->bool)->R<PlanHistoryObservation> {
-    let result=observe_plan_history_inner(root,selection,config,limits,budget,live);
+    let exact=PlanCurrentSelection{id:selection.id,tenant:selection.tenant,revision:selection.revision};
+    let result=observe_plan_history_inner(root,exact,config,limits,Some((selection.snapshot,selection.meta)),budget,live).map(|source|source.observation);
     if result.is_err(){budget.retire();}
     result
 }
 
-fn observe_plan_history_inner(root:&File,selection:PlanHistorySelection<'_>,config:&PlanToolConfig,
-    limits:PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,mut live:impl FnMut()->bool)->R<PlanHistoryObservation> {
+pub(crate) fn observe_plan_current_with_budget(root:&File,selection:PlanCurrentSelection<'_>,config:&PlanToolConfig,
+    limits:PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:impl FnMut()->bool)->R<PlanCurrentSource> {
+    let result=observe_plan_history_inner(root,selection,config,limits,None,budget,live);
+    if result.is_err(){budget.retire();}
+    result
+}
+
+fn observe_plan_history_inner(root:&File,selection:PlanCurrentSelection<'_>,config:&PlanToolConfig,
+    limits:PlanHistoryLimits,expected:Option<(ContentDigest,PlanMeta)>,budget:&harw_fsutil::bounded_source::SourceReadBudget,mut live:impl FnMut()->bool)->R<PlanCurrentSource> {
     if !limits.valid() || !config.persist || config.require_enabled().is_err()
-        || selection.revision.value()==0 || selection.snapshot.as_bytes()==&[0;32]
+        || selection.revision.value()==0 || expected.is_some_and(|(pin,_)|pin.as_bytes()==&[0;32])
         || PlanId::parse(selection.id.as_str()).is_err() || !live() {
         return Err(E::Denied);
     }
@@ -163,8 +193,9 @@ fn observe_plan_history_inner(root:&File,selection:PlanHistorySelection<'_>,conf
     let index_bytes=reader.read(PLAN_INDEX_FILE)?;
     let index_digest=ContentDigest::of(&index_bytes);
     let index:PlanIndex=serde_json::from_slice(&index_bytes).map_err(|_|E::Inconsistent)?;
+    let meta=index.plans.get(selection.id.as_str()).copied().ok_or(E::Stale)?;
     if index.version!=PLAN_INDEX_VERSION || index.active_id().as_ref()!=Some(selection.id)
-        || index.plans.get(selection.id.as_str())!=Some(&selection.meta) || selection.meta.archived {
+        || expected.is_some_and(|(_,pin)|pin!=meta) || meta.archived {
         return Err(E::Stale);
     }
     reader.check()?;
@@ -237,15 +268,16 @@ fn observe_plan_history_inner(root:&File,selection:PlanHistorySelection<'_>,conf
             checkpoint_seen=true;
         }
     }
+    let snapshot=plan_snapshot_digest(&plan).ok_or(E::Inconsistent)?;
     if !checkpoint_seen || plan.revision!=selection.revision || !exact_owner(&plan,selection)
-        || plan_snapshot_digest(&plan)!=Some(selection.snapshot) {
+        || expected.is_some_and(|(pin,_)|pin!=snapshot) {
         return Err(E::Stale);
     }
     let mut features=PlanHistoryFeatures {
         current_epoch:current,prior_epochs:prior,prior_epoch_count:epochs,
         committed_transactions:u16::try_from(wal.committed_revisions.len()).map_err(|_|E::Budget)?,
         recorded_progress_receipts:u16::try_from(wal.receipts.len()).map_err(|_|E::Budget)?,
-        approval_confirmed:selection.meta.approval==PlanApproval::Confirmed,
+        approval_confirmed:meta.approval==PlanApproval::Confirmed,
         current_statuses:[0;7],inherited_nodes:0,introduced_current_nodes:0,current_dependencies:0,
         current_evidence_references:0,bound_goal_present:plan.goal_id.is_some(),
     };
@@ -270,10 +302,10 @@ fn observe_plan_history_inner(root:&File,selection:PlanHistorySelection<'_>,conf
     // Only the selected WAL and current plan, not the entire multi-tenant
     // catalog digest, contribute to the host-only source commitment.
     let commitment=ContentDigest::of_domain_stream("harw.plan.history-density/v1",|writer|
-        serde_json::to_writer(writer,&(selection.snapshot,wal_digest,checkpoint_digest,selection.meta)))
+        serde_json::to_writer(writer,&(snapshot,wal_digest,checkpoint_digest,meta)))
         .map_err(|_|E::Inconsistent)?;
     reader.check()?;
-    Ok(PlanHistoryObservation {source_commitment:commitment,features})
+    Ok(PlanCurrentSource {plan,meta,observation:PlanHistoryObservation {source_commitment:commitment,features}})
 }
 
 #[cfg(test)]

@@ -154,6 +154,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_authoritative_current_sources_use_real_store_owners(self):
+        self.assertEqual(command_for("current-goal-plan-source", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-plan", "--lib",
+            "history_source::tests::current_goal_and_plan_are_derived_from_exact_sealed_sources",
+            "--", "--exact",
+        ])
+
     def test_common_source_budget_uses_exact_cross_history_reader_fixture(self):
         self.assertEqual(command_for("common-source-budget", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-plan", "--lib",

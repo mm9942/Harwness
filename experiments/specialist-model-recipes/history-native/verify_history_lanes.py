@@ -94,6 +94,11 @@ LANES = {
         "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt",
         "harw-types/src/job_owned_review.rs",
     ),
+    "current-goal-plan-source": (
+        "harw-plan", None,
+        "history_source::tests::current_goal_and_plan_are_derived_from_exact_sealed_sources",
+        "harw-plan/src/history_source.rs",
+    ),
     "common-goal-plan-budget": (
         "harw-plan", None,
         "history_source::tests::actual_goal_and_plan_stores_share_one_budget",

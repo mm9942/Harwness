@@ -251,4 +251,71 @@ mod tests{
         assert!(!absent.available());
         Ok(())
     }
+    #[test]
+    fn current_goal_and_plan_are_derived_from_exact_sealed_sources()->Result<(),Box<dyn std::error::Error>>{
+        use crate::{FileGoalStore,GoalStore,FilePlanStore,PlanStore,Goal,GoalAction,GoalId,GoalPatch,PlanAction,PlanId,PlanToolConfig};
+        use crate::goal_history_density::{GoalCurrentSelection,GoalHistorySelection,goal_snapshot_digest};
+        use crate::plan_history_density::{PlanCurrentSelection,PlanHistorySelection,plan_snapshot_digest};
+        use crate::tenant_scope::{ScopedGoalStore,ScopedPlanStore};
+        use crate::testing::base_node;
+        use harw_types::TenantId;
+        let temp=tempfile::tempdir()?;
+        let tenant=TenantId::from_str("fixture-a");
+        let alien=TenantId::from_str("fixture-b");
+        let goal_store=FileGoalStore::new(&temp.path().join("goal"))?;
+        goal_store.apply(GoalAction::Set{goal:Goal::draft(GoalId::new("one"),"synthetic".into(),Some(tenant.clone()))},"human:fixture")?;
+        goal_store.apply(GoalAction::Refine{patch:GoalPatch{statement:Some("revised".into()),..GoalPatch::default()}},"human:fixture")?;
+        let goal=goal_store.current()?;
+        let mut config=PlanToolConfig::enabled_defaults();config.persist=true;
+        let plan_store=FilePlanStore::with_config(&temp.path().join("plan"),config)?;
+        plan_store.create_for_tenant(PlanId::new("one"),"synthetic".into(),Some(tenant.clone()),"human:fixture")?;
+        plan_store.apply(PlanAction::AddNode{node:base_node("new")},"human:fixture")?;
+        plan_store.apply(PlanAction::Inspect,"human:fixture")?;
+        let plan=plan_store.current()?;
+        let gs=GoalCurrentSelection{id:&goal.id,tenant:Some(&tenant),revision:goal.revision};
+        let ps=PlanCurrentSelection{id:&plan.id,tenant:Some(&tenant),revision:plan.revision};
+        let limits=HistoryLimits{max_events:32,max_entries:128,max_bytes:2*1024*1024};
+        let scoped_goal=ScopedGoalStore::new(&goal_store,Some(tenant.clone()));
+        let scoped_plan=ScopedPlanStore::new(&plan_store,Some(tenant.clone()));
+        let g:&dyn GoalStore=&scoped_goal;
+        let p:&dyn PlanStore=&scoped_plan;
+        let allocation=||SourceReadBudget::new(4*1024*1024).ok_or("budget");
+        let shared=allocation()?;
+        let actual_g=g.observe_current_with_budget(gs,limits,&shared,&mut ||true).map_err(|why|format!("{why:?}"))?;
+        let actual_p=p.observe_current_with_budget(ps,limits,&shared,&mut ||true).map_err(|why|format!("{why:?}"))?;
+        assert_eq!(goal_snapshot_digest(actual_g.goal()),goal_snapshot_digest(&goal));
+        assert_eq!(plan_snapshot_digest(actual_p.plan()),plan_snapshot_digest(&plan));
+        assert_eq!(actual_p.meta(),plan_store.plan_meta(&plan.id)?);
+        let pinned_g=GoalHistorySelection{id:gs.id,tenant:gs.tenant,revision:gs.revision,
+            snapshot:goal_snapshot_digest(&goal).ok_or("goal digest")?};
+        let pinned_p=PlanHistorySelection{id:ps.id,tenant:ps.tenant,revision:ps.revision,
+            snapshot:plan_snapshot_digest(&plan).ok_or("plan digest")?,meta:actual_p.meta()};
+        let check=allocation()?;
+        assert_eq!(g.observe_local_history_with_budget(pinned_g,limits,&check,&mut ||true)
+            .map_err(|why|format!("{why:?}"))?.source_commitment(),actual_g.observation().source_commitment());
+        assert_eq!(p.observe_local_history_with_budget(pinned_p,limits,&check,&mut ||true)
+            .map_err(|why|format!("{why:?}"))?.source_commitment(),actual_p.observation().source_commitment());
+        assert_eq!(shared.used_bytes(),check.used_bytes());
+
+        let foreign=allocation()?;
+        assert_eq!(g.observe_current_with_budget(GoalCurrentSelection{tenant:Some(&alien),..gs},limits,&foreign,&mut ||panic!("foreign scope read")).err(),Some(E::Denied));
+        assert_eq!(foreign.used_bytes(),0);assert!(!foreign.available());
+        let foreign=allocation()?;
+        assert_eq!(p.observe_current_with_budget(PlanCurrentSelection{tenant:Some(&alien),..ps},limits,&foreign,&mut ||panic!("foreign scope read")).err(),Some(E::Denied));
+        assert_eq!(foreign.used_bytes(),0);assert!(!foreign.available());
+
+        // The same scope/ID cannot borrow a now historical revision.
+        goal_store.apply(GoalAction::Inspect,"human:fixture")?;
+        plan_store.apply(PlanAction::Inspect,"human:fixture")?;
+        let stale=allocation()?;
+        assert_eq!(g.observe_current_with_budget(gs,limits,&stale,&mut ||true).err(),Some(E::Stale));
+        assert!(!stale.available());
+        let stale=allocation()?;
+        assert_eq!(p.observe_current_with_budget(ps,limits,&stale,&mut ||true).err(),Some(E::Stale));
+        assert!(!stale.available());
+        let absent=allocation()?;
+        assert_eq!(crate::InMemoryGoalStore::new().observe_current_with_budget(gs,limits,&absent,&mut ||true).err(),Some(E::Unavailable));
+        assert!(!absent.available());
+        Ok(())
+    }
 }

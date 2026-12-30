@@ -216,6 +216,24 @@ impl PlanStore for ScopedPlanStore<'_> {
         result
     }
 
+    /// Read the actual current object and its validated source commitment
+    /// under the same retained store owner and original byte allowance.
+    #[cfg(unix)]
+    fn observe_current_with_budget(&self,selection:crate::plan_history_density::PlanCurrentSelection<'_>,
+        limits:crate::plan_history_density::PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanCurrentSource,crate::plan_history_density::PlanHistoryRefusal> {
+        // Scope is checked before invoking the underlying store. Nested
+        // scopes compose, and the actual reader checks the exact tenant
+        // again inside its physical store lock.
+        if !scope_admits(self.scope.as_ref(),selection.tenant) || budget.check(live).is_err() {
+            budget.retire();
+            return Err(crate::plan_history_density::PlanHistoryRefusal::Denied);
+        }
+        let result=self.inner.observe_current_with_budget(selection,limits,budget,live);
+        if result.is_err(){budget.retire();}
+        result
+    }
+
     fn current(&self) -> PlanResult<Plan> {
         let plan = self.inner.current()?;
         if self.admits(&plan) {
@@ -540,6 +558,24 @@ impl GoalStore for ScopedGoalStore<'_> {
             return Err(crate::goal_history_density::GoalHistoryRefusal::Denied);
         }
         let result=self.inner.observe_local_history_with_budget(selection,limits,budget,live);
+        if result.is_err(){budget.retire();}
+        result
+    }
+
+    /// Read the actual current object and its validated source commitment
+    /// under the same retained store owner and original byte allowance.
+    #[cfg(unix)]
+    fn observe_current_with_budget(&self,selection:crate::goal_history_density::GoalCurrentSelection<'_>,
+        limits:crate::goal_history_density::GoalHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalCurrentSource,crate::goal_history_density::GoalHistoryRefusal> {
+        // Scope is checked before invoking the underlying store. Nested
+        // scopes compose, and the actual reader checks the exact tenant
+        // again inside its physical store lock.
+        if !scope_admits(self.scope.as_ref(),selection.tenant) || budget.check(live).is_err() {
+            budget.retire();
+            return Err(crate::goal_history_density::GoalHistoryRefusal::Denied);
+        }
+        let result=self.inner.observe_current_with_budget(selection,limits,budget,live);
         if result.is_err(){budget.retire();}
         result
     }

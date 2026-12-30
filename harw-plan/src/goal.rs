@@ -512,6 +512,16 @@ pub trait GoalStore: Send + Sync {
         Err(crate::goal_history_density::GoalHistoryRefusal::Unavailable)
     }
 
+    /// Read the actual current object and its validated source commitment
+    /// under the same retained store owner and original byte allowance.
+    #[cfg(unix)]
+    fn observe_current_with_budget(&self,_selection:crate::goal_history_density::GoalCurrentSelection<'_>,
+        _limits:crate::goal_history_density::GoalHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,_live:&mut dyn FnMut()->bool)
+        ->Result<crate::goal_history_density::GoalCurrentSource,crate::goal_history_density::GoalHistoryRefusal> {
+        budget.retire();
+        Err(crate::goal_history_density::GoalHistoryRefusal::Unavailable)
+    }
+
     /// Gibt das aktuelle Goal zurück.
     ///
     /// # Errors

@@ -5,8 +5,10 @@
 //! the projection, even if a later Set reuses the same GoalId.
 //!
 //! The caller owns an independently admitted, pinned directory and live
-//! local-source gate. This module neither discovers/authenticates a caller
-//! nor returns source text, identifiers, timestamps, paths or permissions.
+//! local-source gate. The anonymous projection never returns source text,
+//! identifiers, timestamps, paths or permissions. A separate host-only
+//! current-source wrapper may retain the validated Goal object; neither
+//! path discovers or authenticates a caller.
 //! Seals are unkeyed integrity checks, not signatures or evidence of
 //! goal achievement. Recorded action categories are journal observations,
 //! not cryptographic proof of an actor or a unique cause of a state change.
@@ -27,6 +29,26 @@ pub struct GoalHistorySelection<'a> {
     pub tenant:Option<&'a TenantId>,
     pub revision:u64,
     pub snapshot:ContentDigest,
+}
+
+/// Exact selection from a live job's admitted scope and revision. No
+/// caller-supplied snapshot or catalog metadata is accepted on this path.
+#[derive(Clone,Copy)]
+pub struct GoalCurrentSelection<'a> {
+    pub id:&'a GoalId,
+    pub tenant:Option<&'a TenantId>,
+    pub revision:u64,
+}
+
+/// Host-only current object returned by the same validated history read.
+/// Not serializable, not a model input and not authorization to mutate.
+pub struct GoalCurrentSource {
+    goal:Goal,
+    observation:GoalHistoryObservation,
+}
+impl GoalCurrentSource {
+    pub fn goal(&self)->&Goal {&self.goal}
+    pub fn observation(&self)->&GoalHistoryObservation {&self.observation}
 }
 
 pub fn goal_snapshot_digest(goal:&Goal)->Option<ContentDigest> {
@@ -97,7 +119,7 @@ fn frame(reader:&mut Reader<'_>,revision:u64)->R<Frame> {
     if goal.revision!=revision { return Err(E::Inconsistent); }
     Ok(Frame {goal,seal,raw})
 }
-fn admitted(goal:&Goal,selection:GoalHistorySelection<'_>)->bool {
+fn admitted(goal:&Goal,selection:GoalCurrentSelection<'_>)->bool {
     &goal.id==selection.id && goal.tenant.as_ref()==selection.tenant
 }
 fn status(status:GoalStatus)->usize {
@@ -168,14 +190,22 @@ pub fn observe_goal_history(root:&File,selection:GoalHistorySelection<'_>,limits
 
 pub(crate) fn observe_goal_history_with_budget(root:&File,selection:GoalHistorySelection<'_>,limits:GoalHistoryLimits,
     budget:&harw_fsutil::bounded_source::SourceReadBudget,live:impl FnMut()->bool)->R<GoalHistoryObservation> {
-    let result=observe_goal_history_inner(root,selection,limits,budget,live);
+    let exact=GoalCurrentSelection{id:selection.id,tenant:selection.tenant,revision:selection.revision};
+    let result=observe_goal_history_inner(root,exact,limits,Some(selection.snapshot),budget,live).map(|source|source.observation);
     if result.is_err(){budget.retire();}
     result
 }
 
-fn observe_goal_history_inner(root:&File,selection:GoalHistorySelection<'_>,limits:GoalHistoryLimits,
-    budget:&harw_fsutil::bounded_source::SourceReadBudget,mut live:impl FnMut()->bool)->R<GoalHistoryObservation> {
-    if !limits.valid() || selection.revision==0 || selection.snapshot.as_bytes()==&[0;32] {
+pub(crate) fn observe_goal_current_with_budget(root:&File,selection:GoalCurrentSelection<'_>,
+    limits:GoalHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:impl FnMut()->bool)->R<GoalCurrentSource> {
+    let result=observe_goal_history_inner(root,selection,limits,None,budget,live);
+    if result.is_err(){budget.retire();}
+    result
+}
+
+fn observe_goal_history_inner(root:&File,selection:GoalCurrentSelection<'_>,limits:GoalHistoryLimits,
+    expected:Option<ContentDigest>,budget:&harw_fsutil::bounded_source::SourceReadBudget,mut live:impl FnMut()->bool)->R<GoalCurrentSource> {
+    if !limits.valid() || selection.revision==0 || expected.is_some_and(|pin|pin.as_bytes()==&[0;32]) {
         return Err(E::Denied);
     }
     if !live() { return Err(E::Denied); }
@@ -193,7 +223,8 @@ fn observe_goal_history_inner(root:&File,selection:GoalHistorySelection<'_>,limi
     if versions.last().copied()!=Some(selection.revision) { return Err(E::Stale); }
     let current=frame(&mut reader,selection.revision)?;
     if !admitted(&current.goal,selection) { return Err(E::Denied); }
-    if goal_snapshot_digest(&current.goal)!=Some(selection.snapshot) { return Err(E::Stale); }
+    let snapshot=goal_snapshot_digest(&current.goal).ok_or(E::Inconsistent)?;
+    if expected.is_some_and(|pin|pin!=snapshot) { return Err(E::Stale); }
     let latest_raw=current.raw;
     let latest_chain=current.seal.chain.clone();
     let mut counts=[0_u16;8];
@@ -263,8 +294,9 @@ fn observe_goal_history_inner(root:&File,selection:GoalHistorySelection<'_>,limi
     }
     reader.check()?;
     let commitment=ContentDigest::of_domain_stream("harw.goal.history-density/v1",|writer|
-        serde_json::to_writer(writer,&(selection.snapshot,commitments,features.skipped_revision_slots,features.skipped_with_journal_record))).map_err(|_|E::Inconsistent)?;
-    Ok(GoalHistoryObservation {source_commitment:commitment,features})
+        serde_json::to_writer(writer,&(snapshot,commitments,features.skipped_revision_slots,features.skipped_with_journal_record))).map_err(|_|E::Inconsistent)?;
+    reader.check()?;
+    Ok(GoalCurrentSource {goal:latest.goal,observation:GoalHistoryObservation {source_commitment:commitment,features}})
 }
 
 #[cfg(test)]

@@ -1851,6 +1851,31 @@ impl PlanStore for FilePlanStore {
         result
     }
 
+    /// Read the actual current object and its validated source commitment
+    /// under the same retained store owner and original byte allowance.
+    #[cfg(unix)]
+    fn observe_current_with_budget(&self,selection:crate::plan_history_density::PlanCurrentSelection<'_>,
+        limits:crate::plan_history_density::PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanCurrentSource,crate::plan_history_density::PlanHistoryRefusal> {
+        use crate::plan_history_density::PlanHistoryRefusal as E;
+        let result=(||{
+        budget.check(live).map_err(|_|E::Denied)?;
+        if self.indeterminate.load(std::sync::atomic::Ordering::Acquire) { return Err(E::Unavailable); }
+        if !live() { return Err(E::Denied); }
+        let anchor=self.history_anchor.as_ref().ok_or(E::Unavailable)?;
+        if !anchor.current() { return Err(E::Stale); }
+        // The descriptor-bound reader takes the original physical store
+        // lock. Do not call the ordinary current()/history() from inside it.
+        let observed=crate::plan_history_density::observe_plan_current_with_budget(anchor.root(),selection, &self.config,limits,budget,
+            ||!self.indeterminate.load(std::sync::atomic::Ordering::Acquire) && live() && anchor.current())?;
+        if !anchor.current() { return Err(E::Stale); }
+        budget.check(live).map_err(|_|E::Denied)?;
+        Ok(observed)
+        })();
+        if result.is_err(){budget.retire();}
+        result
+    }
+
     fn admission_snapshot(
         &self,
         admission: &crate::parent_progress::ParentAdmission,
