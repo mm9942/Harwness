@@ -507,6 +507,8 @@ pub struct CoreTurnDriver {
     media: Option<Arc<harw_media::MediaStore>>,
     /// Optional host-owned CPU resource pool for this specific encoding purpose.
     command_evidence: Option<command_evidence::Pool>,
+    goal_history:Option<local_history::Pool>,
+    plan_history:Option<local_history::Pool>,
 }
 
 impl std::fmt::Debug for CoreTurnDriver {
@@ -517,6 +519,8 @@ impl std::fmt::Debug for CoreTurnDriver {
 
 mod work_turn;
 mod command_evidence;
+mod local_history;
+pub use local_history::{GoalHistoryBudget,PlanHistoryBudget,GoalHistoryReservation,PlanHistoryReservation};
 pub use command_evidence::{CommandEvidenceBudget,CommandEvidenceReservation,ReservationRefusal};
 
 impl CoreTurnDriver {
@@ -553,6 +557,8 @@ impl CoreTurnDriver {
             parked: Mutex::new(HashMap::new()),
             media: None,
             command_evidence: None,
+            goal_history:None,
+            plan_history:None,
         })
     }
 
