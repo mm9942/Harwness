@@ -337,11 +337,15 @@ impl Gate {
     #[allow(dead_code)]
     pub(super) fn visit_job_policy_mount<T>(&self,
         visit:impl for<'a> FnOnce(&'a crate::job_worker::job_policy_owner::Review,
-            &'a harw_session_store::job_store::IssuedWorkerClaim,&'a dyn Fn()->bool)->T)->Option<T>{
+            &'a harw_session_store::job_store::IssuedWorkerClaim,
+            &'a harw_authority::SandboxSpec,
+            &'a harw_plan_bridge::verify_exec::RetainedVerifierSource<'a>,
+            &'a dyn Fn()->bool)->T)->Option<T>{
         let parent=self.goals.parent.as_ref()?;
         let mounted=self.job_policy_review.as_ref()?;
-        self.visit_job_review_sources(|issuer,_,_,live|
-            mounted.visit(&parent.jobs,issuer,live,|owner,mount_live|visit(owner,issuer,mount_live))).flatten()
+        self.visit_job_review_sources(|issuer,sandbox,verifier,live|
+            mounted.visit(&parent.jobs,issuer,live,|owner,mount_live|
+                visit(owner,issuer,sandbox,verifier,mount_live))).flatten()
     }
 
     /// Explicit nomination of one already linked command-evidence product.
@@ -350,16 +354,19 @@ impl Gate {
     /// Run on the blocking worker lane, never inside a job mutation lock.
     #[cfg(all(target_os="linux",feature="native-command-evidence"))]
     #[allow(dead_code)]
-    pub(super) fn nominate_job_owned_command<'p>(
-        &self,product:&'p crate::native_advisory::LinkedAdvice<harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCpu>,
-        limits:crate::native_advisory::job_owned_command::CommandPolicyLimits,
-    )->Result<crate::native_advisory::job_owned_command::CommandPolicyNomination<'p>,
+    pub(super) fn nominate_job_owned_command(
+        &self,
+    )->Result<crate::native_advisory::job_owned_command::CommandPolicyNomination,
         harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal>{
         use crate::native_advisory::job_owned_command::{CommandPolicyNomination,SelectedCommandProduct};
         use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal as E;
         let parent=self.goals.parent.as_ref().ok_or(E::InvalidSource)?;
-        let selected=SelectedCommandProduct::new(product).ok_or(E::InvalidDeclaration)?;
-        self.visit_job_policy_mount(|owner,issued,live|{
+        self.visit_job_policy_mount(|owner,issued,_,_,live|{
+            // Product and configured limits come from the physical service
+            // owner, never from parameters supplied by an agent/job/model.
+            let mounted=owner.command_product().ok_or(E::InvalidDeclaration)?;
+            let selected=SelectedCommandProduct::new(mounted.pool.product()).ok_or(E::InvalidDeclaration)?;
+            let limits=mounted.limits;
             let row=parent.jobs.get(&parent.token.work_id).map_err(|_|E::ClaimChanged)?;
             // This is the ordinary deterministic Goal/Plan view, not a
             // model read or the optional policy's bounded history scan.
@@ -380,7 +387,35 @@ impl Gate {
             if !live() || self.observation_source().ok().and_then(|s|s.job_owned_policy_target())!=Some(target){
                 return Err(E::ClaimChanged);
             }
-            CommandPolicyNomination::new(selected,policy,digest,ticket).ok_or(E::ReviewMismatch)
+            CommandPolicyNomination::new(&mounted.pool,selected,policy,digest,ticket).ok_or(E::ReviewMismatch)
+        }).ok_or(E::Revoked)?
+    }
+
+    /// Execute only the exact approved worker ticket against its original
+    /// configured product pool and concrete source owners. No default
+    /// trigger, no source/target or model chosen by job arguments. Call on
+    /// the blocking worker lane. The nominal result is advisory only.
+    #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+    #[allow(dead_code)]
+    pub(super) fn encode_job_owned_command(
+        &self,approved:&mut crate::native_advisory::job_owned_command::ApprovedCommandPolicy,
+        max_millis:u32,
+    )->Result<crate::native_advisory::job_owned_command::CommandPolicyEncoding,
+        crate::native_advisory::job_owned_command::CommandPolicyError>{
+        use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal as E;
+        let parent=self.goals.parent.as_ref().ok_or(E::InvalidSource)?;
+        let mount=self.job_policy_review.as_ref().ok_or(E::Revoked)?;
+        let cancellation=parent.control.cancellation();
+        let mount_abort=mount.abort_probe();
+        let abort:Arc<dyn Fn()->bool+Send+Sync>=Arc::new(move||
+            *cancellation.borrow() || cancellation.has_changed().is_err() || mount_abort());
+        self.visit_job_policy_mount(|owner,issued,sandbox,verifier,live|{
+            if !live() || abort(){return Err(E::Revoked.into());}
+            let mounted=owner.command_product().ok_or(E::Revoked)?;
+            let source_abort=abort.clone();
+            mounted.pool.encode(approved,&parent.jobs,issued,max_millis,abort.clone(),|reservation|
+                self.prepare_job_owned_command_review(reservation,issued,sandbox,verifier,
+                    move||!source_abort()))
         }).ok_or(E::Revoked)?
     }
 
@@ -406,6 +441,7 @@ impl Gate {
         issued:&'a harw_session_store::job_store::IssuedWorkerClaim,
         sandbox:&'a harw_authority::SandboxSpec,
         verifier:&'a harw_plan_bridge::verify_exec::RetainedVerifierSource<'v>,
+        fast_live:impl Fn()->bool+'a,
     )->Result<harw_ops::work_driver::observations::StoreBoundCommandReview<'a,'v,impl FnMut()->bool+'a>,
         harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal>{
         use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal as E;
@@ -431,7 +467,7 @@ impl Gate {
         // inside the optional policy's read window. This predicate checks
         // only already established local control, while the actual stores
         // and original job owner are validated by the bounded source path.
-        let live=move || !*parent.control.cancellation().borrow()
+        let live=move || fast_live() && !*parent.control.cancellation().borrow()
             && proof.live_for(&parent.jobs,&parent.token,&parent.scope)
             && parent.goal_revision.lock().ok().is_some_and(|pin|*pin==Some(revision));
         harw_ops::work_driver::observations::prepare_store_bound_command_review(

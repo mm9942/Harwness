@@ -632,7 +632,7 @@ mod tests {
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
-        let linked=link_command_evidence(build,&i,&p,ArtifactDigest::of(SOURCE))?;
+        let linked=std::sync::Arc::new(link_command_evidence(build,&i,&p,ArtifactDigest::of(SOURCE))?);
         assert_eq!(linked.command_budget(),ir.command_budget);
         assert_eq!(linked.purpose(),purpose);
         assert_eq!(linked.installed().kind,StrandKind::CommandEvidenceEncoding);

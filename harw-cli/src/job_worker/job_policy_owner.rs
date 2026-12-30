@@ -16,6 +16,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak, atomic::{AtomicBool, Ordering}};
 use tokio::sync::watch;
+#[cfg(feature="native-command-evidence")]
+use crate::native_advisory::{
+    LinkedAdvice,job_owned_command::{CommandPolicyLimits,CommandPolicyPool,SelectedCommandProduct}};
+#[cfg(feature="native-command-evidence")]
+use harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCpu;
+
 
 const CHANGED: &str = "Job policy review owner unavailable or superseded";
 
@@ -25,6 +31,8 @@ pub struct JobPolicyReviewBootstrap {
     host: Weak<SessionHost>,
     entry: EntryKind,
     capacity: usize,
+    #[cfg(feature="native-command-evidence")]
+    command_product:Option<(Arc<LinkedAdvice<CommandEvidenceCpu>>,CommandPolicyLimits)>,
     attach: Box<dyn FnOnce(JobPolicyReviews) -> Result<(), String> + Send>,
 }
 impl JobPolicyReviewBootstrap {
@@ -32,8 +40,33 @@ impl JobPolicyReviewBootstrap {
         host: &Arc<SessionHost>, entry: EntryKind, capacity: usize,
         attach: impl FnOnce(JobPolicyReviews) -> Result<(), String> + Send + 'static,
     ) -> Self {
-        Self { host: Arc::downgrade(host), entry, capacity, attach: Box::new(attach) }
+        Self { host: Arc::downgrade(host), entry, capacity, attach: Box::new(attach),
+            #[cfg(feature="native-command-evidence")]
+            command_product:None,
+        }
     }
+
+    /// Explicit trusted composition of this one already linked local
+    /// model product. No environment/argument/model selection fallback,
+    /// no factory construction, and no replacement of an existing product.
+    #[cfg(feature="native-command-evidence")]
+    pub fn with_command_product(mut self,product:Arc<LinkedAdvice<CommandEvidenceCpu>>,
+        limits:CommandPolicyLimits)->Result<Self,String>{
+        if self.command_product.is_some() || !limits.valid()
+            || SelectedCommandProduct::new(&product).is_none(){
+            return Err(CHANGED.into());
+        }
+        self.command_product=Some((product,limits));
+        Ok(self)
+    }
+}
+
+/// One physical owner retains the exact linked product and its pool for
+/// all jobs in the declared scope, with no automatic model start.
+#[cfg(feature="native-command-evidence")]
+pub(crate) struct MountedCommandPolicy{
+    pub(crate) pool:Arc<CommandPolicyPool>,
+    pub(crate) limits:CommandPolicyLimits,
 }
 
 /// A weak, scope-bound local operator inbox. It cannot publish a request,
@@ -74,6 +107,8 @@ pub(crate) struct Review {
     workspace: WorkspaceId,
     shutdown: OnceLock<watch::Receiver<bool>>,
     retired: AtomicBool,
+    #[cfg(feature="native-command-evidence")]
+    command_product:Option<MountedCommandPolicy>,
 }
 
 pub(crate) fn bind(
@@ -94,10 +129,16 @@ pub(crate) fn bind(
         return Err(CHANGED.into());
     }
     let broker = JobOwnedPolicyBroker::new(&store, bootstrap.capacity).ok_or(CHANGED)?;
+    #[cfg(feature="native-command-evidence")]
+    let command_product=bootstrap.command_product.map(|(product,limits)|
+        CommandPolicyPool::new(&product).filter(|_|limits.valid())
+            .map(|pool|MountedCommandPolicy{pool,limits}).ok_or(CHANGED)).transpose()?;
     let owner = Arc::new(Review {
         host: bootstrap.host, store, broker, home: home.to_owned(), profile, jobs, workspace_root,
         tenant: spec.workspace().tenant().clone(), workspace: spec.workspace().workspace().clone(),
         shutdown: OnceLock::new(), retired: AtomicBool::new(false),
+        #[cfg(feature="native-command-evidence")]
+        command_product,
     });
     (bootstrap.attach)(JobPolicyReviews(Arc::downgrade(&owner)))?;
     Ok(owner)
@@ -111,6 +152,15 @@ pub(super) struct ReviewClaim {
     scope: JobScope,
 }
 impl ReviewClaim {
+    /// Owned fast cancellation probe for the actual native pool only.
+    /// No directory or job reads on a model thread. Full physical mount
+    /// currentness still fences the outer scoped source visit pre/post.
+    #[cfg(feature="native-command-evidence")]
+    pub(super) fn abort_probe(&self)->Arc<dyn Fn()->bool+Send+Sync>{
+        let owner=self.owner.clone();
+        Arc::new(move||owner.upgrade().is_none_or(|owner|!owner.live_without_io()))
+    }
+
     pub(super) fn visit<T>(
         &self, store:&Arc<JobStore>, issued:&IssuedWorkerClaim, live:&dyn Fn()->bool,
         use_owner:impl for<'a> FnOnce(&'a Review,&'a dyn Fn()->bool)->T,
@@ -127,6 +177,11 @@ impl ReviewClaim {
 }
 
 impl Review {
+    #[cfg(feature="native-command-evidence")]
+    pub(crate) fn command_product(&self)->Option<&MountedCommandPolicy>{
+        self.command_product.as_ref()
+    }
+
     /// No source reads in the dispatcher. Full physical mount checks occur
     /// on the already admitted blocking source visit.
     pub(super) fn for_claim(self:&Arc<Self>,store:&Arc<JobStore>,claim:&JobClaim,
@@ -174,6 +229,12 @@ impl Review {
         -> Result<JobOwnedPolicyTicket, JobOwnedPolicyRefusal> {
         if !self.running() || !pending.matches_scope(&self.tenant, &self.workspace) {
             return Err(JobOwnedPolicyRefusal::Denied);
+        }
+        #[cfg(feature="native-command-evidence")]
+        if self.command_product.as_ref().is_some_and(|mounted|
+            !mounted.pool.matches_pending(&pending)
+            || !mounted.limits.permits_declaration(pending.policy(),jiff::Timestamp::now())){
+            return Err(JobOwnedPolicyRefusal::ReviewMismatch);
         }
         self.broker.publish(pending)
     }
@@ -231,7 +292,7 @@ impl JobPolicyReviews {
 }
 
 #[cfg(test)]
-pub(super) fn fixture_idle_host(root:&Path)->Result<Arc<SessionHost>,harw_session_host::HostError>{
+pub(crate) fn fixture_idle_host(root:&Path)->Result<Arc<SessionHost>,harw_session_host::HostError>{
     SessionHost::open(harw_session_host::HostConfig::new(root.to_path_buf()),Arc::new(tests::IdleDriver),
         Arc::new(harw_session_host::replay::MemoryTranscripts::new()),
         Arc::new(harw_session_host::approvals::MemoryApprovals::new())).map(Arc::new)

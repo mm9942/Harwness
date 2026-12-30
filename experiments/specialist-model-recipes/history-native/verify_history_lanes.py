@@ -144,6 +144,11 @@ LANES = {
         "work_driver::observations::tests::store_bound_command_policy_rechecks_exact_physical_sources",
         "harw-ops/src/work_driver/observations.rs",
     ),
+    "job-policy-native-mount": (
+        "harw-cli", "native-command-evidence",
+        "native_advisory::tests::command_encoder_links_exact_native_factory_without_dispatch",
+        "harw-cli/src/native_advisory.rs",
+    ),
     "job-policy-native-pool": (
         "harw-cli", "native-command-evidence",
         "native_advisory::tests::command_encoder_links_exact_native_factory_without_dispatch",

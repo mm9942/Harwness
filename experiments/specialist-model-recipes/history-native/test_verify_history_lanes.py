@@ -78,6 +78,14 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_actual_job_policy_native_mount_uses_exact_linked_product(self):
+        self.assertEqual(command_for("job-policy-native-mount", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "--features", "native-command-evidence",
+            "native_advisory::tests::command_encoder_links_exact_native_factory_without_dispatch",
+            "--", "--exact",
+        ])
+
     def test_exact_feature_and_lib_target(self):
         self.assertEqual(command_for("job-owner", False), [
             "cargo", "test", "--locked", "-p", "harw-cli", "--lib",

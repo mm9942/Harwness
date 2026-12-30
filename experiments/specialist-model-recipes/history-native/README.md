@@ -700,3 +700,20 @@ return. The result remains advisory and carries exact typed readback.
 Neither the pool nor encoding has a default runtime caller yet; tests
 exercise source cancellation/readback and compiled pool capacity without
 running a native model.
+
+### Explicit native pool on the original direct worker composition
+The trusted bootstrap optionally accepts exactly one checked
+`Arc<LinkedAdvice<CommandEvidenceCpu>>` and independently configured limits;
+default remains absent. The active profile owner creates one semaphore
+pool for it without constructing an engine. Nomination and approved
+tickets retain only the same immutable product allocation, not the
+worker or source owner. Gate nomination no longer accepts a product or
+limits from a caller. The typed execution bridge visits actual mounted
+worker/issuer, retained verifier and exact read-only sandbox; its owned
+abort probe checks worker cancellation and the weak mount, while the
+bounded source visitor checks original claim and store revisions. Model
+cleanup and same-allocation readback still happen before returning a
+result, which remains advisory. There is no automatic scheduling trigger
+or default TUI transport. The linked synthetic fixture verifies explicit
+mount/default absence, exact product allocation and duplicate refusal;
+Rust execution is not established by the Python receipt mapping.

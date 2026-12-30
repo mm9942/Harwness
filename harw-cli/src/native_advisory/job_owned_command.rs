@@ -9,11 +9,12 @@ use harw_session_store::{JobStore, job_store::{IssuedWorkerClaim, job_owned_poli
 }}};
 use harw_types::{ContentDigest, ItemId, job_owned_review::{JobOwnedReviewPolicy, JobOwnedReviewPurpose}};
 use jiff::{SignedDuration, Timestamp};
+use std::sync::{Arc, Weak};
 
 /// Explicit host policy bounds, never decoded from an agent/tool/prompt.
 /// Limits are chosen independently of the linked model's own ceiling.
 #[derive(Clone, Copy)]
-pub(crate) struct CommandPolicyLimits {
+pub struct CommandPolicyLimits {
     pub max_calls:u16,
     pub max_millis_each:u32,
     pub max_total_millis:u32,
@@ -23,7 +24,7 @@ pub(crate) struct CommandPolicyLimits {
     pub max_age_millis:u32,
 }
 impl CommandPolicyLimits {
-    fn valid(self)->bool {
+    pub(crate) fn valid(self)->bool {
         (1..=16).contains(&self.max_calls)
             && (1..=60_000).contains(&self.max_millis_each)
             && (self.max_millis_each..=u32::from(self.max_calls)*self.max_millis_each).contains(&self.max_total_millis)
@@ -31,6 +32,21 @@ impl CommandPolicyLimits {
             && (1..=16*1024*1024).contains(&self.max_source_bytes)
             && self.max_goal_advance<=128
             && (1..=3_600_000).contains(&self.max_age_millis)
+    }
+
+    /// Defense in depth at publication, in addition to the deterministic
+    /// derivation. A caller cannot widen the installed host ceiling.
+    pub(crate) fn permits_declaration(self,policy:&JobOwnedReviewPolicy,now:Timestamp)->bool{
+        self.valid() && policy.valid() && policy.max_calls<=self.max_calls
+            && policy.max_millis_each<=self.max_millis_each
+            && policy.max_total_millis<=self.max_total_millis
+            && policy.max_observations<=self.max_observations
+            && policy.max_source_bytes<=self.max_source_bytes
+            && policy.through_goal_revision.checked_sub(policy.from_goal_revision)
+                .is_some_and(|delta|delta<=self.max_goal_advance)
+            && now<policy.expires_at
+            && now.checked_add(SignedDuration::from_millis(i64::from(self.max_age_millis)))
+                .is_ok_and(|deadline|policy.expires_at<=deadline)
     }
 
     fn bounded(self, compiled_each:u32, left_millis:u32)->Option<(u32,u32)> {
@@ -44,19 +60,19 @@ impl CommandPolicyLimits {
 /// Exact immutable compiler-linked product, not an arbitrary supplied digest.
 /// The release digest is the checked canonical AdviceIr digest, which binds
 /// the exact pack digest; that pack pins ABI, implementation and weights.
-/// Preserve the original borrowed product through the pending result.
-pub(crate) struct SelectedCommandProduct<'a> {
-    product:&'a LinkedAdvice<CommandEvidenceCpu>,
+/// Preserve the exact original product allocation through the pending result.
+pub(crate) struct SelectedCommandProduct {
+    product:Arc<LinkedAdvice<CommandEvidenceCpu>>,
     owner:ContentDigest,
     release:ContentDigest,
     partition:ContentDigest,
 }
-impl<'a> SelectedCommandProduct<'a> {
-    pub(crate) fn new(product:&'a LinkedAdvice<CommandEvidenceCpu>)->Option<Self> {
+impl SelectedCommandProduct {
+    pub(crate) fn new(product:&Arc<LinkedAdvice<CommandEvidenceCpu>>)->Option<Self> {
         if product.purpose()!=Purpose::CommandEvidenceEncoding
             || product.installed().kind!=StrandKind::CommandEvidenceEncoding
             || !product.command_budget()?.valid(){return None;}
-        Some(Self {product,owner:product.owner().to_hex().parse().ok()?,
+        Some(Self {product:product.clone(),owner:product.owner().to_hex().parse().ok()?,
             release:product.release().to_hex().parse().ok()?,
             partition:product.partition().to_hex().parse().ok()?})
     }
@@ -103,30 +119,33 @@ impl<'a> SelectedCommandProduct<'a> {
     }
 }
 
-/// Pending ownership at the original worker. This borrows the exact linked
-/// product, and can never be re-bound to a different package while waiting.
+/// Pending ownership at the original worker. This retains the exact linked
+/// product allocation, and can never be re-bound to a different package while waiting.
 #[must_use]
-pub(crate) struct CommandPolicyNomination<'a>{
-    selected:SelectedCommandProduct<'a>,
+pub(crate) struct CommandPolicyNomination{
+    selected:SelectedCommandProduct,
+    pool:Weak<CommandPolicyPool>,
     policy:JobOwnedReviewPolicy,
     review_digest:ContentDigest,
     ticket:JobOwnedPolicyTicket,
 }
 #[allow(dead_code)] // next typed native execution stage owns this handle
-impl<'a> CommandPolicyNomination<'a>{
-    pub(crate) fn new(selected:SelectedCommandProduct<'a>,policy:JobOwnedReviewPolicy,
+impl CommandPolicyNomination{
+    pub(crate) fn new(pool:&Arc<CommandPolicyPool>,selected:SelectedCommandProduct,policy:JobOwnedReviewPolicy,
         review_digest:ContentDigest,ticket:JobOwnedPolicyTicket)->Option<Self>{
-        selected.matches_policy(&policy).then_some(Self{selected,policy,review_digest,ticket})
+        (Arc::ptr_eq(&pool.product,&selected.product) && selected.matches_policy(&policy))
+            .then_some(Self{selected,pool:Arc::downgrade(pool),policy,review_digest,ticket})
     }
     pub(crate) fn request(&self)->&ItemId{self.ticket.request()}
     /// Still no model call. Only this ticket can deliver the matching
     /// approved owner, paired with the unchanged product and declaration.
-    pub(crate) fn try_take(&mut self)->Result<Option<ApprovedCommandPolicy<'a>>,E>{
+    pub(crate) fn try_take(&mut self)->Result<Option<ApprovedCommandPolicy>,E>{
         let Some(approval)=self.ticket.try_take()? else{return Ok(None);};
-        if approval.review_digest()!=self.review_digest || !self.selected.matches_policy(&self.policy){
+        if approval.review_digest()!=self.review_digest || !self.selected.matches_policy(&self.policy)
+            || self.pool.upgrade().is_none(){
             return Err(E::ReviewMismatch);
         }
-        Ok(Some(ApprovedCommandPolicy{product:self.selected.product,policy:self.policy.clone(),approval}))
+        Ok(Some(ApprovedCommandPolicy{product:self.selected.product.clone(),pool:self.pool.clone(),policy:self.policy.clone(),approval}))
     }
 }
 
@@ -134,8 +153,9 @@ impl<'a> CommandPolicyNomination<'a>{
 /// ticket. Execution will still reserve against the original claim, read
 /// the actual bounded sources and use the exact linked product.
 #[allow(dead_code)]
-pub(crate) struct ApprovedCommandPolicy<'a>{
-    product:&'a LinkedAdvice<CommandEvidenceCpu>,
+pub(crate) struct ApprovedCommandPolicy{
+    product:Arc<LinkedAdvice<CommandEvidenceCpu>>,
+    pool:Weak<CommandPolicyPool>,
     policy:JobOwnedReviewPolicy,
     approval:ApprovedJobOwnedPolicy,
 }
@@ -145,8 +165,8 @@ pub(crate) struct ApprovedCommandPolicy<'a>{
 /// only the compiler contract and allocates permits, never constructs an
 /// engine or grants source access. The pool must be shared by its owner.
 #[allow(dead_code)]
-pub(crate) struct CommandPolicyPool<'p>{
-    product:&'p LinkedAdvice<CommandEvidenceCpu>,
+pub(crate) struct CommandPolicyPool{
+    product:Arc<LinkedAdvice<CommandEvidenceCpu>>,
     slots:tokio::sync::Semaphore,
 }
 #[derive(Debug)]
@@ -180,12 +200,20 @@ impl CommandPolicyEncoding{
     pub(crate) fn readback(&self)->&harw_ops::work_driver::observations::RecheckedStoreBoundCommandReview{&self.readback}
 }
 #[allow(dead_code)]
-impl<'p> CommandPolicyPool<'p>{
-    pub(crate) fn new(product:&'p LinkedAdvice<CommandEvidenceCpu>)->Option<Self>{
+impl CommandPolicyPool{
+    pub(crate) fn new(product:&Arc<LinkedAdvice<CommandEvidenceCpu>>)->Option<Arc<Self>>{
         SelectedCommandProduct::new(product)?;
         let budget=product.command_budget()?;
-        Some(Self{product,slots:tokio::sync::Semaphore::new(usize::from(budget.slots))})
+        Some(Arc::new(Self{product:product.clone(),slots:tokio::sync::Semaphore::new(usize::from(budget.slots))}))
     }
+
+    pub(crate) fn product(&self)->&Arc<LinkedAdvice<CommandEvidenceCpu>>{&self.product}
+    pub(crate) fn matches_pending(&self,pending:&harw_session_store::job_store::job_owned_policy::PendingJobOwnedPolicy)->bool{
+        let Some(selected)=SelectedCommandProduct::new(&self.product) else{return false;};
+        let Some(budget)=self.product.command_budget() else{return false;};
+        pending.matches_product(selected.owner,selected.release,selected.partition,budget.max_millis)
+    }
+
 
     /// This is a blocking, typed host execution boundary, not a generic
     /// model or tool operation. The actual work owner supplies the exact
@@ -193,14 +221,16 @@ impl<'p> CommandPolicyPool<'p>{
     /// No slot wait, no repeat spending, no raw source passed to the caller.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode<'s,'v:'s,F:FnMut()->bool>(
-        &self,approved:&mut ApprovedCommandPolicy<'p>,jobs:&'s JobStore,max_millis:u32,
+        self:&Arc<Self>,approved:&mut ApprovedCommandPolicy,jobs:&'s JobStore,issued:&'s IssuedWorkerClaim,max_millis:u32,
         external_abort:std::sync::Arc<dyn Fn()->bool+Send+Sync>,
         observe:impl FnOnce(&mut harw_session_store::job_store::job_owned_policy::BoundedJobOwnedPolicyReservation<'_>)
             ->Result<harw_ops::work_driver::observations::StoreBoundCommandReview<'s,'v,F>,E>,
     )->Result<CommandPolicyEncoding,CommandPolicyError>{
         use harw_native_model::{NativeModel,Error,Status};
-        let selected=SelectedCommandProduct::new(self.product).ok_or(E::InvalidDeclaration)?;
-        if !std::ptr::eq(self.product,approved.product) || !selected.matches_policy(&approved.policy)
+        let selected=SelectedCommandProduct::new(&self.product).ok_or(E::InvalidDeclaration)?;
+        if !approved.pool.ptr_eq(&Arc::downgrade(self))
+            || !Arc::ptr_eq(&self.product,&approved.product)
+            || !approved.approval.matches_issued(jobs,issued) || !selected.matches_policy(&approved.policy)
             || max_millis==0 || max_millis>approved.policy.max_millis_each
             || max_millis>self.product.command_budget().ok_or(E::InvalidDeclaration)?.max_millis
             || external_abort(){return Err(E::Revoked.into());}
@@ -263,7 +293,7 @@ pub(super) mod tests{
     /// Reuse the actual compiler fixture (no factory construction). The
     /// host nomination uses a real issued job, typed Goal/Plan projection
     /// and exact review ticket, without enabling the execution path.
-    pub(in crate::native_advisory) fn verify_linked_policy_nomination(product:&LinkedAdvice<CommandEvidenceCpu>)
+    pub(in crate::native_advisory) fn verify_linked_policy_nomination(product:&Arc<LinkedAdvice<CommandEvidenceCpu>>)
         ->Result<(),Box<dyn std::error::Error>>{
         use harw_job_runtime::{Budget,Job,JobKind,JobScope,RetryPolicy};
         use harw_ops::work_driver::observations::Source;
@@ -305,8 +335,38 @@ pub(super) mod tests{
         },||true)?;
         let row=jobs.get(&ready.job.id)?;
         // A pool allocates only permits from the exact compiler contract.
+        // A distinct explicit worker mount must retain the exact product
+        // allocation. Ordinary bootstrap remains product-free.
+        let mount_home=tempfile::tempdir()?;
+        let mount_root=mount_home.path();
+        let host=crate::job_worker::job_policy_owner::fixture_idle_host(&mount_root.join("host"))?;
+        let profile=harw_home::profile_dir(mount_root,&harw_home::active_profile_name(mount_root))?;
+        let mount_jobs=Arc::new(JobStore::new(&profile));
+        std::fs::create_dir_all(mount_jobs.root())?;
+        let cwd=mount_root.join("ws");
+        std::fs::create_dir_all(&cwd)?;
+        let cwd=cwd.canonicalize()?;
+        let bootstrap=||crate::job_worker::job_policy_owner::JobPolicyReviewBootstrap::new(
+            &host,harw_runtime::EntryKind::Tui,1,|_|Ok(()));
+        let default_owner=crate::job_worker::job_policy_owner::bind(mount_jobs.clone(),mount_root,&cwd,bootstrap())?;
+        assert!(default_owner.command_product().is_none());
+        let limits=CommandPolicyLimits{max_calls:3,max_millis_each:400,max_total_millis:900,
+            max_observations:8,max_source_bytes:4096,max_goal_advance:2,max_age_millis:10000};
+        let explicit=bootstrap().with_command_product(product.clone(),limits)?;
+        let mounted=crate::job_worker::job_policy_owner::bind(mount_jobs,mount_root,&cwd,explicit)?;
+        let installed=mounted.command_product().ok_or("mounted product")?;
+        assert!(Arc::ptr_eq(installed.pool.product(),product));
+        assert_eq!(installed.pool.slots.available_permits(),2);
+        assert!(bootstrap().with_command_product(product.clone(),limits)?
+            .with_command_product(product.clone(),limits).is_err());
+        assert!(bootstrap().with_command_product(product.clone(),
+            CommandPolicyLimits{max_calls:0,..limits}).is_err());
+        fn assert_send_sync<T:Send+Sync>(){}
+        assert_send_sync::<LinkedAdvice<CommandEvidenceCpu>>();
+        assert_send_sync::<CommandPolicyPool>();
+
         let pool=CommandPolicyPool::new(product).ok_or("pool")?;
-        assert!(std::ptr::eq(pool.product,product));
+        assert!(Arc::ptr_eq(&pool.product,product));
         assert_eq!(pool.slots.available_permits(),2);
         let first=pool.slots.try_acquire()?;
         let second=pool.slots.try_acquire()?;
@@ -328,10 +388,15 @@ pub(super) mod tests{
         let foreign=Arc::new(JobStore::new(home.path()));
         assert!(selected.policy(&foreign,&issued,&row,target,limits,Timestamp::now()).is_none());
         let pending=jobs.prepare_job_owned_policy(&issued,policy.clone())?;
+        assert!(pool.matches_pending(&pending));
+        assert!(limits.permits_declaration(pending.policy(),Timestamp::now()));
+        assert!(!CommandPolicyLimits{max_calls:1,max_total_millis:400,..limits}
+            .permits_declaration(pending.policy(),Timestamp::now()));
+        assert!(!pending.matches_product(policy.asset,ContentDigest::of(b"wrong release"),policy.partition,250));
         let digest=pending.digest();
         let broker=JobOwnedPolicyBroker::new(&jobs,1).ok_or("broker")?;
         let ticket=broker.publish(pending)?;
-        let mut nomination=CommandPolicyNomination::new(selected,policy.clone(),digest,ticket).ok_or("nomination")?;
+        let mut nomination=CommandPolicyNomination::new(&pool,selected,policy.clone(),digest,ticket).ok_or("nomination")?;
         assert!(nomination.try_take()?.is_none());
         let decision=broker.prepare_response(JobOwnedPolicyResponse{
             request:nomination.request(),digest,decision:ReviewDecision::ApprovedOnce,
@@ -339,13 +404,23 @@ pub(super) mod tests{
         })?;
         decision.commit(&human)?;
         let mut approved=nomination.try_take()?.ok_or("approved")?;
-        assert!(std::ptr::eq(approved.product,product));
+        assert!(Arc::ptr_eq(&approved.product,product));
         assert_eq!(approved.policy,policy);
         assert_eq!(approved.approval.review_digest(),digest);
         let before=approved.approval.remaining();
+        let wrong_pool=CommandPolicyPool::new(product).ok_or("wrong pool allocation")?;
+        assert!(!Arc::ptr_eq(&wrong_pool,&pool));
+        let denied=wrong_pool.encode::<fn()->bool>(&mut approved,&jobs,&issued,250,Arc::new(||false),
+            |_|panic!("different pool cannot read or spend"));
+        assert!(matches!(denied,Err(CommandPolicyError::Policy(E::Revoked))));
+        assert_eq!(approved.approval.remaining(),before);
+        let denied=pool.encode::<fn()->bool>(&mut approved,&foreign,&issued,250,Arc::new(||false),
+            |_|panic!("different claim store cannot read or spend"));
+        assert!(matches!(denied,Err(CommandPolicyError::Policy(E::Revoked))));
+        assert_eq!(approved.approval.remaining(),before);
         let first=pool.slots.try_acquire()?;
         let second=pool.slots.try_acquire()?;
-        let busy=pool.encode::<fn()->bool>(&mut approved,&jobs,250,Arc::new(||false),
+        let busy=pool.encode::<fn()->bool>(&mut approved,&jobs,&issued,250,Arc::new(||false),
             |_|panic!("busy pool cannot read source or spend policy"));
         assert!(matches!(busy,Err(CommandPolicyError::Model(harw_native_model::Error::Busy))));
         assert_eq!(approved.approval.remaining(),before);

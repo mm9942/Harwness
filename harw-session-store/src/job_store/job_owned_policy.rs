@@ -238,9 +238,20 @@ impl PendingJobOwnedPolicy {
     pub fn request(&self)->&ItemId { &self.request }
     pub fn digest(&self)->ContentDigest { self.digest }
     pub fn notice(&self)->Option<String> { self.binding.policy.notice() }
+    pub fn policy(&self)->&JobOwnedReviewPolicy { &self.binding.policy }
     pub fn matches_scope(&self,tenant:&TenantId,workspace:&WorkspaceId)->bool{
         self.binding.original.scope.tenant()==tenant && self.binding.original.scope.workspace()==workspace
     }
+    /// An installed product mount may only display a pending declaration
+    /// matching that exact compiler-linked identity and invocation ceiling.
+    pub fn matches_product(&self,asset:ContentDigest,release:ContentDigest,partition:ContentDigest,
+        max_millis:u32)->bool{
+        let policy=&self.binding.policy;
+        policy.asset==asset && policy.release==release && policy.partition==partition
+            && policy.purpose==harw_types::job_owned_review::JobOwnedReviewPurpose::EncodeCommandEvidenceV1
+            && policy.max_millis_each<=max_millis
+    }
+
 
     /// Consume the exact pending review only at the independently
     /// authenticated local TUI ingress. The human must explicitly approve
@@ -287,6 +298,12 @@ impl ApprovedJobOwnedPolicy {
         JobOwnedPolicyRevocation(Arc::downgrade(&self.revoked))
     }
     pub fn remaining(&self)->(u16,u32) { (self.remaining_calls,self.remaining_millis) }
+
+    /// Descriptive exact-owner check before consuming a pool slot or budget.
+    /// Full row and physical source readback remain mandatory on reservation.
+    pub fn matches_issued(&self,jobs:&JobStore,issued:&IssuedWorkerClaim)->bool{
+        !self.revoked.load(Ordering::Acquire) && self.binding.matches_issued(jobs,issued)
+    }
 
     /// Consume one policy invocation and its entire requested wall allowance
     /// before the host scans source or starts a model. A failed operation

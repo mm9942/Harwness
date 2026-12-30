@@ -2110,6 +2110,8 @@ pub use job_worker::reviewed::Consume as ProjectionConsumer;
 pub use job_worker::checkout_owner::{PatchReviewBootstrap, PatchReviews, PatchTicket};
 #[cfg(target_os = "linux")]
 pub use job_worker::job_policy_owner::{JobPolicyReviewBootstrap, JobPolicyReviews};
+#[cfg(all(target_os="linux",feature="native-command-evidence"))]
+pub use native_advisory::job_owned_command::CommandPolicyLimits;
 
 #[cfg(target_os = "linux")]
 type CheckoutBootstrap = Box<
