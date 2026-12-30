@@ -639,8 +639,9 @@ impl JobStore {
     }
 
     /// Reads a WorkDriver checkpoint while holding its current live claim.
-    /// The guard is released after reading; later effects need their own
-    /// admission, and publication must use [`Self::write_work_driver_state`].
+    /// This read does not renew or publish anything. The guard is released
+    /// after reading; later effects need their own admission and lease window,
+    /// and publication must use [`Self::write_work_driver_state`].
     /// Blocking: call from a blocking worker, never across a model await.
     ///
     /// # Errors
@@ -649,10 +650,37 @@ impl JobStore {
         &self,
         token: &LeaseToken,
     ) -> SessionStoreResult<Option<Vec<u8>>> {
-        let held = self.hold_live_lease(token)?;
-        let state = self.read_work_driver_state(&token.work_id)?;
-        held.still_live()?;
-        Ok(state)
+        let id = validate_id(token.work_id.as_str())?;
+        let mut attempt = 0_u32;
+        loop {
+            let result = (|| {
+                let store = self.existing_store()?.ok_or_else(|| SessionStoreError::JobNotFound {
+                    work_id: token.work_id.clone(),
+                })?;
+                let lock = store.lock(id)?;
+                let mut row = store.load(id)?;
+                if mechanics::is_terminal(row.job.state) {
+                    return Err(SessionStoreError::JobAlreadyTerminal {
+                        work_id: token.work_id.clone(), state: row.job.state,
+                    });
+                }
+                let deadline = mechanics::verify_lease(&mut row, token, Timestamp::now())?.expires_at;
+                let held = JobLeaseGuard { _lock: lock, work_id: token.work_id.clone(), deadline };
+                // Read from the same opened store under the existing job lock,
+                // using only its current deadline. Do not extend the lease or
+                // count the missing/available checkpoint as a new observation.
+                let state = store.read_sidecar("work_driver", id)?;
+                held.still_live()?;
+                Ok(state)
+            })();
+            match result {
+                Err(SessionStoreError::JobLockContended { .. }) if attempt < HOLD_LOCK_RETRIES => {
+                    attempt += 1;
+                    std::thread::sleep(HOLD_LOCK_RETRY_PAUSE * attempt);
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Atomically publishes a WorkDriver checkpoint under the current claim.
@@ -2836,6 +2864,10 @@ mod tests {
             assert_eq!(startup.revision, if prior_heartbeat { 3 } else { 2 });
             assert!(original.driver_observations(&startup)?.is_empty());
             assert!(original.continued_driver_row(&row.job.id, pin, &[]).is_none());
+            // The real WorkDriver begins by reading its checkpoint even
+            // when absent; this read must not create another renewal gap.
+            assert_eq!(original.read_claimed_work_driver_state(token)?, None);
+            assert_eq!(original.get(&row.job.id)?, startup);
             original.append_driver_observation(token, b"actual observation", |_| Ok(()))?;
             let after = original.get(&row.job.id)?;
             let journal = original.driver_observations(&after)?;
@@ -4992,6 +5024,29 @@ mod tests {
             store.read_work_driver_state(&id)?,
             Some(b"new checkpoint".to_vec())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn claimed_checkpoint_read_holds_fence_without_renewing_or_advancing_revision() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = JobStore::new(temp.path());
+        let mut row = record("read-only-checkpoint")?;
+        row.job.kind = JobKind::Custom("work_driver".into());
+        store.admit(&row)?;
+        let claim = claim_for(&store, &row.job.id, Timestamp::now())?;
+        let before = store.get(&row.job.id)?;
+        assert_eq!(store.read_claimed_work_driver_state(&claim.token)?, None);
+        assert_eq!(store.get(&row.job.id)?, before);
+        store.write_work_driver_state(&claim.token, b"checkpoint")?;
+        let after_write = store.get(&row.job.id)?;
+        assert!(after_write.revision > before.revision);
+        assert_eq!(store.read_claimed_work_driver_state(&claim.token)?, Some(b"checkpoint".to_vec()));
+        assert_eq!(store.get(&row.job.id)?, after_write);
+        let mut foreign = claim.token.clone();
+        foreign.nonce.push('x');
+        assert!(store.read_claimed_work_driver_state(&foreign).is_err());
+        assert_eq!(store.get(&row.job.id)?, after_write);
         Ok(())
     }
 

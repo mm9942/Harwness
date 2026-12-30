@@ -39,6 +39,13 @@ class ReceiptTest(unittest.TestCase):
             self.assertIn("--offline", command)
             self.assertNotIn("--features", command)
 
+    def test_checkpoint_read_lane_does_not_infer_a_renewal(self):
+        self.assertEqual(command_for("claimed-checkpoint-read", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",
+            "job_store::tests::claimed_checkpoint_read_holds_fence_without_renewing_or_advancing_revision",
+            "--", "--exact",
+        ])
+
     def test_startup_publisher_fixtures_are_distinct(self):
         for lane, package, name in [
             ("issued-startup-publisher", "harw-session-store", "job_store::tests::issued_worker_start_preserves_only_the_exact_published_first_renewal"),

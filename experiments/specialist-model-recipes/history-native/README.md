@@ -242,3 +242,15 @@ old no-startup fixture remain distinct. The profile-worker custody fixture
 also uses the exact handoff while the physical reservation is held.
 No model inference, production Gateway or source review before a genuine
 journal entry is asserted by these fixtures.
+
+
+The actual WorkDriver reads its claimed state sidecar before its first round.
+`claimed-checkpoint-read` checks that this read, including an absent sidecar,
+uses the existing live fence without publishing a renewal or incrementing
+the record revision. The same opened store is held through readback,
+with its existing deadline and bounded lock-contention retries. The
+prepared-startup publisher fixture now also uses that read before its
+first genuine journal entry. Checkpoint writes still take the original
+renewed publication guard; ordinary job heartbeat, usage and other
+effect transitions remain separate, not retrospectively treated as
+journal evidence.

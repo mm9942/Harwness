@@ -59,6 +59,11 @@ LANES = {
         "job_store::tests::checked_direct_driver_admission_refuses_without_publishing_or_reusing_metadata",
         "harw-session-store/src/job_store.rs",
     ),
+    "claimed-checkpoint-read": (
+        "harw-session-store", None,
+        "job_store::tests::claimed_checkpoint_read_holds_fence_without_renewing_or_advancing_revision",
+        "harw-session-store/src/job_store.rs",
+    ),
     "issued-startup-publisher": (
         "harw-session-store", None,
         "job_store::tests::issued_worker_start_preserves_only_the_exact_published_first_renewal",
