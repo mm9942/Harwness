@@ -567,6 +567,56 @@ pub fn retained_command_disposition(
     read()
 }
 
+/// A distinct bounded observation path for an already admitted verifier
+/// store. The caller must own the physical store and exact workspace; this
+/// function cannot acquire that authority by opening a caller-provided path.
+/// Missing/unmatched receipts remain unavailable, never a failed criterion.
+/// Read exhaustion, cancellation, malformed storage and changes are errors,
+/// which must invalidate the entire enclosing observation, not become None.
+/// The same cumulative budget must be shared with the other source reads.
+#[cfg(unix)]
+pub fn retained_command_disposition_bounded(
+    store:&harw_job_store::RecordStore<harw_job_runtime::StoredJob>,
+    workspace:&Path,raw:&str,job:&harw_types::WorkId,
+    attempt:&harw_job_runtime::AttemptId,code:i32,expected:ContentDigest,
+    budget:&mut harw_job_store::bounded_source::SourceReadBudget,
+    live:&mut dyn FnMut()->bool,
+)->Result<Option<RetainedProcessDisposition>,harw_job_store::bounded_source::SourceReadRefusal> {
+    use harw_job_runtime::coordinator::{ATTEMPTS_SIDECAR,AttemptRecord,attempt_id_for};
+    use harw_job_runtime::{CoordinatorConfig,RunnerId};
+    use harw_job_store::bounded_source::SourceReadRefusal as E;
+    const MAX_RECEIPT_BYTES:u64=1024*1024;
+    let read=(||{
+        budget.check(live)?;
+        if attempt_id_for(job,1).ok().as_ref()!=Some(attempt){return Ok(None);}
+        let Some(stored)=store.read_bounded_record(job.as_str(),MAX_RECEIPT_BYTES,budget,live)?
+            else {return Ok(None);};
+        let Some(bytes)=store.read_bounded_sidecar(ATTEMPTS_SIDECAR,attempt.as_str(),MAX_RECEIPT_BYTES,budget,live)?
+            else {return Ok(None);};
+        let record=AttemptRecord::<serde_json::Value>::from_bytes(attempt.as_str(),&bytes)
+            .map_err(|_|E::Invalid)?;
+        budget.check(live)?;
+        let config=CoordinatorConfig::new(RunnerId::new("work-driver-verify").map_err(|_|E::Invalid)?,workspace);
+        if &stored.job.id!=job || &record.attempt_id!=attempt
+            || !retained_exit(&config,raw,&stored,&record,code,expected) {
+            budget.check(live)?;
+            return Ok(None);
+        }
+        if store.read_bounded_record(job.as_str(),MAX_RECEIPT_BYTES,budget,live)?.as_ref()!=Some(&stored)
+            || store.read_bounded_sidecar(ATTEMPTS_SIDECAR,attempt.as_str(),MAX_RECEIPT_BYTES,budget,live)?.as_ref()!=Some(&bytes) {
+            return Err(E::Changed);
+        }
+        budget.check(live)?;
+        Ok(match record.state {
+            LifecycleState::Succeeded=>Some(RetainedProcessDisposition::Succeeded),
+            LifecycleState::Failed=>Some(RetainedProcessDisposition::Failed),
+            _=>None,
+        })
+    })();
+    if read.is_err(){budget.retire();}
+    read
+}
+
 fn retained_exit<I>(
     config: &harw_job_runtime::CoordinatorConfig, raw: &str,
     stored: &harw_job_runtime::StoredJob,
@@ -2947,10 +2997,51 @@ mod tests {
                 .map_err(ctx("write attempt"))?;
             assert!(retained());
             assert_eq!(disposition(), Some(expected_disposition));
+            #[cfg(unix)]
+            {
+                use harw_job_store::bounded_source::{SourceReadBudget,SourceReadRefusal as E};
+                let row_len=std::fs::metadata(home.path().join("jobs/verify/records/records")
+                    .join(format!("{}.json",terminal.job))).map_err(ctx("row bytes"))?.len();
+                let attempt_len=rec.to_bytes().map_err(ctx("attempt bytes"))?.len() as u64;
+                let bytes=2*(row_len+attempt_len);
+                let mut live=||true;
+                let new=|n| SourceReadBudget::new(n).ok_or(TestError::Missing("source budget"));
+                let mut budget=new(2*bytes+1)?;
+                for _ in 0..2 {
+                    assert_eq!(retained_command_disposition_bounded(&records,dir.path(),"check",
+                        &terminal.job,&terminal.attempt,code,digest,&mut budget,&mut live),
+                        Ok(Some(expected_disposition)));
+                }
+                assert_eq!(budget.used_bytes(),2*bytes);
+                assert_eq!(retained_command_disposition_bounded(&records,dir.path(),"check",
+                    &terminal.job,&terminal.attempt,code,digest,&mut budget,&mut live),Err(E::Budget));
+                assert!(!budget.available());
+                let mut short=new(bytes)?;
+                assert_eq!(retained_command_disposition_bounded(&records,dir.path(),"check",
+                    &terminal.job,&terminal.attempt,code,digest,&mut short,&mut live),Err(E::Budget));
+                assert!(short.used_bytes()<bytes);
+                let mut wrong=new(bytes+1)?;
+                assert_eq!(retained_command_disposition_bounded(&records,dir.path(),"other",
+                    &terminal.job,&terminal.attempt,code,digest,&mut wrong,&mut live),Ok(None));
+                assert_eq!(wrong.used_bytes(),row_len+attempt_len);
+                let mut revoked=new(bytes+1)?;
+                assert_eq!(retained_command_disposition_bounded(&records,dir.path(),"check",
+                    &terminal.job,&terminal.attempt,code,digest,&mut revoked,&mut ||false),Err(E::Denied));
+                assert_eq!(revoked.used_bytes(),0);
+            }
+
             records.write_sidecar(harw_job_runtime::coordinator::ATTEMPTS_SIDECAR,
                 terminal.attempt.as_str(), b"{}").map_err(ctx("corrupt attempt"))?;
             assert!(!retained());
             assert_eq!(disposition(), None);
+            #[cfg(unix)]
+            {
+                use harw_job_store::bounded_source::{SourceReadBudget,SourceReadRefusal as E};
+                let mut budget=SourceReadBudget::new(1024*1024).ok_or(TestError::Missing("source budget"))?;
+                assert_eq!(retained_command_disposition_bounded(&records,dir.path(),"check",
+                    &terminal.job,&terminal.attempt,code,digest,&mut budget,&mut ||true),Err(E::Invalid));
+                assert!(!budget.available());
+            }
             assert!(retained_exit(&config, "check", &row, &rec, code, digest));
             assert!(!retained_exit(&config, "other", &row, &rec, code, digest));
             assert!(!retained_exit(&config, "check", &row, &rec, code, ContentDigest::of(b"synthetic")));

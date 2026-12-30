@@ -37,6 +37,8 @@
 
 #[cfg(unix)]
 pub mod attempt_observation;
+#[cfg(unix)]
+pub mod bounded_source;
 pub mod capacity;
 pub mod error;
 mod fsops;

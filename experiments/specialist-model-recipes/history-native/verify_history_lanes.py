@@ -59,6 +59,16 @@ LANES = {
         "job_store::tests::checked_direct_driver_admission_refuses_without_publishing_or_reusing_metadata",
         "harw-session-store/src/job_store.rs",
     ),
+    "bounded-source-reader": (
+        "harw-job-store", None,
+        "tests::bounded_source_reads_charge_actual_bytes_and_refuse_changed_or_oversized_records",
+        "harw-job-store/src/tests.rs",
+    ),
+    "bounded-retained-verifier": (
+        "harw-plan-bridge", None,
+        "verify_exec::tests::fenced_process_exit_binds_input_attempt_and_step_for_both_verdicts",
+        "harw-plan-bridge/src/verify_exec.rs",
+    ),
     "bounded-driver-journal": (
         "harw-session-store", None,
         "job_store::tests::bounded_direct_journal_counts_repeated_reads_and_refuses_partial_history",

@@ -336,3 +336,22 @@ is a journal-only budget, not the aggregate source allowance: the
 job record, retained process receipts, Goal/Plan and other filesystem
 reads still need to be accounted before a real job-owned model route
 can be enabled. `bounded-driver-journal` targets actual appended records.
+
+### Bounded retained-verifier source
+
+`bounded-source-reader` checks the actual private record, sidecar and control
+files using a single consumable `SourceReadBudget`. Read bytes are charged
+as returned by the filesystem; a growth sentinel is inside the allowance.
+A short budget, malformed data or revocation retires the budget rather than
+returning an empty/partial source; verified absence is distinct. The reader
+uses the existing descriptor and does not create, repair or quarantine files.
+The synchronous filesystem calls remain non-preemptible individually.
+
+`bounded-retained-verifier` exercises the separately bounded process receipt
+path on the exact retained row/attempt fixtures, including repeated reads and
+readback, normal exit vs expectation, exhaustion and malformed receipt. The
+new API consumes an already opened verifier store; it does not authenticate
+the caller or automatically mount an admission in the worker. The existing
+unbounded legacy observer is unchanged. The journal and live claim/Goal/Plan
+reads still need to share this same owner-controlled budget before the whole
+job-owned model coverage path can claim a total source allowance.

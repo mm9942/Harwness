@@ -154,6 +154,16 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_bounded_source_and_actual_retained_receipt_have_distinct_lanes(self):
+        for lane, package, name in [
+            ("bounded-source-reader", "harw-job-store", "tests::bounded_source_reads_charge_actual_bytes_and_refuse_changed_or_oversized_records"),
+            ("bounded-retained-verifier", "harw-plan-bridge", "verify_exec::tests::fenced_process_exit_binds_input_attempt_and_step_for_both_verdicts"),
+        ]:
+            self.assertEqual(command_for(lane, True), [
+                "cargo", "test", "--locked", "--offline", "-p", package, "--lib",
+                name, "--", "--exact",
+            ])
+
     def test_other_module_same_basename_is_not_proof(self):
         ev = self.evidence(["running 1 test", "test unrelated::tests::fixture ... ok",
             "test result: ok. 1 passed; 0 failed; 0 ignored;"])
