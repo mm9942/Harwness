@@ -14,6 +14,12 @@ class ReceiptTest(unittest.TestCase):
             "--features", "native-local-job-history", "actual_process_history_links_and_encodes_once",
         ])
         self.assertIn("--offline", command_for("job-owner", True))
+        goal = command_for("goal-source-cpu", False)
+        plan = command_for("plan-source-cpu", False)
+        self.assertIn("local-goal-history-source", goal)
+        self.assertNotIn("local-plan-history-source", goal)
+        self.assertIn("local-plan-history-source", plan)
+        self.assertNotIn("local-goal-history-source", plan)
 
     def test_named_one_pass(self):
         ev = self.evidence(["running 1 test", "test native::tests::fixture ... ok",

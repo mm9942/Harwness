@@ -25,6 +25,16 @@ LANES = {
         "actual_process_history_links_and_encodes_once",
         "harw-cli/src/native_advisory/job_history_owner.rs",
     ),
+    "goal-source-cpu": (
+        "harw-native-model-bridge", "local-goal-history-source",
+        "actual_scoped_goal_history_reaches_its_own_cpu_abi",
+        "harw-native-model-bridge/src/goal_history_cpu.rs",
+    ),
+    "plan-source-cpu": (
+        "harw-native-model-bridge", "local-plan-history-source",
+        "actual_plan_wal_epoch_bands_reach_own_cpu_abi",
+        "harw-native-model-bridge/src/plan_history_cpu.rs",
+    ),
     "goal-plan-link": (
         "harw-cli", "native-local-goal-history,native-local-plan-history",
         "readback_shares_original_source_byte_ceiling",

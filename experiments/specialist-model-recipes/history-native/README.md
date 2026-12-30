@@ -28,6 +28,8 @@ python3 experiments/specialist-model-recipes/history-native/verify_history_lanes
 Use `--offline` if dependencies must be cached. The fixture uses synthetic
 coefficients and an actual local Linux process; its result can validate the
 owner/encoding/readback seam, not learned quality. Other narrow lanes verify
-the source-byte split, single-use turn arbitration, human witness and compiler
-rendering separately. The wrapper does not compile until explicitly invoked
+the real durable Goal/Plan-to-CPU projections (goal-source-cpu and
+plan-source-cpu), source-byte split, single-use turn arbitration, human
+witness and compiler rendering separately. The source-to-CPU fixtures do not
+exercise an entire live HostedTurn. The wrapper does not compile until explicitly invoked
 and never uploads logs or starts training.
