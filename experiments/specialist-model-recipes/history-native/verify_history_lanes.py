@@ -144,6 +144,11 @@ LANES = {
         "work_driver::observations::tests::store_bound_command_policy_rechecks_exact_physical_sources",
         "harw-ops/src/work_driver/observations.rs",
     ),
+    "command-cognition-junction": (
+        "harw-agent-compiler", None,
+        "model_pack::command_cognition_junction::tests::exact_paired_projection_is_not_the_encoder_output",
+        "harw-agent-compiler/src/model_pack/command_cognition_junction.rs",
+    ),
     "command-cognition-compiler": (
         "harw-agent-compiler", None, "command_cognition_has_independent_budget_and_pins",
         "harw-agent-compiler/tests/advisory_pack.rs",

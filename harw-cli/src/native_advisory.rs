@@ -105,7 +105,11 @@ pub fn link_command_evidence(build:AdviceBuild<'static>,ir:&[u8],manifest:&[u8],
 #[cfg(feature="native-command-cognition")]
 pub fn link_command_cognition(build:AdviceBuild<'static>,ir:&[u8],manifest:&[u8],
     implementation:ArtifactDigest)->Result<LinkedAdvice<CommandCognitionCpu>,LinkError> {
-    if build.purpose!=Purpose::CommandCognitionReview { return Err(LinkError::Interface); }
+    if build.purpose!=Purpose::CommandCognitionReview
+        || harw_native_model_bridge::work_state::command_evidence_cpu::COMMAND_EVIDENCE_PAIRING_INTERFACE_V1
+            !=harw_agent_compiler::model_pack::command_cognition_junction::COMMAND_EVIDENCE_PAIRING_INTERFACE_V1 {
+        return Err(LinkError::Interface);
+    }
     let factory=AdviceFactory {
         interface:command_cognition_cpu::COMMAND_COGNITION_INTERFACE_V1,
         implementation,

@@ -8,6 +8,9 @@ use harw_plan_bridge::native_work_state::command_evidence::{
 
 pub const COMMAND_EVIDENCE_INTERFACE_V1: &[u8] =
     b"harwness.command-evidence/v1:CommandEvidenceInput->CommandEvidenceEmbeddings;factory/v1:VerifiedPackage->CommandEvidenceCpu";
+/// Exact host projection interface; this is not the bare encoder output.
+pub const COMMAND_EVIDENCE_PAIRING_INTERFACE_V1: &[u8] =
+    b"harwness.command-pairing/v1:CommandEvidenceInput+CommandEvidenceEmbeddings+RecheckedProjection->CommandEvidenceCognitionInput";
 const MAGIC: &[u8; 8] = b"HWCEV001";
 const WIDTH: usize = 8;
 const CHANNEL_SIZE: usize = 15 * WIDTH;

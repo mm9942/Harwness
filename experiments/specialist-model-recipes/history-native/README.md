@@ -816,3 +816,19 @@ activate an engine or install a receiver. Its ingress/egress endpoints
 pin the paired cognition ABI, not the original bare encoder response.
 An independently checked paired-source junction and actual receiving
 owner/authorization remain necessary. Rust fixtures have not executed.
+
+### Independently pinned command cognition projection
+
+A SystemObservation junction connects the actual encoder egress and
+different paired cognition ingress, not an identity cast. Its versioned
+spec pins both exact checked releases, endpoint digests, distinct physical
+plane owner/partition declarations, pairing interface, reviewed projection
+implementation, policy and independent row/event/wall bounds. It builds a
+candidate program then requires independent spec/program pins and exact
+implementation/policy bytes before the existing PlaneProgram checker.
+Typed correlation further requires same originating scope and cycle.
+The bridge and typed linker compare the exact pairing interface string.
+No actual source or payload proof, automatic transfer, inference, default
+mount, approval or permission is created by graph checking. The real
+direct-claim owner still has to prove/read back and deliver the exact pair
+to an explicitly authorized receiving cognition owner.

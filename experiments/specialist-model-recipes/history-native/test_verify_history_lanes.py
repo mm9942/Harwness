@@ -94,6 +94,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_command_cognition_junction(self):
+        self.assertEqual(command_for("command-cognition-junction", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-agent-compiler", "--lib",
+            "model_pack::command_cognition_junction::tests::exact_paired_projection_is_not_the_encoder_output",
+            "--", "--exact",
+        ])
+
     def test_command_cognition_compiler_contract(self):
         self.assertEqual(command_for("command-cognition-compiler", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-agent-compiler",
