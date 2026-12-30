@@ -315,22 +315,43 @@ impl RuntimeAssembly {
         let gate=self.local_memory_feature_gate.get().and_then(Option::as_ref)
             .ok_or(LocalMemoryFeatureRefusal::Disabled)?;
         let scope=self.local_memory_feature_policy_scope().ok_or(LocalMemoryFeatureRefusal::Stale)?;
-        let source_revision=self.local_project_fact_source_revision().ok_or(LocalMemoryFeatureRefusal::Stale)?;
         if !gate.live() || gate.policy.product!=product || gate.policy.scope!=scope {
             return Err(LocalMemoryFeatureRefusal::Denied);
         }
-        let (core,receiver)=AcceptedContextPort::new(self.root_session_id.clone(),
+        let (core,receiver)=self.local_accepted_mailbox.open(&self.root_session_id,
             Duration::from_millis(u64::from(gate.policy.max_millis)).min(Duration::from_secs(60)),max_offers)
-            .ok_or(LocalMemoryFeatureRefusal::Denied)?;
+            .map_err(|why|match why {
+                super::local_accepted_observation::MailboxRefusal::Busy=>LocalMemoryFeatureRefusal::Busy,
+                super::local_accepted_observation::MailboxRefusal::Closed=>LocalMemoryFeatureRefusal::Stale,
+                super::local_accepted_observation::MailboxRefusal::Invalid=>LocalMemoryFeatureRefusal::Denied,
+            })?;
+        match self.bind_local_memory_response_port(product,&core) {
+            Ok(port)=>Ok((port,receiver)),
+            Err(error)=>{core.close();Err(error)}
+        }
+    }
+
+    /// Join an already opened original-root mailbox without creating a
+    /// second queue/ticket. The host still needs this independent Memory
+    /// policy and exact source; a Workbench grant or mailbox is not enough.
+    pub fn bind_local_memory_response_port(&self,product:LocalMemoryProductPin,
+        core:&Arc<AcceptedContextPort>)->Result<LocalMemoryResponsePort,LocalMemoryFeatureRefusal> {
+        let gate=self.local_memory_feature_gate.get().and_then(Option::as_ref)
+            .ok_or(LocalMemoryFeatureRefusal::Disabled)?;
+        let scope=self.local_memory_feature_policy_scope().ok_or(LocalMemoryFeatureRefusal::Stale)?;
+        let source_revision=self.local_project_fact_source_revision().ok_or(LocalMemoryFeatureRefusal::Stale)?;
+        if !gate.live() || gate.policy.product!=product || gate.policy.scope!=scope
+            || !self.local_accepted_mailbox.owns(core) { return Err(LocalMemoryFeatureRefusal::Denied); }
         if !gate.live() || self.local_memory_feature_policy_scope()!=Some(scope)
-            || self.local_project_fact_source_revision()!=Some(source_revision) { return Err(LocalMemoryFeatureRefusal::Stale); }
-        Ok((LocalMemoryResponsePort { core:Arc::new(core),gate:Arc::clone(gate),scope,source_revision },receiver))
+            || self.local_project_fact_source_revision()!=Some(source_revision)
+            || !self.local_accepted_mailbox.owns(core) { return Err(LocalMemoryFeatureRefusal::Stale); }
+        Ok(LocalMemoryResponsePort { core:Arc::clone(core),gate:Arc::clone(gate),scope,source_revision })
     }
 
     fn accepted_memory_turn_snapshot(&self,port:&LocalMemoryResponsePort,work:&AcceptedContextWork)
         ->Option<(ContentDigest,TurnActivity)> {
         let gate=self.local_memory_feature_gate.get()?.as_ref()?;
-        let live=|| Arc::ptr_eq(gate,&port.gate) && gate.live() && port.core.owns(work)
+        let live=|| Arc::ptr_eq(gate,&port.gate) && gate.live() && self.local_accepted_mailbox.owns(&port.core) && port.core.owns(work)
             && work.session_id()==&self.root_session_id && work.is_live()
             && gate.policy.scope==port.scope && self.local_memory_feature_policy_scope()==Some(port.scope)
             && self.local_project_fact_source_revision()==Some(port.source_revision);

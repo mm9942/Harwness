@@ -63,6 +63,12 @@ impl AcceptedContextPort {
     pub(crate) fn retire(&self) {
         self.retired.store(true,Ordering::Release);
     }
+    /// The independently installed host may close this exact mailbox.
+    /// No new turn or source authority is created by doing so.
+    pub fn close(&self) { self.retire(); }
+
+    pub fn is_retired(&self)->bool { self.retired.load(Ordering::Acquire) }
+
 
     pub(crate) fn begin(&self,session:&AgentSession,handle:&TurnHandle,cancel:&CancelToken)->Option<u64> {
         if session.id()!=&self.session || session.current_turn()!=Some(&handle.turn_id)
@@ -106,6 +112,10 @@ impl AcceptedContextPort {
             Err(mpsc::error::TrySendError::Closed(_))=>OfferStatus::Closed,
         }
     }
+}
+
+impl Drop for AcceptedContextPort {
+    fn drop(&mut self) { self.retire(); }
 }
 
 /// Owned source observation, not a transfer grant. Only the exact original

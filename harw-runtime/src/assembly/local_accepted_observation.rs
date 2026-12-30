@@ -1,0 +1,78 @@
+//! One original live response mailbox per issued root, not one independently
+//! created mailbox per neural lane. Independent owners can bind the same
+//! exact core mailbox; the sole receiver retains the single noncloneable
+//! AcceptedContextWork ticket across all borrowed local observations.
+//! A mailbox, its revision, or the shared ticket never grants a data source.
+
+use harw_core::turn_loop::accepted_context::{AcceptedContextPort,AcceptedContextWork};
+use harw_types::SessionId;
+use std::{sync::{Arc,Weak,Mutex},time::Duration};
+use tokio::sync::mpsc;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum MailboxRefusal { Busy,Closed,Invalid }
+enum MailboxState { Available(Option<Weak<AcceptedContextPort>>),Closed }
+
+pub(super) struct RootAcceptedMailbox(Mutex<MailboxState>);
+impl Default for RootAcceptedMailbox {
+    fn default()->Self { Self(Mutex::new(MailboxState::Available(None))) }
+}
+impl RootAcceptedMailbox {
+    /// Called only after an independent product owner validates its scope.
+    /// The original port is live until retired, even if its receiver is
+    /// temporarily idle. A new turn may open another only after retirement.
+    pub(super) fn open(&self,session:&SessionId,timeout:Duration,max_offers:u32)
+        ->Result<(Arc<AcceptedContextPort>,mpsc::Receiver<AcceptedContextWork>),MailboxRefusal> {
+        let mut state=self.0.try_lock().map_err(|_|MailboxRefusal::Busy)?;
+        let MailboxState::Available(current)=&mut *state else { return Err(MailboxRefusal::Closed); };
+        if current.as_ref().and_then(Weak::upgrade).is_some_and(|port|!port.is_retired()) {
+            return Err(MailboxRefusal::Busy);
+        }
+        let (port,receiver)=AcceptedContextPort::new(session.clone(),timeout,max_offers).ok_or(MailboxRefusal::Invalid)?;
+        let port=Arc::new(port);
+        *current=Some(Arc::downgrade(&port));
+        Ok((port,receiver))
+    }
+
+    /// Exact physical registry membership, not matching SessionId or an
+    /// externally reconstructed response. Contention fails closed.
+    pub(super) fn owns(&self,port:&Arc<AcceptedContextPort>)->bool {
+        let Ok(state)=self.0.try_lock() else { return false; };
+        let MailboxState::Available(Some(current))=&*state else { return false; };
+        !port.is_retired() && current.upgrade().is_some_and(|actual|Arc::ptr_eq(&actual,port))
+    }
+
+    /// Root closure seals the whole response surface before later hooks;
+    /// each independent lane still revokes its own compute permits.
+    pub(super) fn close(&self) {
+        let mut state=self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let MailboxState::Available(Some(current))=&*state
+            && let Some(port)=current.upgrade() { port.close(); }
+        *state=MailboxState::Closed;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn one_real_mailbox_can_be_shared_but_no_second_live_mailbox() {
+        let root=RootAcceptedMailbox::default();
+        let session=SessionId::new();let time=Duration::from_secs(1);
+        let (first,_receiver)=root.open(&session,time,4).unwrap();
+        let same=Arc::clone(&first);
+        assert!(root.owns(&first)&&root.owns(&same));
+        assert!(matches!(root.open(&session,time,4),Err(MailboxRefusal::Busy)));
+        let (unregistered,_)=AcceptedContextPort::new(session.clone(),time,4).unwrap();
+        assert!(!root.owns(&Arc::new(unregistered)));
+        first.close();
+        assert!(!root.owns(&first));
+        let (next,_receiver)=root.open(&session,time,4).unwrap();
+        assert!(root.owns(&next));
+        assert!(!root.owns(&same));
+        root.close();
+        assert!(next.is_retired());
+        assert!(!root.owns(&next));
+        assert!(matches!(root.open(&session,time,4),Err(MailboxRefusal::Closed)));
+    }
+}

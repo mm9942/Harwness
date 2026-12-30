@@ -125,6 +125,7 @@ use harw_types::{
 use tokio::sync::mpsc::UnboundedSender;
 
 mod local_memory_features;
+mod local_accepted_observation;
 #[cfg(unix)]
 mod local_workbench_features;
 pub use local_memory_features::{LocalMemoryFeatureSelection,LocalMemoryFeatureSnapshot,LocalMemoryProductPin,
@@ -5300,6 +5301,7 @@ impl RuntimeAssemblyBuilder {
             home_context,
             local_project_fact_source,
             local_memory_feature_gate:std::sync::OnceLock::new(),
+            local_accepted_mailbox:local_accepted_observation::RootAcceptedMailbox::default(),
             #[cfg(unix)]
             local_workbench_root,
             sandbox,
@@ -9650,6 +9652,7 @@ pub struct RuntimeAssembly {
     home_context: Arc<harw_home::ResolvedHomeContext>,
     local_project_fact_source: Option<crate::memory_wiring::LocalProjectFactSource>,
     local_memory_feature_gate: std::sync::OnceLock<Option<Arc<local_memory_features::LocalMemoryFeatureGate>>>,
+    local_accepted_mailbox:local_accepted_observation::RootAcceptedMailbox,
     #[cfg(unix)]
     local_workbench_root:Option<local_workbench_features::LocalWorkbenchRoot>,
     sandbox: SandboxSpec,
@@ -10994,6 +10997,7 @@ impl RuntimeAssembly {
             tracker.forget_session(id.as_str());
         }
         if id == &self.root_session_id {
+            self.local_accepted_mailbox.close();
             if let Some(source) = &self.local_project_fact_source {
                 source.close();
             }
