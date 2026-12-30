@@ -94,6 +94,14 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_job_policy_cleanup_group(self):
+        self.assertEqual(command_for("job-policy-cleanup-group", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "--features", "native-command-evidence",
+            "job_worker::job_policy_owner::tests::command_cleanup_joins_after_cancelled_waiter",
+            "--", "--exact",
+        ])
+
     def test_job_policy_scope_owned_inbox(self):
         self.assertEqual(command_for("job-policy-scoped-inbox", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",

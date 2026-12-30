@@ -760,3 +760,17 @@ a fresh evidence scan or a model decision. An unavailable channel, changed
 source, policy refusal, model failure, stop and queued outcome are distinct
 ephemeral attempt states. Queued is not proof of receipt or useful cognition.
 The actual consumer architecture still must be selected by trusted composition.
+
+### Direct worker blocking-task cleanup
+
+The physical Review mount shares bounded cleanup custody of each optional
+blocking task with its per-attempt pump. A cancelled join future leaves the
+same JoinHandle in its slot. Worker service shutdown retires the mount,
+closes admission, interrupts ordinary async lanes, then joins outstanding
+blocking tasks. Normal per-attempt joins still occur before the ledger
+result. Finished handles may be pruned, with a fixed maximum of 32; this
+registry neither retains a claim nor grants model or job authority. The
+existing scoped physical source visitor conservatively holds its active
+profile permit until it returns, even if logical custody is withdrawn.
+This addresses normal worker shutdown; an externally killed process is not
+a cooperative Rust shutdown. Rust execution remains pending.

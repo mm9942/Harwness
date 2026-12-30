@@ -1421,10 +1421,16 @@ async fn drive_worker_loop(
             _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
         }
     }
+    // Retire the optional physical model owner before aborting the
+    // ordinary async lane. Its blocking tasks may still be unwinding.
+    #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+    if let Some(review)=services.job_policy_review.as_ref(){review.stop_command_tasks();}
     if let Some(parts) = parts.as_mut() {
         parts.close_all().await;
     }
     lane.shutdown().await;
+    #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+    if let Some(review)=services.job_policy_review.as_ref(){review.join_command_tasks().await;}
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

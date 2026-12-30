@@ -685,7 +685,7 @@ impl VerificationRunner for Verifier<'_> {
                 return;
             };
             let gate=Arc::clone(&self.gate);
-            if !self.pump.start(move|lifetime|{
+            if !self.pump.start(|run|mount.spawn_command_task(run),move|lifetime|{
                 use job_policy_cycle::Outcome;
                 let outcome=(||{
                     let stopped=lifetime.abort_probe();

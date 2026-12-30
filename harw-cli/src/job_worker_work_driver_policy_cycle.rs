@@ -116,26 +116,28 @@ impl Lifetime {
 #[derive(Default)]
 pub(super) struct Pump{
     lifetime:Arc<Lifetime>,
-    task:Mutex<Option<tokio::task::JoinHandle<()>>>,
+    task:Mutex<Option<Arc<crate::job_worker::job_policy_owner::CommandTask>>>,
 }
 impl Pump{
     pub(super) fn busy_or_stopped(&self)->bool{
         self.lifetime.stopped.load(Ordering::Acquire)
             || self.task.lock().map_or(true,|task|task.is_some())
     }
-    pub(super) fn start(&self,run:impl FnOnce(Arc<Lifetime>)+Send+'static)->bool{
+    pub(super) fn start(&self,
+        spawn:impl FnOnce(Box<dyn FnOnce()+Send>)->Option<Arc<crate::job_worker::job_policy_owner::CommandTask>>,
+        run:impl FnOnce(Arc<Lifetime>)+Send+'static)->bool{
         let Ok(mut task)=self.task.lock() else{return false;};
         if task.is_some() || self.lifetime.stopped.load(Ordering::Acquire){return false;}
         let lifetime=self.lifetime.clone();
-        *task=Some(tokio::task::spawn_blocking(move||{
+        *task=spawn(Box::new(move||{
             if !lifetime.stopped.load(Ordering::Acquire){run(lifetime);}
         }));
-        true
+        task.is_some()
     }
     pub(super) fn stop(&self){self.lifetime.stop();}
     pub(super) async fn join(&self){
-        let task=self.task.lock().unwrap_or_else(|poison|poison.into_inner()).take();
-        if let Some(task)=task{let _=task.await;}
+        let task=self.task.lock().unwrap_or_else(|poison|poison.into_inner()).clone();
+        if let Some(task)=task{task.join().await;}
     }
 }
 impl Drop for Pump{fn drop(&mut self){self.stop();}}
@@ -169,15 +171,16 @@ mod tests{
         let (entered_tx,entered_rx)=tokio::sync::oneshot::channel();
         let exited=Arc::new(AtomicBool::new(false));
         let check=exited.clone();
-        pump.start(move|lifetime|{
+        let group=crate::job_worker::job_policy_owner::CommandTaskGroup::default();
+        assert!(pump.start(|run|group.spawn(run),move|lifetime|{
             let _=entered_tx.send(());
             let abort=lifetime.abort_probe();
             while !abort(){std::thread::sleep(std::time::Duration::from_millis(1));}
             check.store(true,Ordering::Release);
-        });
+        }));
         entered_rx.await.unwrap();
         assert!(pump.busy_or_stopped());
-        assert!(!pump.start(|_|panic!("second blocking task must not start")));
+        assert!(!pump.start(|run|group.spawn(run),|_|panic!("second blocking task must not start")));
         pump.stop();
         pump.join().await;
         assert!(exited.load(Ordering::Acquire));

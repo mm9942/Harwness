@@ -82,6 +82,87 @@ impl JobPolicyReviewBootstrap {
     }
 }
 
+/// A blocking handle has two owners: the ordinary per-attempt pump and
+/// the physical Review mount's cleanup registry. Await without taking the
+/// handle out of the slot: if the first join future is cancelled, shutdown
+/// can still await the exact same handle. No claim/source authority here.
+#[cfg(feature="native-command-evidence")]
+pub(super) struct CommandTask{
+    handle:tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+#[cfg(feature="native-command-evidence")]
+impl CommandTask{
+    pub(super) async fn join(&self){
+        let mut slot=self.handle.lock().await;
+        if let Some(task)=slot.as_mut(){
+            if let Err(error)=task.await{
+                tracing::warn!(cancelled=error.is_cancelled(),"optional command task failed");
+            }
+        }
+        let _=slot.take();
+    }
+    fn reap_finished(&self)->bool{
+        use std::{future::Future,pin::Pin,task::{Context,Poll,Waker}};
+        let Ok(mut slot)=self.handle.try_lock() else{return false;};
+        let Some(task)=slot.as_mut() else{return true;};
+        if !task.is_finished(){return false;}
+        // Poll only an already-finished handle; do not install a blocking
+        // waiter or silently discard a panic when a prior waiter cancelled.
+        let mut cx=Context::from_waker(Waker::noop());
+        match Pin::new(task).poll(&mut cx){
+            Poll::Pending=>false,
+            Poll::Ready(result)=>{
+                if let Err(error)=result{
+                    tracing::warn!(cancelled=error.is_cancelled(),"optional command task failed");
+                }
+                let _=slot.take();
+                true
+            }
+        }
+    }
+}
+
+#[cfg(feature="native-command-evidence")]
+#[derive(Default)]
+struct CommandTaskState{
+    closed:bool,
+    tasks:Vec<Arc<CommandTask>>,
+}
+/// Explicit bounded cleanup custody, separate from model slots and
+/// approvals. It owns only JoinHandles, never allows any new work or
+/// prolongs logical profile authority. Finished handles are reaped before
+/// the next admission, with a fixed maximum even across cancelled claims.
+#[cfg(feature="native-command-evidence")]
+#[derive(Default)]
+pub(super) struct CommandTaskGroup{
+    state:std::sync::Mutex<CommandTaskState>,
+}
+#[cfg(feature="native-command-evidence")]
+impl CommandTaskGroup{
+    pub(super) fn spawn(&self,run:impl FnOnce()+Send+'static)->Option<Arc<CommandTask>>{
+        let mut state=self.state.try_lock().ok()?;
+        if state.closed{return None;}
+        state.tasks.retain(|task|!task.reap_finished());
+        if state.tasks.len()>=32{return None;}
+        let task=Arc::new(CommandTask{
+            handle:tokio::sync::Mutex::new(Some(tokio::task::spawn_blocking(run))),
+        });
+        state.tasks.push(task.clone());
+        Some(task)
+    }
+    fn close(&self){
+        self.state.lock().unwrap_or_else(|poison|poison.into_inner()).closed=true;
+    }
+    async fn drain(&self){
+        self.close();
+        // Keep ownership in the group until each join returns; even a
+        // cancelled drain future cannot remove a running blocking handle.
+        let tasks=self.state.lock().unwrap_or_else(|poison|poison.into_inner()).tasks.clone();
+        for task in tasks{task.join().await;}
+        self.state.lock().unwrap_or_else(|poison|poison.into_inner()).tasks.retain(|task|!task.reap_finished());
+    }
+}
+
 /// One physical owner retains the exact linked product and its pool for
 /// all jobs in the declared scope, with no automatic model start.
 #[cfg(feature="native-command-evidence")]
@@ -194,6 +275,8 @@ pub(crate) struct Review {
     retired: AtomicBool,
     #[cfg(feature="native-command-evidence")]
     command_product:Option<MountedCommandPolicy>,
+    #[cfg(feature="native-command-evidence")]
+    command_tasks:CommandTaskGroup,
 }
 
 pub(crate) fn bind(
@@ -232,6 +315,8 @@ pub(crate) fn bind(
         shutdown: OnceLock::new(), retired: AtomicBool::new(false),
         #[cfg(feature="native-command-evidence")]
         command_product,
+        #[cfg(feature="native-command-evidence")]
+        command_tasks:CommandTaskGroup::default(),
     });
     (bootstrap.attach)(JobPolicyReviews(Arc::downgrade(&owner)))?;
     #[cfg(feature="native-command-evidence")]
@@ -257,6 +342,13 @@ impl ReviewClaim {
         self.owner.upgrade().is_some_and(|owner|
             owner.live_without_io() && owner.command_product().and_then(|mounted|mounted.consumer.as_ref())
                 .is_some_and(|consumer|!consumer.is_closed() && consumer.capacity()>0))
+    }
+
+    #[cfg(feature="native-command-evidence")]
+    pub(super) fn spawn_command_task(&self,run:impl FnOnce()+Send+'static)->Option<Arc<CommandTask>>{
+        let owner=self.owner.upgrade()?;
+        if !owner.live_without_io(){return None;}
+        owner.command_tasks.spawn(run)
     }
 
     #[cfg(feature="native-command-evidence")]
@@ -290,6 +382,18 @@ impl ReviewClaim {
 }
 
 impl Review {
+    #[cfg(feature="native-command-evidence")]
+    pub(super) fn stop_command_tasks(&self){
+        self.retired.store(true,Ordering::Release);
+        self.command_tasks.close();
+    }
+
+    #[cfg(feature="native-command-evidence")]
+    pub(super) async fn join_command_tasks(&self){
+        self.stop_command_tasks();
+        self.command_tasks.drain().await;
+    }
+
     #[cfg(feature="native-command-evidence")]
     pub(crate) fn command_product(&self)->Option<&MountedCommandPolicy>{
         self.command_product.as_ref()
@@ -459,6 +563,34 @@ mod tests {
             client_label:"fixture".into(),wire_minor:1,features:Vec::new(),requested_caps:None,
         }).await?;
         Ok(connection)
+    }
+
+    #[cfg(feature="native-command-evidence")]
+    #[tokio::test]
+    async fn command_cleanup_joins_after_cancelled_waiter()->Result<(),Box<dyn std::error::Error>>{
+        let group=CommandTaskGroup::default();
+        let (entered_tx,entered_rx)=tokio::sync::oneshot::channel();
+        let (release_tx,release_rx)=std::sync::mpsc::channel();
+        let exited=Arc::new(AtomicBool::new(false));
+        let flag=exited.clone();
+        let task=group.spawn(move||{
+            let _=entered_tx.send(());
+            let _=release_rx.recv();
+            flag.store(true,Ordering::Release);
+        }).ok_or("task")?;
+        entered_rx.await?;
+        // Simulate cancellation of the per-claim wait. The actual blocking
+        // task must be retained by the physical cleanup group.
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(5),task.join()).await.is_err());
+        drop(task);
+        assert!(!exited.load(Ordering::Acquire));
+        group.close();
+        assert!(group.spawn(||panic!("closed group admitted work")).is_none());
+        release_tx.send(())?;
+        group.drain().await;
+        assert!(exited.load(Ordering::Acquire));
+        assert!(group.state.lock().map_err(|_|"group")?.tasks.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

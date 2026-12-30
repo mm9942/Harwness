@@ -144,6 +144,11 @@ LANES = {
         "work_driver::observations::tests::store_bound_command_policy_rechecks_exact_physical_sources",
         "harw-ops/src/work_driver/observations.rs",
     ),
+    "job-policy-cleanup-group": (
+        "harw-cli", "native-command-evidence",
+        "job_worker::job_policy_owner::tests::command_cleanup_joins_after_cancelled_waiter",
+        "harw-cli/src/job_worker/job_policy_owner.rs",
+    ),
     "job-policy-scoped-inbox": (
         "harw-cli", "native-command-evidence",
         "native_advisory::tests::command_encoder_links_exact_native_factory_without_dispatch",
