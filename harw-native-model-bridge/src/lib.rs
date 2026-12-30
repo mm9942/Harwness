@@ -21,6 +21,8 @@ pub mod local_memory_cpu;
 pub mod dream_feedback_cpu;
 #[cfg(feature = "local-diary-density")]
 pub mod diary_density_cpu;
+#[cfg(feature = "local-workbench-density")]
+pub mod workbench_density_cpu;
 
 /// The compiled engine can abstain or propose a review of exactly the input
 /// revision. It cannot certify evidence or directly promote a fact.
