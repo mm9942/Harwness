@@ -51,8 +51,17 @@ asserted. The compiler now binds the distinct LocalDreamFeedbackEncoding purpose
 and InternalInformation plane, a separate reviewed dream_feedback_budget
 (slots, wall and represented-row ceiling) and exact HWDREAM1 layout.
 The independent CLI feature native-local-dream-feedback links the actual
-verified factory; it does not admit a source or start the job. A concrete
-job-scoped compute owner and evaluated weights are still required.
+verified factory; it does not admit a source or start the job. The explicit NativeDreamFeedbackObserver now links the reviewed product
+to the independently installed local Dream job policy, narrows the reviewed
+row, wall and slot ceilings, reserves before reading, and passes only the
+anonymous cohort to an owned Tokio CPU worker. A ready/authorize handshake
+revalidates the original source immediately before construction. The host
+monitors the actual job and reservation while inference runs, cooperatively
+cancels, awaits the worker on refusal, and retains the physical compute
+lease through engine cleanup and result readback. Only an independently
+selected bounded local consumer receives the anonymous result. No default
+installed loader, trained weights, durable learning or executed Rust
+end-to-end acceptance is asserted.
 
 ```sh
 python3 -m unittest -v test_dream_feedback_cpu_v1.py

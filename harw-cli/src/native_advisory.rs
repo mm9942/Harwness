@@ -12,6 +12,8 @@ use harw_native_model_bridge::work_state::command_evidence_cpu::{self,CommandEvi
 use harw_native_model_bridge::local_memory_cpu::{self,LocalMemoryCpu};
 #[cfg(feature="native-local-dream-feedback")]
 use harw_native_model_bridge::dream_feedback_cpu::{self,DreamFeedbackCpu};
+#[cfg(feature="native-local-dream-feedback")]
+pub mod dream_feedback_owner;
 use harw_native_model_bridge::{tool_selection,
     verification::evidence_relation::{self,Observation,RelationAdvice}};
 
@@ -577,6 +579,11 @@ mod tests {
         assert_eq!(linked.installed().kind,StrandKind::LocalDreamFeedbackEncoding);
         assert_eq!(linked.factory().interface,dream_feedback_cpu::DREAM_FEEDBACK_INTERFACE_V1);
         assert_eq!(linked.weights(),weights);
+        use harw_runtime::dream_run::LocalDreamFeedbackObserver;
+        let observer=dream_feedback_owner::NativeDreamFeedbackObserver::new(linked,
+            std::sync::Arc::new(|_|panic!("construction cannot observe")))?;
+        assert!(observer.limits().slots==2 && observer.limits().max_millis==250 && observer.limits().max_rows==64);
+        assert_eq!(observer.product().owner.to_string(),ir.owner.to_hex());
         let (foreign,ir,pack)=documents(Purpose::EvidenceDream)?;
         assert_eq!(link_local_dream_feedback(foreign,&ir,&pack,ArtifactDigest::of(SOURCE)).err(),
             Some(LinkError::Interface));
