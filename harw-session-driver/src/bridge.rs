@@ -505,6 +505,8 @@ pub struct CoreTurnDriver {
     parked: Mutex<HashMap<SessionId, ItemId>>,
     /// Where prompt images are checked and stored; `None` = images refused.
     media: Option<Arc<harw_media::MediaStore>>,
+    /// Optional host-owned CPU resource pool for this specific encoding purpose.
+    command_evidence: Option<command_evidence::Pool>,
 }
 
 impl std::fmt::Debug for CoreTurnDriver {
@@ -514,6 +516,8 @@ impl std::fmt::Debug for CoreTurnDriver {
 }
 
 mod work_turn;
+mod command_evidence;
+pub use command_evidence::{CommandEvidenceBudget,CommandEvidenceReservation,ReservationRefusal};
 
 impl CoreTurnDriver {
     /// Build the driver from `config`.
@@ -548,6 +552,7 @@ impl CoreTurnDriver {
             controls: Mutex::new(HashMap::new()),
             parked: Mutex::new(HashMap::new()),
             media: None,
+            command_evidence: None,
         })
     }
 

@@ -56,6 +56,20 @@ The owning runtime must still reserve compute, retain its deadline and
 cancellation until cleanup, and revalidate the exact source at handoff.
 An ordinary enqueue or old history approval supplies none of that.
 
+The CoreTurnDriver now supports an explicitly composed local
+`CommandEvidenceBudget` (nonzero finite slots and wall time) through
+`with_command_evidence_budget`. No default enables it. A real semaphore
+permit is acquired nonblocking against the original control and exact human
+purpose; unavailable configuration, busy pool and stale control differ.
+The hosted owner additionally narrows the deadline to the live job budget,
+claim lease, original approval and turn wall budget, reads the source again,
+then spends the one-shot review before loading. Native cancellation is
+cooperative and late results fail closed; the permit remains held through
+stop, destruction and final current source read. The explicit local
+`encode_selected_command_evidence` method is not an automatically scheduled
+operation. A production product/host still has to compose the budget
+and call the method on its isolated runtime.
+
 ## Independent feature channels
 
 For each revision channel, the fixed 14-feature order is:

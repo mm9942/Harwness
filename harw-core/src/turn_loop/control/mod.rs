@@ -919,6 +919,18 @@ impl TurnControl {
             && !self.wall_time_exceeded(&meter)
     }
 
+    /// Read the original hosted turn's remaining wall budget without
+    /// stopping it or resetting its clock. A busy meter or stopped turn
+    /// cannot reserve optional native model work.
+    pub fn native_work_remaining_wall(&self)->Option<Duration> {
+        if !self.work_live() { return None; }
+        let remaining={
+            let meter=self.meter.try_lock().ok()?;
+            self.limits.wall_time.saturating_sub(meter.started?.elapsed())
+        };
+        (!remaining.is_zero() && self.work_live()).then_some(remaining)
+    }
+
     // Prüfpunkt vor einem Modellaufruf: Abbruch, Runden, Ausgabe-Tokens, Wanduhr.
     pub(super) fn model_checkpoint(&self) -> Option<CancelReason> {
         if let Some(reason) = self.cancel.reason() {

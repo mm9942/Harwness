@@ -193,6 +193,90 @@ impl<'a> HostedTurnOwner<'a> {
         self.select_command_evidence(product).as_ref()==Some(selection)
     }
 
+    /// Execute only an explicitly selected encoding on the caller's
+    /// isolated local runtime. A real driver-owned permit remains held
+    /// until all model cleanup and final source checks finish. No provider
+    /// request, model-selected grant, action, learning or persistence.
+    #[cfg(feature="native-command-evidence")]
+    pub fn encode_selected_command_evidence(&self,selection:&CommandEvidenceSelection,
+        product:&crate::native_advisory::LinkedAdvice<
+            harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCpu>)
+        ->Result<harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings,WorkRefusal> {
+        use harw_native_model::NativeModel;
+        use harw_session_driver::bridge::ReservationRefusal;
+        use std::{sync::Arc,time::{Duration,Instant}};
+        let binding=&selection.bound;
+        if product.owner_pin()!=selection.product
+            || self.current().as_ref()!=Some(binding)
+            || self.artifact()!=Some(product.owner()) {
+            return Err(WorkRefusal::Stale);
+        }
+        let reservation=self.driver.reserve_command_evidence(self.session,self.handle,&self.work,
+            product.owner().as_bytes(),product.release().as_bytes(),product.partition().as_bytes(),
+            binding.job_revision.get()).map_err(|why|match why {
+                ReservationRefusal::Disabled=>WorkRefusal::Model(Error::Disabled),
+                ReservationRefusal::Busy=>WorkRefusal::Model(Error::Busy),
+                ReservationRefusal::Stale=>WorkRefusal::Stale,
+            })?;
+        let started=Instant::now();
+        let now=Timestamp::now();
+        let row=binding.live_job(self.jobs,&self.claim.token).ok_or(WorkRefusal::Stale)?;
+        let lease=row.lease.as_ref().ok_or(WorkRefusal::Stale)?;
+        let expires=binding.expires_at.min(lease.expires_at);
+        let allowed=Duration::try_from(expires.duration_since(now)).map_err(|_|WorkRefusal::Stale)?
+            .min(harw_ops::work_driver::remaining_wall_at(&row,now));
+        if allowed.is_zero() { return Err(WorkRefusal::Stale); }
+        let deadline=reservation.deadline().min(started.checked_add(allowed).ok_or(WorkRefusal::Stale)?);
+        let turn=self.session.native_turn_abort_probe(self.handle).ok_or(WorkRefusal::Stale)?;
+        let abort:Arc<dyn Fn()->bool+Send+Sync>=Arc::new(move ||
+            Instant::now()>=deadline || Timestamp::now()>=expires || turn());
+        if abort() || !self.command_evidence_selection_current(selection,product) {
+            return Err(WorkRefusal::Stale);
+        }
+        let coverage=self.command_evidence_coverage().ok_or(WorkRefusal::Stale)?;
+        if coverage.digest()!=selection.coverage || abort()
+            || self.current().as_ref()!=Some(binding)
+            || !self.approval().is_some_and(|grant|grant.permits_encoding(
+                product.owner().as_bytes(),product.release().as_bytes(),product.partition().as_bytes(),
+                binding.job_revision.get())) || abort() {
+            return Err(WorkRefusal::Stale);
+        }
+        // Spend exactly once only after the actual resource and latest
+        // source are admitted. A failed/late load cannot be retried.
+        if !self.work.take_advice() { return Err(WorkRefusal::Denied); }
+        let scope=binding.admission.scope();
+        let pin=product.package_pin();
+        let factory=product.factory();
+        let model=NativeModel::default();
+        model.start(pin,factory.interface,product.weights(),scope,|package| {
+            if abort() { return Err(Error::Cancelled); }
+            let engine=(factory.construct)(package)?;
+            if abort() { return Err(Error::Cancelled); }
+            Ok(engine)
+        }).map_err(WorkRefusal::Model)?;
+        // Full live read adjacent to inference, including process receipts.
+        let result=if abort() || !self.command_evidence_selection_current(selection,product) {
+            Err(WorkRefusal::Stale)
+        } else {
+            let stop=Arc::clone(&abort);
+            model.infer_pinned_cancellable(scope,pin,coverage.input().clone(),move ||stop())
+                .map_err(WorkRefusal::Model)
+        };
+        // Always stop/drop before allowing the actual permit to return.
+        let stopped=model.stop().map_err(WorkRefusal::Model);
+        drop(model);
+        stopped?;
+        let output=result?;
+        if abort() || output.rows().len()!=coverage.input().rows().len()
+            || !self.command_evidence_selection_current(selection,product) || abort() {
+            return Err(WorkRefusal::Stale);
+        }
+        drop(reservation);
+        // Caller consumes only under the same live selection. These
+        // embeddings are not evidence or a decision.
+        Ok(output)
+    }
+
     fn approval(&self) -> Option<harw_ops::work_driver::HostedReview> {
         self.current_control()?;
         let grant:harw_ops::work_driver::HostedReview=
