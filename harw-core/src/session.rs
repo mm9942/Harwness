@@ -210,6 +210,8 @@ pub struct AgentSession {
     /// und denselben Zähler mit dem Original, ein `Arc` ist deshalb nicht
     /// nötig.
     active_turn_control: Option<TurnControl>,
+    // Weak source witnesses must not keep a dropped/reconstructed session alive.
+    native_work_owner:std::sync::Arc<()>,
     pending_approval: Option<PendingApproval>,
     pending_handoff: Option<PendingHandoff>,
     spawn_context: Option<SpawnContext>,
@@ -705,6 +707,7 @@ impl AgentSession {
             current_turn: None,
             local_dispatch_scope: None,
             active_turn_control: None,
+            native_work_owner:std::sync::Arc::new(()),
             pending_approval: None,
             pending_handoff: None,
             spawn_context: None,
@@ -2260,6 +2263,10 @@ impl AgentSession {
         open(self, ctx, call).map(Some)
     }
 
+    pub(crate) fn native_work_lifetime(&self)->std::sync::Weak<()> {
+        std::sync::Arc::downgrade(&self.native_work_owner)
+    }
+
     /// Die ID des aktuell laufenden bzw. pausierten Turns.
     #[must_use]
     pub fn current_turn(&self) -> Option<&TurnId> {
@@ -2283,6 +2290,7 @@ impl AgentSession {
     pub(crate) fn set_active_turn_control(&mut self, control: TurnControl) {
         if let Some(previous)=&self.active_turn_control {
             previous.retire_replaced_accepted_context(&control);
+            previous.retire_replaced_work_turn(&control);
         }
         self.active_turn_control = Some(control);
     }
@@ -2394,7 +2402,10 @@ impl AgentSession {
             )));
         }
         self.total_usage.add(&usage);
-        if let Some(control)=&self.active_turn_control { control.retire_accepted_context(); }
+        if let Some(control)=&self.active_turn_control {
+            control.retire_accepted_context();
+            control.retire_work_turn();
+        }
         self.state = SessionState::Idle;
         self.current_turn = None;
         self.explorer_result = None;
@@ -2444,7 +2455,10 @@ impl AgentSession {
             selection,
         });
         self.handoff_started_at = Some(std::time::Instant::now());
-        if let Some(control)=&self.active_turn_control { control.invalidate_accepted_context(); }
+        if let Some(control)=&self.active_turn_control {
+            control.invalidate_accepted_context();
+            control.retire_captured_work_turn();
+        }
         self.state = SessionState::WaitingForChild;
         Ok(())
     }
@@ -2567,7 +2581,10 @@ impl AgentSession {
             requested_at: now,
             timeout_at,
         });
-        if let Some(control)=&self.active_turn_control { control.invalidate_accepted_context(); }
+        if let Some(control)=&self.active_turn_control {
+            control.invalidate_accepted_context();
+            control.retire_captured_work_turn();
+        }
         self.state = SessionState::WaitingForApproval;
         Ok(())
     }
@@ -2900,6 +2917,7 @@ impl AgentSession {
         if let Some(control) = &self.active_turn_control {
             control.retire_tool_suggestion();
             control.retire_accepted_context();
+            control.retire_work_turn();
         }
         self.state = SessionState::Failed(reason.clone());
         self.explorer_result = None;

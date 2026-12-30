@@ -72,7 +72,7 @@ impl<'a> HostedTurnOwner<'a> {
             embedded: None,
         };
         owner.current_control()?;
-        let (source, ..) = owner.work.observation::<ApprovedWork>()?;
+        let (source, ..) = owner.work.observation::<ApprovedWork>(session,handle)?;
         if !source.owns_store(jobs) { return None; }
         // Capture at revision 1 only. A host may drop this borrow while it
         // verifies commands. The pin remains with the same live control.
@@ -380,7 +380,7 @@ impl TurnOwner for HostedTurnOwner<'_> {
     fn current(&self) -> Option<TurnBinding> {
         self.current_control()?;
         let (work, owner_generation, revision, expires_at) =
-            self.work.observation::<ApprovedWork>()?;
+            self.work.observation::<ApprovedWork>(self.session,self.handle)?;
         if !work.owns_store(self.jobs) {
             return None;
         }
@@ -451,7 +451,7 @@ impl TurnOwner for HostedTurnOwner<'_> {
 
     fn latest(&self) -> Option<(Goal, Plan)> {
         self.current_control()?;
-        let (work, ..) = self.work.observation::<ApprovedWork>()?;
+        let (work, ..) = self.work.observation::<ApprovedWork>(self.session,self.handle)?;
         let pair = work.latest()?;
         self.admitted_row(work, &pair.0, &pair.1)?;
         self.current_control()?;

@@ -382,6 +382,22 @@ impl TurnControl {
         if let Some(port)=&self.accepted_context_port { let _=port.invalidate(); }
     }
 
+    pub(crate) fn retire_work_turn(&self) {
+        if let Some(work)=&self.work_turn {work.retire();}
+    }
+
+    pub(crate) fn retire_captured_work_turn(&self) {
+        if let Some(work)=&self.work_turn {work.retire_if_captured();}
+    }
+
+    pub(crate) fn retire_replaced_work_turn(&self,replacement:&Self) {
+        if let Some(work)=&self.work_turn
+            && (!Arc::ptr_eq(&self.meter,&replacement.meter)
+                || replacement.work_turn.as_ref().is_none_or(|next|!Arc::ptr_eq(work,next))) {
+            work.retire();
+        }
+    }
+
     pub(crate) fn retire_accepted_context(&self) {
         if let Some(port)=&self.accepted_context_port { port.retire(); }
     }
@@ -861,6 +877,9 @@ impl TurnControl {
 
     // Zählt eine begonnene Modellrunde.
     pub(super) fn record_model_round(&self) {
+        // The approved observation belongs only to its original completed
+        // tool round, not to a subsequent model dispatch.
+        self.retire_captured_work_turn();
         let mut meter = self.meter();
         meter.model_rounds = meter.model_rounds.saturating_add(1);
     }

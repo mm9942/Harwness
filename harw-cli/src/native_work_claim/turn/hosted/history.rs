@@ -139,7 +139,7 @@ impl HostedTurnOwner<'_> {
         let current=|| !abort() && self.history_gate(product,bound,permits)
             && bound.live_job(self.jobs,&self.claim.token).as_ref()==Some(&row)
             && self.current().as_ref()==Some(bound) && !abort();
-        let (source,..)=self.work.observation::<ApprovedWork>().ok_or(WorkRefusal::Stale)?;
+        let (source,..)=self.work.observation::<ApprovedWork>(self.session,self.handle).ok_or(WorkRefusal::Stale)?;
         if !source.owns_store(self.jobs) || !current() {return Err(WorkRefusal::Stale.into());}
         let mut gate=|| !abort() && self.history_gate(product,bound,permits) && !abort();
         let (commitment,request)=read(source,&row,&mut gate)?;

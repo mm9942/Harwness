@@ -11,7 +11,8 @@ use harw_types::{Principal, SessionId, TurnId};
 use std::{
     any::Any,
     num::NonZeroU64,
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, OnceLock, Weak, atomic::{AtomicBool as RetiredFlag,Ordering as RetireOrdering}},
+    time::Instant,
 };
 
 type Verify =
@@ -35,16 +36,20 @@ pub struct WorkTurn {
     bound: OnceLock<()>,
     visitor:Option<Arc<HostedWorkVisitor>>,
     visited:OnceLock<()>,
+    retired:RetiredFlag,
 }
 
 #[derive(Clone)]
 struct Origin {
     session: SessionId,
+    session_owner:Weak<()>,
     turn: TurnId,
     pending: PendingApproval,
     sandbox: SandboxSpec,
     ledger: Weak<dyn LedgerSink>,
     revision: NonZeroU64,
+    cancel:crate::cancel::CancelToken,
+    deadline:Instant,
 }
 
 struct Enqueue {
@@ -75,6 +80,7 @@ impl TurnControl {
         handle: &TurnHandle,
     ) -> Option<Arc<WorkTurn>> {
         let work = self.work_turn.as_ref()?;
+        if work.is_retired() {return None;}
         let active = session.active_turn_control()?;
         if !Arc::ptr_eq(work, active.work_turn.as_ref()?) || !active.work_live() {
             return None;
@@ -84,6 +90,7 @@ impl TurnControl {
         let spawn = session.spawn_context()?;
         session.native_context_activity(handle)?;
         (origin.session == handle.session_id
+            && Weak::ptr_eq(&origin.session_owner,&session.native_work_lifetime())
             && origin.turn == handle.turn_id
             && origin.sandbox == spawn.sandbox
             && spawn.approval_actor.as_ref() == Some(&origin.pending.actor)
@@ -91,7 +98,8 @@ impl TurnControl {
             && (work.verify)(&origin.pending, &origin.turn, &enqueue.principal)?
                 == enqueue.decision
             && origin.live()
-            && active.work_live())
+            && active.work_live()
+            && !work.is_retired())
         .then(|| Arc::clone(work))
     }
 }
@@ -107,7 +115,20 @@ impl WorkTurn {
             bound: OnceLock::new(),
             visitor:None,
             visited:OnceLock::new(),
+            retired:RetiredFlag::new(false),
         }
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.store(true,RetireOrdering::Release);
+    }
+
+    pub(crate) fn retire_if_captured(&self) {
+        if self.enqueue.get().is_some() {self.retire();}
+    }
+
+    fn is_retired(&self)->bool {
+        self.retired.load(RetireOrdering::Acquire)
     }
 
     /// Only the embedding host installs a visitor before this WorkTurn is
@@ -168,13 +189,14 @@ impl WorkTurn {
     /// Revalidate the original operator, approval and observed revision.
     /// A failed read is distinct from an explicitly omitted review request.
     fn checked_operator_enqueue(&self) -> Option<&Enqueue> {
+        if self.is_retired() {return None;}
         let e = self.enqueue.get()?;
         let harw_types::ApprovalActor::Operator { id } = &e.decision.actor else { return None };
         if id.trim().is_empty() || e.origin.pending.actor != e.decision.actor
             || (e.principal.kind() != harw_types::PrincipalKind::Human && e.principal.id() == id.as_str())
             || !e.origin.live()
             || (self.verify)(&e.origin.pending, &e.origin.turn, &e.principal)? != e.decision
-            || !e.origin.live()
+            || !e.origin.live() || self.is_retired()
         { return None; }
         Some(e)
     }
@@ -196,10 +218,16 @@ impl WorkTurn {
         })
     }
 
-    /// Typed, process-local admission. Use only after current_work succeeds.
+    /// Typed process-local admission borrowed from the actual running
+    /// session. A retained Arc alone cannot expose the source after the
+    /// turn/round changes. The returned borrow is bounded by the immutable
+    /// session borrow, not merely by this WorkTurn's allocation lifetime.
     #[must_use]
-    pub fn observation<T: Any>(&self) -> Option<(&T, NonZeroU64, NonZeroU64, jiff::Timestamp)> {
-        let e = self.enqueue.get()?;
+    pub fn observation<'a,T:Any>(&'a self,session:&'a AgentSession,handle:&TurnHandle)
+        ->Option<(&'a T,NonZeroU64,NonZeroU64,jiff::Timestamp)> {
+        let current=session.active_turn_control()?.current_work(session,handle)?;
+        if !std::ptr::eq(self,current.as_ref()) {return None;}
+        let e = self.checked_operator_enqueue()?;
         Some((
             e.work.downcast_ref()?,
             self.generation,
@@ -240,7 +268,9 @@ pub(super) fn visit_after_enqueue(session:&AgentSession,handle:&TurnHandle,
 
 impl Origin {
     fn live(&self) -> bool {
-        !self.pending.is_timed_out(jiff::Timestamp::now())
+        self.session_owner.upgrade().is_some()
+            && self.cancel.reason().is_none() && Instant::now()<self.deadline
+            && !self.pending.is_timed_out(jiff::Timestamp::now())
             && self.ledger.upgrade().and_then(|ledger| {
                 ledger.observed_turn_revision(self.session.as_str(), self.turn.as_str())
             }) == Some(self.revision)
@@ -255,22 +285,31 @@ impl Origin {
             return None;
         }
         let control = session.active_turn_control()?;
-        control.work_turn.as_ref()?;
+        if control.work_turn.as_ref()?.is_retired() {return None;}
         let spawn = session.spawn_context()?;
         if spawn.approval_actor.as_ref() != Some(&pending.actor) || !control.work_live() {
             return None;
         }
         let (_, revision) = session.native_context_snapshot(handle)?;
         let ledger = session.context_ledger()?;
+        let started=Instant::now();
+        let approved_remaining=std::time::Duration::try_from(
+            pending.timeout_at.duration_since(jiff::Timestamp::now())).ok()?;
+        let remaining=control.native_work_remaining_wall()?.min(approved_remaining);
+        if remaining.is_zero() {return None;}
+        let deadline=started.checked_add(remaining)?;
         Some((
             control.clone(),
             Self {
                 session: handle.session_id.clone(),
+                session_owner:session.native_work_lifetime(),
                 turn: handle.turn_id.clone(),
                 pending: pending.clone(),
                 sandbox: spawn.sandbox.clone(),
                 ledger: Arc::downgrade(ledger),
                 revision,
+                cancel:control.cancel_token().clone(),
+                deadline,
             },
         ))
     }
@@ -303,7 +342,7 @@ pub fn observe_enqueue<T: Any + Send + Sync>(
     let _ = APPROVED.try_with(|scope| {
         let (control, origin) = scope.as_ref();
         let work = control.work_turn.as_ref()?;
-        if work.enqueue.get().is_some()
+        if work.is_retired() || work.enqueue.get().is_some()
             || session != &origin.session
             || turn != &origin.turn
             || sandbox != &origin.sandbox
@@ -318,7 +357,7 @@ pub fn observe_enqueue<T: Any + Send + Sync>(
             || decision.resolved_at > jiff::Timestamp::now()
             || decision.tenant.as_ref() != Some(sandbox.workspace().tenant())
             || !origin.live()
-            || !control.work_live()
+            || !control.work_live() || work.is_retired()
         {
             return None;
         }
@@ -483,7 +522,7 @@ mod tests {
                 move |session,handle| {
                     let capture=session.active_turn_control()
                         .and_then(|control|control.current_work(session,handle))
-                        .and_then(|work|work.observation::<u32>().map(|v|*v.0));
+                        .and_then(|work|work.observation::<u32>(session,handle).map(|v|*v.0));
                     assert_eq!(capture,Some(42));
                     // Independent reopening of the persisted transcript; a
                     // merely in-memory ToolResult is not sufficient.
@@ -513,6 +552,7 @@ mod tests {
                 (resolved==decision&&verify_store.witnessed_goal_history(&resolved,&wire,&SystemClock))
                     .then_some(resolved)
             })).with_visitor(Some(visitor)));
+            let retained=work.clone();
             let control=TurnControl::new().with_work_turn(Some(work));
             control.start();
             session.set_active_turn_control(control);
@@ -520,6 +560,9 @@ mod tests {
                 &crate::model::EchoModelProvider::new("fixture reply"),&store,&approvals,
                 actor,ApprovalResolution::Approve).await?;
             assert!(matches!(outcome,TurnOutcome::Completed));
+            assert!(retained.observation::<u32>(&session,&handle).is_none());
+            assert!(retained.operator_review().is_none());
+            assert!(!retained.take_advice());
             let result=session.history().items().iter().find_map(|item|match item {
                 TurnItem::ToolResult(item) if item.call_id==call_id=>Some(&item.result),
                 _=>None,
@@ -533,7 +576,7 @@ mod tests {
     #[tokio::test]
     async fn approved_enqueue_is_turn_local_and_revoked_by_stop_or_new_evidence()
     -> Result<(), Box<dyn std::error::Error>> {
-        for (invalidation, purpose) in [(0, None), (1, None), (2, None),
+        for (invalidation, purpose) in [(0, None), (1, None), (2, None), (3,Some("encode_goal_history_v1")),(4,Some("encode_plan_history_v1")),
             (0, Some("review_command_history_v1")), (2, Some("review_command_history_v1")),
             (0, Some("encode_command_evidence_v1")), (2, Some("encode_command_evidence_v1")),
             (0,Some("encode_goal_history_v1")),(2,Some("encode_goal_history_v1")),
@@ -631,7 +674,7 @@ mod tests {
                     assert_eq!(session.id(),&expected_session);
                     assert_eq!(handle.turn_id,expected_turn);
                     assert_eq!(session.active_turn_control().and_then(|control|control.current_work(session,handle))
-                        .and_then(|work|work.observation::<u32>().map(|v|*v.0)),Some(2));
+                        .and_then(|work|work.observation::<u32>(session,handle).map(|v|*v.0)),Some(2));
                     visits.fetch_add(1,Ordering::AcqRel);
                 }
             });
@@ -665,7 +708,7 @@ mod tests {
             })
             .await;
             let captured = read().ok_or("missing observation")?;
-            assert_eq!(captured.observation::<u32>().map(|v| *v.0), Some(2));
+            assert_eq!(captured.observation::<u32>(&session,&handle).map(|v| *v.0), Some(2));
             assert_eq!(captured.operator_review().is_some(), history);
             assert_eq!(captured.operator_review().and_then(|v|v.get("purpose")).and_then(|v|v.as_str()),purpose);
             assert_eq!(captured.plain_enqueue_review(), !history);
@@ -715,9 +758,18 @@ mod tests {
             assert!(routes[selected]());
             for route in routes {assert!(!route());}
             assert!(!captured.take_advice());
+            if invalidation==4 {
+                // No terminal callback is guaranteed after abrupt owner drop.
+                // Holding an Arc to WorkTurn is not ownership of the session.
+                drop(session);
+                assert!(captured.operator_review().is_none());
+                assert!(!captured.take_advice());
+                continue;
+            }
             match invalidation {
                 0 => { control.cancel_token().cancel(CancelReason::User); },
                 1 => log(),
+                3 => control.record_model_round(),
                 _ => crate::context_ledger_hook::record_turn(
                     ledger.as_ref(),
                     handle.session_id.as_str(),
@@ -729,6 +781,8 @@ mod tests {
                 ),
             };
             assert!(read().is_none());
+            assert!(captured.observation::<u32>(&session,&handle).is_none());
+            assert!(captured.operator_review().is_none());
         }
         Ok(())
     }

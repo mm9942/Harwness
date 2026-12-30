@@ -276,7 +276,7 @@ impl HostedTurnOwner<'_> {
         }, || {
             let (activity, revision) = self.session.native_context_snapshot(self.handle)
                 .ok_or(CaptureError::Unavailable)?;
-            let (_, _, admitted, _) = self.work.observation::<harw_ops::work_driver::ApprovedWork>()
+            let (_, _, admitted, _) = self.work.observation::<harw_ops::work_driver::ApprovedWork>(self.session,self.handle)
                 .ok_or(CaptureError::Denied)?;
             if revision != admitted {
                 return Err(CaptureError::Stale);
