@@ -20,6 +20,16 @@ pub struct HostedTurnOwner<'a> {
     embedded: Option<harw_agent_artifact::ArtifactDigest>,
 }
 
+/// Purpose-specific correlation only. Selection neither spends the
+/// one-shot review nor reserves compute, starts inference, or exports data.
+#[cfg(feature="native-command-evidence")]
+#[derive(Clone,PartialEq,Eq)]
+pub struct CommandEvidenceSelection {
+    bound:TurnBinding,
+    product:crate::native_advisory::AdviceOwnerPin,
+    coverage:ContentDigest,
+}
+
 impl<'a> HostedTurnOwner<'a> {
     /// Observe an existing claim without claiming, renewing or changing it.
     #[must_use]
@@ -151,11 +161,44 @@ impl<'a> HostedTurnOwner<'a> {
         Some(coverage)
     }
 
+    /// Re-read the exact original human encoding request, independently
+    /// linked product, complete claim/control and live coverage. Nothing
+    /// is spent or executed here. A real runtime reservation must still
+    /// be admitted before the one-shot review can be consumed.
+    #[cfg(feature="native-command-evidence")]
+    pub fn select_command_evidence(&self,product:&crate::native_advisory::LinkedAdvice<
+        harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCpu>)
+        ->Option<CommandEvidenceSelection> {
+        use harw_agent_compiler::model_pack::advisory_pack::Purpose;
+        if product.purpose()!=Purpose::CommandEvidenceEncoding || self.artifact()!=Some(product.owner()) {
+            return None;
+        }
+        let bound=self.current()?;
+        let permits=|| self.approval().is_some_and(|grant| grant.permits_encoding(
+            product.owner().as_bytes(),product.release().as_bytes(),
+            product.partition().as_bytes(),bound.job_revision.get()));
+        if !permits() { return None; }
+        let coverage=self.command_evidence_coverage()?;
+        if coverage.input().rows().is_empty() || !permits()
+            || self.artifact()!=Some(product.owner()) || self.current().as_ref()!=Some(&bound) {
+            return None;
+        }
+        Some(CommandEvidenceSelection { bound,product:product.owner_pin(),coverage:coverage.digest() })
+    }
+
+    #[cfg(feature="native-command-evidence")]
+    pub fn command_evidence_selection_current(&self,selection:&CommandEvidenceSelection,
+        product:&crate::native_advisory::LinkedAdvice<
+            harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCpu>)->bool {
+        self.select_command_evidence(product).as_ref()==Some(selection)
+    }
+
     fn approval(&self) -> Option<harw_ops::work_driver::HostedReview> {
         self.current_control()?;
-        let grant = serde_json::from_value(self.work.operator_review()?.clone()).ok()?;
+        let grant:harw_ops::work_driver::HostedReview=
+            serde_json::from_value(self.work.operator_review()?.clone()).ok()?;
         self.current_control()?;
-        Some(grant)
+        grant.valid().then_some(grant)
     }
 
     fn admitted_row(&self, work: &ApprovedWork, goal: &Goal, plan: &Plan)
@@ -165,9 +208,9 @@ impl<'a> HostedTurnOwner<'a> {
         if let Some(first) = work.claimed(self.claim) { return Some((first, None)); }
         let grant = self.approval()?;
         let row = self.jobs.get(&self.claim.token.work_id).ok()?;
-        if !grant.permits(grant.asset.as_bytes(), grant.release.as_bytes(), row.revision) {
-            return None;
-        }
+        // This is the shared journal continuity check, not model
+        // admission. Each concrete purpose has an independent product gate.
+        if !grant.contains_revision(row.revision) { return None; }
         let entries = self.jobs.driver_observations(&row).ok()?;
         if work.continued(self.claim, &entries)? != row { return None; }
         let (_, digest) = harw_ops::work_driver::observations::claimed_history(
@@ -245,7 +288,17 @@ impl TurnOwner for HostedTurnOwner<'_> {
             ContextAdmission::new(ContentDigest::of(&bytes), self.session, self.handle)?;
         bytes.extend_from_slice(&revision.get().to_be_bytes());
         if let Some(digest) = history {
-            bytes.extend_from_slice(b"/review-command-history/v1");
+            let grant=self.approval()?;
+            match grant.purpose {
+                harw_ops::work_driver::ReviewPurpose::ReviewCommandHistoryV1 =>
+                    bytes.extend_from_slice(b"/review-command-history/v1"),
+                harw_ops::work_driver::ReviewPurpose::EncodeCommandEvidenceV1 => {
+                    bytes.extend_from_slice(b"/encode-command-evidence/v1");
+                    bytes.extend_from_slice(grant.asset.as_bytes());
+                    bytes.extend_from_slice(grant.release.as_bytes());
+                    bytes.extend_from_slice(grant.partition?.as_bytes());
+                }
+            }
             bytes.extend_from_slice(&row.revision.to_be_bytes());
             bytes.extend_from_slice(digest.as_bytes());
         }

@@ -32,6 +32,30 @@ identifier, or credential reaches the model-facing input. Only the actual
 live hosted owner can obtain this read through its existing control
 association; **this method does not authorize or invoke the model**.
 
+## Explicit human request and live selection
+
+The `work_driver.enqueue.hosted_review` object accepts the independently
+defined `encode_command_evidence_v1` purpose only with the exact consuming
+Agent artifact, selected model release, execution partition and inclusive
+journal-job revision ceiling (2 through 129). Legacy
+`review_command_history_v1` must omit partition and cannot authorize
+encoding; encoding cannot authorize history/WorkAdvice review. Explicit null,
+unknown fields, zero pins or missing required partition refuse the extra
+purpose. A human witness covers the original payload, deadline and
+purpose-specific notice; old history notices remain byte-identical.
+The same first-claim journal continuity is not itself a model approval.
+
+With both `native-work-advice` and `native-command-evidence` enabled, the
+actual hosted turn can correlate the independently linked encoding product
+with this separate human request, exact original runtime control, direct
+claim, live source coverage and current embedded artifact. A changed
+partition, release, approval, job, revision or source cannot reuse the
+correlation. This is a **selection only**: no one-shot review is consumed,
+no resource is reserved, no model is loaded and nothing is published.
+The owning runtime must still reserve compute, retain its deadline and
+cancellation until cleanup, and revalidate the exact source at handoff.
+An ordinary enqueue or old history approval supplies none of that.
+
 ## Independent feature channels
 
 For each revision channel, the fixed 14-feature order is:

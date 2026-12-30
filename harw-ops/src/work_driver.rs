@@ -454,37 +454,13 @@ pub struct WorkDriverOverrides {
     pub wall_budget_secs: Option<u64>,
 }
 
-/// Only an authenticated operator decision over these exact arguments
-/// can grant a review. The job payload carries no such permission.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostedReview {
-    pub purpose: ReviewPurpose,
-    pub asset: ContentDigest,
-    pub release: ContentDigest,
-    pub through_revision: u64,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-pub enum ReviewPurpose {
-    #[serde(rename = "review_command_history_v1")]
-    ReviewCommandHistoryV1,
-}
-
-impl HostedReview {
-    #[must_use]
-    pub fn permits(&self, asset: &[u8; 32], release: &[u8; 32], revision: u64) -> bool {
-        matches!(self.purpose, ReviewPurpose::ReviewCommandHistoryV1)
-            && (2..=129).contains(&self.through_revision)
-            && (2..=self.through_revision).contains(&revision)
-            && asset != &[0; 32] && release != &[0; 32]
-            && self.asset.as_bytes() == asset && self.release.as_bytes() == release
-    }
-}
+/// Shared request vocabulary. The actual hosted control independently
+/// authenticates the human decision over the exact original object.
+pub use harw_types::hosted_work_review::{HostedReview, ReviewPurpose};
 
 fn decode_review<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<HostedReview>, D::Error> {
     let v = HostedReview::deserialize(d)?;
-    if !v.permits(v.asset.as_bytes(), v.release.as_bytes(), v.through_revision) {
+    if !v.valid() {
         return Err(serde::de::Error::custom("invalid hosted review bounds"));
     }
     Ok(Some(v))
@@ -606,11 +582,12 @@ impl harw_operations::OpArgsSchema for WorkDriverEnqueueArgs {
                     string_schema("Plan to drive against; default: the goal's bound plan."),
                 ),
                 ("hosted_review", described_object_schema(
-                    "Optional single hosted review on journal-only revisions of this frozen goal. No grant to act or learn.",
+                    "Optional single purpose-specific hosted model operation on journal-only revisions of this frozen goal. No grant to act or learn.",
                     vec![
-                        ("purpose", string_schema("Exactly review_command_history_v1.")),
+                        ("purpose", string_schema("Exactly review_command_history_v1 or encode_command_evidence_v1.")),
                         ("asset", string_schema("Exact consuming Agent artifact digest.")),
                         ("release", string_schema("Approved compiled model release digest.")),
+                        ("partition", string_schema("Exact execution partition digest; required only for encode_command_evidence_v1, omit for history.")),
                         ("through_revision", integer_schema("Last job revision, 2 through 129 inclusive.")),
                     ], &["purpose", "asset", "release", "through_revision"],
                 )),
@@ -3468,6 +3445,18 @@ mod tests {
             other["hosted_review"]["through_revision"] = v;
             assert!(parse(other).is_err());
         }
+        let mut encoder = wire.clone();
+        encoder["hosted_review"]["purpose"] = serde_json::json!("encode_command_evidence_v1");
+        assert!(parse(encoder.clone()).is_err());
+        let partition=ContentDigest::of(b"partition");
+        encoder["hosted_review"]["partition"]=serde_json::json!(partition);
+        let encoded=parse(encoder.clone()).map_err(ctx("encoder"))?.hosted_review
+            .ok_or(TestError::Missing("encoder purpose"))?;
+        assert!(!encoded.permits(asset.as_bytes(),release.as_bytes(),3));
+        assert!(encoded.permits_encoding(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),3));
+        assert!(!encoded.permits_encoding(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),4));
+        encoder["hosted_review"]["partition"]=serde_json::Value::Null;
+        assert!(parse(encoder).is_err());
         let mut other = wire;
         other["hosted_review"]["purpose"] = serde_json::json!("learn");
         assert!(parse(other).is_err());

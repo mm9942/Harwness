@@ -261,7 +261,10 @@ mod tests {
     #[tokio::test]
     async fn approved_enqueue_is_turn_local_and_revoked_by_stop_or_new_evidence()
     -> Result<(), Box<dyn std::error::Error>> {
-        for (invalidation, history) in [(0, false), (1, false), (2, false), (0, true), (2, true)] {
+        for (invalidation, purpose) in [(0, None), (1, None), (2, None),
+            (0, Some("review_command_history_v1")), (2, Some("review_command_history_v1")),
+            (0, Some("encode_command_evidence_v1")), (2, Some("encode_command_evidence_v1"))] {
+            let history=purpose.is_some();
             let dir = tempfile::tempdir()?;
             let tenant = TenantId::from_str("test-tenant");
             let workspace = WorkspaceId::from_str("test-workspace");
@@ -315,13 +318,17 @@ mod tests {
                 call: ToolCall {
                     id: ToolCallId::new(),
                     name: ToolName::new("work_driver.enqueue"),
-                    arguments: if history {
-                        serde_json::json!({"hosted_review": {
-                            "purpose": "review_command_history_v1",
+                    arguments: if let Some(purpose)=purpose {
+                        let mut review=serde_json::json!({
+                            "purpose": purpose,
                             "asset": "a".repeat(64),
                             "release": "b".repeat(64),
                             "through_revision": 5
-                        }})
+                        });
+                        if purpose=="encode_command_evidence_v1" {
+                            review["partition"]=serde_json::json!("c".repeat(64));
+                        }
+                        serde_json::json!({"hosted_review":review})
                     } else { serde_json::json!({}) },
                 },
                 actor: actor.clone(),
@@ -371,6 +378,7 @@ mod tests {
             let captured = read().ok_or("missing observation")?;
             assert_eq!(captured.observation::<u32>().map(|v| *v.0), Some(2));
             assert_eq!(captured.operator_review().is_some(), history);
+            assert_eq!(captured.operator_review().and_then(|v|v.get("purpose")).and_then(|v|v.as_str()),purpose);
             assert_eq!(captured.plain_enqueue_review(), !history);
             // Intermittent approval read failure is not omission. Even an
             // already captured observation cannot silently switch purposes.

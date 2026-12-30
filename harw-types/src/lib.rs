@@ -24,6 +24,7 @@ pub mod dod_health;
 pub mod error;
 pub mod ids;
 pub mod impact;
+pub mod hosted_work_review;
 pub mod limits;
 pub mod principal;
 pub mod provider_ids;

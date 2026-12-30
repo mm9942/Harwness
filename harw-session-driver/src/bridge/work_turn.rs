@@ -55,16 +55,11 @@ impl CoreTurnDriver {
     }
 }
 
-// Show the extra purpose and immutable release pins in the human-facing
-// summary. Never interpolate unchecked strings supplied by a tool call.
+// Show the exact extra purpose and immutable release pins in the
+// human-facing summary. Both approval and readback use the same validated
+// wire vocabulary, not independently interpolated arbitrary fields.
 pub(super) fn history_notice(arguments: &serde_json::Value) -> Option<String> {
-    let v = arguments.get("hosted_review")?;
-    let asset: harw_types::ContentDigest = serde_json::from_value(v["asset"].clone()).ok()?;
-    let release: harw_types::ContentDigest = serde_json::from_value(v["release"].clone()).ok()?;
-    let through = v["through_revision"].as_u64()?;
-    if v["purpose"] != "review_command_history_v1" || !(2..=129).contains(&through)
-        || asset.as_bytes() == &[0; 32] || release.as_bytes() == &[0; 32] { return None; }
-    Some(format!("Also allow one model review of command history in this turn, job revisions 2 through {through}. Agent {asset}, model release {release}. No learning or additional actions. "))
+    harw_types::hosted_work_review::HostedReview::from_arguments(arguments)?.notice()
 }
 
 pub(super) fn approved(
@@ -76,15 +71,22 @@ pub(super) fn approved(
     let id = &pending.request;
     let decision = store.resolution(session, id).ok()??;
     let payload = store.payload(session, id).ok()??;
-    if pending.call.arguments.get("hosted_review").is_some()
-        && !store.witnessed_history_review(&decision, &payload, &harw_types::SystemClock)
-    {
+    let review_notice = if pending.call.arguments.get("hosted_review").is_some() {
+        use harw_types::hosted_work_review::{HostedReview,ReviewPurpose};
+        let review=HostedReview::from_arguments(&pending.call.arguments)?;
+        let witnessed=match review.purpose {
+            ReviewPurpose::ReviewCommandHistoryV1 =>
+                store.witnessed_history_review(&decision,&payload,&harw_types::SystemClock),
+            ReviewPurpose::EncodeCommandEvidenceV1 =>
+                store.witnessed_command_evidence(&decision,&payload,&harw_types::SystemClock),
+        };
+        if !witnessed { return None; }
+        Some(review.notice()?)
+    } else { None };
+    let wire: ApprovalRequest = serde_json::from_value(payload).ok()?;
+    if review_notice.as_ref().is_some_and(|notice| !wire.summary.starts_with(notice.as_str())) {
         return None;
     }
-    let wire: ApprovalRequest = serde_json::from_value(payload).ok()?;
-    if pending.call.arguments.get("hosted_review").is_some()
-        && !wire.summary.starts_with(history_notice(&pending.call.arguments)?.as_str())
-    { return None; }
     if !store.is_hosted_turn(session, id).ok()?
         || decision.session != *session
         || decision.tenant.is_none()
@@ -105,4 +107,27 @@ pub(super) fn approved(
         return None;
     }
     Some(decision)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn approval_notice_discloses_only_valid_specific_purpose_and_partition() {
+        let asset=harw_types::ContentDigest::of(b"asset");
+        let release=harw_types::ContentDigest::of(b"release");
+        let partition=harw_types::ContentDigest::of(b"partition");
+        let mut args=serde_json::json!({"hosted_review":{"purpose":"encode_command_evidence_v1",
+            "asset":asset,"release":release,"through_revision":3}});
+        assert!(history_notice(&args).is_none());
+        args["hosted_review"]["partition"]=serde_json::json!(partition);
+        let notice=history_notice(&args).unwrap();
+        assert!(notice.contains("one local model encoding"));
+        assert!(notice.contains(&partition.to_string()));
+        args["hosted_review"]["purpose"]=serde_json::json!("review_command_history_v1");
+        assert!(history_notice(&args).is_none());
+        args["hosted_review"].as_object_mut().unwrap().remove("partition");
+        assert_eq!(history_notice(&args).unwrap(),format!(
+            "Also allow one model review of command history in this turn, job revisions 2 through 3. Agent {asset}, model release {release}. No learning or additional actions. "));
+    }
 }

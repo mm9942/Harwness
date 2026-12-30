@@ -40,6 +40,8 @@ type ReviewHistory = (Vec<HistoricalCheck>, ContentDigest);
 
 mod hosted;
 pub use hosted::HostedTurnOwner;
+#[cfg(feature="native-command-evidence")]
+pub use hosted::CommandEvidenceSelection;
 pub use hosted::relations;
 
 /// Non-wire correlation only. The lease field is the token's endpoint commitment.

@@ -198,10 +198,13 @@ pub struct ApprovalStore {
     ttl: SignedDuration,
 }
 
-fn history_request(payload: &serde_json::Value) -> bool {
+fn hosted_review_request(payload: &serde_json::Value)
+    -> Option<harw_types::hosted_work_review::ReviewPurpose> {
     let kind = &payload["kind"];
-    kind["kind"] == "dynamic_tool" && kind["tool_name"] == "work_driver.enqueue"
-        && kind["arguments"]["hosted_review"]["purpose"] == "review_command_history_v1"
+    if kind["kind"] != "dynamic_tool" || kind["tool_name"] != "work_driver.enqueue" {
+        return None;
+    }
+    Some(harw_types::hosted_work_review::HostedReview::from_arguments(&kind["arguments"])?.purpose)
 }
 
 impl ApprovalStore {
@@ -211,16 +214,28 @@ impl ApprovalStore {
     pub fn witnessed_history_review(
         &self, response: &ApprovalResolutionRecord, payload: &serde_json::Value, clock: &dyn Clock,
     ) -> bool {
-        self.history_witness(response, payload, clock).is_some()
+        self.review_witness(response, payload, clock,
+            harw_types::hosted_work_review::ReviewPurpose::ReviewCommandHistoryV1).is_some()
     }
 
-    fn history_witness(
+    /// The encoding purpose has its own exact human witness check. A
+    /// history approval cannot supply this proof even if the digests match.
+    #[must_use]
+    pub fn witnessed_command_evidence(
         &self, response: &ApprovalResolutionRecord, payload: &serde_json::Value, clock: &dyn Clock,
+    ) -> bool {
+        self.review_witness(response, payload, clock,
+            harw_types::hosted_work_review::ReviewPurpose::EncodeCommandEvidenceV1).is_some()
+    }
+
+    fn review_witness(
+        &self, response: &ApprovalResolutionRecord, payload: &serde_json::Value, clock: &dyn Clock,
+        purpose: harw_types::hosted_work_review::ReviewPurpose,
     ) -> Option<()> {
         let session = &response.session;
         let request = &response.request;
         let ApprovalActor::Operator { id } = &response.actor else { return None };
-        if !history_request(payload) || response.decision != ReviewDecision::Approved
+        if hosted_review_request(payload) != Some(purpose) || response.decision != ReviewDecision::Approved
             || response.tenant.is_none() || id.trim().is_empty()
             || payload["id"].as_str()? != request.as_str()
         { return None; }
@@ -546,7 +561,7 @@ impl ApprovalStore {
                 ResolutionCheck::HostedResponse {
                     expected, human: Some((principal, tenant)), deadline, ..
                 } if (decision == ReviewDecision::ApprovedOnce
-                    || (decision == ReviewDecision::Approved && history_request(expected.payload)))
+                    || (decision == ReviewDecision::Approved && hosted_review_request(expected.payload).is_some()))
                     && expected.actor == &record.actor
                     && record.tenant.as_ref() == Some(*tenant) && now >= record.issued_at
                     && self.is_hosted_turn(session, request)? => {
@@ -1579,7 +1594,7 @@ mod tests {
     }
 
     #[test]
-    fn history_authority_requires_the_live_human_witness() -> TestResult {
+    fn history_and_encoding_require_their_exact_live_human_witness() -> TestResult {
         let human = Principal::trusted_ingress(PrincipalKind::Human, "alice",
             harw_types::IngressSurface::Tui, harw_types::PermissionTier::Operator);
         let tenant = TenantId::from_str("tenant");
@@ -1587,27 +1602,53 @@ mod tests {
         r.tenant = Some(tenant.clone());
         let clock = at_offset_mins(1)?;
         let end = at_offset_mins(4)?;
-        let wire = serde_json::json!({"id":r.request.as_str(), "timeout_at":end.now(),
-            "kind":{"kind":"dynamic_tool","tool_name":"work_driver.enqueue",
-                "arguments":{"hosted_review":{"purpose":"review_command_history_v1"}}}});
-        for attested in [true, false] {
-            let temp = tempfile::tempdir()?;
-            let store = ApprovalStore::new(temp.path());
-            store.issue_with_payload(&r, &wire)?;
-            store.mark_hosted_turn(&r.session, &r.request)?;
-            let expected = HostedApprovalResponse { actor: &r.actor, payload: &wire };
-            let decision = if attested {
-                store.resolve_hosted_human(&r.session, &r.request, ReviewDecision::Approved,
-                    None, expected, &clock, &human, &tenant)?
-            } else {
-                store.resolve_hosted_response(&r.session, &r.request, ReviewDecision::Approved,
-                    None, expected, &clock)?
-            };
-            assert_eq!(store.witnessed_history_review(&decision, &wire, &clock), attested);
-            assert!(!store.witnessed_history_review(&decision, &wire, &end));
-            let mut other = wire.clone();
-            other["kind"]["arguments"]["hosted_review"]["through_revision"] = serde_json::json!(129);
-            assert!(!store.witnessed_history_review(&decision, &other, &clock));
+        let asset=ContentDigest::of(b"asset");
+        let release=ContentDigest::of(b"release");
+        let partition=ContentDigest::of(b"partition");
+        for encoding in [false,true] {
+            let mut review=serde_json::json!({"purpose":if encoding {
+                "encode_command_evidence_v1" } else { "review_command_history_v1" },
+                "asset":asset,"release":release,"through_revision":3});
+            if encoding { review["partition"]=serde_json::json!(partition); }
+            let wire = serde_json::json!({"id":r.request.as_str(), "timeout_at":end.now(),
+                "kind":{"kind":"dynamic_tool","tool_name":"work_driver.enqueue",
+                    "arguments":{"hosted_review":review}}});
+            for attested in [true, false] {
+                let temp = tempfile::tempdir()?;
+                let store = ApprovalStore::new(temp.path());
+                store.issue_with_payload(&r, &wire)?;
+                store.mark_hosted_turn(&r.session, &r.request)?;
+                let expected = HostedApprovalResponse { actor: &r.actor, payload: &wire };
+                let decision = if attested {
+                    store.resolve_hosted_human(&r.session, &r.request, ReviewDecision::Approved,
+                        None, expected, &clock, &human, &tenant)?
+                } else {
+                    store.resolve_hosted_response(&r.session, &r.request, ReviewDecision::Approved,
+                        None, expected, &clock)?
+                };
+                assert_eq!(store.witnessed_history_review(&decision, &wire, &clock),attested&&!encoding);
+                assert_eq!(store.witnessed_command_evidence(&decision, &wire, &clock),attested&&encoding);
+                assert!(!store.witnessed_history_review(&decision, &wire, &end));
+                assert!(!store.witnessed_command_evidence(&decision, &wire, &end));
+                let mut other = wire.clone();
+                other["kind"]["arguments"]["hosted_review"]["through_revision"] = serde_json::json!(129);
+                assert!(!store.witnessed_history_review(&decision, &other, &clock));
+                assert!(!store.witnessed_command_evidence(&decision, &other, &clock));
+                let mut other=wire.clone();
+                let changed=&mut other["kind"]["arguments"]["hosted_review"];
+                if encoding {
+                    changed["partition"]=serde_json::json!(asset);
+                    assert!(!store.witnessed_command_evidence(&decision,&other,&clock));
+                    let changed=&mut other["kind"]["arguments"]["hosted_review"];
+                    changed["purpose"]=serde_json::json!("review_command_history_v1");
+                    changed.as_object_mut().unwrap().remove("partition");
+                    assert!(!store.witnessed_history_review(&decision,&other,&clock));
+                } else {
+                    changed["purpose"]=serde_json::json!("encode_command_evidence_v1");
+                    changed["partition"]=serde_json::json!(partition);
+                    assert!(!store.witnessed_command_evidence(&decision,&other,&clock));
+                }
+            }
         }
         Ok(())
     }
