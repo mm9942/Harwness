@@ -154,6 +154,20 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_common_source_budget_uses_exact_cross_history_reader_fixture(self):
+        self.assertEqual(command_for("common-source-budget", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-plan", "--lib",
+            "history_source::tests::separate_readers_borrow_one_monotone_budget",
+            "--", "--exact",
+        ])
+
+    def test_common_source_budget_uses_real_store_trait_owners(self):
+        self.assertEqual(command_for("common-goal-plan-budget", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-plan", "--lib",
+            "history_source::tests::actual_goal_and_plan_stores_share_one_budget",
+            "--", "--exact",
+        ])
+
     def test_history_sentinel_is_inside_physical_read_ceiling(self):
         for lane,package,name in [
             ("goal-plan-history-sentinel","harw-plan","history_source::tests::source_growth_cannot_read_past_remaining_allowance"),

@@ -29,12 +29,13 @@
 //! komponentenweise Fallback mit `openat(O_NOFOLLOW)`.
 //!
 //! # Concurrency
-//! Alle Funktionen sind zustandslos und `Send + Sync`. Die Sicherheit gegen
+//! Die grundlegenden Dateioperationen sind zustandslos und `Send + Sync`.
+//! Das monotone Quellenbudget in [`bounded_source`] ist absichtlich nicht `Sync`. Die Sicherheit gegen
 //! Symlink-Tausch beruht auf dirfd-relativen Syscalls, nicht auf vorherigen
 //! Prüfungen (kein TOCTOU zwischen Prüfen und Öffnen).
 //!
 //! # Errors
-//! Alle fallierbaren Operationen liefern [`std::io::Error`]; Syscall-Fehler
+//! Die grundlegenden Dateioperationen liefern [`std::io::Error`]; Syscall-Fehler
 //! behalten ihren `errno` ([`std::io::Error::raw_os_error`]). Ungültige
 //! Argumente (z. B. `..` in [`open_beneath`]) liefern
 //! [`std::io::ErrorKind::InvalidInput`].
@@ -56,6 +57,7 @@
 #![forbid(unsafe_code)]
 
 pub mod atomic;
+pub mod bounded_source;
 pub mod open;
 pub mod perm;
 pub mod walk;

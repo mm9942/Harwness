@@ -1,7 +1,8 @@
 //! Shared bounded descriptor-relative history custody. No data or
 //! authority is returned by these primitives outside the local store owner.
-use harw_fsutil::{OpenMode,EntryType,ensure_private_regular,entry_type_at,open_beneath,same_file_at};
-use std::{collections::BTreeSet,fs::File,io::Read,os::{fd::AsFd,unix::fs::MetadataExt},path::Path};
+use harw_fsutil::{EntryType,ensure_private_regular,entry_type_at};
+use harw_fsutil::bounded_source::{SourceReadBudget,SourceReadRefusal};
+use std::{collections::BTreeSet,fs::File,os::{fd::AsFd,unix::fs::MetadataExt},path::Path};
 
 const MAX_EVENTS:u16=512;
 const MAX_ENTRIES:u16=2048;
@@ -32,6 +33,7 @@ use HistoryRefusal as E;
 pub(crate) struct Reader<'a> {
     pub(crate) root:&'a File,
     pub(crate) remaining:u64,
+    pub(crate) budget:&'a SourceReadBudget,
     pub(crate) live:&'a mut dyn FnMut()->bool,
 }
 pub(crate) fn io_error(error:std::io::Error)->E {
@@ -47,44 +49,34 @@ pub(crate) fn private(file:&File)->R<std::fs::Metadata> {
     if meta.nlink()!=1 { return Err(E::Denied); }
     Ok(meta)
 }
-fn same_version(a:&std::fs::Metadata,b:&std::fs::Metadata)->bool {
-    (a.dev(),a.ino(),a.len(),a.mode(),a.uid(),a.nlink(),a.mtime(),a.mtime_nsec(),a.ctime(),a.ctime_nsec())
-        ==(b.dev(),b.ino(),b.len(),b.mode(),b.uid(),b.nlink(),b.mtime(),b.mtime_nsec(),b.ctime(),b.ctime_nsec())
+fn source_error(error:SourceReadRefusal)->E {
+    match error {
+        SourceReadRefusal::Denied=>E::Denied,
+        SourceReadRefusal::Budget=>E::Budget,
+        SourceReadRefusal::Changed=>E::Stale,
+        SourceReadRefusal::Invalid=>E::Inconsistent,
+        SourceReadRefusal::Busy=>E::Busy,
+        SourceReadRefusal::Io=>E::Unavailable,
+    }
 }
 impl Reader<'_> {
     pub(crate) fn check(&mut self)->R<()> {
-        if (self.live)() { Ok(()) } else { Err(E::Denied) }
+        self.budget.check(self.live).map_err(source_error)
     }
     pub(crate) fn read(&mut self,name:&str)->R<Vec<u8>> {
         let root=self.root;
         self.read_at(root,name)
     }
     pub(crate) fn read_at(&mut self,root:&File,name:&str)->R<Vec<u8>> {
-        self.check()?;
-        let path=Path::new(name);
-        let mut file=open_beneath(root.as_fd(),path,OpenMode::read_only()).map_err(io_error)?;
-        let before=private(&file)?;
-        // The EOF probe itself must fit the remaining total allowance.
-        // A growing document must never cause a read beyond that ceiling.
-        if before.len()>=self.remaining { return Err(E::Budget); }
-        let mut bytes=Vec::new();
-        let mut chunk=[0_u8;8192];
-        loop {
-            self.check()?;
-            let width=self.remaining.min(chunk.len() as u64) as usize;
-            if width==0{return Err(E::Budget);}
-            let n=file.read(&mut chunk[..width]).map_err(io_error)?;
-            self.remaining=self.remaining.checked_sub(n as u64).ok_or(E::Budget)?;
-            if n==0 { break; }
-            bytes.extend_from_slice(&chunk[..n]);
+        let before=self.budget.used_bytes();
+        let result=self.budget.read_at(root.as_fd(),Path::new(name),self.remaining,self.remaining,self.live);
+        let consumed=self.budget.used_bytes()-before;
+        let Some(left)=self.remaining.checked_sub(consumed) else {self.budget.retire();return Err(E::Budget);};
+        self.remaining=left;
+        match result.map_err(source_error)? {
+            Some(bytes)=>Ok(bytes),
+            None=>{self.budget.retire();Err(E::Missing)}
         }
-        let after=private(&file)?;
-        if !same_version(&before,&after) || after.len()!=bytes.len() as u64
-            || !same_file_at(root.as_fd(),path,&file).map_err(io_error)? {
-            return Err(E::Stale);
-        }
-        self.check()?;
-        Ok(bytes)
     }
 
     pub(crate) fn snapshots(&mut self,limit:u16)->R<BTreeSet<u64>> {
@@ -154,10 +146,12 @@ mod tests{
         OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(b"abc")?;
         let root=File::from(harw_fsutil::open_dir_nofollow(temp.path())?);
         let mut live=||true;
-        let mut exact=Reader{root:&root,remaining:3,live:&mut live};
+        let exact_budget=SourceReadBudget::new(3).ok_or(crate::test_support::TestError::Missing("budget"))?;
+        let mut exact=Reader{root:&root,remaining:3,budget:&exact_budget,live:&mut live};
         assert_eq!(exact.read("payload"),Err(E::Budget));
         assert_eq!(exact.remaining,3);
-        let mut one_more=Reader{root:&root,remaining:4,live:&mut live};
+        let good_budget=SourceReadBudget::new(4).ok_or(crate::test_support::TestError::Missing("budget"))?;
+        let mut one_more=Reader{root:&root,remaining:4,budget:&good_budget,live:&mut live};
         assert_eq!(one_more.read("payload"),Ok(b"abc".to_vec()));
         assert_eq!(one_more.remaining,1);
         // Initial size fits. Grow after the first real read, at the
@@ -169,10 +163,92 @@ mod tests{
             calls.get()!=3 || OpenOptions::new().append(true).open(&path)
                 .and_then(|mut file|file.write_all(b"de")).is_ok()
         };
-        let mut reader=Reader{root:&root,remaining:4,live:&mut grow};
+        let grow_budget=SourceReadBudget::new(9).ok_or(crate::test_support::TestError::Missing("budget"))?;
+        let mut reader=Reader{root:&root,remaining:4,budget:&grow_budget,live:&mut grow};
         assert_eq!(reader.read("payload"),Err(E::Budget));
         assert_eq!(reader.remaining,0);
+        assert_eq!(grow_budget.used_bytes(),4);
+        assert!(!grow_budget.available());
         assert_eq!(std::fs::metadata(&path)?.len(),5);
+        Ok(())
+    }
+    #[test]
+    fn separate_readers_borrow_one_monotone_budget()->crate::test_support::TestResult{
+        let first=tempfile::tempdir()?;
+        let second=tempfile::tempdir()?;
+        for dir in [&first,&second] {
+            OpenOptions::new().write(true).create_new(true).mode(0o600)
+                .open(dir.path().join("payload"))?.write_all(b"abc")?;
+        }
+        let a=File::from(harw_fsutil::open_dir_nofollow(first.path())?);
+        let b=File::from(harw_fsutil::open_dir_nofollow(second.path())?);
+        let budget=SourceReadBudget::new(8).ok_or(crate::test_support::TestError::Missing("budget"))?;
+        let mark=budget.mark();
+        let mut live=||true;
+        let mut left=Reader{root:&a,remaining:4,budget:&budget,live:&mut live};
+        assert_eq!(left.read("payload"),Ok(b"abc".to_vec()));
+        assert!(mark.advanced(&budget));
+        let mut right=Reader{root:&b,remaining:5,budget:&budget,live:&mut live};
+        assert_eq!(right.read("payload"),Ok(b"abc".to_vec()));
+        assert_eq!(budget.used_bytes(),6);
+        assert_eq!(budget.remaining_bytes(),2);
+        // Renewing only the history-local allowance grants no new source bytes.
+        let mut fresh=Reader{root:&a,remaining:64,budget:&budget,live:&mut live};
+        assert_eq!(fresh.read("payload"),Err(E::Budget));
+        assert_eq!(budget.used_bytes(),6);
+        assert!(!budget.available());
+        assert!(!mark.same_budget(&budget));
+        Ok(())
+    }
+    #[test]
+    fn actual_goal_and_plan_stores_share_one_budget()->Result<(),Box<dyn std::error::Error>>{
+        use crate::{FileGoalStore,GoalStore,FilePlanStore,PlanStore,Goal,GoalAction,GoalId,PlanId,PlanToolConfig};
+        use crate::goal_history_density::{GoalHistorySelection,goal_snapshot_digest};
+        use crate::plan_history_density::{PlanHistorySelection,plan_snapshot_digest};
+        use crate::tenant_scope::{ScopedGoalStore,ScopedPlanStore};
+        let temp=tempfile::tempdir()?;
+        let goal_store=FileGoalStore::new(&temp.path().join("goal"))?;
+        goal_store.apply(GoalAction::Set{goal:Goal::draft(GoalId::new("one"),"synthetic".into(),None)},"human:fixture")?;
+        let goal=goal_store.current()?;
+        let mut config=PlanToolConfig::enabled_defaults();config.persist=true;
+        let plan_store=FilePlanStore::with_config(&temp.path().join("plan"),config)?;
+        plan_store.create_for_tenant(PlanId::new("one"),"synthetic".into(),None,"human:fixture")?;
+        let plan=plan_store.current()?;
+        let gs=GoalHistorySelection{id:&goal.id,tenant:None,revision:goal.revision,
+            snapshot:goal_snapshot_digest(&goal).ok_or("goal digest")?};
+        let ps=PlanHistorySelection{id:&plan.id,tenant:None,revision:plan.revision,
+            snapshot:plan_snapshot_digest(&plan).ok_or("plan digest")?,meta:plan_store.plan_meta(&plan.id)?};
+        let limits=HistoryLimits{max_events:32,max_entries:128,max_bytes:2*1024*1024};
+        let scoped_goal=ScopedGoalStore::new(&goal_store,None);
+        let scoped_plan=ScopedPlanStore::new(&plan_store,None);
+        let g:&dyn GoalStore=&scoped_goal;
+        let p:&dyn PlanStore=&scoped_plan;
+        // First establish the actual full source byte cost, including readback.
+        let measure=SourceReadBudget::new(4*1024*1024).ok_or("budget")?;
+        let first=g.observe_local_history_with_budget(gs,limits,&measure,&mut ||true).map_err(|why|format!("{why:?}"))?;
+        let goal_bytes=measure.used_bytes();
+        let second=p.observe_local_history_with_budget(ps,limits,&measure,&mut ||true).map_err(|why|format!("{why:?}"))?;
+        let both=measure.used_bytes();
+        assert!(goal_bytes>0 && both>goal_bytes);
+        let replay=SourceReadBudget::new(both+1).ok_or("budget")?;
+        assert_eq!(g.observe_local_history_with_budget(gs,limits,&replay,&mut ||true).map_err(|why|format!("{why:?}"))?.source_commitment(),first.source_commitment());
+        assert_eq!(p.observe_local_history_with_budget(ps,limits,&replay,&mut ||true).map_err(|why|format!("{why:?}"))?.source_commitment(),second.source_commitment());
+        assert_eq!(replay.used_bytes(),both);
+        // Each local limit independently admits the reads, but the
+        // shared cap is insufficient for the second complete history.
+        let short=SourceReadBudget::new(both).ok_or("budget")?;
+        assert!(g.observe_local_history_with_budget(gs,limits,&short,&mut ||true).is_ok());
+        assert_eq!(p.observe_local_history_with_budget(ps,limits,&short,&mut ||true).err(),Some(E::Budget));
+        assert!(short.used_bytes()<=both);
+        assert!(!short.available());
+        let before=short.used_bytes();
+        assert!(g.observe_local_history_with_budget(gs,limits,&short,&mut ||true).is_err());
+        assert_eq!(short.used_bytes(),before);
+        // Unsupported trait implementation cannot silently replace the budget.
+        let empty=crate::InMemoryGoalStore::new();
+        let absent=SourceReadBudget::new(both+1).ok_or("budget")?;
+        assert_eq!(empty.observe_local_history_with_budget(gs,limits,&absent,&mut ||true).err(),Some(E::Unavailable));
+        assert!(!absent.available());
         Ok(())
     }
 }

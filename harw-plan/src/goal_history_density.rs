@@ -160,11 +160,26 @@ fn journal<'a>(reader:&mut Reader<'_>,bytes:&'a [u8],limit:u16)->R<BTreeMap<u64,
 /// function is deliberately not a path-taking tool or model operation.
 /// No new recovery, permission, storage, training or completion is implied.
 pub fn observe_goal_history(root:&File,selection:GoalHistorySelection<'_>,limits:GoalHistoryLimits,
-    mut live:impl FnMut()->bool)->R<GoalHistoryObservation> {
+    live:impl FnMut()->bool)->R<GoalHistoryObservation> {
+    if !limits.valid(){return Err(E::Denied);}
+    let budget=harw_fsutil::bounded_source::SourceReadBudget::new(u64::from(limits.max_bytes)).ok_or(E::Budget)?;
+    observe_goal_history_with_budget(root,selection,limits,&budget,live)
+}
+
+pub(crate) fn observe_goal_history_with_budget(root:&File,selection:GoalHistorySelection<'_>,limits:GoalHistoryLimits,
+    budget:&harw_fsutil::bounded_source::SourceReadBudget,live:impl FnMut()->bool)->R<GoalHistoryObservation> {
+    let result=observe_goal_history_inner(root,selection,limits,budget,live);
+    if result.is_err(){budget.retire();}
+    result
+}
+
+fn observe_goal_history_inner(root:&File,selection:GoalHistorySelection<'_>,limits:GoalHistoryLimits,
+    budget:&harw_fsutil::bounded_source::SourceReadBudget,mut live:impl FnMut()->bool)->R<GoalHistoryObservation> {
     if !limits.valid() || selection.revision==0 || selection.snapshot.as_bytes()==&[0;32] {
         return Err(E::Denied);
     }
     if !live() { return Err(E::Denied); }
+    budget.check(&mut live).map_err(|_|E::Denied)?;
     ensure_owned_directory(root).map_err(|_|E::Denied)?;
     let lock_name=Path::new(".goal-store.lock");
     let file=open_beneath(root.as_fd(),lock_name,OpenMode::read_only()).map_err(io_error)?;
@@ -172,7 +187,7 @@ pub fn observe_goal_history(root:&File,selection:GoalHistorySelection<'_>,limits
     let _lock=RootLock::observe_file(file.try_clone().map_err(io_error)?).map_err(|error|
         if matches!(error,crate::PlanError::StoreContended) { E::Busy } else { E::Unavailable })?;
     if !same_file_at(root.as_fd(),lock_name,&file).map_err(io_error)? { return Err(E::Stale); }
-    let mut reader=Reader {root,remaining:u64::from(limits.max_bytes),live:&mut live};
+    let mut reader=Reader {root,remaining:u64::from(limits.max_bytes),budget,live:&mut live};
     let versions=reader.snapshots(limits.max_entries)?;
     if versions.is_empty() { return Err(E::Missing); }
     if versions.last().copied()!=Some(selection.revision) { return Err(E::Stale); }

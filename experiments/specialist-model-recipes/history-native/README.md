@@ -462,3 +462,25 @@ growth sentinel before refusing it; no hidden extra byte or refund at the
 limit. A file exactly at the total cap is refused before payload I/O
 because a final EOF probe cannot fit. These are still separate historical
 reader budgets, not the new unified policy source allowance.
+
+### Common private source byte custody
+
+`common-source-budget` exercises two actual descriptor-relative readers
+borrowing one monotone allocation. The physical primitive now lives in
+`harw-fsutil::bounded_source`; the previous job-store public path is an
+exact re-export, not a second accounting type. A read is constrained by
+both its document/local ceiling and the shared remaining allowance,
+including all actually consumed growth probes. The history-local
+allowance is charged using the actual shared counter delta, even on a
+refused read. The existing per-ID job lock and record/control/sidecar
+validation remain in the job store.
+
+`common-goal-plan-budget` uses real sealed FileGoalStore and framed
+FilePlanStore histories through scoped trait owners with one shared
+budget. The fixture measures their complete read cost, replays both
+under that cost plus one byte of EOF room, then refuses the second
+history if the shared cap cannot fit its final probe. Unsupported
+stores retire the allowance without a generic history fallback.
+This does not yet obtain current Goal/Plan objects at the job-owned
+policy boundary, mount a model, or prove host execution. The caller
+must own the original store, live gate and exact authorized selection.

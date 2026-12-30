@@ -148,6 +148,17 @@ pub trait PlanStore: Send + Sync {
         Err(crate::plan_history_density::PlanHistoryRefusal::Unavailable)
     }
 
+    /// Same owner and scope, with a pre-existing, non-resettable source
+    /// byte allowance. Unsupported implementations retire it; no fallback
+    /// to the ordinary unaccounted store interface.
+    #[cfg(unix)]
+    fn observe_local_history_with_budget(&self,_selection:crate::plan_history_density::PlanHistorySelection<'_>,
+        _limits:crate::plan_history_density::PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,_live:&mut dyn FnMut()->bool)
+        ->Result<crate::plan_history_density::PlanHistoryObservation,crate::plan_history_density::PlanHistoryRefusal> {
+        budget.retire();
+        Err(crate::plan_history_density::PlanHistoryRefusal::Unavailable)
+    }
+
     /// Read a durably committed, digest-pinned revision for review, even after archival.
     /// Ephemeral stores must leave this unsupported.
     /// A historical snapshot cannot authorize work or reconcile later progress.

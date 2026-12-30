@@ -131,12 +131,27 @@ fn strict_frames(reader:&mut Reader<'_>,bytes:&[u8],limit:u16)->R<()> {
 /// recovery or permission escalation. The caller must independently own
 /// the anchored descriptor and keep its live authorization current.
 pub fn observe_plan_history(root:&File,selection:PlanHistorySelection<'_>,config:&PlanToolConfig,
-    limits:PlanHistoryLimits,mut live:impl FnMut()->bool)->R<PlanHistoryObservation> {
+    limits:PlanHistoryLimits,live:impl FnMut()->bool)->R<PlanHistoryObservation> {
+    if !limits.valid(){return Err(E::Denied);}
+    let budget=harw_fsutil::bounded_source::SourceReadBudget::new(u64::from(limits.max_bytes)).ok_or(E::Budget)?;
+    observe_plan_history_with_budget(root,selection,config,limits,&budget,live)
+}
+
+pub(crate) fn observe_plan_history_with_budget(root:&File,selection:PlanHistorySelection<'_>,config:&PlanToolConfig,
+    limits:PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,live:impl FnMut()->bool)->R<PlanHistoryObservation> {
+    let result=observe_plan_history_inner(root,selection,config,limits,budget,live);
+    if result.is_err(){budget.retire();}
+    result
+}
+
+fn observe_plan_history_inner(root:&File,selection:PlanHistorySelection<'_>,config:&PlanToolConfig,
+    limits:PlanHistoryLimits,budget:&harw_fsutil::bounded_source::SourceReadBudget,mut live:impl FnMut()->bool)->R<PlanHistoryObservation> {
     if !limits.valid() || !config.persist || config.require_enabled().is_err()
         || selection.revision.value()==0 || selection.snapshot.as_bytes()==&[0;32]
         || PlanId::parse(selection.id.as_str()).is_err() || !live() {
         return Err(E::Denied);
     }
+    budget.check(&mut live).map_err(|_|E::Denied)?;
     ensure_owned_directory(root).map_err(|_|E::Denied)?;
     let lock_name=Path::new(".plan-store.lock");
     let file=open_beneath(root.as_fd(),lock_name,OpenMode::read_only()).map_err(io_error)?;
@@ -144,7 +159,7 @@ pub fn observe_plan_history(root:&File,selection:PlanHistorySelection<'_>,config
     let _lock=RootLock::observe_file(file.try_clone().map_err(io_error)?).map_err(|error|
         if matches!(error,crate::PlanError::StoreContended) { E::Busy } else { E::Unavailable })?;
     if !same_file_at(root.as_fd(),lock_name,&file).map_err(io_error)? { return Err(E::Stale); }
-    let mut reader=Reader {root,remaining:u64::from(limits.max_bytes),live:&mut live};
+    let mut reader=Reader {root,remaining:u64::from(limits.max_bytes),budget,live:&mut live};
     let index_bytes=reader.read(PLAN_INDEX_FILE)?;
     let index_digest=ContentDigest::of(&index_bytes);
     let index:PlanIndex=serde_json::from_slice(&index_bytes).map_err(|_|E::Inconsistent)?;
