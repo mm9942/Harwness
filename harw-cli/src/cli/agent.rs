@@ -101,6 +101,26 @@ pub enum AgentAction {
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         output: Option<PathBuf>,
     },
+    /// Prüft eine separate lokale Goal-, Plan- oder Job-History-ModelIR und rendert optional eine native Crate.
+    PrepareLocalHistory {
+        #[arg(value_name = "VERZEICHNIS", value_hint = ValueHint::DirPath)]
+        directory:PathBuf,
+        #[arg(long,value_parser=["goal","plan","job"])]
+        kind:String,
+        #[arg(long,value_parser=harw_agent_compiler::commands::parse_work_release)]
+        release:String,
+        #[arg(long,value_parser=harw_agent_compiler::commands::parse_work_release)]
+        partition:String,
+        #[arg(long,value_name="TRIPLE")]
+        target:String,
+        #[arg(long,value_name="NAME")]
+        home_name:String,
+        #[arg(long,value_name="DIR",value_hint=ValueHint::DirPath)]
+        harw_src:PathBuf,
+        /// Ohne Ausgabe nur prüfen. Neues Verzeichnis, kein Build.
+        #[arg(long,value_name="DIR",value_hint=ValueHint::DirPath)]
+        output:Option<PathBuf>,
+    },
     /// Kompiliert einen Agenten nach `~/.harw/bin/<name>` (versioniert).
     Build {
         /// Definitionsname oder Pfad.
@@ -444,5 +464,35 @@ mod command_evidence_cli_tests {
         assert!(Cue::try_parse_from(["harw","prepare-command-evidence","input",
             "--release","missing","--partition",&partition,"--target","x86_64-unknown-linux-gnu",
             "--home-name","encoder","--harw-src","src"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod local_history_cli_tests {
+    use super::*;
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cue {
+        #[command(subcommand)]
+        action:AgentAction,
+    }
+    #[test]
+    fn history_requires_explicit_purpose_release_and_checkout() {
+        let release="a".repeat(64);let partition="b".repeat(64);
+        for kind in ["goal","plan","job"] {
+            let parsed=Cue::try_parse_from(["harw","prepare-local-history","input","--kind",kind,
+                "--release",&release,"--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+                "--home-name","history","--harw-src","src"]).unwrap();
+            assert!(matches!(parsed.action,AgentAction::PrepareLocalHistory {kind:actual,output:None,..} if actual==kind));
+        }
+        assert!(Cue::try_parse_from(["harw","prepare-local-history","input",
+            "--release",&release,"--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","history","--harw-src","src"]).is_err());
+        assert!(Cue::try_parse_from(["harw","prepare-local-history","input","--kind","memory",
+            "--release",&release,"--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","history","--harw-src","src"]).is_err());
+        assert!(Cue::try_parse_from(["harw","prepare-local-history","input","--kind","job",
+            "--release",&release,"--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","history"]).is_err());
     }
 }

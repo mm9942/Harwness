@@ -19,6 +19,8 @@ pub const NATIVE_ARTIFACT_FILE: &str = "agent.harwa";
 
 mod command_evidence;
 pub use command_evidence::prepare_command_evidence_product;
+mod local_history;
+pub use local_history::{LocalHistoryKind,prepare_local_history_product};
 
 /// What the generated crate links.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -505,7 +507,7 @@ fn runner_main_rs(spec: &NativeSpec, checks: IrChecks) -> String {
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum NativeProductKind { None, Work, CommandEvidence }
+enum NativeProductKind { None, Work, CommandEvidence, History(LocalHistoryKind) }
 
 fn harw_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks, product: NativeProductKind) -> String {
     let work=product!=NativeProductKind::None;
@@ -514,7 +516,9 @@ fn harw_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks, product: 
     let artifact_path = toml_path(&spec.harw_src.join("harw-agent-artifact"));
     let macros_path = toml_path(&spec.harw_src.join("harw-macros"));
     let msrv = native_transport_msrv(spec);
-    let transport_feature = if product==NativeProductKind::CommandEvidence {
+    let transport_feature = if let NativeProductKind::History(kind)=product {
+        format!(", features = [\"{}\"]",kind.feature())
+    } else if product==NativeProductKind::CommandEvidence {
         ", features = [\"native-work-advice\", \"native-command-evidence\"]".to_owned()
     } else if work {
         ", features = [\"native-work-advice\"]".to_owned()
@@ -522,7 +526,13 @@ fn harw_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks, product: 
         spec.transport.and_then(TransportProfile::cargo_feature)
             .map_or_else(String::new, |feature| format!(", features = [\"{feature}\"]"))
     };
-    let work_deps = if work {
+    let work_deps = if product==NativeProductKind::History(LocalHistoryKind::Job) {
+        ["harw-job-runtime","harw-job-store","harw-types","harw-native-model-bridge"].into_iter()
+            .map(|name| {
+                let features=if name=="harw-native-model-bridge" {", features = [\"local-job-history\"]"} else {""};
+                format!("{name} = {{ path = {}{features} }}\n",toml_path(&spec.harw_src.join(name)))
+            }).collect::<String>()
+    } else if work {
         [
             "harw-core", "harw-job-runtime", "harw-native-model", "harw-native-model-bridge",
             "harw-ops", "harw-plan", "harw-plan-bridge", "harw-runtime", "harw-session-driver",

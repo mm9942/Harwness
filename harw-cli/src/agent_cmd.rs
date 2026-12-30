@@ -94,6 +94,28 @@ pub fn run(g: &GlobalArgs, a: AgentAction) -> Result<(), String> {
                 },report,
             )
         }
+        AgentAction::PrepareLocalHistory {directory,kind,release,partition,target,home_name,harw_src,output} => {
+            use harw_agent_compiler::backend::native::LocalHistoryKind;
+            let kind=match kind.as_str() {
+                "goal"=>LocalHistoryKind::Goal,"plan"=>LocalHistoryKind::Plan,"job"=>LocalHistoryKind::Job,
+                _=>return Err("unbekannter History-Zweck".into()),
+            };
+            if directory.as_os_str().is_empty() || harw_src.as_os_str().is_empty()
+                || output.as_ref().is_some_and(|p|p.as_os_str().is_empty()) {
+                return Err("explizite nichtleere Produkt- und Quellpfade erforderlich".into());
+            }
+            let cwd=working_dir(g)?;
+            let root=cwd.join(directory);
+            let source=cwd.join(harw_src);
+            let output=output.map(|p|cwd.join(p));
+            let report=harw_agent_compiler::backend::native::prepare_local_history_product(
+                &root,kind,&release,&partition,&target,&home_name,&source,output.as_deref(),
+            ).map_err(|error|error.to_string())?;
+            Printer::new(g.output()).value(
+                if output.is_some() {"History-Produkt geprüft und native Crate gerendert. Kein Build, keine Aktivierung."}
+                else {"History-Produkt geprüft. Kein Build, keine Aktivierung."},report,
+            )
+        }
         AgentAction::UiaNew => {
             Printer::new(g.output()).require_text("harw agent uia-new")?;
             crate::uia_bootstrap::run_new_uia_command(g.home.clone())?;
@@ -355,6 +377,7 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
         AgentAction::CheckRelations { .. }
         | AgentAction::CheckMemoryContext { .. }
         | AgentAction::PrepareCommandEvidence { .. }
+        | AgentAction::PrepareLocalHistory { .. }
         | AgentAction::UiaNew
         | AgentAction::UiaExport(_)
         | AgentAction::UiaImport(_)
