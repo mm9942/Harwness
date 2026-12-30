@@ -273,14 +273,23 @@ fn rename_into_place(dir: &Dir, temp: &str, name: &str) -> io::Result<()> {
 ///
 /// # Errors
 /// [`StoreError::AlreadyExists`] if `name` exists, [`StoreError::Unsupported`]
-/// if the filesystem has no hard links, otherwise [`StoreError::Io`].
-pub(crate) fn create_noclobber(
+/// if the filesystem has no hard links, otherwise [`StoreError::Io`], or
+/// the supplied final publication refusal. Refusal removes the staged temp
+/// (best effort on filesystem failure) without publishing `name`.
+pub(crate) fn create_noclobber_checked<E: From<StoreError>>(
     dir: &Dir,
     name: &str,
     owner: &str,
     bytes: &[u8],
-) -> StoreResult<()> {
-    let temp = write_temp(dir, owner, bytes)?;
+    before_link: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    let temp = write_temp(dir, owner, bytes).map_err(StoreError::Io)?;
+    // As with checked replacement, the callback runs after the expensive
+    // write/sync and immediately before the atomic publication operation.
+    if let Err(refusal) = before_link() {
+        remove_quietly(dir, &temp);
+        return Err(refusal);
+    }
     let linked = dir.hard_link(&temp, dir, name);
     remove_quietly(dir, &temp);
     match linked {
@@ -288,17 +297,17 @@ pub(crate) fn create_noclobber(
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             return Err(StoreError::AlreadyExists {
                 id: owner.to_owned(),
-            });
+            }.into());
         }
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
             return Err(StoreError::Unsupported {
                 operation: "no-clobber persist (hard link)",
                 detail: error.to_string(),
-            });
+            }.into());
         }
-        Err(error) => return Err(StoreError::Io(error)),
+        Err(error) => return Err(StoreError::Io(error).into()),
     }
-    sync_dir(dir)?;
+    sync_dir(dir).map_err(StoreError::Io)?;
     Ok(())
 }
 

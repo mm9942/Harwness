@@ -39,6 +39,16 @@ class ReceiptTest(unittest.TestCase):
             self.assertIn("--offline", command)
             self.assertNotIn("--features", command)
 
+    def test_checked_admission_lanes_use_real_publication_fixtures(self):
+        for lane, package, name in [
+            ("checked-record-create", "harw-job-store", "tests::checked_once_creation_refuses_after_staging_and_keeps_quarantine_fence"),
+            ("checked-direct-admission", "harw-session-store", "job_store::tests::checked_direct_driver_admission_refuses_without_publishing_or_reusing_metadata"),
+        ]:
+            self.assertEqual(command_for(lane, True), [
+                "cargo", "test", "--locked", "--offline", "-p", package, "--lib",
+                name, "--", "--exact",
+            ])
+
     def test_hosted_child_ledger_is_not_a_job_service(self):
         self.assertEqual(command_for("hosted-ledger-separation", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-runtime", "--lib",

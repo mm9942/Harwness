@@ -49,6 +49,16 @@ LANES = {
         "job_store::tests::issued_worker_claim_is_bound_to_original_store_and_real_publication",
         "harw-session-store/src/job_store.rs",
     ),
+    "checked-record-create": (
+        "harw-job-store", None,
+        "tests::checked_once_creation_refuses_after_staging_and_keeps_quarantine_fence",
+        "harw-job-store/src/tests.rs",
+    ),
+    "checked-direct-admission": (
+        "harw-session-store", None,
+        "job_store::tests::checked_direct_driver_admission_refuses_without_publishing_or_reusing_metadata",
+        "harw-session-store/src/job_store.rs",
+    ),
     "hosted-ledger-separation": (
         "harw-runtime", None,
         "assembly::tests::an_agent_job_store_is_never_published_as_a_service",

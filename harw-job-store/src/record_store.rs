@@ -354,7 +354,7 @@ impl<R: StoreRecord> RecordStore<R> {
     /// [`StoreError::Contended`], [`StoreError::Encode`], [`StoreError::Io`]
     /// (including a symlinked record or lock), [`StoreError::Unsupported`].
     pub fn create(&self, record: &R) -> StoreResult<()> {
-        self.create_record(record, false)
+        self.create_record(record, false, || Ok(()))
     }
 
     /// Like [`Self::create`], but also refuses an ID whose record was moved
@@ -369,27 +369,43 @@ impl<R: StoreRecord> RecordStore<R> {
     /// As [`Self::create`], including [`StoreError::AlreadyExists`] when a
     /// matching quarantine entry remains, and I/O errors scanning the directory.
     pub fn create_once(&self, record: &R) -> StoreResult<()> {
-        self.create_record(record, true)
+        self.create_once_checked(record, || Ok(()))
     }
 
-    fn create_record(&self, record: &R, once: bool) -> StoreResult<()> {
+    /// One-shot creation with a final authority predicate after temp-file sync
+    /// under the same ID lock and immediately before no-clobber publication.
+    /// A refusal leaves no visible record; collisions and quarantined IDs
+    /// are refused before the predicate. The predicate must not re-enter
+    /// this record's lock or perform an external effect. As with creation,
+    /// a subsequent directory-sync or unlock error can follow publication.
+    /// # Errors
+    /// The predicate's own error or any error of [`Self::create_once`].
+    pub fn create_once_checked<E: From<StoreError>>(
+        &self, record: &R, commit_ok: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.create_record(record, true, commit_ok)
+    }
+
+    fn create_record<E: From<StoreError>>(&self, record: &R, once: bool,
+        commit_ok: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
         let id = validate_id(record.record_id())?;
         self.ensure_layout()?;
         let lock = self.lock_valid(id)?;
-        let result = self.create_under_lock(id, record, once);
+        let result = self.create_under_lock(id, record, once, commit_ok);
         lock.finish(result)
     }
 
-    fn create_under_lock(&self, id: &str, record: &R, once: bool) -> StoreResult<()> {
+    fn create_under_lock<E: From<StoreError>>(&self, id: &str, record: &R, once: bool,
+        commit_ok: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
         let records = self.records_dir()?;
         let name = record_name(id);
-        if fsops::exists_no_symlink(&records, &name, "record")?
-            || (once && fsops::has_quarantine(&records, &name)?)
+        if fsops::exists_no_symlink(&records, &name, "record").map_err(StoreError::Io)?
+            || (once && fsops::has_quarantine(&records, &name).map_err(StoreError::Io)?)
         {
-            return Err(StoreError::AlreadyExists { id: id.to_owned() });
+            return Err(StoreError::AlreadyExists { id: id.to_owned() }.into());
         }
         let bytes = encode(id, record)?;
-        fsops::create_noclobber(&records, &name, id, &bytes)
+        fsops::create_noclobber_checked(&records, &name, id, &bytes, commit_ok)
     }
 
     /// Loads one record without locking.

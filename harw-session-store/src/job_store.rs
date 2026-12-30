@@ -690,6 +690,40 @@ impl JobStore {
             .map_err(SessionStoreError::from)
     }
 
+    /// Narrow checked creation for a fresh direct WorkDriver admission.
+    /// The trusted caller still owns tenant, intent, human review and policy;
+    /// the predicate must recheck that authority at the final publish point.
+    /// Not a claim or execution grant. No launched, personal, released or
+    /// recovered row is admitted by this route. Ordinary admit is unchanged.
+    /// # Errors
+    /// Changed authority, non-direct row, conflicting metadata, collision,
+    /// quarantined record or I/O error (which can follow publication).
+    pub fn admit_direct_work_driver_checked(&self, record: &StoredJob,
+        commit_ok: impl FnOnce() -> bool) -> SessionStoreResult<()> {
+        let refused = || SessionStoreError::JobClaimChanged { work_id: record.job.id.clone() };
+        if !matches!(&record.job.kind, harw_job_core::JobKind::Custom(kind) if kind == "work_driver")
+            || record.job.state != JobState::Ready || record.revision != 0
+            || record.lease.is_some() || record.lease_epoch != 0 || record.job.attempts != 0
+            || record.completion.is_some() || record.cancellation.is_some()
+            || record.job.usage != harw_job_core::BudgetUsage::default()
+            || !record.input.is_object()
+            || ["work_kind", "personal_execution", "admitted_launch_digest", "project_observation_origin"]
+                .iter().any(|key| record.input.get(*key).is_some())
+        { return Err(refused()); }
+        let store = self.store()?;
+        store.create_once_checked(record, || {
+            // Read only from this exact opened store, under the ID lock.
+            // Never reopen the job or acquire its lock within the predicate.
+            let id = record.job.id.as_str();
+            if !matches!(driver_launch_origin(record, &store)?, DriverLaunch::Direct)
+                || store.read_sidecar("work_driver", id)?.is_some()
+                || store.read_sidecar(APPROVALS_KIND, id)?.is_some()
+                || !commit_ok()
+            { return Err(refused()); }
+            Ok(())
+        })
+    }
+
     pub fn get(&self, work_id: &WorkId) -> SessionStoreResult<StoredJob> {
         validate_id(work_id.as_str())?;
         match self.existing_store()? {
@@ -2517,6 +2551,55 @@ mod tests {
         drop(shared);
         // The provenance object does not keep a retired store alive.
         assert!(issued.claim_for(&reopened).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn checked_direct_driver_admission_refuses_without_publishing_or_reusing_metadata() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let jobs = JobStore::new(temp.path());
+        let mut row = record("direct-checked")?;
+        row.job.kind = JobKind::Custom("work_driver".into());
+        let checked = std::cell::Cell::new(false);
+        assert!(matches!(jobs.admit_direct_work_driver_checked(&row, || {
+            checked.set(true);
+            false
+        }), Err(SessionStoreError::JobClaimChanged { .. })));
+        assert!(checked.get());
+        assert!(matches!(jobs.get(&row.job.id), Err(SessionStoreError::JobNotFound { .. })));
+        let mut wrong = row.clone();
+        wrong.input["admitted_launch_digest"] = serde_json::Value::Null;
+        checked.set(false);
+        assert!(jobs.admit_direct_work_driver_checked(&wrong, || {
+            checked.set(true); true
+        }).is_err());
+        assert!(!checked.get());
+        jobs.store()?.write_sidecar(WORK_DRIVER_LAUNCHES, row.job.id.as_str(), &[1;32]).map_err(ctx("launch metadata"))?;
+        assert!(jobs.admit_direct_work_driver_checked(&row, || {
+            checked.set(true); true
+        }).is_err());
+        assert!(!checked.get());
+        assert!(matches!(jobs.get(&row.job.id), Err(SessionStoreError::JobNotFound { .. })));
+        for (id, kind) in [("direct-checked-checkpoint", "work_driver"),
+            ("direct-checked-approval", APPROVALS_KIND),
+            ("direct-checked-personal", WORK_DRIVER_PERSONAL_ROUTES)] {
+            let mut prior = row.clone();
+            prior.job.id = WorkId::from_str(id);
+            jobs.store()?.write_sidecar(kind, id, b"prior binding").map_err(ctx("prior binding"))?;
+            assert!(jobs.admit_direct_work_driver_checked(&prior, || {
+                checked.set(true); true
+            }).is_err());
+            assert!(!checked.get());
+            assert!(matches!(jobs.get(&prior.job.id), Err(SessionStoreError::JobNotFound { .. })));
+        }
+        let mut fresh = row.clone();
+        fresh.job.id = WorkId::from_str("direct-checked-fresh");
+        jobs.admit_direct_work_driver_checked(&fresh, || true)?;
+        assert_eq!(jobs.get(&fresh.job.id)?, fresh);
+        assert!(matches!(jobs.admit_direct_work_driver_checked(&fresh, || {
+            checked.set(true); true
+        }), Err(SessionStoreError::JobAlreadyExists { .. })));
+        assert!(!checked.get());
         Ok(())
     }
 

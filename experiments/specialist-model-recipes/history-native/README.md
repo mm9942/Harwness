@@ -126,3 +126,12 @@ observe the exact physically admitted first claim before that transition or
 record a separately typed, publisher-bound startup transition with its own
 continuity contract; do not broaden acceptance to arbitrary heartbeats.
 There is no production native activation from this lane.
+
+`checked-record-create` exercises the new last-moment no-clobber predicate
+in the actual RecordStore: staged bytes, physical ID lock, no published row
+on refusal, temp cleanup, collision and quarantine refusal.
+`checked-direct-admission` exercises the narrower fresh direct WorkDriver
+JobStore publication, refusing launch/checkpoint/approval metadata and
+withdrawn publication authority. This is a storage primitive only; the
+trusted hosted pre-admission review and scope gate must still supply the
+predicate. Existing ordinary admission is unchanged; no host is mounted.

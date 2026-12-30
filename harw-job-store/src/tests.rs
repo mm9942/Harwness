@@ -168,6 +168,43 @@ fn create_never_overwrites_an_existing_record() -> TestResult {
 }
 
 #[test]
+fn checked_once_creation_refuses_after_staging_and_keeps_quarantine_fence() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let store = note_store(temp.path())?;
+    let path = records_path(temp.path());
+    let row = note("checked", 7);
+    // Observe the actual synced staging file under the original ID lock.
+    let refused = store.create_once_checked(&row, || -> TestResult {
+        assert!(matches!(store.lock("checked"), Err(StoreError::Contended { .. })));
+        assert!(matches!(store.load("checked"), Err(StoreError::NotFound { .. })));
+        let staged = file_names(&path)?;
+        assert_eq!(staged.len(), 1);
+        assert!(staged[0].starts_with(".checked.") && staged[0].ends_with(".tmp"));
+        let staged_row: Note = serde_json::from_slice(&std::fs::read(path.join(&staged[0]))?)?;
+        assert_eq!(staged_row, row);
+        Err(TestError::Missing("publish authority"))
+    });
+    assert!(matches!(refused, Err(TestError::Missing("publish authority"))));
+    assert!(file_names(&path)?.is_empty());
+    assert!(matches!(store.load("checked"), Err(StoreError::NotFound { .. })));
+    // A refusal is not publication; an explicit new checked call is allowed.
+    store.create_once_checked(&row, || Ok::<(), StoreError>(()))?;
+    assert_eq!(store.load("checked")?, row);
+    assert_eq!(file_names(&path)?, ["checked.json"]);
+    let called = std::cell::Cell::new(false);
+    let check = || { called.set(true); Ok::<(), StoreError>(()) };
+    assert!(matches!(store.create_once_checked(&note("checked", 9), check),
+        Err(StoreError::AlreadyExists { .. })));
+    assert!(!called.get());
+    std::fs::write(path.join("checked.json"), b"invalid")?;
+    assert!(matches!(store.update_locked("checked", |_| Ok::<(), StoreError>(())),
+        Err(StoreError::Corrupt { .. })));
+    assert!(matches!(store.create_once_checked(&row, check), Err(StoreError::AlreadyExists { .. })));
+    assert!(!called.get());
+    Ok(())
+}
+
+#[test]
 fn missing_records_and_unsafe_ids_are_typed_errors() -> TestResult {
     let temp = tempfile::tempdir()?;
     let store = note_store(temp.path())?;
