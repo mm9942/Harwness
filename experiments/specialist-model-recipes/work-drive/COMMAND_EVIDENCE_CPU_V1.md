@@ -1,0 +1,92 @@
+# Command evidence observations and neural strand v1
+
+The original WorkStateV1 remains unchanged. This input is not the previous
+WorkExpert/Judge design, a general semantic claim classifier, a goal verdict
+or an action. It covers retained **command expectations** only. The normal
+verifier exit is compared with the originally declared expected exit.
+A nonzero exit can meet an expected nonzero value while the process
+disposition is Failed. Truncated output is a separate signal.
+
+## Source and owner
+
+The direct claimed WorkDriver journal identifies the original command
+obligation, Goal contract, Plan baseline, lease and observation identities.
+The source checks command attribution and refuses repeated attempts,
+wrapped/released work or an invalid lease. Independently reopen the
+verifier's stored completion/attempt/sandbox and normal exit for each event.
+A missing, invalid or unverifiable retained process receipt is **Unavailable**
+even when the journal claims a matching exit. No such record is counted as
+support or contradiction. The owner compares the complete journal and
+per-observation readbacks across two bounded reads; this is not a
+transactional snapshot against future changes.
+
+Each original command position (criterion or invariant) has two different
+channels: exact Goal revision and earlier Goal revision of the same
+verified contract. Neither supplies a current runtime effect. A command
+with no record differs from a record with an unavailable receipt.
+Conflicting observations within a revision remain contradictory. Current
+absence cannot be filled with a predecessor's result. The host receipt
+binds the private per-record projection and the exact claim; it is not a
+permission or inference token. No raw exit code, command, transcript,
+identifier, or credential reaches the model-facing input. Only the actual
+live hosted owner can obtain this read through its existing control
+association; **this method does not authorize or invoke the model**.
+
+## Independent feature channels
+
+For each revision channel, the fixed 14-feature order is:
+
+- Six exact counts: verified supports, verified contradicts, process
+  succeeded, process failed, retained truncated output, unavailable record.
+- Four relation one-hots: no verified observation, supports, contradicts,
+  conflict.
+- Four coverage one-hots: no records, all recorded receipts verified,
+  partial, unavailable. All recorded verified does not mean every declared
+  obligation has been executed or every claim is true.
+
+Maximum 512 obligations and 4,096 records over both epochs. Invalid or
+oversized inputs refuse rather than truncate. Counts are not calibrated
+confidence. An empty obligation list returns no embedding.
+
+## Opt-in CPU encoder
+
+Separate `HWCEV001` weight layout, not WorkStateV1 weights. The package
+must be pinned to the exact command-evidence interface, independently of
+any WorkAdvice approval. The current and prior paths each have their
+**own** 14-to-8 affine + ReLU weights. Their embeddings remain separately
+accessible; the fuse path adds a two-way obligation-kind one-hot and
+projects 18 to 8. The result is a per-obligation array of three
+eight-element embeddings, not an opinion about truth, confidence,
+completion or authorization.
+
+| Layer | Parameters |
+| --- | ---: |
+| Exact revision 14 → 8 | 120 |
+| Prior revision 14 → 8 | 120 |
+| Fusion 18 → 8 | 152 |
+| Total | 392 |
+
+Eight ASCII magic bytes, then 392 little-endian binary32 values,
+row-major output rows in the above layer order, each bias first.
+Total 1,576 bytes; finite weight magnitude <= 10,000. Accumulate in
+binary64. Cooperative stop checks per bounded row and before return.
+There are no default weights, registry entry, installed product, owner
+dispatch or trained downstream consumer.
+
+`command_evidence_cpu_v1.py` is an explicit-weight reference/exporter, with
+synthetic tests for distinct revision paths, absent vs unavailable, conflict
+vs completeness, invalid inputs/packs and empty input. Rust fixtures use
+the same synthetic fixture, exercise the real package boundary and separate
+current/prior projections. Run when a Rust toolchain/build slot is available:
+
+```sh
+cargo test --locked --offline -p harw-plan-bridge command_evidence
+cargo test --locked --offline -p harw-native-model-bridge --features work-state command_evidence
+cargo test --locked --offline -p harw-ops successor_keeps_only_committed_expectations_without_a_worker_summary
+```
+
+Actual cross-language parity on non-integer weights, positive receipt-backed
+coverage in a running owner, capability/purpose-specific compiler integration,
+real resource reservation and trained downstream evaluations remain open.
+Do not promote journal claims or learned embeddings to independent evidence,
+and do not silently reuse the V1 model grant.

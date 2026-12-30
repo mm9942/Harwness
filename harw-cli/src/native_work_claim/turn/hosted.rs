@@ -126,6 +126,31 @@ impl<'a> HostedTurnOwner<'a> {
         Some(evidence)
     }
 
+    /// Independent command-evidence strand, with missing/partial coverage
+    /// distinct from verified observations and from prior Goal revisions.
+    /// This read does not authorize or start a model.
+    pub fn command_evidence_coverage(&self)
+        ->Option<harw_ops::work_driver::observations::RetainedCommandCoverage> {
+        let binding=self.current()?;
+        let (goal,plan)=self.latest()?;
+        let row=binding.live_job(self.jobs,&self.claim.token)?;
+        let sandbox=&self.session.spawn_context()?.sandbox;
+        let coverage=harw_ops::work_driver::observations::claimed_command_coverage(
+            self.jobs,&row,&self.claim.token,&goal,&plan,sandbox)?;
+        if self.current().as_ref()!=Some(&binding)
+            || binding.live_job(self.jobs,&self.claim.token).as_ref()!=Some(&row) {
+            return None;
+        }
+        let (live_goal,live_plan)=self.latest()?;
+        if serde_json::to_vec(&live_goal).ok()?!=serde_json::to_vec(&goal).ok()?
+            || AdmittedPlanBaseline::capture(&live_plan).ok()?!=AdmittedPlanBaseline::capture(&plan).ok()?
+            || self.current().as_ref()!=Some(&binding) {
+            return None;
+        }
+        self.current_control()?;
+        Some(coverage)
+    }
+
     fn approval(&self) -> Option<harw_ops::work_driver::HostedReview> {
         self.current_control()?;
         let grant = serde_json::from_value(self.work.operator_review()?.clone()).ok()?;

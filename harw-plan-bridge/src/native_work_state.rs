@@ -6,6 +6,7 @@ use crate::work_driver::{VerificationState, WorkDriveInput, WorkerOutcome};
 use harw_plan::goal::{Goal, GoalStatus};
 use harw_plan::types::{EvidenceKind, Plan, PlanNodeKind, PlanNodeStatus, VerificationStep};
 use serde::Serialize;
+pub mod command_evidence;
 mod specialist;
 pub use specialist::{
     JudgeView, NativeWorkSpecialistInput, Row, SpecialistNode, WorkView, project_specialist_input,
