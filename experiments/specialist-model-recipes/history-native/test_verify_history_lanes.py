@@ -94,6 +94,14 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_command_cognition_paired_input(self):
+        self.assertEqual(command_for("command-cognition-paired-input", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-native-model-bridge", "--lib",
+            "--features", "work-state",
+            "work_state::command_evidence_cpu::tests::paired_cognition_preserves_facts_despite_equal_embeddings",
+            "--", "--exact",
+        ])
+
     def test_job_policy_cleanup_group(self):
         self.assertEqual(command_for("job-policy-cleanup-group", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",

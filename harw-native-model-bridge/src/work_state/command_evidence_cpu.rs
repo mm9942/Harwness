@@ -3,7 +3,7 @@
 //! separately before fusion. No logits, truth claims, grants or actions.
 use harw_native_model::{Cancellation, Engine, Error, VerifiedPackage};
 use harw_plan_bridge::native_work_state::command_evidence::{
-    CommandEvidenceInput, CommandObligationKind,
+    CommandEvidenceInput, CommandEvidenceRow, CommandObligationKind,
 };
 
 pub const COMMAND_EVIDENCE_INTERFACE_V1: &[u8] =
@@ -38,6 +38,48 @@ impl CommandEvidenceEmbeddings {
     /// Original command order. No aggregation over the Goal or loss of the
     /// distinction between invariant and criterion within the input owner.
     pub fn rows(&self) -> &[CommandEvidenceEmbedding] { &self.0 }
+}
+
+/// Anonymous, typed cognition input for an independent downstream strand.
+/// This does not change the V1 encoder request, response, or weight format.
+/// Factual observation channels remain separate from learned embeddings,
+/// so a collapsed/zero embedding cannot erase absence or contradiction.
+pub struct CommandEvidenceCognitionInput {
+    facts: CommandEvidenceInput,
+    embeddings: CommandEvidenceEmbeddings,
+}
+
+impl CommandEvidenceCognitionInput {
+    /// The physical host must prove that `before` is the input of this
+    /// specific inference and `after` its bounded same-source readback.
+    /// This pure check only compares their anonymous projections; it is
+    /// not source provenance, a model authorization, or evidence of truth.
+    /// Reject a changed projection even with the same row count or vectors.
+    pub fn from_rechecked_projection(
+        before: CommandEvidenceInput,
+        after: &CommandEvidenceInput,
+        embeddings: CommandEvidenceEmbeddings,
+    ) -> Result<Self, Error> {
+        if &before != after || before.rows().is_empty()
+            || before.rows().len() != embeddings.rows().len()
+            || embeddings.rows().iter().any(|row|
+                row.current.iter().chain(&row.prior).chain(&row.fused)
+                    .any(|value| !value.is_finite()))
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(Self { facts: before, embeddings })
+    }
+
+    pub fn facts(&self) -> &CommandEvidenceInput { &self.facts }
+    pub fn embeddings(&self) -> &CommandEvidenceEmbeddings { &self.embeddings }
+
+    /// Original obligation order; the matching factual row is inseparable
+    /// from its anonymous current/prior/fused output when traversing pairs.
+    /// No pooling over unrelated criteria or invariants.
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = (&CommandEvidenceRow, &CommandEvidenceEmbedding)> {
+        self.facts.rows().iter().zip(self.embeddings.rows())
+    }
 }
 
 /// Selected package factory, not a live owner or inference authorization.
@@ -167,6 +209,54 @@ mod tests {
         let wrong = b"foreign/v1";
         let wrong_pin = PackagePin { interface: ContentDigest::of(wrong), ..pin };
         assert_eq!(model.start(wrong_pin, wrong, bytes, scope, command_evidence_cpu_v1_factory), Err(Error::PackageMismatch));
+    }
+
+    #[test]
+    fn paired_cognition_preserves_facts_despite_equal_embeddings() {
+        use harw_plan_bridge::native_work_state::command_evidence::{
+            EvidenceCoverage, EvidenceRelation,
+        };
+        use CommandObligationKind::{Criterion, Invariant};
+        use EvidenceEpoch::{ExactGoalRevision as Now, PriorGoalRevision as Before};
+        use CommandObservation::{Retained, Unavailable};
+        use NativeExpectation::{Met, Violated};
+        use RetainedProcessDisposition::Succeeded;
+        let support = Retained { expectation: Met, process: Succeeded, output_truncated: false };
+        let contradiction = Retained { expectation: Violated, process: Succeeded, output_truncated: false };
+        let facts = CommandEvidenceInput::from_observations(&[Criterion, Invariant, Criterion], [
+            (0, Now, support), (0, Before, contradiction), (1, Now, contradiction),
+            (1, Before, Unavailable), (2, Before, support),
+        ]).unwrap();
+        let same_count_changed = CommandEvidenceInput::from_observations(&[Criterion, Invariant, Criterion], [
+            (0, Now, contradiction), (0, Before, support), (1, Now, support),
+            (1, Before, Unavailable), (2, Before, support),
+        ]).unwrap();
+        let zero = CommandEvidenceEmbedding { current: [0.; WIDTH], prior: [0.; WIDTH], fused: [0.; WIDTH] };
+        let hidden = CommandEvidenceEmbeddings(vec![zero.clone(); 3]);
+        assert!(CommandEvidenceCognitionInput::from_rechecked_projection(
+            facts.clone(), &same_count_changed, hidden.clone()).is_err());
+        assert!(CommandEvidenceCognitionInput::from_rechecked_projection(
+            facts.clone(), &facts, CommandEvidenceEmbeddings(vec![zero.clone(); 2])).is_err());
+        let mut malformed = hidden.clone();
+        malformed.0[1].prior[0] = f64::NAN;
+        assert!(CommandEvidenceCognitionInput::from_rechecked_projection(
+            facts.clone(), &facts, malformed).is_err());
+        let paired = CommandEvidenceCognitionInput::from_rechecked_projection(
+            facts.clone(), &facts, hidden).unwrap();
+        let rows: Vec<_> = paired.rows().collect();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|(_, embedded)| *embedded == &zero));
+        assert_eq!(rows[0].0.kind(), Criterion);
+        assert_eq!(rows[1].0.kind(), Invariant);
+        assert_eq!(rows[0].0.current().relation(), EvidenceRelation::Supports);
+        assert_eq!(rows[0].0.prior().relation(), EvidenceRelation::Contradicts);
+        assert_eq!(rows[1].0.current().relation(), EvidenceRelation::Contradicts);
+        assert_eq!(rows[1].0.prior().coverage(), EvidenceCoverage::Unavailable);
+        assert_eq!(rows[2].0.current().coverage(), EvidenceCoverage::NoRecords);
+        assert_eq!(rows[2].0.prior().relation(), EvidenceRelation::Supports);
+        let empty = CommandEvidenceInput::from_observations(&[], []).unwrap();
+        assert!(CommandEvidenceCognitionInput::from_rechecked_projection(empty.clone(),
+            &empty, CommandEvidenceEmbeddings(vec![])).is_err());
     }
 
     #[test]

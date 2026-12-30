@@ -170,11 +170,12 @@ impl ApprovedCommandPolicy {
 /// revision. The receiving subsystem must revalidate its own current scope.
 pub struct CommandPolicySignal {
     review:harw_types::job_owned_review::JobOwnedReview,
-    output:harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings,
+    paired:harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCognitionInput,
 }
 impl CommandPolicySignal {
     pub fn review(&self)->&harw_types::job_owned_review::JobOwnedReview { &self.review }
-    pub fn output(&self)->&harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings { &self.output }
+    pub fn output(&self)->&harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings { self.paired.embeddings() }
+    pub fn cognition(&self)->&harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCognitionInput { &self.paired }
 }
 
 /// A distinct explicitly mounted local resource pool for this exact linked
@@ -208,15 +209,15 @@ impl From<harw_native_model::Error> for CommandPolicyError{
 /// physical source readback. This is not Goal evidence or a domain effect.
 #[allow(dead_code)]
 pub(crate) struct CommandPolicyEncoding{
-    output:harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings,
+    paired:harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCognitionInput,
     readback:harw_ops::work_driver::observations::RecheckedStoreBoundCommandReview,
 }
 #[allow(dead_code)]
 impl CommandPolicyEncoding{
     pub(crate) fn into_signal(self)->CommandPolicySignal{
-        CommandPolicySignal{review:self.readback.review().clone(),output:self.output}
+        CommandPolicySignal{review:self.readback.review().clone(),paired:self.paired}
     }
-    pub(crate) fn output(&self)->&harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings{&self.output}
+    pub(crate) fn output(&self)->&harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings{self.paired.embeddings()}
     pub(crate) fn readback(&self)->&harw_ops::work_driver::observations::RecheckedStoreBoundCommandReview{&self.readback}
 }
 #[allow(dead_code)]
@@ -287,7 +288,7 @@ impl CommandPolicyPool{
         let result=started.and_then(|()|{
             if abort(){return Err(Error::Cancelled);}
             let stop=abort.clone();
-            model.infer_pinned_cancellable(scope,pin,input,move||stop())
+            model.infer_pinned_cancellable(scope,pin,input.clone(),move||stop())
         });
         // Hold the real pool permit until the concrete engine is stopped
         // and dropped. No observation or positive result survives failure.
@@ -303,7 +304,14 @@ impl CommandPolicyPool{
         // The reservation's phase probe retires on successful finish too;
         // check the independent control and deadline, not that phase again.
         if external_abort() || std::time::Instant::now()>=deadline{return Err(E::Revoked.into());}
-        Ok(CommandPolicyEncoding{output,readback})
+        // A successful source readback alone is not a license to associate
+        // vectors with another same-sized projection. Pair the actual input
+        // used above with the exact bounded post-cleanup projection; no
+        // additional filesystem reads, inference or private text.
+        let paired=harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCognitionInput::
+            from_rechecked_projection(input,readback.coverage().coverage().input(),output)?;
+        if external_abort() || std::time::Instant::now()>=deadline{return Err(E::Revoked.into());}
+        Ok(CommandPolicyEncoding{paired,readback})
     }
 }
 

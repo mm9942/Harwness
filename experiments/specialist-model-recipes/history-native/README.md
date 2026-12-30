@@ -774,3 +774,18 @@ existing scoped physical source visitor conservatively holds its active
 profile permit until it returns, even if logical custody is withdrawn.
 This addresses normal worker shutdown; an externally killed process is not
 a cooperative Rust shutdown. Rust execution remains pending.
+
+### Preserve command observations at the cognition boundary
+
+A command encoding is not the factual evidence. The actual approved
+inference now retains its exact anonymous input until post-cleanup readback.
+The new paired cognition type refuses different factual projections,
+cardinality mismatch, empty rows and non-finite embeddings. Original
+criterion/invariant order, current and prior support/contradiction,
+coverage masks and operational counts remain available next to each
+embedding; zero learned vectors cannot erase an unavailable observation.
+The physical same-reservation source check remains mandatory; the pure
+pairing constructor alone does not establish provenance. No raw text,
+identifier, additional inference, new model permission or V1 ABI change.
+This is the input boundary for a future dedicated cognitive fusion strand,
+not an installed downstream cognition product.
