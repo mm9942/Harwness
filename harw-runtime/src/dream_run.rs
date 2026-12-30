@@ -60,6 +60,10 @@ use crate::project_memory::{
     session_store_part,
 };
 
+mod local_feedback;
+pub use local_feedback::{LocalDreamFeedbackPolicy,LocalDreamFeedbackProduct,LocalDreamFeedbackObserver,
+    DreamFeedbackRequirement,DreamFeedbackJob,DreamJobFeedbackSnapshot};
+
 /// Maximale Zahl dauerhafter Datensätze, die ein Traum-Kontext prüft; bei
 /// Überschreitung wird der Scan kontrolliert abgebrochen.
 pub const DREAM_CONTEXT_MAX_RECORDS: usize = 256;
@@ -613,6 +617,7 @@ pub struct RuntimeDreamLauncher {
     /// `None` bei [`Self::new`] und [`Self::with_reasoner`]: keine Prüfung des
     /// Projektgedächtnisses.
     scope: Option<DreamScope>,
+    local_feedback:Option<local_feedback::LocalDreamFeedbackOwner>,
 }
 
 impl std::fmt::Debug for RuntimeDreamLauncher {
@@ -723,6 +728,7 @@ impl RuntimeDreamLauncher {
             transcript_root,
             settings,
             scope: None,
+            local_feedback:None,
         }
     }
 
@@ -793,6 +799,14 @@ struct AdmittedDream<'a> {
 }
 
 impl DreamReasoner for AdmittedDream<'_> {
+    fn local_observation_contract(&self)->Option<harw_types::ContentDigest> {
+        self.host.local_feedback.as_ref().map(|owner|owner.contract)
+    }
+
+    fn observe_admitted<'a>(&'a self,fence:&'a DreamExecutionFence<'_>)->DreamFuture<'a,Result<(),String>> {
+        Box::pin(async move { local_feedback::observe(self,fence).await })
+    }
+
     fn reflect<'a>(&'a self, label: &'a str, prompt: &'a str)
         -> DreamFuture<'a, Result<String, String>>
     {

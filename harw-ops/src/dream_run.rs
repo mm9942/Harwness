@@ -134,6 +134,16 @@ pub trait DreamReasoner: Send + Sync {
         prompt: &'a str,
     ) -> DreamFuture<'a, Result<String, String>>;
 
+    /// Optional independently selected local observation contract. This
+    /// commitment is part of the actual Dream admission, not prompt text.
+    fn local_observation_contract(&self)->Option<harw_types::ContentDigest> { None }
+
+    /// May run only on a live admitted job with its exact contract. Default
+    /// introduces no source read, model execution or knowledge write.
+    fn observe_admitted<'a>(&'a self,_fence:&'a DreamExecutionFence<'_>)->DreamFuture<'a,Result<(),String>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Optional live job fence for a reflection. Existing test/legacy
     /// adapters may only check before and after; the runtime provider
     /// cooperatively follows this actual fence during the turn.
@@ -507,6 +517,14 @@ impl DreamExecutionFence<'_> {
     pub fn owns_jobs(&self,jobs:&JobStore)->bool {
         self.ledger.is_some_and(|job|std::ptr::eq(job.jobs,jobs)) && self.ensure_current().is_ok()
     }
+    pub fn observation_contract(&self)->Option<harw_types::ContentDigest> {
+        self.ensure_current().ok()?;
+        let row=&self.ledger?.admitted;
+        let contract=serde_json::from_value(row.input.get("local_observation")?.clone()).ok()?;
+        self.ensure_current().ok()?;
+        Some(contract)
+    }
+
     /// Host-only job identity commitment. No endpoint lease secret or raw
     /// prompt, diary, transcript or goal text is exposed by this interface.
     pub fn observation_binding(&self)->Option<harw_types::ContentDigest> {
@@ -534,6 +552,11 @@ pub async fn run_dream(
     request: DreamRunRequest<'_>,
 ) -> Result<DreamRunOutcome, DreamRunError> {
     reasoner.may_write().map_err(DreamRunError::Failed)?;
+    let observation_contract=reasoner.local_observation_contract();
+    if observation_contract.is_some_and(|digest|digest.as_bytes()==&[0;32])
+        || (observation_contract.is_some() && request.jobs.is_none()) {
+        return Err(DreamRunError::Failed("Lokale Traum-Beobachtung ohne gültige Ledger-Zulassung".into()));
+    }
     let lock_path = request.knowledge.root().join("dreams").join(".run.lock");
     let _run_lock = KnowledgeLock::acquire_with_timeout(&lock_path, RUN_LOCK_WAIT).map_err(
         |error| match &error {
@@ -568,7 +591,7 @@ pub async fn run_dream(
         "(keine Freigabe privater Wissenseinträge für den Modellturn)\n",
     );
     let ledger = match request.jobs {
-        Some(jobs) => match LedgerJob::admit(jobs, &work_id, &request, &prompt) {
+        Some(jobs) => match LedgerJob::admit_with_observation(jobs,&work_id,&request,&prompt,observation_contract) {
             Ok(ledger) => Some(ledger),
             Err(error) => {
                 let message = format!("Traum-Job nicht im Ledger zulassbar: {error}");
@@ -682,6 +705,14 @@ async fn execute(
         || started.elapsed() >= request.settings.max_wall
     {
         return Err("Traum-Budget überschritten".to_owned());
+    }
+    if let Some(contract)=reasoner.local_observation_contract() {
+        if fence.observation_contract()!=Some(contract) { return Err("Traum-Beobachtungsvertrag geändert".into()); }
+        reasoner.observe_admitted(&fence).await?;
+        fence.ensure_current()?;
+        if fence.observation_contract()!=Some(contract) { return Err("Traum-Beobachtungsvertrag geändert".into()); }
+    } else if fence.observation_contract().is_some() {
+        return Err("Traum-Beobachtungsvertrag fehlt".into());
     }
     let first = reasoner
         .reflect_fenced(work_id,prompt,&fence)
@@ -919,12 +950,20 @@ struct LedgerJob<'a> {
 
 impl<'a> LedgerJob<'a> {
     /// Lässt den Lauf als `Running`-Job mit gefencter Lease zu.
+    #[cfg(test)]
     fn admit(
         jobs: &'a JobStore,
         work_id: &str,
         request: &DreamRunRequest<'_>,
         prompt: &str,
     ) -> Result<Self, String> {
+        Self::admit_with_observation(jobs,work_id,request,prompt,None)
+    }
+
+    fn admit_with_observation(
+        jobs:&'a JobStore,work_id:&str,request:&DreamRunRequest<'_>,prompt:&str,
+        observation:Option<harw_types::ContentDigest>,
+    )->Result<Self,String> {
         let id = WorkId::from_str(work_id);
         let now = request.now;
         let settings = request.settings;
@@ -967,6 +1006,15 @@ impl<'a> LedgerJob<'a> {
                 settings.palace_stale_days,
             ))
         }).map_err(|error| error.to_string())?;
+        let input_digest=match observation {
+            Some(contract)=>harw_types::ContentDigest::of_domain_stream("harw.dream.input.local-observation/v1",|writer|
+                serde_json::to_writer(writer,&(input_digest,contract))).map_err(|e|e.to_string())?,
+            None=>input_digest,
+        };
+        let mut input=serde_json::json!({
+            "kind":"dream","input_digest":input_digest,"trigger":request.trigger.label(),"work_id":work_id,
+        });
+        if let Some(contract)=observation { input["local_observation"]=serde_json::json!(contract); }
         let record = StoredJob {
             job,
             scope: JobScope::new(
@@ -976,12 +1024,7 @@ impl<'a> LedgerJob<'a> {
                     id: DREAM_JOB_HOLDER.to_owned(),
                 },
             ),
-            input: serde_json::json!({
-                "kind": "dream",
-                "input_digest": input_digest,
-                "trigger": request.trigger.label(),
-                "work_id": work_id,
-            }),
+            input,
             submitted_at: now,
             not_before: now,
             lease: Some(lease),
@@ -1661,6 +1704,51 @@ mod tests {
         let row=jobs.get(&WorkId::from_str(&id)).map_err(ctx("cancelled row"))?;
         assert_eq!(row.job.state,JobState::Cancelled);
         assert!(state.last_report_id.is_none());
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_observation_contract_is_frozen_in_actual_dream_admission()->TestResult {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        struct Bound<'a> {
+            jobs:&'a JobStore,
+            contract:harw_types::ContentDigest,
+            observations:AtomicUsize,
+        }
+        impl DreamReasoner for Bound<'_> {
+            fn local_observation_contract(&self)->Option<harw_types::ContentDigest> { Some(self.contract) }
+            fn observe_admitted<'a>(&'a self,fence:&'a DreamExecutionFence<'_>)->DreamFuture<'a,Result<(),String>> {
+                Box::pin(async move {
+                    assert!(fence.owns_jobs(self.jobs));
+                    assert_eq!(fence.observation_contract(),Some(self.contract));
+                    assert!(fence.observation_binding().is_some());
+                    self.observations.fetch_add(1,Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+            fn reflect<'a>(&'a self,_:&'a str,_:&'a str)->DreamFuture<'a,Result<String,String>> {
+                Box::pin(async move {
+                    assert_eq!(self.observations.load(Ordering::SeqCst),1);
+                    Ok(VALID.to_owned())
+                })
+            }
+        }
+        let store=temporary_store("dream-local-observation")?;
+        let root=tempfile::tempdir().map_err(ctx("ledger"))?;
+        let jobs=JobStore::new(root.path());
+        let settings=DreamSettings::default();
+        let contract=harw_types::ContentDigest::of(b"reviewed fixture");
+        let reasoner=Bound { jobs:&jobs,contract,observations:AtomicUsize::new(0) };
+        let denied=run_dream(&reasoner,request(&store,None,&settings,Timestamp::now())).await;
+        assert!(denied.is_err());
+        assert_eq!(reasoner.observations.load(Ordering::SeqCst),0);
+        let outcome=run_dream(&reasoner,request(&store,Some(&jobs),&settings,Timestamp::now()))
+            .await.map_err(ctx("admitted observation"))?;
+        let row=jobs.get(&WorkId::from_str(&outcome.work_id)).map_err(ctx("completed dream"))?;
+        assert_eq!(row.input["local_observation"],serde_json::json!(contract));
+        assert_eq!(reasoner.observations.load(Ordering::SeqCst),1);
+        assert_eq!(row.job.state,JobState::Completed);
         std::fs::remove_dir_all(store.root()).ok();
         Ok(())
     }
