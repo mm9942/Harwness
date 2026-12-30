@@ -22,6 +22,8 @@ use harw_native_model_bridge::goal_history_cpu::{self,GoalHistoryCpu};
 use harw_native_model_bridge::plan_history_cpu::{self,PlanHistoryCpu};
 #[cfg(feature="native-local-job-history")]
 use harw_native_model_bridge::job_history_cpu::{self,JobHistoryCpu};
+#[cfg(all(target_os="linux",feature="native-command-evidence"))]
+pub(crate) mod job_owned_command;
 #[cfg(all(unix,feature="native-local-job-history"))]
 pub mod job_history_owner;
 #[cfg(all(unix,feature="native-local-workbench-density"))]
@@ -636,6 +638,8 @@ mod tests {
         assert_eq!(linked.installed().kind,StrandKind::CommandEvidenceEncoding);
         assert_eq!(linked.factory().interface,command_evidence_cpu::COMMAND_EVIDENCE_INTERFACE_V1);
         assert_eq!(linked.weights(),weights);
+        #[cfg(target_os="linux")]
+        job_owned_command::tests::verify_linked_policy_nomination(&linked)?;
         let (foreign,ir,pack)=documents(Purpose::EvidenceWork)?;
         assert_eq!(link_command_evidence(foreign,&ir,&pack,ArtifactDigest::of(SOURCE)).err(),
             Some(LinkError::Interface));

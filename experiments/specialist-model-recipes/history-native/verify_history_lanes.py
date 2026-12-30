@@ -139,6 +139,21 @@ LANES = {
         "verify_sandbox::tests::profile_verifier_storage_requires_exact_owned_profile_ledger",
         "harw-cli/src/verify_sandbox.rs",
     ),
+    "job-policy-target": (
+        "harw-ops", None,
+        "work_driver::observations::tests::successor_keeps_only_committed_expectations_without_a_worker_summary",
+        "harw-ops/src/work_driver/observations.rs",
+    ),
+    "job-policy-budget": (
+        "harw-cli", "native-command-evidence",
+        "native_advisory::job_owned_command::tests::host_limits_never_expand_compiled_or_lease_ceiling",
+        "harw-cli/src/native_advisory/job_owned_command.rs",
+    ),
+    "job-policy-product": (
+        "harw-cli", "native-command-evidence",
+        "native_advisory::tests::command_encoder_links_exact_native_factory_without_dispatch",
+        "harw-cli/src/native_advisory.rs",
+    ),
     "job-policy-claim-custody": (
         "harw-cli", None,
         "job_worker::profile::custody_tests::ordinary_profile_dispatch_supplies_revocable_review_witness",

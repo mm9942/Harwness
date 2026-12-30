@@ -344,6 +344,46 @@ impl Gate {
             mounted.visit(&parent.jobs,issuer,live,|owner,mount_live|visit(owner,issuer,mount_live))).flatten()
     }
 
+    /// Explicit nomination of one already linked command-evidence product.
+    /// No default call path invokes it. The host chooses bounds; the live
+    /// normal worker supplies the target and actual physical claim/mount.
+    /// Run on the blocking worker lane, never inside a job mutation lock.
+    #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+    #[allow(dead_code)]
+    pub(super) fn nominate_job_owned_command<'p>(
+        &self,product:&'p crate::native_advisory::LinkedAdvice<harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCpu>,
+        limits:crate::native_advisory::job_owned_command::CommandPolicyLimits,
+    )->Result<crate::native_advisory::job_owned_command::CommandPolicyNomination<'p>,
+        harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal>{
+        use crate::native_advisory::job_owned_command::{CommandPolicyNomination,SelectedCommandProduct};
+        use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal as E;
+        let parent=self.goals.parent.as_ref().ok_or(E::InvalidSource)?;
+        let selected=SelectedCommandProduct::new(product).ok_or(E::InvalidDeclaration)?;
+        self.visit_job_policy_mount(|owner,issued,live|{
+            let row=parent.jobs.get(&parent.token.work_id).map_err(|_|E::ClaimChanged)?;
+            // This is the ordinary deterministic Goal/Plan view, not a
+            // model read or the optional policy's bounded history scan.
+            let target=self.observation_source().map_err(|_|E::InvalidSource)?
+                .job_owned_policy_target().ok_or(E::InvalidSource)?;
+            if !live() || parent.goal_revision.lock().ok().is_none_or(|pin|*pin!=Some(target.goal_revision())){
+                return Err(E::Revoked);
+            }
+            let policy=selected.policy(&parent.jobs,issued,&row,target,limits,Timestamp::now())
+                .ok_or(E::InvalidDeclaration)?;
+            let pending=parent.jobs.prepare_job_owned_policy(issued,policy.clone())?;
+            let digest=pending.digest();
+            if !live(){return Err(E::Revoked);}
+            let ticket=owner.publish(pending)?;
+            // Recheck the exact target and current original owner after
+            // publication. Failure drops the one-shot ticket; never retry
+            // a consumed attempt or reuse a previous product decision.
+            if !live() || self.observation_source().ok().and_then(|s|s.job_owned_policy_target())!=Some(target){
+                return Err(E::ClaimChanged);
+            }
+            CommandPolicyNomination::new(selected,policy,digest,ticket).ok_or(E::ReviewMismatch)
+        }).ok_or(E::Revoked)?
+    }
+
     /// Policy preparation may visit the issuer without obtaining raw
     /// verifier data, but cannot prepare it for an absent source owner.
     #[cfg(target_os = "linux")]

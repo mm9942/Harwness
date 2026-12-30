@@ -143,7 +143,34 @@ fn add(items: &mut Vec<Obligation>, kind: Kind, task: Option<&TaskId>, criterion
     Some(())
 }
 
+/// Host-only projection for a prospective job-local command policy.
+/// It has no caller-provided digest or raw Goal/Plan payload and cannot be
+/// deserialized. The actual owner must still independently pin the current
+/// source and readback; this is not coverage, approval, or a reservation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct JobOwnedPolicyTarget {
+    commitment: ContentDigest,
+    goal_revision: u64,
+    plan_revision: u64,
+}
+impl JobOwnedPolicyTarget {
+    pub fn commitment(&self)->ContentDigest { self.commitment }
+    pub fn goal_revision(&self)->u64 { self.goal_revision }
+    pub fn plan_revision(&self)->u64 { self.plan_revision }
+}
+
 impl Source {
+    /// There is nothing to encode for an empty set of command obligations.
+    /// No Plan-only, released, hypothetical Goal or revision-zero target.
+    pub fn job_owned_policy_target(&self)->Option<JobOwnedPolicyTarget> {
+        if self.obligations.is_empty() { return None; }
+        let goal_revision=self.goal.as_ref()?.revision;
+        let plan_revision=self.plan.as_ref()?.plan_revision;
+        if goal_revision==0 || plan_revision==0 { return None; }
+        Some(JobOwnedPolicyTarget { commitment:self.job_owned_target_commitment()?,
+            goal_revision,plan_revision })
+    }
+
     /// Stable direct Goal/Plan target commitment, independent of evidence-only
     /// Goal revisions. No released or Plan-only data is eligible. A different
     /// Goal objective, obligations or admitted Plan baseline requires another
@@ -1533,10 +1560,24 @@ mod tests {
                 assert_eq!(key.coverage_digest, coverage.digest());
                 assert_eq!(key.scope_commitment, jobs.job_owned_review_scope(&live).map_err(ctx("scope commitment"))?);
                 assert_eq!(Some(key.target_commitment), source.job_owned_target_commitment());
+                let target=source.job_owned_policy_target().ok_or(TestError::Missing("policy target"))?;
+                assert_eq!(target.commitment(),key.target_commitment);
+                assert_eq!(target.goal_revision(),goal.revision);
+                assert_eq!(target.plan_revision(),plan.revision.value());
+                let mut empty=source.clone();
+                empty.obligations.clear();
+                assert!(empty.job_owned_policy_target().is_none());
+                let mut plan_only=source.clone();
+                plan_only.goal=None;
+                assert!(plan_only.job_owned_policy_target().is_none());
                 let mut next_goal = goal.clone();
                 next_goal.revision += 1;
                 let next_source = Source::capture(Some(&next_goal),Some(&plan)).ok_or(TestError::Missing("next goal source"))?;
                 assert_eq!(next_source.job_owned_target_commitment(), Some(key.target_commitment));
+                let next=next_source.job_owned_policy_target().ok_or(TestError::Missing("next policy target"))?;
+                assert_eq!(next.commitment(),target.commitment());
+                assert_eq!(next.goal_revision(),target.goal_revision()+1);
+                assert_eq!(next.plan_revision(),target.plan_revision());
                 next_goal.statement.push_str(" changed objective");
                 let different = Source::capture(Some(&next_goal),Some(&plan)).ok_or(TestError::Missing("different target"))?;
                 assert_ne!(different.job_owned_target_commitment(), Some(key.target_commitment));

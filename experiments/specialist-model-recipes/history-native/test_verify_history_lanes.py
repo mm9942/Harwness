@@ -46,6 +46,25 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_job_policy_product_target_links_existing_compiler_and_real_source(self):
+        self.assertEqual(command_for("job-policy-target", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-ops", "--lib",
+            "work_driver::observations::tests::successor_keeps_only_committed_expectations_without_a_worker_summary",
+            "--", "--exact",
+        ])
+        self.assertEqual(command_for("job-policy-budget", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "--features", "native-command-evidence",
+            "native_advisory::job_owned_command::tests::host_limits_never_expand_compiled_or_lease_ceiling",
+            "--", "--exact",
+        ])
+        self.assertEqual(command_for("job-policy-product", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "--features", "native-command-evidence",
+            "native_advisory::tests::command_encoder_links_exact_native_factory_without_dispatch",
+            "--", "--exact",
+        ])
+
     def test_exact_feature_and_lib_target(self):
         self.assertEqual(command_for("job-owner", False), [
             "cargo", "test", "--locked", "-p", "harw-cli", "--lib",

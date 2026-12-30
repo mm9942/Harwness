@@ -670,3 +670,19 @@ No worker can acquire a different mount, fork or retain a strong owner.
 Detached, personal, parts and ordinary defaults still have none. The
 existing actual dispatcher fixture now also visits the mount and refuses
 a reopened same-path store. No model or approval is automatically invoked.
+
+### Exact compiler-linked command policy nomination
+The deterministic current direct Goal/Plan target includes its stable
+contract and current revisions; empty command obligations are ineligible.
+The existing checked release digest already binds the canonical AdviceIr
+and exact pack digest (including implementation, ABI and weights). The job
+policy copies the raw digest identity, not a rehash. A prospective policy is
+bounded by explicit host limits, the compiled per-invocation budget,
+current original lease and remaining job wall. Compiled slots are concurrent
+capacity, not a count of approved calls. The Gate visits the actual worker,
+read-only verifier and mount, rechecks target after publishing a genuine
+one-shot ticket. Nomination keeps the original borrowed linked product
+paired with any approved ticket result; there is still no automatic model
+execution, inference, or default installed product. The Rust fixtures are
+for source projection and the exact linked product with a real issued
+synthetic job and decision ticket, not the live Gate activation.
