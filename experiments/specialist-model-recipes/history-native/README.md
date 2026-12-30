@@ -540,3 +540,28 @@ call the old unbounded current gate inside the budget window. The
 worker's physical claim still needs to reach this bridge, and product
 reservation, authenticated approval and actual native inference remain
 separate. No automatic model selection or activation is added.
+
+`physical-review-handoff` checks the real original issued claim plus
+profile permit through a prepared startup renewal. The runner owns one
+strong custody object; a non-cloneable weak review witness only allows a
+synchronous scoped visit of the original issuer, never returns a strong
+owner or a borrowed issuer. Exact store, token, scope, attempt, kind,
+acquired-at and physical reservation must match. A detected stale
+source or runner custody drop permanently revokes the issuer, even if a
+delayed scoped visitor still retains physical locks while unwinding.
+The fixture checks the renewed claim, wrong nonce/scope, same-directory
+reopen and logical retirement before that delayed physical release.
+
+`physical-review-dispatch` builds an actual ordinary profile ledger,
+workspace binding and direct plan-bound Ready job, then goes through
+the production profile-lane admission, prepared startup and durable
+runner callback. A fixture executor checks the weak witness in the
+actual ClaimTask, returns a synthetic completion, and later verifies
+that the escaped weak witness cannot access an issuer. Detached,
+personal, generic and unsupported candidates explicitly get none.
+The actual WorkDriver passes only that optional witness to its Gate;
+Gate can visit the original issuer synchronously or validate that the
+separately approved source request uses that exact issuer. This does
+not register an approval handler, attach the actual verifier owner to
+a model, reserve a product pool, or run inference. No legacy turn
+approval is borrowed.

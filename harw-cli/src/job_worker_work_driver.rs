@@ -2857,6 +2857,7 @@ pub(super) fn attribute_changes(
 /// Führt einen geclaimten `work_driver`-Job aus (siehe Moduldoku).
 pub(super) async fn execute_work_driver_claim(
     mut claim: JobClaim,
+    profile_review:Option<super::profile::ProfileReviewWitness>,
     input: serde_json::Value,
     provider: Arc<dyn ModelProvider>,
     job_store: Arc<JobStore>,
@@ -3075,6 +3076,7 @@ pub(super) async fn execute_work_driver_claim(
         &record,
         &runtime_root.cwd,
         driver_model_route == WorkDriverModelRoute::PersonalCatalog,
+        profile_review,
     );
     if let Err(reason) = gate.validate().await {
         return blocked_before_round(&reason);

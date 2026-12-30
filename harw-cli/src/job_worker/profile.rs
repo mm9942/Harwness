@@ -321,10 +321,104 @@ impl ActiveProfileClaim {
             .filter(|claim| self.permit.matches_activated_claim(claim))
     }
 
+    fn matches_renewed(&self,store:&JobStore,claim:&JobClaim)->bool{
+        self.claim_for(store).is_some_and(|original|
+            original.token==claim.token && original.scope==claim.scope
+            && original.job.id==claim.job.id && original.job.kind==claim.job.kind
+            && original.job.attempts==claim.job.attempts
+            && claim.job.state==JobState::Running && !claim.lease.is_expired(Timestamp::now())
+            && self.permit.matches_activated_claim(claim))
+    }
+
     fn prepare_start(&self, store: &JobStore) -> Option<PreparedWorkerStart> {
         self.claim_for(store)?;
         self.issued.prepare_worker_start(store)
     }
+}
+
+/// The runner is the sole long-lived owner. Dropping its custody retires
+/// the issuer even if a scoped synchronous visitor is still unwinding.
+/// The physical locks may only be retained conservatively until such a
+/// visitor returns; no new observation may start after retirement.
+struct RunnerProfileCustody {
+    active:Arc<ActiveProfileClaim>,
+}
+impl RunnerProfileCustody{
+    fn new(active:ActiveProfileClaim)->Self{Self{active:Arc::new(active)}}
+    fn candidate(&self)->ProfileReviewWitness{
+        ProfileReviewWitness{owner:Arc::downgrade(&self.active)}
+    }
+}
+impl Drop for RunnerProfileCustody{
+    fn drop(&mut self){self.active.issued.retire_worker_source();}
+}
+
+/// Weak, non-cloneable custody handed only to the ordinary direct worker.
+/// A scoped visitor can borrow the original issuer, never take ownership,
+/// serialize it, replace it, or extend the runner's logical lifetime.
+pub(super) struct ProfileReviewWitness {
+    owner:std::sync::Weak<ActiveProfileClaim>,
+}
+impl ProfileReviewWitness{
+    pub(super) fn matches_renewed(&self,store:&JobStore,claim:&JobClaim)->bool{
+        self.owner.upgrade().is_some_and(|active|active.matches_renewed(store,claim))
+    }
+    fn matches_owner(active:&ActiveProfileClaim,store:&JobStore,token:&harw_job_runtime::LeaseToken,
+        scope:&harw_job_runtime::JobScope)->bool{
+        active.claim_for(store).is_some_and(|original|
+            &original.token==token && &original.scope==scope
+            && matches!(&original.job.kind,JobKind::Custom(name) if name=="work_driver"))
+    }
+    pub(super) fn live_for(&self,store:&JobStore,token:&harw_job_runtime::LeaseToken,
+        scope:&harw_job_runtime::JobScope)->bool{
+        self.owner.upgrade().is_some_and(|active|Self::matches_owner(&active,store,token,scope))
+    }
+    pub(super) fn matches_issued(&self,store:&JobStore,token:&harw_job_runtime::LeaseToken,
+        scope:&harw_job_runtime::JobScope,issued:&IssuedWorkerClaim)->bool{
+        self.owner.upgrade().is_some_and(|active|Self::matches_owner(&active,store,token,scope)
+            && std::ptr::eq(&active.issued,issued))
+    }
+    /// Synchronous, scoped source use only. The result cannot borrow the
+    /// issuer or the live predicate; no strong owner is returned. The
+    /// visitor must use the live predicate at all authorization boundaries.
+    pub(super) fn visit<T>(&self,store:&JobStore,token:&harw_job_runtime::LeaseToken,
+        scope:&harw_job_runtime::JobScope,
+        read:impl for<'a> FnOnce(&'a IssuedWorkerClaim,&'a dyn Fn()->bool)->T)->Option<T>{
+        let active=self.owner.upgrade()?;
+        let live=||Self::matches_owner(&active,store,token,scope);
+        if !live(){return None;}
+        let result=read(&active.issued,&live);
+        live().then_some(result)
+    }
+}
+
+/// A candidate is only an internal custody handoff, not a policy or source
+/// approval. Actual descriptor-relative route and live row checks remain
+/// mandatory when resolving a policy and reading source.
+#[cfg(unix)]
+fn ordinary_review_candidate(store:&JobStore,root:Option<&JobRuntimeRoot>,
+    record:&StoredJob,detached:bool,route:WorkDriverModelRoute)->bool{
+    if detached || route!=WorkDriverModelRoute::Configured || is_part_ledger(store)
+        || !matches!(&record.job.kind,JobKind::Custom(name) if name=="work_driver")
+        || harw_ops::work_driver::has_admitted_launch(record)
+    {return false;}
+    let Some(root)=root else{return false;};
+    let Ok(profile)=harw_home::profile_dir(&root.home,&harw_home::active_profile_name(&root.home))
+        else{return false;};
+    if store.root()!=profile.join("jobs") || !scope_in_root(record,&root.cwd)
+        || store.is_ordinary_profile_job(record).ok()!=Some(true)
+        || store.work_driver_launch_digest(&record.job.id).ok()!=Some(None)
+        || !matches!(store.get_approval(&record.job.id),Ok(None))
+    {return false;}
+    let Ok(input)=harw_ops::work_driver::WorkDriverJobInput::from_job(record) else{return false;};
+    input.schema_version==harw_ops::work_driver::WORK_DRIVER_INPUT_SCHEMA_VERSION
+        && input.tenant.as_ref()==Some(record.scope.tenant()) && input.prerequisites.is_none()
+        && !input.goal_id.is_empty() && input.plan_id.as_ref().is_some_and(|id|!id.is_empty())
+        && input.plan_revision.is_some_and(|rev|rev>0) && input.admitted_plan.is_some()
+        && !["personal_execution","admitted_launch_digest","work_kind","project_observation_origin"]
+            .iter().any(|key|record.input.get(*key).is_some())
+        && matches!(record.scope.submitter(),harw_types::ApprovalActor::Operator{id}
+            if id==&input.requested_by)
 }
 
 impl WorkerServices {
@@ -334,6 +428,7 @@ impl WorkerServices {
         detached: Option<crate::chat_work_driver::DetachedLaunch>,
         defaults: JobWorkerOptions,
     ) -> Result<bool, String> {
+        let driver_model_route=self.driver_model_route;
         let store = Arc::clone(&self.store);
         let context = Arc::clone(&self.context);
         let ttl = SignedDuration::from_secs(LEASE_TTL_SECONDS);
@@ -378,6 +473,14 @@ impl WorkerServices {
                 Err(error) => return Err(error),
             };
             current()?;
+            // This optional preflight performs control-plane reads only on
+            // the blocking admission thread. Final policy checks remain
+            // mandatory on the exact live issued source.
+            #[cfg(unix)]
+            let review_candidate=ordinary_review_candidate(&store,context.runtime_root.as_ref(),
+                &record,detached.is_some(),driver_model_route);
+            #[cfg(not(unix))]
+            let review_candidate={let _=driver_model_route;false};
             let request = ClaimRequest {
                 worker_id: WORKER_ID.to_owned(),
                 lease_ttl: ttl,
@@ -395,27 +498,30 @@ impl WorkerServices {
                 Err(error) => return Err(error.to_string()),
             };
             let active = ActiveProfileClaim::activate(&store, seat, issued)?;
-            Ok(Some((record.input, active)))
+            Ok(Some((record.input, active, review_candidate)))
         })
         .await
         .map_err(|_| "Profile lane admission task failed.")??;
         drop(live);
-        let Some((input, active)) = claimed else {
+        let Some((input, active, review_candidate)) = claimed else {
             return Ok(false);
         };
-        let prepared = active
+        let custody=RunnerProfileCustody::new(active);
+        let prepared = custody.active
             .prepare_start(&self.store)
             .ok_or("Original active profile claim unavailable.")?;
         let runner = DurableJobRunner::new(Arc::clone(&self.store), Arc::clone(&self.executions));
         let services = self.clone();
+        let candidate=review_candidate.then(||custody.candidate());
         let completed = runner
             .run_prepared_worker_start(prepared, ttl, move |claim, _| {
-                services.execution(claim, input, None)
+                let proof=candidate.filter(|proof|proof.matches_renewed(&services.store,&claim));
+                services.execution_with_profile_review(claim,input,None,proof)
             })
             .await;
         // Hold both proofs through the runner's durable completion/error,
         // not just through its execution callback. No model is installed.
-        drop(active);
+        drop(custody);
         completed.map_err(|error| error.to_string())?;
         Ok(true)
     }
@@ -429,8 +535,98 @@ mod custody_tests {
 
     #[test]
     fn actual_profile_custody_requires_issued_claim_and_exact_store()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+        -> Result<(), Box<dyn std::error::Error>> {
+        custody_fixture(false)
+    }
+
+    #[test]
+    fn review_witness_cannot_survive_runner_custody()
+        ->Result<(),Box<dyn std::error::Error>>{
+        fn assert_send_sync<T:Send+Sync>(){}
+        assert_send_sync::<ActiveProfileClaim>();
+        assert_send_sync::<ProfileReviewWitness>();
+        custody_fixture(true)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ordinary_profile_dispatch_supplies_revocable_review_witness()
+        ->Result<(),Box<dyn std::error::Error>>{
+        use harw_ops::work_driver::{WorkDriverJobInput,AdmittedPlanBaseline,WORK_DRIVER_INPUT_SCHEMA_VERSION};
+        use harw_plan::{FilePlanStore,PlanStore,PlanId};
+        let temp=tempfile::tempdir()?;
+        let home=temp.path().join("home");
+        let cwd=temp.path().join("workspace");
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&cwd)?;
+        let profile=harw_home::profile_dir(&home,&harw_home::active_profile_name(&home))?;
+        std::fs::create_dir_all(&profile)?;
+        let store=Arc::new(JobStore::new(&profile));
+        let sandbox=harw_runtime::root_sandbox(harw_runtime::EntryKind::Tui,&cwd)?;
+        let tenant=sandbox.workspace().tenant().clone();
+        let scope=JobScope::new(tenant.clone(),sandbox.workspace().workspace().clone(),
+            ApprovalActor::Operator{id:"local".into()});
+        let plans=FilePlanStore::new(&temp.path().join("fixture-plans"))?;
+        let plan_id=PlanId::new("one");
+        plans.create_for_tenant(plan_id.clone(),"synthetic".into(),Some(tenant.clone()),"human:fixture")?;
+        let plan=plans.current()?;
+        let input=WorkDriverJobInput{
+            schema_version:WORK_DRIVER_INPUT_SCHEMA_VERSION,goal_id:"one".into(),
+            plan_id:Some(plan_id.as_str().into()),plan_revision:Some(plan.revision.value()),
+            admitted_plan:Some(AdmittedPlanBaseline::capture(&plan)?),prerequisites:None,
+            orchestrator_role:"driver".into(),requested_by:"local".into(),
+            spec:harw_agent_dsl::ir_v2::WorkDriverSpec{
+                max_iterations:2,max_parallel_workers:1,max_attempts_per_worker:1,stall_iterations:1,
+                worker_role:"analyst".into(),judge_role:None,verify:vec![],token_budget:Some(1000),wall_budget_secs:None,
+            },frozen_scope:None,tenant:Some(tenant),
+        };
+        let now=Timestamp::now();
+        let mut job=Job::new(WorkId::new(),JobKind::Custom("work_driver".into()),Budget::unbounded(),
+            RetryPolicy{max_attempts:1,base_delay:SignedDuration::from_secs(1),factor:1.0,
+                max_delay:SignedDuration::from_secs(1),jitter:0.0},now);
+        job.mark_ready(now)?;
+        let row=StoredJob{job,scope,input:serde_json::to_value(input)?,submitted_at:now,not_before:now,
+            lease:None,lease_epoch:0,completion:None,cancellation:None,revision:0,trace:None};
+        store.admit(&row)?;
+        let root=JobRuntimeRoot{home,cwd};
+        assert!(ordinary_review_candidate(&store,Some(&root),&row,false,WorkDriverModelRoute::Configured));
+        assert!(!ordinary_review_candidate(&store,Some(&root),&row,true,WorkDriverModelRoute::Configured));
+        assert!(!ordinary_review_candidate(&store,Some(&root),&row,false,WorkDriverModelRoute::PersonalCatalog));
+        assert!(!ordinary_review_candidate(&store,None,&row,false,WorkDriverModelRoute::Configured));
+        let context=Arc::new(JobWorkerContext{transcript_root:temp.path().join("transcripts"),
+            configured_submitters:Arc::new(BTreeSet::from(["local".to_owned()])),runtime_root:Some(root),
+            knowledge:None,verify_runner:None});
+        let mut services=WorkerServices::new(store.clone(),Arc::new(JobExecutionRegistry::new()),
+            Arc::new(harw_core::EchoModelProvider::new("unused")),None,context);
+        let received=Arc::new(Mutex::new(None));
+        let out=received.clone();
+        services.executor=Arc::new(move |task:ClaimTask|->ClaimFuture {
+            let out=out.clone();
+            Box::pin(async move{
+                let Some(proof)=task.profile_review else{
+                    task.control.signal_completion();
+                    return JobOutcome::Failed{reason:"missing physical review witness".into()};
+                };
+                let token=task.claim.token.clone();let scope=task.claim.scope.clone();
+                assert!(proof.matches_renewed(&task.job_store,&task.claim));
+                assert_eq!(proof.visit(&task.job_store,&token,&scope,|issuer,live|
+                    live() && issuer.claim_for(&task.job_store).is_some()),Some(true));
+                if let Ok(mut slot)=out.lock(){*slot=Some((proof,token,scope));}
+                task.control.signal_completion();
+                JobOutcome::Succeeded{result:serde_json::json!({"fixture":true})}
+            })
+        });
+        let work=row.job.id.clone();
+        assert!(services.run_ready_lane(row,None,JobWorkerOptions::default()).await?);
+        assert_eq!(store.get(&work)?.job.state,JobState::Completed);
+        let (proof,token,scope)=received.lock().map_err(|_|io::Error::other("fixture lock"))?
+            .take().ok_or_else(||io::Error::other("missing dispatch witness"))?;
+        assert!(!proof.live_for(&store,&token,&scope));
+        assert!(proof.visit(&store,&token,&scope,|_,_|panic!("retired dispatch")).is_none());
+        Ok(())
+    }
+
+    fn custody_fixture(review:bool)->Result<(),Box<dyn std::error::Error>>{
         let home = tempfile::tempdir()?;
         let original = Arc::new(JobStore::new(home.path()));
         let reopened = Arc::new(JobStore::new(home.path()));
@@ -488,7 +684,37 @@ mod custody_tests {
         let current = original.get(&row.job.id)?;
         assert_eq!(current.revision, 2);
         assert!(!harw_job_runtime::lanes::profile::abandoned_charge(original.root(), &current)?);
-        drop(active);
+        if review {
+            let custody=RunnerProfileCustody::new(active);
+            let witness=custody.candidate();
+            let token=&claim.token;
+            let scope=&claim.scope;
+            assert!(witness.matches_renewed(&original,&claim));
+            assert!(!witness.matches_renewed(&reopened,&claim));
+            let mut wrong=claim.clone();wrong.token.nonce.push('x');
+            assert!(!witness.matches_renewed(&original,&wrong));
+            let mut wrong=claim.clone();
+            wrong.scope=JobScope::new(TenantId::from_str("foreign"),WorkspaceId::from_str("workspace"),
+                ApprovalActor::Operator{id:"local".into()});
+            assert!(!witness.matches_renewed(&original,&wrong));
+            assert_eq!(witness.visit(&original,token,scope,|issued,live|{
+                assert!(live());
+                assert!(witness.matches_issued(&original,token,scope,issued));
+                issued.claim_for(&original).map(|origin|origin.token.clone())
+            }),Some(Some(token.clone())));
+            assert!(witness.visit(&reopened,token,scope,|_,_|panic!("foreign reader")).is_none());
+            // Simulate a delayed synchronous visitor retaining the physical
+            // allocation. Runner drop must revoke logically *now*, not when
+            // the last visitor finally releases its Arc.
+            let delayed=Arc::clone(&custody.active);
+            drop(custody);
+            assert!(!witness.live_for(&original,token,scope));
+            assert!(!witness.matches_renewed(&original,&claim));
+            assert!(delayed.issued.claim_for(&original).is_none());
+            assert!(witness.visit(&original,token,scope,|_,_|panic!("retired reader")).is_none());
+            assert!(!harw_job_runtime::lanes::profile::abandoned_charge(original.root(),&current)?);
+            drop(delayed);
+        }else{drop(active);}
         assert!(harw_job_runtime::lanes::profile::abandoned_charge(original.root(), &current)?);
         assert_eq!(original.get(&row.job.id)?.job.state, JobState::Running);
         Ok(())

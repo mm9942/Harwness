@@ -207,7 +207,7 @@ pub struct IssuedWorkerClaim {
 
 impl Drop for IssuedWorkerClaim {
     fn drop(&mut self) {
-        self.startup_live.store(false, std::sync::atomic::Ordering::Release);
+        self.retire_worker_source();
     }
 }
 
@@ -224,6 +224,15 @@ pub struct PreparedWorkerStart {
 }
 
 impl IssuedWorkerClaim {
+    /// Withdraw this local issued source permanently. The physical runner
+    /// owner calls this on completion or cancellation even if a temporary
+    /// scoped reader still holds its allocation. It cannot grant or renew
+    /// a job lease and can never revive the same witness.
+    pub fn retire_worker_source(&self) {
+        self.startup_live.store(false,std::sync::atomic::Ordering::Release);
+    }
+
+
     /// Borrow the issued claim only against the original live store instance.
     /// Callers must still prove the exact live lease, revision and permissions.
     /// A reopened handle to the same directory is intentionally not sufficient.

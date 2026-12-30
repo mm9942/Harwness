@@ -562,6 +562,7 @@ struct ClaimTask {
     #[cfg(target_os = "linux")]
     checkout_review: Option<Arc<checkout_owner::Review>>,
     claim: JobClaim,
+    profile_review:Option<profile::ProfileReviewWitness>,
     input: serde_json::Value,
     provider: Arc<dyn ModelProvider>,
     job_store: Arc<JobStore>,
@@ -641,6 +642,17 @@ impl WorkerServices {
         input: serde_json::Value,
         kanban: Option<kanban_card::KanbanGate>,
     ) -> (Arc<dyn ExecutionControl>, ClaimFuture) {
+        self.execution_with_profile_review(claim,input,kanban,None)
+    }
+
+    fn execution_with_profile_review(
+        self,claim:JobClaim,input:serde_json::Value,kanban:Option<kanban_card::KanbanGate>,
+        profile_review:Option<profile::ProfileReviewWitness>,
+    )->(Arc<dyn ExecutionControl>,ClaimFuture){
+        let profile_review=profile_review.filter(|proof|
+            self.driver_model_route==WorkDriverModelRoute::Configured
+            && matches!(&claim.job.kind,JobKind::Custom(name) if name=="work_driver")
+            && proof.matches_renewed(&self.store,&claim));
         let control = WorkerExecutionControl::new();
         #[cfg(target_os = "linux")]
         let checkout_review = self.checkout_review.filter(|review| review.targets(&claim.job.id));
@@ -650,6 +662,7 @@ impl WorkerServices {
             checkout_review.is_none() && owner.work == claim.job.id);
         let task = ClaimTask {
             claim,
+            profile_review,
             input,
             provider: self.provider,
             job_store: self.store,
@@ -1169,6 +1182,7 @@ pub(crate) async fn run_admitted_personal_cycle(
         .run_existing_claim(token, ttl, move |claim, _| {
             let task = ClaimTask {
                 claim,
+                profile_review:None,
                 input: record.input,
                 provider: Arc::new(NoGenericCycleModel),
                 job_store: store,
@@ -1916,6 +1930,7 @@ fn claimed_kind(jobs: &JobStore, claim: &JobClaim) -> Result<JobKind, &'static s
 async fn execute_claim(task: ClaimTask) -> JobOutcome {
     let ClaimTask {
         claim,
+        profile_review,
         input,
         provider,
         job_store,
@@ -1990,6 +2005,7 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
     } else if work_driver_job::is_work_driver_kind(&kind) {
         work_driver_job::execute_work_driver_claim(
             claim,
+            profile_review,
             input,
             provider,
             job_store,

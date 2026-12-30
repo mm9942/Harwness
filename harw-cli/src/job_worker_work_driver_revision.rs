@@ -44,6 +44,7 @@ pub(super) struct Gate {
     cwd: PathBuf,
     input: serde_json::Value,
     personal: bool,
+    profile_review:Option<crate::job_worker::profile::ProfileReviewWitness>,
 }
 
 impl Gate {
@@ -52,12 +53,14 @@ impl Gate {
         record: &StoredJob,
         cwd: &Path,
         personal: bool,
+        profile_review:Option<crate::job_worker::profile::ProfileReviewWitness>,
     ) -> Arc<Self> {
         Arc::new(Self {
             goals,
             cwd: cwd.to_owned(),
             input: record.input.clone(),
             personal,
+            profile_review,
         })
     }
 
@@ -246,6 +249,24 @@ pub(super) struct Verifier<'a> {
 use harw_ops::work_driver::observations::{Source, claimed_history, effective_driver};
 
 impl Gate {
+    /// Visit the original issuer only while the profile runner retains
+    /// custody. An optional caller may prepare a policy, but cannot take
+    /// an owned issued claim or use a raw bearer token to manufacture one.
+    #[cfg(unix)]
+    pub(super) fn visit_job_review_issuer<T>(&self,
+        visit:impl for<'a> FnOnce(&'a harw_session_store::job_store::IssuedWorkerClaim,&'a dyn Fn()->bool)->T)
+        ->Option<T>{
+        if self.personal || self.goals.project.is_some(){return None;}
+        let parent=self.goals.parent.as_ref()?;
+        if *parent.control.cancellation().borrow(){return None;}
+        self.profile_review.as_ref()?.visit(&parent.jobs,&parent.token,&parent.scope,|issued,owner_live|{
+            let live=||owner_live() && !*parent.control.cancellation().borrow();
+            if !live(){return None;}
+            let result=visit(issued,&live);
+            live().then_some(result)
+        }).flatten()
+    }
+
     /// Optional host boundary for the separately approved direct job-owned
     /// model lane. It uses only the actual worker's retained stores and the
     /// revision pin established by the ordinary deterministic gate. No
@@ -266,6 +287,10 @@ impl Gate {
         let parent=self.goals.parent.as_ref().ok_or(E::InvalidSource)?;
         let claim=issued.claim_for(&parent.jobs).ok_or(E::ForeignOwner)?;
         if claim.token!=parent.token || claim.scope!=parent.scope{return Err(E::ForeignOwner);}
+        let proof=self.profile_review.as_ref().ok_or(E::ForeignOwner)?;
+        if !proof.matches_issued(&parent.jobs,&parent.token,&parent.scope,issued){
+            return Err(E::ForeignOwner);
+        }
         let (goals,plans,revision)=self.goals.physical_review_stores(sandbox.workspace().canonical_root())
             .ok_or(E::InvalidSource)?;
         // Do not call Gate.current() here: it would perform unbounded IO
@@ -273,6 +298,7 @@ impl Gate {
         // only already established local control, while the actual stores
         // and original job owner are validated by the bounded source path.
         let live=move || !*parent.control.cancellation().borrow()
+            && proof.live_for(&parent.jobs,&parent.token,&parent.scope)
             && parent.goal_revision.lock().ok().is_some_and(|pin|*pin==Some(revision));
         harw_ops::work_driver::observations::prepare_store_bound_command_review(
             reservation,&parent.jobs,issued,goals,plans,revision,sandbox,verifier,live)

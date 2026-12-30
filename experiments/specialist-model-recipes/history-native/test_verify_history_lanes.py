@@ -154,6 +154,20 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_ordinary_profile_dispatch_uses_actual_renewed_claim(self):
+        self.assertEqual(command_for("physical-review-dispatch", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "job_worker::profile::custody_tests::ordinary_profile_dispatch_supplies_revocable_review_witness",
+            "--", "--exact",
+        ])
+
+    def test_only_active_worker_owner_can_visit_the_review_issuer(self):
+        self.assertEqual(command_for("physical-review-handoff", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "job_worker::profile::custody_tests::review_witness_cannot_survive_runner_custody",
+            "--", "--exact",
+        ])
+
     def test_store_bound_command_review_uses_exact_policy_fixture(self):
         self.assertEqual(command_for("store-bound-command-policy", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-ops", "--lib",

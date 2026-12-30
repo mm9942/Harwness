@@ -94,6 +94,16 @@ LANES = {
         "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt",
         "harw-types/src/job_owned_review.rs",
     ),
+    "physical-review-dispatch": (
+        "harw-cli", None,
+        "job_worker::profile::custody_tests::ordinary_profile_dispatch_supplies_revocable_review_witness",
+        "harw-cli/src/job_worker/profile.rs",
+    ),
+    "physical-review-handoff": (
+        "harw-cli", None,
+        "job_worker::profile::custody_tests::review_witness_cannot_survive_runner_custody",
+        "harw-cli/src/job_worker/profile.rs",
+    ),
     "store-bound-command-policy": (
         "harw-ops", None,
         "work_driver::observations::tests::store_bound_command_policy_rechecks_exact_physical_sources",
