@@ -94,6 +94,16 @@ LANES = {
         "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt",
         "harw-types/src/job_owned_review.rs",
     ),
+    "verifier-exact-owner": (
+        "harw-plan-bridge", None,
+        "verify_exec::tests::retained_verifier_owner_identity_is_not_the_path",
+        "harw-plan-bridge/src/verify_exec.rs",
+    ),
+    "review-workspace-origin": (
+        "harw-cli", None,
+        "job_worker::work_driver_job::revision::tests::review_workspace_is_exact_origin_and_read_only",
+        "harw-cli/src/job_worker_work_driver_revision.rs",
+    ),
     "profile-verifier-root": (
         "harw-cli", None,
         "verify_sandbox::tests::profile_verifier_storage_requires_exact_owned_profile_ledger",

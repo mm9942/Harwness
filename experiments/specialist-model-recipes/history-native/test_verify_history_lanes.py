@@ -154,6 +154,20 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_verifier_owner_is_not_a_path_or_equivalent_store(self):
+        self.assertEqual(command_for("verifier-exact-owner", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-plan-bridge", "--lib",
+            "verify_exec::tests::retained_verifier_owner_identity_is_not_the_path",
+            "--", "--exact",
+        ])
+
+    def test_review_workspace_is_original_origin_and_read_only(self):
+        self.assertEqual(command_for("review-workspace-origin", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "job_worker::work_driver_job::revision::tests::review_workspace_is_exact_origin_and_read_only",
+            "--", "--exact",
+        ])
+
     def test_profile_verifier_uses_actual_ledger_storage(self):
         self.assertEqual(command_for("profile-verifier-root", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",

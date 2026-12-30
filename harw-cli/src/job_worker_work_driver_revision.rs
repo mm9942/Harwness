@@ -39,12 +39,43 @@ impl ParentClaimAccess {
     }
 }
 
+/// Reconstruct only the worker's already admitted local workspace binding,
+/// and intersect its originating runtime ceiling with ReadWorkspace.
+/// JobPlanNode's tenant alias is not an originating local entry. The
+/// inherited plan ceiling must also permit read access to the same root.
+#[cfg(target_os = "linux")]
+fn review_workspace(scope:&harw_job_runtime::JobScope,cwd:&Path,
+    ceiling:&harw_authority::SandboxSpec)->Option<harw_authority::SandboxSpec>{
+    use harw_authority::{Permission,PermissionRequest};
+    use harw_runtime::EntryKind;
+    if !ceiling.permissions().contains(Permission::ReadWorkspace){return None;}
+    [EntryKind::Tui,EntryKind::OneShot,EntryKind::McpServe,EntryKind::SessionHost]
+        .into_iter().find_map(|entry|{
+            let original=harw_runtime::root_sandbox(entry,cwd).ok()?;
+            if original.workspace().tenant()!=scope.tenant()
+                || original.workspace().workspace()!=scope.workspace()
+                || original.workspace().canonical_root()!=ceiling.workspace().canonical_root()
+                || !original.permissions().contains(Permission::ReadWorkspace){return None;}
+            let read=original.restrict(&PermissionRequest::from_permissions([Permission::ReadWorkspace]));
+            read.ensure_child_of(&original).ok()?;
+            Some(read)
+        })
+}
+
+#[cfg(target_os = "linux")]
+struct JobReviewVerifierOwner {
+    owner:crate::verify_sandbox::SandboxVerifier,
+    sandbox:harw_authority::SandboxSpec,
+}
+
 pub(super) struct Gate {
     goals: Arc<StoreGoalAccess>,
     cwd: PathBuf,
     input: serde_json::Value,
     personal: bool,
     profile_review:Option<crate::job_worker::profile::ProfileReviewWitness>,
+    #[cfg(target_os = "linux")]
+    review_verifier:Option<JobReviewVerifierOwner>,
 }
 
 impl Gate {
@@ -54,13 +85,30 @@ impl Gate {
         cwd: &Path,
         personal: bool,
         profile_review:Option<crate::job_worker::profile::ProfileReviewWitness>,
+        verifier_owner:Option<&crate::verify_sandbox::SandboxVerifier>,
     ) -> Arc<Self> {
+        #[cfg(target_os = "linux")]
+        let review_verifier=(||{
+            if personal || goals.project.is_some(){return None;}
+            let parent=goals.parent.as_ref()?;
+            if !profile_review.as_ref()?.live_for(&parent.jobs,&parent.token,&parent.scope){return None;}
+            let plan_services=goals.plan.as_ref()?;
+            let sandbox=review_workspace(&parent.scope,cwd,plan_services.sandbox())?;
+            let owner=verifier_owner?;
+            let source=owner.retained_source(sandbox.workspace().canonical_root())?;
+            if !source.matches_scope(parent.jobs.root().parent()?,sandbox.workspace().canonical_root()){return None;}
+            Some(JobReviewVerifierOwner{owner:owner.clone(),sandbox})
+        })();
+        #[cfg(not(target_os = "linux"))]
+        let _=verifier_owner;
         Arc::new(Self {
             goals,
             cwd: cwd.to_owned(),
             input: record.input.clone(),
             personal,
             profile_review,
+            #[cfg(target_os = "linux")]
+            review_verifier,
         })
     }
 
@@ -249,22 +297,39 @@ pub(super) struct Verifier<'a> {
 use harw_ops::work_driver::observations::{Source, claimed_history, effective_driver};
 
 impl Gate {
-    /// Visit the original issuer only while the profile runner retains
-    /// custody. An optional caller may prepare a policy, but cannot take
-    /// an owned issued claim or use a raw bearer token to manufacture one.
-    #[cfg(unix)]
+    /// Visit the original issuer with the actual retained verifier owner
+    /// and exact read-only workspace. The same allocation is kept by the
+    /// Gate; an alternate coordinator or a fallback runner cannot be used.
+    /// The result is not allowed to borrow any of the scoped source views.
+    #[cfg(target_os = "linux")]
+    pub(super) fn visit_job_review_sources<T>(&self,
+        visit:impl for<'a> FnOnce(&'a harw_session_store::job_store::IssuedWorkerClaim,
+            &'a harw_authority::SandboxSpec,&'a harw_plan_bridge::verify_exec::RetainedVerifierSource<'a>,
+            &'a dyn Fn()->bool)->T)->Option<T>{
+        if self.personal || self.goals.project.is_some(){return None;}
+        let parent=self.goals.parent.as_ref()?;
+        let bound=self.review_verifier.as_ref()?;
+        let workspace=bound.sandbox.workspace().canonical_root();
+        let home=parent.jobs.root().parent()?;
+        let (_,_,revision)=self.goals.physical_review_stores(workspace)?;
+        let verifier=bound.owner.retained_source(workspace)?;
+        self.profile_review.as_ref()?.visit(&parent.jobs,&parent.token,&parent.scope,|issued,owner_live|{
+            let live=||owner_live() && !*parent.control.cancellation().borrow()
+                && parent.goal_revision.lock().ok().is_some_and(|pin|*pin==Some(revision))
+                && verifier.matches_scope(home,workspace);
+            if !live(){return None;}
+            let result=visit(issued,&bound.sandbox,&verifier,&live);
+            live().then_some(result)
+        }).flatten()
+    }
+
+    /// Policy preparation may visit the issuer without obtaining raw
+    /// verifier data, but cannot prepare it for an absent source owner.
+    #[cfg(target_os = "linux")]
     pub(super) fn visit_job_review_issuer<T>(&self,
         visit:impl for<'a> FnOnce(&'a harw_session_store::job_store::IssuedWorkerClaim,&'a dyn Fn()->bool)->T)
         ->Option<T>{
-        if self.personal || self.goals.project.is_some(){return None;}
-        let parent=self.goals.parent.as_ref()?;
-        if *parent.control.cancellation().borrow(){return None;}
-        self.profile_review.as_ref()?.visit(&parent.jobs,&parent.token,&parent.scope,|issued,owner_live|{
-            let live=||owner_live() && !*parent.control.cancellation().borrow();
-            if !live(){return None;}
-            let result=visit(issued,&live);
-            live().then_some(result)
-        }).flatten()
+        self.visit_job_review_sources(|issuer,_,_,live|visit(issuer,live))
     }
 
     /// Optional host boundary for the separately approved direct job-owned
@@ -273,7 +338,7 @@ impl Gate {
     /// generic source, in-turn grant or fabricated Goal/Plan is accepted.
     /// A caller must still supply the original physical issued worker and
     /// separate live policy reservation; this is not model activation.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(super) fn prepare_job_owned_command_review<'a,'v:'a>(
         &'a self,
         reservation:&mut harw_session_store::job_store::job_owned_policy::BoundedJobOwnedPolicyReservation<'_>,
@@ -291,7 +356,15 @@ impl Gate {
         if !proof.matches_issued(&parent.jobs,&parent.token,&parent.scope,issued){
             return Err(E::ForeignOwner);
         }
-        let (goals,plans,revision)=self.goals.physical_review_stores(sandbox.workspace().canonical_root())
+        let actual=self.review_verifier.as_ref().ok_or(E::InvalidSource)?;
+        if !std::ptr::eq(&actual.sandbox,sandbox){return Err(E::ForeignOwner);}
+        let workspace=actual.sandbox.workspace().canonical_root();
+        let home=parent.jobs.root().parent().ok_or(E::InvalidSource)?;
+        let source=actual.owner.retained_source(workspace).ok_or(E::InvalidSource)?;
+        if !source.same_owner(verifier) || !source.matches_scope(home,workspace){
+            return Err(E::ForeignOwner);
+        }
+        let (goals,plans,revision)=self.goals.physical_review_stores(workspace)
             .ok_or(E::InvalidSource)?;
         // Do not call Gate.current() here: it would perform unbounded IO
         // inside the optional policy's read window. This predicate checks
@@ -449,5 +522,46 @@ impl VerificationRunner for Verifier<'_> {
             if self.gate.validate().await.is_err() { return refused(); }
             report
         })
+    }
+}
+
+
+#[cfg(all(test,target_os = "linux"))]
+mod tests{
+    use super::*;
+    use harw_authority::{Permission,PermissionRequest};
+    use harw_job_runtime::JobScope;
+    use harw_runtime::EntryKind;
+    use harw_types::{ApprovalActor,WorkspaceId};
+    #[test]
+    fn review_workspace_is_exact_origin_and_read_only()->Result<(),Box<dyn std::error::Error>>{
+        let dir=tempfile::tempdir()?;
+        let other=tempfile::tempdir()?;
+        let ceiling=harw_runtime::root_sandbox(EntryKind::JobPlanNode,dir.path())?;
+        let foreign_ceiling=harw_runtime::root_sandbox(EntryKind::JobPlanNode,other.path())?;
+        let actor=ApprovalActor::Operator{id:"fixture".into()};
+        let mut supported=0;
+        for entry in [EntryKind::Tui,EntryKind::OneShot,EntryKind::McpServe,EntryKind::SessionHost]{
+            let original=harw_runtime::root_sandbox(entry,dir.path())?;
+            let scope=JobScope::new(original.workspace().tenant().clone(),original.workspace().workspace().clone(),actor.clone());
+            let narrowed=review_workspace(&scope,dir.path(),&ceiling);
+            if original.permissions().contains(Permission::ReadWorkspace){
+                supported+=1;
+                let read=narrowed.ok_or("matching origin")?;
+                assert_eq!(read.workspace(),original.workspace());
+                assert_eq!(read.permissions().iter().collect::<Vec<_>>(),vec![Permission::ReadWorkspace]);
+                assert!(read.network_scope().is_empty());
+                read.ensure_child_of(&original)?;
+                assert!(review_workspace(&scope,dir.path(),&foreign_ceiling).is_none());
+                let no_read=ceiling.restrict(&PermissionRequest::from_permissions([]));
+                assert!(review_workspace(&scope,dir.path(),&no_read).is_none());
+                let wrong=JobScope::new(scope.tenant().clone(),WorkspaceId::from_str("other"),actor.clone());
+                assert!(review_workspace(&wrong,dir.path(),&ceiling).is_none());
+            }else{assert!(narrowed.is_none());}
+        }
+        assert!(supported>0);
+        let job_alias=JobScope::new(ceiling.workspace().tenant().clone(),ceiling.workspace().workspace().clone(),actor);
+        assert!(review_workspace(&job_alias,dir.path(),&ceiling).is_none());
+        Ok(())
     }
 }

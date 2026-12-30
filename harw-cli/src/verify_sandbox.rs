@@ -92,6 +92,8 @@ pub(crate) struct SandboxVerifier {
     inner: Arc<Inner>,
     #[cfg(target_os = "linux")]
     home:PathBuf,
+    #[cfg(target_os = "linux")]
+    workspace:PathBuf,
 }
 
 #[cfg(target_os = "linux")]
@@ -100,7 +102,13 @@ impl SandboxVerifier {
     /// coordinator or an ambient reopening of the verifier's directory.
     pub(crate) fn retained_source(&self,workspace:&Path)
         ->Option<harw_plan_bridge::verify_exec::RetainedVerifierSource<'_>> {
-        self.inner.retained_source(&self.home,workspace)
+        // A caller asking about the wrong workspace cannot retire the
+        // actual owner. Once its own configured mount is observed missing,
+        // however, a later restored path must not resurrect the source.
+        if workspace!=self.workspace.as_path(){return None;}
+        let source=self.inner.retained_source(&self.home,workspace);
+        if source.is_none(){self.inner.retire_retained_source();}
+        source
     }
 }
 
@@ -251,6 +259,7 @@ fn try_build(home: &Path, cwd: &Path,storage_home:&Path) -> Result<SandboxVerifi
     Ok(SandboxVerifier {
         inner: Arc::new(runner),
         home:storage_home.to_path_buf(),
+        workspace:cwd.to_path_buf(),
     })
 }
 

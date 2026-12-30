@@ -578,3 +578,33 @@ the global legacy root, and a symlink substitution. It does not start
 a sandbox/backend, create a process receipt, migrate old global
 receipts or activate a model. Detached and isolated-part construction
 are unchanged in this step.
+
+`verifier-exact-owner` checks concrete coordinator custody: repeat
+views from one coordinator match, while independent coordinators opened
+on exactly the same profile directory do not. Scope/path/inode equality
+is insufficient. Revocation of the original source is permanent and
+does not revoke the unrelated allocation. The actual SandboxVerifier
+stores its configured workspace and storage home; a caller's different
+workspace is refused without revocation, while a detected loss of the
+actual configured physical source irrevocably retires that coordinator.
+No process is launched by this fixture.
+
+`review-workspace-origin` checks that the normal worker's optional
+Gate can narrow only the original TUI/CLI/MCP/session-host workspace
+scope, and only if both that originating runtime profile and the
+inherited plan ceiling permit ReadWorkspace at the same canonical root.
+The JobPlanNode tenant alias, different workspace/root, and absent read
+ceiling are refused. No process, write, network or secret authority
+is added.
+
+The actual WorkDriver constructor now passes the existing context
+SandboxVerifier, and the optional Gate retains only a clone of its
+original coordinator allocation alongside that read-only sandbox and
+an already issued ordinary direct custody witness. Missing or foreign
+verifier, non-Linux backend, personal, part, released and no-physical
+sources provide no review owner; the NoSandboxRunner fallback is not
+eligible. A synchronous scoped visitor lends the exact issuer, the
+original read-only sandbox and retained verifier with cancellation,
+revision-pin and physical-source checks. Preparation additionally
+compares exact sandbox reference and coordinator identity, not merely
+path. No separate policy approval handler or model call is installed.

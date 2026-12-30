@@ -486,6 +486,13 @@ fn verifier_root_current(root:&Path,store:&harw_job_store::RecordStore<harw_job_
 }
 #[cfg(unix)]
 impl<E:Executor> CoordinatorVerifyRunner<harw_job_store::FsJobRecordStore,E> {
+    /// The concrete composition owner may revoke its retained source when
+    /// the already configured physical mount is detected as unavailable.
+    /// This is irreversible for this coordinator and grants no authority.
+    pub fn retire_retained_source(&self){
+        self.retained_source_retired.store(true,std::sync::atomic::Ordering::Release);
+    }
+
     /// Only the dedicated normal WorkDriver verifier with the exact current
     /// configured workspace and physical profile store can lend this view.
     /// No generic store or nonmatching configuration is silently mounted.
@@ -514,6 +521,16 @@ impl RetainedVerifierSource<'_> {
         }
         true
     }
+    /// Both views must borrow the identical original coordinator allocation,
+    /// not just equivalent scope, path, inode or serialized receipt. A
+    /// separately opened coordinator at the same path cannot satisfy this.
+    pub fn same_owner(&self,other:&RetainedVerifierSource<'_>)->bool{
+        std::ptr::eq(self.store,other.store)
+            && std::ptr::eq(self.config,other.config)
+            && std::ptr::eq(self.retired,other.retired)
+            && self.root==other.root && self.current() && other.current()
+    }
+
     /// Independently match the caller's already admitted profile and
     /// workspace before reading any retained process receipt.
     pub fn matches_scope(&self,home:&Path,workspace:&Path)->bool {
@@ -3006,6 +3023,36 @@ mod tests {
             ->Result<harw_job_runtime::coordinator::AttemptRun,RuntimeError>{
             Err(RuntimeError::Unsupported{operation:"fixture reattach",detail:"receipt-only".into()})
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_verifier_owner_identity_is_not_the_path()->TestResult{
+        use harw_job_runtime::{CoordinatorConfig,RunnerId};
+        let home=tempfile::tempdir().map_err(ctx("home"))?;
+        let workspace=tempfile::tempdir().map_err(ctx("workspace"))?;
+        let root=home.path().join("jobs/verify/records");
+        let config=CoordinatorConfig::new(RunnerId::new("work-driver-verify").map_err(ctx("runner"))?,workspace.path());
+        let build=||->TestResult<_>{
+            let store=harw_job_store::FsJobRecordStore::create_ambient(&root).map_err(ctx("store"))?;
+            Ok(CoordinatorVerifyRunner::new(Coordinator::new(store,ReceiptOnlyExecutor,config.clone())
+                .map_err(ctx("coordinator"))?))
+        };
+        let original=build()?;
+        let reopened=build()?;
+        let first=original.retained_source(home.path(),workspace.path()).ok_or(TestError::Missing("first"))?;
+        let again=original.retained_source(home.path(),workspace.path()).ok_or(TestError::Missing("again"))?;
+        let foreign=reopened.retained_source(home.path(),workspace.path()).ok_or(TestError::Missing("foreign"))?;
+        assert!(first.matches_scope(home.path(),workspace.path()));
+        assert!(foreign.matches_scope(home.path(),workspace.path()));
+        assert!(first.same_owner(&again));
+        assert!(!first.same_owner(&foreign));
+        assert!(!foreign.same_owner(&first));
+        original.retire_retained_source();
+        assert!(!first.same_owner(&again));
+        assert!(original.retained_source(home.path(),workspace.path()).is_none());
+        assert!(foreign.matches_scope(home.path(),workspace.path()));
+        Ok(())
     }
 
     #[test]
