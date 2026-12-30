@@ -464,37 +464,66 @@ struct ClaimedProjection {
 fn claimed_projection(
     jobs: &JobStore, row: &StoredJob, token: &LeaseToken, goal: &Goal, plan: &Plan,
 ) -> Option<ClaimedProjection> {
-    let lease = token.endpoint_commitment();
-    let attempt = row.job.attempts.checked_add(1)?;
-    let live = || row.job.id == token.work_id
-        && row.admits_endpoint_attempt(attempt, token.epoch, lease, Timestamp::now())
-        && row.lease.as_ref().is_some_and(|l| l.matches_token(token))
+    let live=||claim_shape_live(row,token) && launch_pin_current(jobs,row);
+    if !live(){return None;}
+    let source=claimed_projection_source(row,token,goal,plan)?;
+    let entries=jobs.driver_observations(row).ok()?;
+    let projection=claimed_projection_from_entries(row,token,plan,&source,entries)?;
+    if jobs.get(&token.work_id).ok()?!=*row || !live(){return None;}
+    Some(projection)
+}
+
+fn claim_shape_live(row:&StoredJob,token:&LeaseToken)->bool {
+    row.job.id==token.work_id
+        && row.job.attempts.checked_add(1).is_some_and(|attempt|
+            row.admits_endpoint_attempt(attempt,token.epoch,token.endpoint_commitment(),Timestamp::now()))
+        && row.lease.as_ref().is_some_and(|l|l.matches_token(token))
         && row.job.budget.check(&row.job.usage).is_ok()
-        && launch_pin_current(jobs, row);
-    if !live() || !matches!(&row.job.kind, JobKind::Custom(name) if name == WORK_DRIVER_JOB_KIND) {
-        return None;
-    }
-    let input = WorkDriverJobInput::from_job(row).ok()?;
-    let source = Source::capture(Some(goal), Some(plan))?;
-    if input.schema_version != WORK_DRIVER_INPUT_SCHEMA_VERSION || input.prerequisites.is_some()
-        || input.goal_id != goal.id.as_str() || goal.status != GoalStatus::Active
-        || goal.tenant.as_ref() != Some(row.scope.tenant()) || input.tenant != goal.tenant
-        || goal.plan_id.as_ref() != Some(&plan.id) || goal.plan_revision != Some(plan.revision)
-        || plan.goal_id.as_deref() != Some(goal.id.as_str())
-        || input.plan_id.as_deref() != Some(plan.id.as_str())
-        || input.plan_revision != Some(plan.revision.value()) || input.admitted_plan != source.plan
-        || !matches!(row.scope.submitter(), ApprovalActor::Operator { id } if id == &input.requested_by)
-    { return None; }
-    let entries = jobs.driver_observations(row).ok()?;
-    let current: Vec<_> = entries.into_iter().filter(|e|
-        e.epoch == token.epoch && e.attempt == attempt && e.lease == lease).collect();
-    let summary = project(&current, &source, Some(plan), |pin|
-        (Some(pin) == source.plan.as_ref()).then(|| source.clone()))?;
-    let digests: Vec<_> = current.iter().map(|item| item.digest).collect();
-    let bytes = serde_json::to_vec(&("harw.driver.claim-history/v1", &row.job.id, &row.scope,
-        row.revision, attempt, token.epoch, lease, &source.goal, &source.plan, digests)).ok()?;
-    if jobs.get(&token.work_id).ok()? != *row || !live() { return None; }
-    Some(ClaimedProjection { checks:summary.checks,digest:ContentDigest::of(&bytes),entries:current })
+}
+
+// Pure declaration/Goal/Plan projection shared by legacy and bounded readers.
+// The caller still owns authoritative current store reads and lease checks.
+fn claimed_projection_source(row:&StoredJob,token:&LeaseToken,goal:&Goal,plan:&Plan)->Option<Source> {
+    if !claim_shape_live(row,token)
+        || !matches!(&row.job.kind, JobKind::Custom(name) if name==WORK_DRIVER_JOB_KIND){return None;}
+    let input=WorkDriverJobInput::from_job(row).ok()?;
+    let source=Source::capture(Some(goal),Some(plan))?;
+    if input.schema_version!=WORK_DRIVER_INPUT_SCHEMA_VERSION || input.prerequisites.is_some()
+        || input.goal_id!=goal.id.as_str() || goal.status!=GoalStatus::Active
+        || goal.tenant.as_ref()!=Some(row.scope.tenant()) || input.tenant!=goal.tenant
+        || goal.plan_id.as_ref()!=Some(&plan.id) || goal.plan_revision!=Some(plan.revision)
+        || plan.goal_id.as_deref()!=Some(goal.id.as_str())
+        || input.plan_id.as_deref()!=Some(plan.id.as_str())
+        || input.plan_revision!=Some(plan.revision.value()) || input.admitted_plan!=source.plan
+        || !matches!(row.scope.submitter(),ApprovalActor::Operator{id} if id==&input.requested_by)
+    {return None;}
+    Some(source)
+}
+
+fn claimed_projection_from_entries(row:&StoredJob,token:&LeaseToken,plan:&Plan,
+    source:&Source,entries:Vec<DriverObservation>)->Option<ClaimedProjection> {
+    let lease=token.endpoint_commitment();
+    let attempt=row.job.attempts.checked_add(1)?;
+    let current:Vec<_>=entries.into_iter().filter(|e|
+        e.epoch==token.epoch && e.attempt==attempt && e.lease==lease).collect();
+    let summary=project(&current,source,Some(plan),|pin|
+        (Some(pin)==source.plan.as_ref()).then(||(*source).clone()))?;
+    let digests:Vec<_>=current.iter().map(|item|item.digest).collect();
+    let bytes=serde_json::to_vec(&("harw.driver.claim-history/v1",&row.job.id,&row.scope,
+        row.revision,attempt,token.epoch,lease,&source.goal,&source.plan,digests)).ok()?;
+    Some(ClaimedProjection{checks:summary.checks,digest:ContentDigest::of(&bytes),entries:current})
+}
+
+#[cfg(unix)]
+fn bounded_claimed_projection(jobs:&JobStore,issued:&harw_session_store::job_store::IssuedWorkerClaim,
+    row:&StoredJob,token:&LeaseToken,plan:&Plan,source:&Source,max_records:usize,
+    budget:&mut harw_job_store::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+    ->Option<ClaimedProjection> {
+    if !live(){return None;}
+    let entries=jobs.bounded_issued_driver_source(issued,row,max_records,budget,&mut *live).ok()?;
+    let projection=claimed_projection_from_entries(row,token,plan,source,entries)?;
+    budget.check(live).ok()?;
+    Some(projection)
 }
 
 pub(super) const LOCAL_ORIGIN: &str = "project_observation_origin";
@@ -718,6 +747,13 @@ pub(crate) fn learning_source(ctx: &OpContext, work: &WorkId) -> Option<Verified
 fn retained_projection(event:&Event,entry:&DriverObservation,goal:&Goal,
     home:&std::path::Path,workspace:&std::path::Path,allow_invariants:bool)
     ->Option<ExpectationProjection> {
+    let cmd=retained_step(event,goal,allow_invariants)?;
+    let disposition=harw_plan_bridge::verify_exec::retained_command_disposition(
+        home,workspace,cmd,&event.job,&event.attempt,event.actual,event.completion)?;
+    expectation_projection(event,entry,disposition)
+}
+
+fn retained_step<'a>(event:&Event,goal:&'a Goal,allow_invariants:bool)->Option<&'a str>{
     let obligation=&event.obligation;
     let steps=match &obligation.kind {
         Kind::Criterion=>&goal.acceptance_criteria.get(obligation.criterion)?.verification,
@@ -725,12 +761,10 @@ fn retained_projection(event:&Event,entry:&DriverObservation,goal:&Goal,
         _=>return None,
     };
     let step=steps.get(obligation.step)?;
-    let VerificationStep::Command { cmd,expect_exit }=step else { return None };
+    let VerificationStep::Command {cmd,expect_exit}=step else{return None;};
     if *expect_exit!=obligation.expected || native_command_step_digest(step)?!=obligation.command
-    { return None; }
-    let disposition=harw_plan_bridge::verify_exec::retained_command_disposition(
-        home,workspace,cmd,&event.job,&event.attempt,event.actual,event.completion)?;
-    expectation_projection(event,entry,disposition)
+    {return None;}
+    Some(cmd.as_str())
 }
 
 fn retained_projections(entries:&[DriverObservation],goal:&Goal,home:&std::path::Path,
@@ -791,51 +825,144 @@ type CoverageRecord = (usize, bool, Option<ExpectationProjection>);
 
 // The journal was already checked against the exact admitted direct claim.
 // Preserve unavailable receipts rather than treating a claimed exit as proof.
-fn coverage_records(entries: &[DriverObservation], source: &Source, goal: &Goal,
-    home: &std::path::Path, workspace: &std::path::Path) -> Option<Vec<CoverageRecord>> {
+fn coverage_records(entries:&[DriverObservation],source:&Source,goal:&Goal,
+    home:&std::path::Path,workspace:&std::path::Path)->Option<Vec<CoverageRecord>> {
+    coverage_records_with(entries,source,goal,|event,entry|{
+        Some(retained_projection(event,entry,goal,home,workspace,true))
+    })
+}
+
+// Outer None is a refused source window; inner None is a genuinely
+// unavailable/unmatched retained receipt, not a passed or failed check.
+fn coverage_records_with(entries:&[DriverObservation],source:&Source,goal:&Goal,
+    mut read:impl FnMut(&Event,&DriverObservation)->Option<Option<ExpectationProjection>>)
+    ->Option<Vec<CoverageRecord>> {
     use harw_plan_bridge::native_work_state::command_evidence::MAX_RECORDS;
-    if entries.len() > MAX_RECORDS { return None; }
-    let mut records = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let event: Event = serde_json::from_slice(&entry.payload).ok()?;
-        let revision = event.goal.as_ref()?.revision;
-        if revision == 0 || revision > goal.revision { return None; }
-        let index = source.obligations.iter().position(|o| o == &event.obligation)?;
-        let projection = retained_projection(&event, entry, goal, home, workspace, true);
-        records.push((index, revision == goal.revision, projection));
+    if entries.len()>MAX_RECORDS{return None;}
+    let mut records=Vec::with_capacity(entries.len());
+    for entry in entries{
+        let event:Event=serde_json::from_slice(&entry.payload).ok()?;
+        let revision=event.goal.as_ref()?.revision;
+        if revision==0 || revision>goal.revision{return None;}
+        let index=source.obligations.iter().position(|o|o==&event.obligation)?;
+        let projection=read(&event,entry)?;
+        records.push((index,revision==goal.revision,projection));
     }
     Some(records)
 }
 
-/// Exact current claim coverage, separately versioned from V1 model advice.
-/// Current and prior Goal revisions are distinct even with the same contract.
-/// The independently reread retained process receipts, including unavailable
-/// observations, are compared across the owner read. A successful check is
-/// an observation window, not a transactional lock on the verifier store.
-pub fn claimed_command_coverage(jobs: &JobStore, row: &StoredJob, token: &LeaseToken,
-    goal: &Goal, plan: &Plan, sandbox: &harw_authority::SandboxSpec) -> Option<RetainedCommandCoverage> {
-    use harw_plan_bridge::native_work_state::command_evidence::{
-        CommandEvidenceInput, CommandObligationKind, CommandObservation, EvidenceEpoch,
-    };
-    let workspace = sandbox.workspace();
+fn coverage_kinds(source:&Source)->Option<Vec<harw_plan_bridge::native_work_state::command_evidence::CommandObligationKind>>{
+    use harw_plan_bridge::native_work_state::command_evidence::CommandObligationKind;
+    source.obligations.iter().map(|obligation|match &obligation.kind {
+        Kind::Criterion=>Some(CommandObligationKind::Criterion),
+        Kind::Invariant=>Some(CommandObligationKind::Invariant),
+        Kind::Node=>None,
+    }).collect()
+}
+
+/// Legacy exact current claim coverage. It retains its existing read path;
+/// it is not a bounded job-owned observation.
+pub fn claimed_command_coverage(jobs:&JobStore,row:&StoredJob,token:&LeaseToken,
+    goal:&Goal,plan:&Plan,sandbox:&harw_authority::SandboxSpec)->Option<RetainedCommandCoverage>{
+    let workspace=sandbox.workspace();
     if !sandbox.permissions().contains(Permission::ReadWorkspace)
-        || row.scope.tenant() != workspace.tenant()
-        || row.scope.workspace() != workspace.workspace()
-    { return None; }
-    let before = claimed_projection(jobs, row, token, goal, plan)?;
-    let source = Source::capture(Some(goal), Some(plan))?;
-    let kinds: Vec<_> = source.obligations.iter().map(|obligation| match &obligation.kind {
-        Kind::Criterion => Some(CommandObligationKind::Criterion),
-        Kind::Invariant => Some(CommandObligationKind::Invariant),
-        Kind::Node => None,
-    }).collect::<Option<_>>()?;
-    let home = jobs.root().parent()?;
-    let records = coverage_records(&before.entries, &source, goal, home, workspace.canonical_root())?;
-    if claimed_projection(jobs, row, token, goal, plan)? != before
-        || coverage_records(&before.entries, &source, goal, home, workspace.canonical_root())? != records
-        || claimed_projection(jobs, row, token, goal, plan)? != before
-    { return None; }
-    let input = CommandEvidenceInput::from_observations(&kinds, records.iter().map(|(index, current, projection)| {
+        || row.scope.tenant()!=workspace.tenant() || row.scope.workspace()!=workspace.workspace()
+    {return None;}
+    let before=claimed_projection(jobs,row,token,goal,plan)?;
+    let source=Source::capture(Some(goal),Some(plan))?;
+    let kinds=coverage_kinds(&source)?;
+    let home=jobs.root().parent()?;
+    let records=coverage_records(&before.entries,&source,goal,home,workspace.canonical_root())?;
+    if claimed_projection(jobs,row,token,goal,plan)?!=before
+        || coverage_records(&before.entries,&source,goal,home,workspace.canonical_root())?!=records
+        || claimed_projection(jobs,row,token,goal,plan)?!=before
+    {return None;}
+    assemble_command_coverage(jobs,row,token,goal,plan,&source,&before,&kinds,&records)
+}
+
+/// This distinct type is constructed only by the actual bounded reader.
+/// It is not a model authorization, and no caller-asserted byte counter can
+/// turn a legacy RetainedCommandCoverage into this observation.
+#[cfg(unix)]
+pub struct BoundedCommandCoverage {
+    coverage:RetainedCommandCoverage,
+    read_bytes:u64,
+    total_bytes:u64,
+}
+#[cfg(unix)]
+impl BoundedCommandCoverage {
+    pub fn coverage(&self)->&RetainedCommandCoverage{&self.coverage}
+    pub fn read_bytes(&self)->u64{self.read_bytes}
+    pub fn total_source_bytes(&self)->u64{self.total_bytes}
+}
+
+#[cfg(unix)]
+fn bounded_coverage_records(entries:&[DriverObservation],source:&Source,goal:&Goal,
+    verifier:&harw_plan_bridge::verify_exec::RetainedVerifierSource<'_>,
+    budget:&mut harw_job_store::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+    ->Option<Vec<CoverageRecord>> {
+    coverage_records_with(entries,source,goal,|event,entry|{
+        let cmd=retained_step(event,goal,true)?;
+        match verifier.disposition(cmd,&event.job,&event.attempt,event.actual,event.completion,budget,live).ok()?{
+            None=>Some(None),
+            Some(disposition)=>Some(Some(expectation_projection(event,entry,disposition)?)),
+        }
+    })
+}
+
+/// Actual bounded journal and retained-process coverage on the original
+/// issued worker and actual verifier coordinator. One cumulative read-byte
+/// budget across three exact job/route/journal reads and two receipt passes.
+/// It does not import the old unbounded source or create an execution path.
+/// Current Goal/Plan and host-policy admission must be independently checked;
+/// this window alone does not measure those stores or permit a model call.
+#[cfg(unix)]
+pub fn bounded_claimed_command_coverage(
+    jobs:&JobStore,issued:&harw_session_store::job_store::IssuedWorkerClaim,row:&StoredJob,
+    goal:&Goal,plan:&Plan,sandbox:&harw_authority::SandboxSpec,
+    verifier:&harw_plan_bridge::verify_exec::RetainedVerifierSource<'_>,max_records:usize,
+    budget:&mut harw_job_store::bounded_source::SourceReadBudget,mut live:impl FnMut()->bool,
+)->Option<BoundedCommandCoverage> {
+    use harw_plan_bridge::native_work_state::command_evidence::MAX_RECORDS;
+    let start_bytes=budget.used_bytes();
+    let result=(||{
+        let claim=issued.claim_for(jobs)?;
+        let token=&claim.token;
+        let workspace=sandbox.workspace();
+        let home=jobs.root().parent()?;
+        if max_records>MAX_RECORDS || !sandbox.permissions().contains(Permission::ReadWorkspace)
+            || row.scope.tenant()!=workspace.tenant() || row.scope.workspace()!=workspace.workspace()
+        {return None;}
+        let mut gate=||live() && issued.claim_for(jobs).is_some() && claim_shape_live(row,token)
+            && verifier.matches_scope(home,workspace.canonical_root());
+        budget.check(&mut gate).ok()?;
+        let source=claimed_projection_source(row,token,goal,plan)?;
+        let kinds=coverage_kinds(&source)?;
+        let before=bounded_claimed_projection(jobs,issued,row,token,plan,&source,max_records,budget,&mut gate)?;
+        let records=bounded_coverage_records(&before.entries,&source,goal,verifier,budget,&mut gate)?;
+        if bounded_claimed_projection(jobs,issued,row,token,plan,&source,max_records,budget,&mut gate)?!=before
+            || bounded_coverage_records(&before.entries,&source,goal,verifier,budget,&mut gate)?!=records
+            || bounded_claimed_projection(jobs,issued,row,token,plan,&source,max_records,budget,&mut gate)?!=before
+        {return None;}
+        let coverage=assemble_command_coverage(jobs,row,token,goal,plan,&source,&before,&kinds,&records)?;
+        coverage.job_source()?;
+        budget.check(&mut gate).ok()?;
+        let total_bytes=budget.used_bytes();
+        let read_bytes=total_bytes.checked_sub(start_bytes)?;
+        (read_bytes>0).then_some(BoundedCommandCoverage{coverage,read_bytes,total_bytes})
+    })();
+    if result.is_none(){budget.retire();}
+    result
+}
+
+fn assemble_command_coverage(jobs:&JobStore,row:&StoredJob,token:&LeaseToken,goal:&Goal,plan:&Plan,
+    source:&Source,before:&ClaimedProjection,
+    kinds:&[harw_plan_bridge::native_work_state::command_evidence::CommandObligationKind],
+    records:&[CoverageRecord])->Option<RetainedCommandCoverage> {
+    use harw_plan_bridge::native_work_state::command_evidence::{
+        CommandEvidenceInput,CommandObservation,EvidenceEpoch,
+    };
+    let input = CommandEvidenceInput::from_observations(kinds, records.iter().map(|(index, current, projection)| {
         let epoch = if *current { EvidenceEpoch::ExactGoalRevision } else { EvidenceEpoch::PriorGoalRevision };
         let observation = match projection {
             Some(p) => CommandObservation::Retained {
@@ -851,7 +978,7 @@ pub fn claimed_command_coverage(jobs: &JobStore, row: &StoredJob, token: &LeaseT
         (*index, epoch, observation)
     })).ok()?;
     let digest = ContentDigest::of(&serde_json::to_vec(&("harw.driver.command-coverage/v1",
-        before.digest, &records, &input)).ok()?);
+        before.digest, records, &input)).ok()?);
     // An unrepresentable job-owned descriptor must not alter the previous
     // hosted coverage path. It has no job-owned review source in that case.
     let job_source = (|| {
@@ -931,6 +1058,74 @@ mod tests {
     use harw_plan::{Criterion, FilePlanStore, GoalId, PlanAction, PlanId};
     use harw_types::WorkspaceId;
 
+    #[cfg(unix)]
+    struct ReceiptOnlyExecutor;
+    #[cfg(unix)]
+    impl harw_job_runtime::Executor for ReceiptOnlyExecutor {
+        type Identity=();
+        fn start(&self,_:&harw_job_runtime::JobSpec,_:&harw_job_runtime::coordinator::AttemptContext)
+            ->Result<harw_job_runtime::coordinator::StartedAttempt<Self::Identity>,harw_job_runtime::RuntimeError>{
+            Err(harw_job_runtime::RuntimeError::Unsupported{operation:"fixture start",detail:"receipt-only".into()})
+        }
+        fn probe(&self,_:&Self::Identity)
+            ->Result<harw_job_runtime::coordinator::Probe,harw_job_runtime::RuntimeError>{
+            Err(harw_job_runtime::RuntimeError::Unsupported{operation:"fixture probe",detail:"receipt-only".into()})
+        }
+        fn reattach(&self,_:&Self::Identity,_:&harw_job_runtime::coordinator::AttemptContext)
+            ->Result<harw_job_runtime::coordinator::AttemptRun,harw_job_runtime::RuntimeError>{
+            Err(harw_job_runtime::RuntimeError::Unsupported{operation:"fixture reattach",detail:"receipt-only".into()})
+        }
+    }
+
+    // Seed a matched terminal process record/attempt as an explicit fixture.
+    // No executor is called. The real verifier reader must independently
+    // validate the completion binding before the coverage changes.
+    #[cfg(unix)]
+    fn fixture_receipt(job_id:&WorkId,attempt:&AttemptId,workspace:&std::path::Path,code:i32)
+        ->TestResult<(StoredJob,Vec<u8>,ContentDigest)> {
+        use harw_job_runtime::{CoordinatorConfig,Deadline,EnforcementState,ExitOutcome,
+            JobSpec,JobSpecEnvelope,LifecycleEvent,RunnerId,SandboxProfileName,SandboxReport,
+            SandboxRequirement,WorkspacePath,coordinator::AttemptRecord};
+        let runner=RunnerId::new("work-driver-verify").map_err(ctx("runner"))?;
+        let config=CoordinatorConfig::new(runner.clone(),workspace);
+        let at=Timestamp::UNIX_EPOCH;
+        let timeout=SignedDuration::from_secs(60);
+        let spec=JobSpec::command("first").workspace(WorkspacePath::root()).timeout(timeout)
+            .sandbox(SandboxProfileName::WorkspaceBuild).sandbox_requirement(SandboxRequirement::Required)
+            .build().map_err(ctx("spec"))?;
+        let envelope=JobSpecEnvelope::new(spec).map_err(ctx("envelope"))?;
+        let mut job=Job::new(job_id.clone(),JobKind::Custom("process".into()),
+            Budget::unbounded(),config.retry.clone(),at);
+        let mut record=AttemptRecord::<()>::claimed(job_id.clone(),attempt.clone(),runner,1,at)
+            .map_err(ctx("claimed"))?;
+        let exit=ExitOutcome::Exited(code);
+        let (end,outcome)=if code==0 {
+            job.state=harw_job_runtime::JobState::Completed;
+            (LifecycleEvent::Succeed,harw_job_runtime::JobOutcome::Succeeded{
+                result:serde_json::json!({"attempt_id":attempt.to_string(),"exit":exit.to_string()})
+            })
+        }else{
+            job.state=harw_job_runtime::JobState::Failed;
+            record.reason=Some(exit.to_string());
+            (LifecycleEvent::Fail,harw_job_runtime::JobOutcome::Failed{reason:format!("failed: {exit}")})
+        };
+        for event in [LifecycleEvent::Start,LifecycleEvent::Spawned,end]{
+            record.apply(event,at).map_err(ctx("state"))?;
+        }
+        record.started_at=Some(at);
+        record.deadline=Some(Deadline::after(at,timeout).map_err(ctx("deadline"))?);
+        record.exit=Some(exit);
+        record.sandbox=Some(SandboxReport::uniform(EnforcementState::Enforced));
+        let stored=StoredJob {job,scope:config.scope.clone(),input:serde_json::to_value(envelope).map_err(ctx("input"))?,
+            submitted_at:at,not_before:at,lease:None,lease_epoch:1,
+            completion:Some(harw_job_runtime::JobCompletion{completed_at:at,outcome}),
+            cancellation:None,revision:2,trace:None};
+        let commitment=ContentDigest::of(&serde_json::to_vec(&("harw.verifier.completion/v2",
+            &config.workspace_root,"first",&stored,&record.attempt_id,&record.runner_id,record.updated_at,code))
+            .map_err(ctx("fixture commitment"))?);
+        Ok((stored,record.to_bytes().map_err(ctx("attempt"))?,commitment))
+    }
+
     // Restart at the durable boundary. These are stored event fixtures, not a
     // simulated running command. The process owner tests terminal production.
     #[test]
@@ -980,7 +1175,7 @@ mod tests {
                 },
                 frozen_scope: None, tenant: Some(tenant.clone()),
             };
-            let jobs = JobStore::new(home.path());
+            let jobs=Arc::new(JobStore::new(home.path()));
             let work = WorkId::new();
             let now = Timestamp::now();
             let mut job = Job::new(work.clone(), JobKind::Custom(WORK_DRIVER_JOB_KIND.into()),
@@ -1021,11 +1216,24 @@ mod tests {
                 pinned
             } else { source };
             jobs.admit(&ready).map_err(ctx("admit"))?;
-            let claim = jobs.claim(&work, &harw_session_store::ClaimRequest {
-                worker_id: "driver".into(), lease_ttl: SignedDuration::from_secs(60), now: Timestamp::now(),
-            }).map_err(ctx("claim"))?;
-            if let Some(actual) = exit {
-                let child = WorkId::new();
+            let issued=jobs.claim_worker_exact_issued(&ready,&harw_session_store::ClaimRequest{
+                worker_id:"driver".into(),lease_ttl:SignedDuration::from_secs(60),now:Timestamp::now(),
+            },||true).map_err(ctx("claim"))?;
+            let claim=issued.claim_for(&jobs).ok_or(TestError::Missing("issued claim"))?;
+            #[cfg(unix)]
+            let mut receipt=None;
+            if let Some(actual)=exit {
+                let child=WorkId::new();
+                let attempt=harw_job_runtime::coordinator::attempt_id_for(&child,1).map_err(ctx("process attempt"))?;
+                #[cfg(unix)]
+                let completion=if !wrapped {
+                    let canonical=std::fs::canonicalize(&dir).map_err(ctx("workspace"))?;
+                    let (stored,bytes,digest)=fixture_receipt(&child,&attempt,&canonical,actual)?;
+                    receipt=Some((stored,attempt.clone(),bytes));
+                    digest
+                }else{ContentDigest::of(b"test completion")};
+                #[cfg(not(unix))]
+                let completion=ContentDigest::of(b"test completion");
                 let event = Event {
                     version: if wrapped { 2 } else { 1 },
                     task_pin: source.task_commitment(source.obligations.first()
@@ -1033,9 +1241,8 @@ mod tests {
                     goal: source.goal.clone(), plan: source.plan.clone(),
                     obligation: source.obligations.first().ok_or(TestError::Missing("first"))?.clone(),
                     selected: None, round: 1, index: 0,
-                    attempt: harw_job_runtime::coordinator::attempt_id_for(&child, 1)
-                        .map_err(ctx("process attempt"))?,
-                    job: child, actual, completion: ContentDigest::of(b"test completion"),
+                    attempt,
+                    job:child,actual,completion,
                     evidence: ContentDigest::of(b"test exit evidence"), truncated: false,
                 };
                 jobs.append_effective_driver_observation(&claim.token,
@@ -1107,6 +1314,79 @@ mod tests {
                 assert_eq!(prior[0].prior().coverage(),if exit.is_some() {
                     EvidenceCoverage::Unavailable } else { EvidenceCoverage::NoRecords });
                 assert_ne!(coverage.digest(),historical.digest());
+                #[cfg(unix)]
+                {
+                    use harw_job_store::bounded_source::SourceReadBudget;
+                    let root=home.path().join("jobs/verify/records");
+                    let verifier_store=harw_job_store::FsJobRecordStore::create_ambient(&root)
+                        .map_err(ctx("verifier store"))?;
+                    let config=harw_job_runtime::CoordinatorConfig::new(
+                        harw_job_runtime::RunnerId::new("work-driver-verify").map_err(ctx("runner"))?,
+                        sandbox.workspace().canonical_root());
+                    let coordinator=harw_job_runtime::Coordinator::new(verifier_store,ReceiptOnlyExecutor,config)
+                        .map_err(ctx("coordinator"))?;
+                    let runner=harw_plan_bridge::verify_exec::CoordinatorVerifyRunner::new(coordinator.clone());
+                    let verifier=runner.retained_source(home.path(),sandbox.workspace().canonical_root())
+                        .ok_or(TestError::Missing("actual verifier"))?;
+                    let new=|n|SourceReadBudget::new(n).ok_or(TestError::Missing("source budget"));
+                    let mut budget=new(16*1024*1024)?;
+                    let first=bounded_claimed_command_coverage(&jobs,&issued,&live,&goal,&plan,&sandbox,
+                        &verifier,128,&mut budget,||true).ok_or(TestError::Missing("bounded unavailable coverage"))?;
+                    assert_eq!(first.coverage().digest(),coverage.digest());
+                    let cost=first.read_bytes();
+                    let row_len=std::fs::metadata(jobs.root().join("records").join(format!("{work}.json")))
+                        .map_err(ctx("row bytes"))?.len();
+                    assert!(cost>=6*row_len);
+                    assert_eq!(first.total_source_bytes(),cost);
+                    let again=bounded_claimed_command_coverage(&jobs,&issued,&live,&goal,&plan,&sandbox,
+                        &verifier,128,&mut budget,||true).ok_or(TestError::Missing("second bounded coverage"))?;
+                    assert_eq!(again.coverage().digest(),first.coverage().digest());
+                    assert_eq!(again.read_bytes(),cost);
+                    assert_eq!(again.total_source_bytes(),2*cost);
+                    let mut short=new(cost)?;
+                    assert!(bounded_claimed_command_coverage(&jobs,&issued,&live,&goal,&plan,&sandbox,
+                        &verifier,128,&mut short,||true).is_none());
+                    assert!(!short.available());
+                    let mut revoked=new(16*1024*1024)?;
+                    assert!(bounded_claimed_command_coverage(&jobs,&issued,&live,&goal,&plan,&sandbox,
+                        &verifier,128,&mut revoked,||false).is_none());
+                    assert_eq!(revoked.used_bytes(),0);
+                    let foreign=Arc::new(JobStore::new(home.path()));
+                    let mut foreign_budget=new(16*1024*1024)?;
+                    assert!(bounded_claimed_command_coverage(&foreign,&issued,&live,&goal,&plan,&sandbox,
+                        &verifier,128,&mut foreign_budget,||true).is_none());
+                    assert_eq!(foreign_budget.used_bytes(),0);
+
+                    if let Some((stored,attempt,bytes))=receipt {
+                        // Only the independently retained terminal changes
+                        // the observation from unavailable to verified.
+                        let records=coordinator.store().records();
+                        records.create(&stored).map_err(ctx("process row"))?;
+                        records.write_sidecar(harw_job_runtime::coordinator::ATTEMPTS_SIDECAR,
+                            attempt.as_str(),&bytes).map_err(ctx("process attempt"))?;
+                        let record_bytes=std::fs::metadata(root.join("records").join(format!("{}.json",stored.job.id)))
+                            .map_err(ctx("receipt bytes"))?.len();
+                        let mut verified_budget=new(16*1024*1024)?;
+                        let verified=bounded_claimed_command_coverage(&jobs,&issued,&live,&goal,&plan,&sandbox,
+                            &verifier,128,&mut verified_budget,||true)
+                            .ok_or(TestError::Missing("bounded verified receipt"))?;
+                        let current=verified.coverage().input().rows()[0].current();
+                        assert_eq!(current.coverage(),EvidenceCoverage::AllRecordedVerified);
+                        assert_eq!(current.relation(),if exit==Some(expected){EvidenceRelation::Supports}
+                            else{EvidenceRelation::Contradicts});
+                        assert_eq!(verified.read_bytes(),cost+4*(record_bytes+bytes.len() as u64));
+                        assert_ne!(verified.coverage().digest(),first.coverage().digest());
+                        // A damaged receipt is a refused source window,
+                        // not an unavailable record or a partial result.
+                        records.write_sidecar(harw_job_runtime::coordinator::ATTEMPTS_SIDECAR,
+                            attempt.as_str(),b"{}").map_err(ctx("corrupt receipt"))?;
+                        let mut corrupted=new(16*1024*1024)?;
+                        assert!(bounded_claimed_command_coverage(&jobs,&issued,&live,&goal,&plan,&sandbox,
+                            &verifier,128,&mut corrupted,||true).is_none());
+                        assert!(!corrupted.available());
+                    }
+                    assert_eq!(jobs.get(&work).map_err(ctx("current source"))?,live);
+                }
             }
             if wrapped {
                 assert!(claimed.is_none());

@@ -399,3 +399,20 @@ directory replacement retires the coordinator's advice source even if the
 old pathname is restored. The production Linux SandboxVerifier exposes
 only its own borrowed source, not a way to open another coordinator.
 Coverage and policy resource admission are not yet integrated.
+
+### Combined bounded command coverage
+
+`bounded-command-coverage` exercises the distinct `BoundedCommandCoverage`
+type. It uses the actual issued direct JobStore source and a borrowed
+RetainedVerifierSource, sharing one byte budget across three exact
+job/route/journal passes and two retained-receipt passes. The legacy
+unbounded source stays separate; an unavailable/missing receipt is not a
+budget or malformed-source refusal. The typed result records actual read
+bytes and cumulative source bytes, not a caller-declared measurement.
+The fixture uses real stores with explicitly seeded terminal rows and
+attempt records; it does not run commands. It compares unavailable and
+verified support/contradiction, expected nonzero and process outcome,
+actual filesystem byte counts, repeat/exhaustion/revocation/foreign-owner
+and corrupt receipt refusal. The Goal/Plan objects are still supplied by
+the caller; authoritative current source, policy, resource pool, and
+actual WorkDriver model placement must be wired independently.

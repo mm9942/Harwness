@@ -154,6 +154,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_bounded_command_coverage_uses_actual_source_projection_fixture(self):
+        self.assertEqual(command_for("bounded-command-coverage", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-ops", "--lib",
+            "work_driver::observations::tests::successor_keeps_only_committed_expectations_without_a_worker_summary",
+            "--", "--exact",
+        ])
+
     def test_retained_verifier_owner_is_borrowed_from_coordinator(self):
         self.assertEqual(command_for("retained-verifier-owner", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-plan-bridge", "--lib",
