@@ -10,11 +10,11 @@ use harw_job_runtime::{
     LaneStatus, StoredJob,
     lanes::{
         LANE_MEMORY, LANE_WORK_DRIVER,
-        profile::{ProfileAdmission, read_limits_checked, refresh_profile},
+        profile::{ProfileAdmission, ProfilePermit, read_limits_checked, refresh_profile},
     },
 };
 use harw_ops::memory_job::JobMemoryError;
-use harw_session_store::SessionStoreError;
+use harw_session_store::{SessionStoreError, job_store::IssuedWorkerClaim};
 
 use super::*;
 use crate::runtime_jobs::open_job_memory;
@@ -293,6 +293,35 @@ fn wait_for_capacity(
     }
 }
 
+/// In-process custody of the actual issued claim AND the physical profile
+/// reservation. Neither proof may be recreated from a row or a worker name.
+/// This does not grant model authority or remove the runner's live fence.
+struct ActiveProfileClaim {
+    issued: IssuedWorkerClaim,
+    permit: ProfilePermit,
+}
+
+impl ActiveProfileClaim {
+    fn activate(
+        store: &JobStore,
+        seat: ProfileAdmission,
+        issued: IssuedWorkerClaim,
+    ) -> Result<Self, String> {
+        let claim = issued.claim_for(store).ok_or("Original claim store unavailable.")?;
+        let permit = seat.activate(claim).map_err(|error| error.to_string())?;
+        if !permit.matches_activated_claim(claim) {
+            return Err("The activated profile reservation did not match the issued claim.".into());
+        }
+        Ok(Self { issued, permit })
+    }
+
+    fn claim_for(&self, store: &JobStore) -> Option<&JobClaim> {
+        self.issued
+            .claim_for(store)
+            .filter(|claim| self.permit.matches_activated_claim(claim))
+    }
+}
+
 impl WorkerServices {
     pub(super) async fn run_ready_lane(
         &self,
@@ -360,31 +389,97 @@ impl WorkerServices {
                 ) => return Ok(None),
                 Err(error) => return Err(error.to_string()),
             };
-            let claim=issued.claim_for(&store).ok_or("Original claim store unavailable.")?;
-            let permit = seat.activate(claim).map_err(|error| error.to_string())?;
-            Ok(Some((claim.token.clone(), record.input, permit,issued)))
+            let active = ActiveProfileClaim::activate(&store, seat, issued)?;
+            Ok(Some((record.input, active)))
         })
         .await
         .map_err(|_| "Profile lane admission task failed.")??;
         drop(live);
-        let Some((token, input, _permit,issued)) = claimed else {
+        let Some((input, active)) = claimed else {
             return Ok(false);
         };
+        let token = active
+            .claim_for(&self.store)
+            .ok_or("Original active profile claim unavailable.")?
+            .token
+            .clone();
         let runner = DurableJobRunner::new(Arc::clone(&self.store), Arc::clone(&self.executions));
         let services = self.clone();
-        runner
+        let completed = runner
             .run_existing_claim(token, ttl, move |claim, _| {
-                // Preserve the actual publication provenance on this worker
-                // execution, not a reconstruction from run_existing_claim's
-                // revalidated row. No native consumer or model is installed.
-                let (control,future)=services.execution(claim,input,None);
-                (control,async move {
-                    let _issued=issued;
-                    future.await
-                })
+                services.execution(claim, input, None)
             })
-            .await
-            .map_err(|error| error.to_string())?;
+            .await;
+        // Hold both proofs through the runner's durable completion/error,
+        // not just through its execution callback. No model is installed.
+        drop(active);
+        completed.map_err(|error| error.to_string())?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod custody_tests {
+    use super::*;
+    use harw_job_runtime::{Job, JobScope, RetryPolicy};
+    use harw_types::{ApprovalActor, TenantId, WorkspaceId};
+
+    #[test]
+    fn actual_profile_custody_requires_issued_claim_and_exact_store()
+        -> Result<(), Box<dyn std::error::Error>>
+    {
+        let home = tempfile::tempdir()?;
+        let original = Arc::new(JobStore::new(home.path()));
+        let reopened = Arc::new(JobStore::new(home.path()));
+        let now = Timestamp::now();
+        let mut job = Job::new(
+            WorkId::from_str("profile-custody"),
+            JobKind::Custom("work_driver".into()),
+            Budget::unbounded(),
+            RetryPolicy {
+                max_attempts: 1,
+                base_delay: SignedDuration::from_secs(1),
+                factor: 1.0,
+                max_delay: SignedDuration::from_secs(1),
+                jitter: 0.0,
+            },
+            now,
+        );
+        job.mark_ready(now)?;
+        let row = StoredJob {
+            job,
+            scope: JobScope::new(
+                TenantId::from_str("tenant"),
+                WorkspaceId::from_str("workspace"),
+                ApprovalActor::Operator { id: "local".into() },
+            ),
+            input: serde_json::json!({"fixture":true}),
+            submitted_at: now,
+            not_before: now,
+            lease: None,
+            lease_epoch: 0,
+            completion: None,
+            cancellation: None,
+            revision: 0,
+            trace: None,
+        };
+        original.admit(&row)?;
+        let seat = ProfileAdmission::reserve(original.root(), [1, 1], &row, WORKER_ID, |_| Ok(false))?
+            .ok_or_else(|| io::Error::other("missing profile reservation"))?;
+        let request = ClaimRequest {
+            worker_id: WORKER_ID.to_owned(),
+            lease_ttl: SignedDuration::from_secs(60),
+            now: Timestamp::now(),
+        };
+        let issued = original.claim_worker_exact_issued(&row, &request, || true)?;
+        let active = ActiveProfileClaim::activate(&original, seat, issued)?;
+        assert!(active.claim_for(&original).is_some());
+        assert!(active.claim_for(&reopened).is_none());
+        let current = original.get(&row.job.id)?;
+        assert!(!harw_job_runtime::lanes::profile::abandoned_charge(original.root(), &current)?);
+        drop(active);
+        assert!(harw_job_runtime::lanes::profile::abandoned_charge(original.root(), &current)?);
+        assert_eq!(original.get(&row.job.id)?.job.state, JobState::Running);
+        Ok(())
     }
 }

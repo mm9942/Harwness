@@ -59,6 +59,16 @@ LANES = {
         "job_store::tests::checked_direct_driver_admission_refuses_without_publishing_or_reusing_metadata",
         "harw-session-store/src/job_store.rs",
     ),
+    "profile-permit-custody": (
+        "harw-job-runtime", None,
+        "lanes::profile::tests::active_profile_permit_binds_exact_original_claim_without_granting_a_lease",
+        "harw-job-runtime/src/lanes/profile/tests.rs",
+    ),
+    "profile-worker-custody": (
+        "harw-cli", None,
+        "job_worker::profile::custody_tests::actual_profile_custody_requires_issued_claim_and_exact_store",
+        "harw-cli/src/job_worker/profile.rs",
+    ),
     "hosted-enqueue-assembly": (
         "harw-runtime", None,
         "assembly::tests::hosted_enqueue_assembly_requires_exact_profile_owner_and_model_surface",

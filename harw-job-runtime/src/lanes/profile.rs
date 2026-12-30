@@ -21,7 +21,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::{LANE_MEMORY, LANE_NAMES, LANE_WORK_DRIVER, LaneStatus};
-use crate::{JobClaim, JobKind, JobState, MAX_PERMITS, MIN_PERMITS, StoredJob};
+use crate::{JobClaim, JobKind, JobScope, JobState, MAX_PERMITS, MIN_PERMITS, StoredJob};
 
 /// Legacy versions acquire this barrier exclusively until their run ends.
 pub const COMPATIBILITY_LOCK: &str = "durable-job-worker-owner-v1";
@@ -357,14 +357,48 @@ impl Index {
     }
 }
 
+// Only constructed after the reserved charge and original claim have been
+// matched against the actual row and the profile index has been synced.
+// Do not retain, expose or serialize the bearer nonce.
+struct ActivatedClaim {
+    work: WorkId,
+    scope: JobScope,
+    kind: JobKind,
+    holder: String,
+    epoch: u64,
+    token: ContentDigest,
+    acquired_at: Timestamp,
+}
+
 /// A live process reservation. Keep through delivery of the terminal
 /// result. Dropping during interruption does not free a live job lease.
 #[must_use]
 pub struct ProfilePermit {
     _compatibility: RecordLock,
     _presence: RecordLock,
+    activated: Option<ActivatedClaim>,
     // Drop last, after both locks. See paired::Source::drop.
     paired: Option<paired::Source>,
+}
+
+impl ProfilePermit {
+    /// Does this physical reservation correspond to the originally activated
+    /// claim? This is only a custody comparison, never a lease-liveness check
+    /// or proof that a clone of the raw claim was issued by a specific store.
+    #[must_use]
+    pub fn matches_activated_claim(&self, claim: &JobClaim) -> bool {
+        self.activated.as_ref().is_some_and(|active| {
+            active.work == claim.job.id
+                && active.work == claim.lease.work_id
+                && active.scope == claim.scope
+                && active.kind == claim.job.kind
+                && active.holder == claim.lease.holder
+                && active.epoch == claim.lease.epoch
+                && active.token == lease_digest(&claim.lease)
+                && active.acquired_at == claim.lease.acquired_at
+                && claim.lease.token() == claim.token
+        })
+    }
 }
 
 /// Locked pre-claim admission. Drop without claiming on any failed final
@@ -467,6 +501,7 @@ impl ProfileAdmission {
             permit: ProfilePermit {
                 _compatibility: compatibility,
                 _presence: presence,
+                activated: None,
                 paired,
             },
         }))
@@ -477,7 +512,7 @@ impl ProfileAdmission {
     ///
     /// # Errors
     /// Wrong work, worker, lease or fencing epoch.
-    pub fn activate(self, claim: &JobClaim) -> io::Result<ProfilePermit> {
+    pub fn activate(mut self, claim: &JobClaim) -> io::Result<ProfilePermit> {
         if claim.job.id != self.charge.work
             || claim.lease.work_id != self.charge.work
             || claim.lease.holder != self.charge.holder
@@ -493,10 +528,8 @@ impl ProfileAdmission {
             .map_err(io::Error::other)?;
         if !self.charge.matches(&current)?
             || current.scope != claim.scope
-            || current
-                .lease
-                .as_ref()
-                .is_none_or(|lease| !lease.matches_token(&claim.token))
+            || current.job != claim.job
+            || current.lease.as_ref() != Some(&claim.lease)
         {
             return Err(malformed());
         }
@@ -506,8 +539,18 @@ impl ProfileAdmission {
             .iter_mut()
             .find(|c| **c == self.charge)
             .ok_or_else(malformed)?;
-        entry.token = Some(lease_digest(&claim.lease));
+        let token = lease_digest(&claim.lease);
+        entry.token = Some(token);
         index.write(&self.records)?;
+        self.permit.activated = Some(ActivatedClaim {
+            work: claim.job.id.clone(),
+            scope: claim.scope.clone(),
+            kind: claim.job.kind.clone(),
+            holder: claim.lease.holder.clone(),
+            epoch: claim.lease.epoch,
+            token,
+            acquired_at: claim.lease.acquired_at,
+        });
         Ok(self.permit)
     }
 }

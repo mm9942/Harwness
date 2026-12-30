@@ -39,6 +39,16 @@ class ReceiptTest(unittest.TestCase):
             self.assertIn("--offline", command)
             self.assertNotIn("--features", command)
 
+    def test_profile_custody_is_not_a_raw_claim_or_a_reopened_store(self):
+        for lane, package, name in [
+            ("profile-permit-custody", "harw-job-runtime", "lanes::profile::tests::active_profile_permit_binds_exact_original_claim_without_granting_a_lease"),
+            ("profile-worker-custody", "harw-cli", "job_worker::profile::custody_tests::actual_profile_custody_requires_issued_claim_and_exact_store"),
+        ]:
+            self.assertEqual(command_for(lane, True), [
+                "cargo", "test", "--locked", "--offline", "-p", package, "--lib",
+                name, "--", "--exact",
+            ])
+
     def test_hosted_opt_in_assembly_owner_and_surface_fixture(self):
         self.assertEqual(command_for("hosted-enqueue-assembly", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-runtime", "--lib",

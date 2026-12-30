@@ -171,3 +171,21 @@ prove physical profile capacity or install the service in a production
 GatewayCoreFactory. The newly mounted planning services are exposed only
 to the same root model-tool surface; previous ordinary PlanServices are
 unchanged. No new cross-store transaction is claimed.
+
+
+## Actual profile worker custody
+
+The actual profile worker now holds the original store-issued claim and
+the activated physical profile reservation in one private, non-serializable
+owner through durable runner completion (not merely until the callback
+returns). The activated permit compares the original work, scope, kind,
+worker, fencing epoch and nonce commitment; it is not a bearer grant or a
+live lease check. The `profile-permit-custody` lane exercises the real
+profile index, locks and incompatible original claim identities.
+`profile-worker-custody` exercises real JobStore admission, issuance and
+profile activation, rejects a reopened handle to exactly the same directory,
+and checks that dropping physical custody leaves the durable Running lease
+charged for recovery. The existing runner still revalidates the live lease.
+These lanes do not prove a running Gateway owns the same scheduler, do not
+make the startup lease renewal a journal observation, and do not install
+or invoke a model.
