@@ -48,9 +48,19 @@ pub(super) enum Cycle{
     Waiting{trigger:Trigger,nomination:CommandPolicyNomination},
     Retired{trigger:Trigger,refusal:JobOwnedPolicyRefusal},
     Running(Trigger),
+    Finished{trigger:Trigger,outcome:Outcome},
     Closed,
 }
+#[derive(Debug)]
+pub(super) enum Outcome{
+    ConsumerUnavailable,PolicyRefused(JobOwnedPolicyRefusal),ModelFailed,SourceChanged,Stopped,Queued,
+}
 impl Cycle{
+    pub(super) fn finish_run(&mut self,trigger:Trigger,outcome:Outcome){
+        if matches!(self,Self::Running(current) if *current==trigger){
+            *self=Self::Finished{trigger,outcome};
+        }
+    }
     pub(super) fn close(&mut self){*self=Self::Closed;}
     pub(super) fn take_approved(&mut self)->Option<(Trigger,ApprovedCommandPolicy)>{
         let Self::Waiting{trigger,nomination}=self else{return None;};
@@ -113,13 +123,14 @@ impl Pump{
         self.lifetime.stopped.load(Ordering::Acquire)
             || self.task.lock().map_or(true,|task|task.is_some())
     }
-    pub(super) fn start(&self,run:impl FnOnce(Arc<Lifetime>)+Send+'static){
-        let Ok(mut task)=self.task.lock() else{return;};
-        if task.is_some() || self.lifetime.stopped.load(Ordering::Acquire){return;}
+    pub(super) fn start(&self,run:impl FnOnce(Arc<Lifetime>)+Send+'static)->bool{
+        let Ok(mut task)=self.task.lock() else{return false;};
+        if task.is_some() || self.lifetime.stopped.load(Ordering::Acquire){return false;}
         let lifetime=self.lifetime.clone();
         *task=Some(tokio::task::spawn_blocking(move||{
             if !lifetime.stopped.load(Ordering::Acquire){run(lifetime);}
         }));
+        true
     }
     pub(super) fn stop(&self){self.lifetime.stop();}
     pub(super) async fn join(&self){
@@ -142,6 +153,10 @@ mod tests{
         assert!(matches!(cycle,Cycle::Closed));
         assert!(!cycle.begin(trigger));
         assert!(cycle.take_approved().is_none());
+        let mut running=Cycle::Running(trigger);
+        running.finish_run(trigger,Outcome::ConsumerUnavailable);
+        assert!(matches!(running,Cycle::Finished{outcome:Outcome::ConsumerUnavailable,..}));
+        assert!(!running.begin(trigger));
         let lifetime=Arc::new(Lifetime::default());
         let mut count=0;
         lifetime.publish_if_live(||true,||count+=1);
@@ -162,7 +177,7 @@ mod tests{
         });
         entered_rx.await.unwrap();
         assert!(pump.busy_or_stopped());
-        pump.start(|_|panic!("second blocking task must not start"));
+        assert!(!pump.start(|_|panic!("second blocking task must not start")));
         pump.stop();
         pump.join().await;
         assert!(exited.load(Ordering::Acquire));

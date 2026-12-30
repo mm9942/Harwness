@@ -446,6 +446,32 @@ impl Gate {
         }).ok_or(E::Revoked)?
     }
 
+    /// Control-plane currentness at advisory enqueue and receive; a match
+    /// does not reconfirm historical command coverage or authorize effects.
+    /// No new model, unbounded evidence scan, or synthetic source.
+    #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+    fn command_signal_current(&self,selected:&harw_types::job_owned_review::JobOwnedReviewSource)->bool{
+        let Some(parent)=self.goals.parent.as_ref() else{return false;};
+        if self.current().is_err(){return false;}
+        self.visit_job_policy_mount(|_,issued,_,_,live|{
+            let Some(claim)=issued.claim_for(&parent.jobs) else{return false;};
+            if claim.token.work_id!=selected.work || claim.token.epoch!=selected.epoch
+                || claim.token.endpoint_commitment()!=selected.lease_commitment {return false;}
+            let target=self.observation_source().ok().and_then(|source|source.job_owned_policy_target());
+            if !target.is_some_and(|target|target.commitment()==selected.target_commitment
+                && target.goal_revision()==selected.goal_revision && target.plan_revision()==selected.plan_revision){
+                return false;
+            }
+            live() && parent.jobs.check_live_claim_snapshot(&parent.token,|row|
+                row.revision==selected.job_revision && row.scope==parent.scope
+                && row.job.attempts.checked_add(1)==Some(selected.attempt)
+                && parent.jobs.job_owned_review_scope(row).ok()==Some(selected.scope_commitment)
+                && row.job.budget.check(&row.job.usage).is_ok()
+                && !*parent.control.cancellation().borrow()
+            ).unwrap_or(false)
+        }).unwrap_or(false)
+    }
+
     /// Policy preparation may visit the issuer without obtaining raw
     /// verifier data, but cannot prepare it for an absent source owner.
     #[cfg(target_os = "linux")]
@@ -652,31 +678,48 @@ impl VerificationRunner for Verifier<'_> {
             // after consuming an approval.
             let Some((trigger,mut approved))=self.gate.job_policy_cycle.lock().ok()
                 .and_then(|mut cycle|cycle.take_approved()) else{return;};
-            let Some(delivery)=mount.reserve_command_delivery() else{return;};
+            let Some(delivery)=mount.reserve_command_delivery() else{
+                if let Ok(mut cycle)=self.gate.job_policy_cycle.lock(){
+                    cycle.finish_run(trigger,job_policy_cycle::Outcome::ConsumerUnavailable);
+                }
+                return;
+            };
             let gate=Arc::clone(&self.gate);
-            self.pump.start(move|lifetime|{
-                let stopped=lifetime.abort_probe();
-                let max_millis=approved.max_millis();
-                let Ok(encoding)=gate.encode_job_owned_command(&mut approved,max_millis,stopped) else{return;};
-                let selected=&encoding.readback().review().source;
-                // The native source owner already performed the bounded
-                // same-reservation readback. Refuse a subsequently changed
-                // target, even if the historical advisory was valid before.
-                let current=gate.observation_source().ok().and_then(|source|source.job_owned_policy_target());
-                if !current.is_some_and(|target|target.commitment()==selected.target_commitment
-                    && target.goal_revision()==selected.goal_revision && target.plan_revision()==selected.plan_revision){
-                    return;
+            if !self.pump.start(move|lifetime|{
+                use job_policy_cycle::Outcome;
+                let outcome=(||{
+                    let stopped=lifetime.abort_probe();
+                    let max_millis=approved.max_millis();
+                    let encoding=match gate.encode_job_owned_command(&mut approved,max_millis,stopped.clone()){
+                        Ok(encoding)=>encoding,
+                        Err(crate::native_advisory::job_owned_command::CommandPolicyError::Policy(refusal))
+                            =>return Outcome::PolicyRefused(refusal),
+                        Err(crate::native_advisory::job_owned_command::CommandPolicyError::Model(_))
+                            =>return Outcome::ModelFailed,
+                    };
+                    let selected=encoding.readback().review().source.clone();
+                    if !gate.command_signal_current(&selected){return Outcome::SourceChanged;}
+                    let Some(parent)=gate.goals.parent.as_ref() else{return Outcome::SourceChanged;};
+                    let cancellation=parent.control.cancellation();
+                    let Some(mount)=gate.job_policy_review.as_ref() else{return Outcome::SourceChanged;};
+                    let mount_abort=mount.abort_probe();
+                    // The inbox retains a weak reference to this exact
+                    // attempt only. It cannot keep the claim or mount alive.
+                    let weak=Arc::downgrade(&gate);
+                    let envelope=crate::job_worker::job_policy_owner::CommandPolicyDelivery::new(
+                        encoding.into_signal(),move|| !stopped() && weak.upgrade()
+                            .is_some_and(|gate|gate.command_signal_current(&selected)));
+                    if lifetime.publish_if_live(|| !*cancellation.borrow() && cancellation.has_changed().is_ok()
+                        && !mount_abort(),||{let _=delivery.send(envelope);}){Outcome::Queued}
+                    else{Outcome::Stopped}
+                })();
+                tracing::debug!(event=%trigger.event,round=trigger.round,?outcome,"optional command advisory attempt");
+                if let Ok(mut cycle)=gate.job_policy_cycle.lock(){cycle.finish_run(trigger,outcome);}
+            }){
+                if let Ok(mut cycle)=self.gate.job_policy_cycle.lock(){
+                    cycle.finish_run(trigger,job_policy_cycle::Outcome::Stopped);
                 }
-                let Some(parent)=gate.goals.parent.as_ref() else{return;};
-                if gate.current().is_err(){return;}
-                let cancellation=parent.control.cancellation();
-                let Some(mount)=gate.job_policy_review.as_ref() else{return;};
-                let mount_abort=mount.abort_probe();
-                if lifetime.publish_if_live(|| !*cancellation.borrow() && cancellation.has_changed().is_ok()
-                    && !mount_abort(),||{let _=delivery.send(encoding.into_signal());}){
-                    tracing::debug!(event=%trigger.event,round=trigger.round,"optional command advisory queued");
-                }
-            });
+            }
         }
     }
 

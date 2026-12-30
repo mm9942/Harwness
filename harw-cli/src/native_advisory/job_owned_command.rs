@@ -377,14 +377,26 @@ pub(super) mod tests{
         let installed=mounted.command_product().ok_or("mounted product")?;
         assert!(Arc::ptr_eq(installed.pool.product(),product));
         assert_eq!(installed.pool.slots.available_permits(),2);
-        assert!(installed.consumer.is_none());
-        let (sender,receiver)=tokio::sync::mpsc::channel(1);
-        assert!(bootstrap().with_command_consumer(sender.clone()).is_err());
+        assert!(!installed.has_consumer());
+        assert!(bootstrap().with_command_consumer(1,|_|Ok(())).is_err());
         assert!(bootstrap().with_command_product(product.clone(),limits)?
-            .with_command_consumer(sender.clone())?.with_command_consumer(sender.clone()).is_err());
-        drop(receiver);
+            .with_command_consumer(1,|_|Ok(()))?.with_command_consumer(1,|_|Ok(())).is_err());
         assert!(bootstrap().with_command_product(product.clone(),limits)?
-            .with_command_consumer(sender).is_err());
+            .with_command_consumer(33,|_|Ok(())).is_err());
+        // Real mount creates a unique move-only receive endpoint; caller
+        // cannot supply another mount's sender. No inference is performed.
+        let captured=Arc::new(std::sync::Mutex::new(None));
+        let capture=captured.clone();
+        let scoped=bootstrap().with_command_product(product.clone(),limits)?
+            .with_command_consumer(1,move|inbox|{
+                *capture.lock().map_err(|_|"inbox lock")?=Some(inbox);
+                Ok(())
+            })?;
+        let scoped_jobs=Arc::new(JobStore::new(&profile));
+        let scoped_owner=crate::job_worker::job_policy_owner::bind(scoped_jobs.clone(),mount_root,&cwd,scoped)?;
+        let inbox=captured.lock().map_err(|_|"inbox lock")?.take().ok_or("inbox")?;
+        assert!(scoped_owner.command_product().ok_or("mounted product")?.has_consumer());
+        crate::job_worker::job_policy_owner::fixture_check_inbox(&scoped_owner,&scoped_jobs,inbox)?;
         assert!(bootstrap().with_command_product(product.clone(),limits)?
             .with_command_product(product.clone(),limits).is_err());
         assert!(bootstrap().with_command_product(product.clone(),

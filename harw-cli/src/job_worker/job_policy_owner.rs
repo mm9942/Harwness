@@ -34,7 +34,7 @@ pub struct JobPolicyReviewBootstrap {
     #[cfg(feature="native-command-evidence")]
     command_product:Option<(Arc<LinkedAdvice<CommandEvidenceCpu>>,CommandPolicyLimits)>,
     #[cfg(feature="native-command-evidence")]
-    command_consumer:Option<tokio::sync::mpsc::Sender<CommandPolicySignal>>,
+    command_consumer:Option<(usize,Box<dyn FnOnce(CommandPolicyInbox)->Result<(),String>+Send>)>,
     attach: Box<dyn FnOnce(JobPolicyReviews) -> Result<(), String> + Send>,
 }
 impl JobPolicyReviewBootstrap {
@@ -68,13 +68,16 @@ impl JobPolicyReviewBootstrap {
     /// wired bounded receiver cannot nominate or spend for an automatic
     /// encoding. Do not mount a shared/public transport here.
     #[cfg(feature="native-command-evidence")]
-    pub fn with_command_consumer(mut self,consumer:tokio::sync::mpsc::Sender<CommandPolicySignal>)
+    pub fn with_command_consumer(mut self,capacity:usize,
+        attach:impl FnOnce(CommandPolicyInbox)->Result<(),String>+Send+'static)
         ->Result<Self,String>{
         if self.command_product.is_none() || self.command_consumer.is_some()
-            || consumer.is_closed() || consumer.max_capacity()>32 {
+            || !(1..=32).contains(&capacity) {
             return Err(CHANGED.into());
         }
-        self.command_consumer=Some(consumer);
+        // The channel is allocated only when the exact physical mount is
+        // bound. A caller cannot supply or clone another mount's sender.
+        self.command_consumer=Some((capacity,Box::new(attach)));
         Ok(self)
     }
 }
@@ -85,7 +88,70 @@ impl JobPolicyReviewBootstrap {
 pub(crate) struct MountedCommandPolicy{
     pub(crate) pool:Arc<CommandPolicyPool>,
     pub(crate) limits:CommandPolicyLimits,
-    pub(crate) consumer:Option<tokio::sync::mpsc::Sender<CommandPolicySignal>>,
+    consumer:Option<tokio::sync::mpsc::Sender<CommandPolicyDelivery>>,
+}
+
+/// One immutable advisory plus a private weak claim/target fence supplied
+/// only by the actual Gate. The receiver cannot pull arbitrary job inputs.
+#[cfg(feature="native-command-evidence")]
+pub(super) struct CommandPolicyDelivery{
+    signal:CommandPolicySignal,
+    current:Box<dyn Fn()->bool+Send+Sync>,
+}
+#[cfg(feature="native-command-evidence")]
+impl CommandPolicyDelivery{
+    pub(super) fn new(signal:CommandPolicySignal,current:impl Fn()->bool+Send+Sync+'static)->Self{
+        Self{signal,current:Box::new(current)}
+    }
+}
+
+/// Move-only receive endpoint, allocated at the physical mount and never
+/// exposed to tools, agents or a generic transport. A trusted local consumer
+/// must use a blocking host lane; access is scoped to the current original
+/// claim and target. The output is advisory, not a permission or proof
+/// that the historical journal coverage is still the newest evidence.
+#[cfg(feature="native-command-evidence")]
+pub struct CommandPolicyInbox{
+    owner:Weak<Review>,
+    receiver:tokio::sync::mpsc::Receiver<CommandPolicyDelivery>,
+}
+#[cfg(feature="native-command-evidence")]
+impl CommandPolicyInbox{
+    pub fn try_visit(&mut self,visit:impl for<'a> FnOnce(&'a CommandPolicySignal))
+        ->Result<bool,JobOwnedPolicyRefusal>{
+        use tokio::sync::mpsc::error::TryRecvError;
+        let owner=self.owner.upgrade().ok_or(JobOwnedPolicyRefusal::Revoked)?;
+        if !owner.running(){return Err(JobOwnedPolicyRefusal::Revoked);}
+        let delivery=match self.receiver.try_recv(){
+            Ok(delivery)=>delivery,
+            Err(TryRecvError::Empty)=>return Ok(false),
+            Err(TryRecvError::Disconnected)=>return Err(JobOwnedPolicyRefusal::Revoked),
+        };
+        // Refused stale signals are consumed and dropped, never rebound to
+        // another job, revision or receiver. No waiting and no source scan
+        // on the inference thread; only the ordinary control-plane fence.
+        if !(delivery.current)() || !owner.running(){return Err(JobOwnedPolicyRefusal::ClaimChanged);}
+        visit(&delivery.signal);
+        if !(delivery.current)() || !owner.running(){return Err(JobOwnedPolicyRefusal::ClaimChanged);}
+        Ok(true)
+    }
+}
+
+#[cfg(all(test,feature="native-command-evidence"))]
+impl MountedCommandPolicy{
+    pub(crate) fn has_consumer(&self)->bool{self.consumer.is_some()}
+}
+
+#[cfg(all(test,feature="native-command-evidence"))]
+pub(crate) fn fixture_check_inbox(owner:&Review,jobs:&Arc<JobStore>,mut inbox:CommandPolicyInbox)
+    ->Result<(),Box<dyn std::error::Error>>{
+    assert!(inbox.try_visit(|_|panic!("unstarted mount")).is_err());
+    let (shutdown,watch)=tokio::sync::watch::channel(false);
+    assert!(owner.start(jobs,watch));
+    assert!(!inbox.try_visit(|_|panic!("empty inbox"))?);
+    shutdown.send(true)?;
+    assert!(inbox.try_visit(|_|panic!("retired mount")).is_err());
+    Ok(())
 }
 
 /// A weak, scope-bound local operator inbox. It cannot publish a request,
@@ -149,9 +215,17 @@ pub(crate) fn bind(
     }
     let broker = JobOwnedPolicyBroker::new(&store, bootstrap.capacity).ok_or(CHANGED)?;
     #[cfg(feature="native-command-evidence")]
+    let (consumer,inbox)=match bootstrap.command_consumer{
+        Some((capacity,attach))=>{
+            let (send,receive)=tokio::sync::mpsc::channel(capacity);
+            (Some(send),Some((receive,attach)))
+        }
+        None=>(None,None),
+    };
+    #[cfg(feature="native-command-evidence")]
     let command_product=bootstrap.command_product.map(|(product,limits)|
         CommandPolicyPool::new(&product).filter(|_|limits.valid())
-            .map(|pool|MountedCommandPolicy{pool,limits,consumer:bootstrap.command_consumer}).ok_or(CHANGED)).transpose()?;
+            .map(|pool|MountedCommandPolicy{pool,limits,consumer}).ok_or(CHANGED)).transpose()?;
     let owner = Arc::new(Review {
         host: bootstrap.host, store, broker, home: home.to_owned(), profile, jobs, workspace_root,
         tenant: spec.workspace().tenant().clone(), workspace: spec.workspace().workspace().clone(),
@@ -160,6 +234,10 @@ pub(crate) fn bind(
         command_product,
     });
     (bootstrap.attach)(JobPolicyReviews(Arc::downgrade(&owner)))?;
+    #[cfg(feature="native-command-evidence")]
+    if let Some((receiver,attach))=inbox{
+        attach(CommandPolicyInbox{owner:Arc::downgrade(&owner),receiver})?;
+    }
     Ok(owner)
 }
 
@@ -182,7 +260,7 @@ impl ReviewClaim {
     }
 
     #[cfg(feature="native-command-evidence")]
-    pub(super) fn reserve_command_delivery(&self)->Option<tokio::sync::mpsc::OwnedPermit<CommandPolicySignal>>{
+    pub(super) fn reserve_command_delivery(&self)->Option<tokio::sync::mpsc::OwnedPermit<CommandPolicyDelivery>>{
         let owner=self.owner.upgrade()?;
         if !owner.live_without_io(){return None;}
         owner.command_product()?.consumer.as_ref()?.clone().try_reserve_owned().ok()

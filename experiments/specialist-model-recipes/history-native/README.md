@@ -747,3 +747,16 @@ The receiver must independently check whether its historical revision is
 still relevant. A receiver disappearing during computation can lose an
 advisory; it never creates another attempt. The Rust fixture is pending
 execution; Python tests cover only the verification runner contract.
+
+### Scope-owned command inbox
+
+The physical Review mount now allocates its own bounded channel. A trusted
+composition callback receives one move-only inbox, never a sender. It cannot
+bind a sender from another workspace or mount. Signals contain only a typed
+advisory and a weak original Gate fence. The blocking receiver visits an
+advisory only while mount, original attempt, lease digest, exact row and
+Goal/Plan target remain current; stale queued data is dropped. This is not
+a fresh evidence scan or a model decision. An unavailable channel, changed
+source, policy refusal, model failure, stop and queued outcome are distinct
+ephemeral attempt states. Queued is not proof of receipt or useful cognition.
+The actual consumer architecture still must be selected by trusted composition.
