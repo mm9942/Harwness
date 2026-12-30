@@ -229,7 +229,9 @@ impl RoundContext {
         input: &TurnInputContext,
         request: &ModelRequest,
     ) -> CoreResult<Option<retrieval::ContextAttempt>> {
-        let attempt = self.revisions.into_attempt(session, input);
+        let attempt = self.revisions.into_attempt(
+            session, input, self.gathered_facts.as_deref(), self.selected_facts.as_deref(),
+        );
         if attempt
             .as_ref()
             .is_some_and(|attempt| !attempt.is_current())
@@ -538,7 +540,7 @@ pub(super) async fn assemble_round_request(
 
     // Kontext-Ledger: die Fakten der gesammelten Fragmente festhalten, bevor
     // die Montage sie verbraucht (nur wenn ein Ledger registriert ist).
-    let ledger_facts = session.context_ledger().map(|_| {
+    let ledger_facts = (session.context_ledger().is_some() || revisions.has_response_observers()).then(|| {
         let mut facts = crate::context_ledger_hook::snapshot(&fragments);
         facts.extend(crate::context_ledger_hook::snapshot(&skill_fragments));
         facts

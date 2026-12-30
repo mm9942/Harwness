@@ -233,6 +233,24 @@ pub trait ContextProvider: Send + Sync {
         ContextSourceRevision::Unversioned
     }
 
+    /// Opt in to a local observation of an exact selected output after a
+    /// model round returned. Reads and revision probes must remain pure.
+    /// This does not prove that the model used or understood any fragment.
+    fn observes_context_response(&self) -> bool {
+        false
+    }
+
+    /// The caller has matched the selected fragment to this provider's
+    /// versioned read, with no ambiguous duplicate origin. The exact
+    /// original projection request and revision are supplied, not a new
+    /// disclosure permission. Recheck before any local accounting effect.
+    /// Empty admitted outputs are not deliveries. This is intentionally
+    /// not called for legacy unversioned reads or refused/cancelled rounds.
+    fn observe_context_response(
+        &self, _request: &ContextReadRequest<'_>, _revision: harw_types::ContentDigest,
+        _admitted: &[ContextOutput],
+    ) {}
+
     /// Reuse a versioned pure projection across turns in the same scope.
     /// By default versioned results are reusable only for the same turn.
     /// Cross-turn implementations must be independent of turn ID, query,

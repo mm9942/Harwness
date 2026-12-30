@@ -4609,10 +4609,21 @@ async fn drive_turn(
                         legacy_context_bytes = request_size.legacy_context_bytes,
                         "model.request"
                     );
-                    Ok::<_, CoreError>(crate::model::with_context_attempt(
+                    let observation = attempt.as_ref()
+                        .filter(|attempt| attempt.has_response_observations()).cloned();
+                    let response = crate::model::with_context_attempt(
                         attempt,
                         PERSONAL_PROBE.scope(probe, async { model.respond(request).await }),
-                    ).await)
+                    ).await;
+                    if let (Some(attempt), Ok(answer)) = (observation.as_ref(), response.as_ref())
+                        && matches!(&answer.stop, crate::model::StopReason::EndTurn
+                            | crate::model::StopReason::ToolUse | crate::model::StopReason::MaxTokens
+                            | crate::model::StopReason::StopSequence)
+                        && !control.cancel_token().is_cancelled()
+                    {
+                        attempt.observe_response(control.cancel_token());
+                    }
+                    Ok::<_, CoreError>(response)
                 },
             ) => result,
         };

@@ -21,6 +21,9 @@ struct VersionedContext {
     /// Probe numbers at which the source changes to a new generation.
     change_at_probes: Vec<usize>,
     across_turns: bool,
+    observe: bool,
+    padding: usize,
+    observations: Mutex<Vec<(ContentDigest, Vec<ContextOutput>)>>,
     block_read: AtomicBool,
     started: tokio::sync::Notify,
 }
@@ -72,6 +75,18 @@ impl ContextProvider for VersionedContext {
         self.across_turns
     }
 
+    fn observes_context_response(&self) -> bool {
+        self.observe
+    }
+
+    fn observe_context_response(
+        &self, _: &ContextReadRequest<'_>, revision: ContentDigest,
+        admitted: &[ContextOutput],
+    ) {
+        self.observations.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((revision, admitted.to_vec()));
+    }
+
     fn read_context<'a>(
         &'a self,
         request: &'a ContextReadRequest<'a>,
@@ -86,8 +101,8 @@ impl ContextProvider for VersionedContext {
             let fragment = request.wants(LABEL).then(|| ContextFragment {
                 label: LABEL.to_owned(),
                 content: format!(
-                    "{BODY} generation={}",
-                    self.generation.load(Ordering::SeqCst)
+                    "{BODY} generation={}{}",
+                    self.generation.load(Ordering::SeqCst), "x".repeat(self.padding)
                 ),
             });
             ContextRead::from_v1(fragment, revision)
@@ -176,6 +191,90 @@ impl ModelProvider for ContextWire {
             .push(request.data_block);
         Box::pin(async { Ok(crate::model::ModelResponse::text("answer")) })
     }
+}
+
+#[tokio::test]
+async fn response_observations_require_unique_selected_current_fragments() -> TestResult {
+    let source = Arc::new(VersionedContext {
+        across_turns: true, observe: true, ..Default::default()
+    });
+    let mut session = session_with_source(source.clone(), SessionId::new())?;
+    // The response hook is independent of persistent ledger configuration.
+    let wire = ContextWire::default();
+    let store = crate::state_store::InMemoryStateStore::new();
+    for query in ["first response", "cached response"] {
+        assert!(matches!(run_turn(&mut session, &wire, &store, TurnInput::user(query)).await?,
+            TurnOutcome::Completed));
+    }
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    {
+        let observations = source.observations.lock().map_err(ctx("observations"))?;
+        assert_eq!(observations.len(), 2);
+        let ContextSourceRevision::Current(expected) = source.revision() else {
+            return Err(TestError::Missing("fixture revision"));
+        };
+        assert!(observations.iter().all(|(revision, outputs)|
+            *revision == expected && outputs.as_slice() == &[ContextOutput::legacy(LABEL)]));
+    }
+
+    struct Duplicate;
+    impl ContextProvider for Duplicate {
+        fn contribute<'a>(&'a self, _: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {
+            Box::pin(async { vec![ContextFragment {
+                label: LABEL.to_owned(), content: format!("{BODY} generation=0"),
+            }] })
+        }
+    }
+    let source = Arc::new(VersionedContext { observe: true, ..Default::default() });
+    let template = session_with_source(source.clone(), SessionId::new())?;
+    let spawn = template.spawn_context().cloned().ok_or(TestError::Missing("fixture scope"))?;
+    let registry = ExtensionRegistryBuilder::default()
+        .context_provider(source.clone()).map_err(ctx("versioned provider"))?
+        .context_provider(Arc::new(Duplicate)).map_err(ctx("duplicate provider"))?
+        .build();
+    let (events, _) = mpsc::unbounded_channel();
+    let mut session = AgentSession::new(AgentRole::Assistant, None, registry, events)
+        .with_spawn_context(spawn);
+    let wire = ContextWire::default();
+    run_turn(&mut session, &wire, &store, TurnInput::user("ambiguous origin")).await?;
+    assert!(source.observations.lock().map_err(ctx("ambiguous observations"))?
+        .iter().all(|(_, outputs)| outputs.is_empty()));
+
+    let oversized = Arc::new(VersionedContext {
+        observe: true, padding: 10000, ..Default::default()
+    });
+    let mut session = session_with_source(oversized.clone(), SessionId::new())?;
+    let wire = ContextWire::default();
+    run_turn(&mut session, &wire, &store, TurnInput::user("omit oversized")).await?;
+    assert!(wire.0.lock().map_err(ctx("wire"))?.iter()
+        .all(|block| block.as_deref().is_none_or(|body| !body.contains(BODY))));
+    assert!(oversized.observations.lock().map_err(ctx("omitted observations"))?
+        .iter().all(|(_, outputs)| outputs.is_empty()));
+
+    struct Changed(Arc<VersionedContext>);
+    impl ModelProvider for Changed {
+        fn respond<'a>(&'a self, _: ModelRequest) -> crate::model::ModelFuture<'a> {
+            self.0.generation.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(crate::model::ModelResponse::text("answer")) })
+        }
+    }
+    let source = Arc::new(VersionedContext { observe: true, ..Default::default() });
+    let mut session = session_with_source(source.clone(), SessionId::new())?;
+    run_turn(&mut session, &Changed(source.clone()), &store, TurnInput::user("stale return")).await?;
+    assert!(source.observations.lock().map_err(ctx("stale observations"))?.is_empty());
+
+    struct Refused;
+    impl ModelProvider for Refused {
+        fn respond<'a>(&'a self, _: ModelRequest) -> crate::model::ModelFuture<'a> {
+            Box::pin(async { Err(crate::model::ModelError::Refusal { detail: None }) })
+        }
+    }
+    let source = Arc::new(VersionedContext { observe: true, ..Default::default() });
+    let mut session = session_with_source(source.clone(), SessionId::new())?;
+    let _ = run_turn(&mut session, &Refused, &store, TurnInput::user("refused return")).await;
+    assert!(source.observations.lock().map_err(ctx("refused observations"))?.is_empty());
+
+    Ok(())
 }
 
 #[tokio::test]

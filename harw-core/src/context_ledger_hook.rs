@@ -30,7 +30,7 @@ pub(crate) struct FragmentFacts {
 impl FragmentFacts {
     /// Compare source and content identity, not cost (the assembler may raise
     /// it to a rendered-size floor). Digests are used only in-memory.
-    fn same_identity(&self, other: &Self) -> bool {
+    pub(crate) fn same_identity(&self, other: &Self) -> bool {
         self.label == other.label
             && self.section == other.section
             && self.provider == other.provider

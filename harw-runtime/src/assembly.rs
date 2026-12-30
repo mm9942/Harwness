@@ -7725,9 +7725,8 @@ impl ContextProvider for MemoryFactsContextProvider {
     }
 
     /// Liest die Quellen live und ohne Nutzungsverbuchung. Die Auswahl hängt
-    /// vom Nutzertext ab und jede Lieferung wird je Turn verbucht; deshalb
-    /// bleibt es bei der Vorgabe, Ergebnisse nur im selben Turn
-    /// wiederzuverwenden.
+    /// vom Nutzertext ab; Ergebnisse bleiben auf denselben Turn begrenzt.
+    /// Erst eine exakt zugeordnete Modellantwort verbucht die Lieferung.
     fn context_revision(&self, request: &ContextReadRequest<'_>) -> ContextSourceRevision {
         self.project_request(request).revision()
     }
@@ -7739,9 +7738,30 @@ impl ContextProvider for MemoryFactsContextProvider {
         Box::pin(async move {
             let projection = self.project_request(request);
             let revision = projection.revision();
-            self.record_delivery(request.input.session_id.as_str(), projection.delivered);
             ContextRead::from_v1(projection.fragments, revision)
         })
+    }
+
+    fn observes_context_response(&self) -> bool {
+        true
+    }
+
+    fn observe_context_response(
+        &self, request: &ContextReadRequest<'_>, revision: ContentDigest,
+        admitted: &[ContextOutput],
+    ) {
+        // Rebuild using the original query and output set. A changed fact,
+        // source or policy cannot receive credit for the prior projection.
+        let projection = self.project_request(request);
+        if projection.revision() != ContextSourceRevision::Current(revision) {
+            return;
+        }
+        if admitted.contains(&ContextOutput::legacy("memory.facts.preferences")) {
+            self.record_delivery(request.input.session_id.as_str(), projection.delivered);
+        } else {
+            // A selected file-index fragment is not a delivered fact.
+            self.record_delivery(request.input.session_id.as_str(), Some(Vec::new()));
+        }
     }
 
     /// Eigener Namensraum der Gedächtnis-Fragmente.
@@ -16174,7 +16194,14 @@ requires = ["fs.read"]"#,
                 .iter()
                 .any(|fragment| fragment.body.contains("Quartz is preferred"))
         );
-        assert!(store.usage("quartz-policy").is_some());
+        assert!(store.usage("quartz-policy").is_none());
+        let ContextSourceRevision::Current(revision) = provider.context_revision(&request) else {
+            return Err(TestError::Missing("memory revision"));
+        };
+        provider.observe_context_response(&request, revision, &files);
+        assert!(store.usage("quartz-policy").is_none());
+        provider.observe_context_response(&request, revision, &facts);
+        assert_eq!(store.usage("quartz-policy").map(|(count, _)| count), Some(1));
         Ok(())
     }
 
@@ -16210,6 +16237,12 @@ requires = ["fs.read"]"#,
         let read = ready(provider.read_context(&request))?;
         assert_eq!(read.revision, probed);
         assert_eq!(read.fragments.len(), 1);
+        assert!(global.usage("globale-regel").is_none());
+        let ContextSourceRevision::Current(revision) = probed else {
+            return Err(TestError::Missing("memory revision"));
+        };
+        let facts = [ContextOutput::legacy("memory.facts.preferences")];
+        provider.observe_context_response(&request, revision, &facts);
         assert_eq!(
             global.usage("globale-regel").map(|(count, _)| count),
             Some(1)
@@ -16229,6 +16262,8 @@ requires = ["fs.read"]"#,
         let changed = provider.context_revision(&request);
         assert!(matches!(changed, ContextSourceRevision::Current(_)));
         assert_ne!(changed, probed);
+        provider.observe_context_response(&request, revision, &facts);
+        assert_eq!(global.usage("globale-regel").map(|(count, _)| count), Some(1));
 
         index
             .upsert(harw_memory::file_index::extract_file_knowledge(
