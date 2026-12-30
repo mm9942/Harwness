@@ -18,6 +18,8 @@ use harw_native_model_bridge::diary_density_cpu::{self,DiaryDensityCpu};
 use harw_native_model_bridge::workbench_density_cpu::{self,WorkbenchDensityCpu};
 #[cfg(all(unix,feature="native-local-workbench-density"))]
 pub mod workbench_density_owner;
+#[cfg(all(unix,feature="native-local-memory-features",feature="native-local-workbench-density"))]
+pub mod accepted_density_workers;
 #[cfg(all(unix,feature="native-local-diary-density"))]
 pub mod diary_density_owner;
 #[cfg(feature="native-local-dream-feedback")]
@@ -208,7 +210,7 @@ pub mod local_memory_owner {
         pub encoded:Vec<EncodedLocalMemory>,
     }
     impl AcceptedLocalMemoryBatch {
-        /// Consumes the owned ticket. These anonymous embeddings are local
+        /// Consumes this lane's custody of the shared ticket. Anonymous embeddings are local
         /// observations, not evidence truth or authority to persist/learn.
         /// Empty is a completed empty accepted selection, distinct from
         /// an unavailable or stale event. All rows must still match.
