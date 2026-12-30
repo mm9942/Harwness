@@ -335,10 +335,12 @@ impl KnowledgeStore {
         let mut frontmatter = artifact.frontmatter.clone();
         frontmatter.set_origin(&self.origin_for_write(path, artifact.kind));
         let rendered = render_frontmatter(&frontmatter, &artifact.body)?;
-        // A diary can carry explicitly granted or self-only material even
-        // inside a shared knowledge store. New canonical files must not
-        // inherit permissive creation bits from the process umask.
-        write_atomic_with_mode(path, &rendered, artifact.kind == ArtifactKind::DiaryEntry)
+        // Diary and Workbench surfaces can carry explicitly granted or
+        // self-only material even inside a shared knowledge store. New
+        // canonical files must not inherit permissive creation bits.
+        let private=matches!(artifact.kind,ArtifactKind::DiaryEntry
+            |ArtifactKind::WorkbenchNote|ArtifactKind::WorkbenchHypothesis);
+        write_atomic_with_mode(path, &rendered, private)
     }
 
     /// The label a write to `path` may carry.
