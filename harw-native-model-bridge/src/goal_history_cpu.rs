@@ -17,6 +17,16 @@ pub struct GoalHistoryInput {
     coverage:[u16;3],current_status:u8,current_counts:[u16;8],actions:[u16;9],edges:[u16;36],
 }
 impl GoalHistoryInput {
+    /// The optional host link consumes an actual verified store projection.
+    /// No source commitment, goal identity, text or authority enters the
+    /// model request. The live owner must still revalidate before use.
+    #[cfg(all(unix,feature="local-goal-history-source"))]
+    pub fn from_observation(observation:&harw_plan::goal_history_density::GoalHistoryObservation)->Option<Self> {
+        let f=observation.features();
+        Self::new([f.committed_rows,f.skipped_revision_slots,f.skipped_with_journal_record],
+            f.current_status,f.current_counts,f.recorded_actions,f.status_edges)
+    }
+
     /// Coverage = committed rows, skipped revision slots, skipped slots
     /// with a journal row. Edges include same-state committed events. A
     /// missing or unverified history cannot be represented as zero rows.

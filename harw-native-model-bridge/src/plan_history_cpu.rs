@@ -34,6 +34,23 @@ pub struct PlanHistoryInput {
     inherited:u16,introduced:u16,dependencies:u16,evidence:u16,
 }
 impl PlanHistoryInput {
+    #[cfg(all(unix,feature="local-plan-history-source"))]
+    pub fn from_observation(observation:&harw_plan::plan_history_density::PlanHistoryObservation)->Option<Self> {
+        use harw_plan::plan_history_density::PlanHistoryBand;
+        let f=observation.features();
+        let band=|b:&PlanHistoryBand|PlanHistoryBandInput::new(b.rows,b.recorded_actions,b.status_changes,b.introduced_nodes);
+        let current=band(&f.current_epoch)?;
+        let prior=if f.prior_epoch_count==0 {
+            // An absent epoch isn't a request to execute a biased zero
+            // layer; contradictory nonempty prior coverage is refused.
+            if f.prior_epochs!=PlanHistoryBand::default() {return None;}
+            None
+        } else {Some(band(&f.prior_epochs)?)};
+        Self::new(current,prior,f.prior_epoch_count,f.committed_transactions,f.recorded_progress_receipts,
+            f.approval_confirmed,f.bound_goal_present,f.current_statuses,f.inherited_nodes,
+            f.introduced_current_nodes,f.current_dependencies,f.current_evidence_references)
+    }
+
     /// Epoch bands come from the same exact committed WAL. Prior is
     /// optional only when no preceding strategy epoch exists, not when
     /// history was denied, truncated or unavailable.

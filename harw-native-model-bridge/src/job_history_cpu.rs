@@ -46,6 +46,23 @@ pub struct JobHistoryInput {
     disagreement:bool,lease:bool,failed:u32,terminal_relation:Option<bool>,
 }
 impl JobHistoryInput {
+    #[cfg(all(unix,feature="local-job-history-source"))]
+    pub fn from_observation(observation:&harw_job_runtime::coordinator::attempt_history::JobHistoryObservation)->Option<Self> {
+        use harw_job_runtime::coordinator::attempt_history::AttemptHistoryBand;
+        let f=observation.features();
+        let band=|b:&AttemptHistoryBand|->Option<Option<JobHistoryBandInput>> {
+            if b.observed==0 {
+                return (b==&AttemptHistoryBand::default()).then_some(None);
+            }
+            Some(Some(JobHistoryBandInput::new(b.observed,b.recorded_states,b.recorded_events,
+                b.exit_observations,b.cancellation_observations,[b.spawn_recorded,b.start_timestamp_present,
+                    b.sandbox_report_present,b.recovery_recorded])?))
+        };
+        Self::new(band(&f.at_fence)?,band(&f.before_fence)?,f.attempt_directory_present,f.possible_slots,
+            f.unobserved_slots,f.epochs_with_observations,f.governance_state,f.recorded_completion,
+            f.completion_state_disagrees,f.lease_present,f.recorded_failed_attempts,f.terminal_record_agrees)
+    }
+
     pub fn new(at_fence:Option<JobHistoryBandInput>,before_fence:Option<JobHistoryBandInput>,
         directory:bool,possible:u16,unobserved:u16,epochs:u16,state:u8,completion:Option<u8>,
         disagreement:bool,lease:bool,failed:u32,terminal_relation:Option<bool>)->Option<Self> {
