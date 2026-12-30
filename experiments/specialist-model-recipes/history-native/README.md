@@ -45,7 +45,14 @@ reopen. `approved-work-source` checks actual selected Goal/Plan stores under
 an issued claim and the pre-claim Ready watch; late pins, missing/forged
 journal prefixes, unrelated claims and foreign store receipts are refused.
 The turn-arbitration and core-resume fixtures include the live-borrow
-retirement boundary. None of these receipts asserts that the detached
+retirement boundary. `workdriver-resume-actual` instead uses the registered
+WorkDriver operation, ModelToolProvider, real persistent Goal/Plan stores,
+Core durable approval parking/resume, approval witness and exact transcript.
+It checks that only the valid witnessed enqueue yields a live ApprovedWork
+observation of the real Ready job, while an unattested response and a stale
+Goal revision do not. This is a trusted isolated fixture with a scripted
+model, not a production CoreTurnDriver, scheduler claim or native inference.
+None of these receipts asserts that the detached
 WorkDriver has an in-process live originating UIA turn. The wrapper does
 not compile until explicitly invoked and never uploads logs or starts training.
 

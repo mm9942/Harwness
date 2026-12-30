@@ -54,6 +54,11 @@ LANES = {
         "work_driver::approved_work::tests::continuation_requires_a_live_first_pin_and_the_complete_original_journal",
         "harw-ops/src/work_driver/approved_work.rs",
     ),
+    "workdriver-resume-actual": (
+        "harw-runtime", None,
+        "actual_workdriver_enqueue_reaches_original_durable_resume_visitor",
+        "harw-runtime/tests/hosted_work_resume.rs",
+    ),
     "core-resume": (
         "harw-core", None,
         "turn_loop::work_turn::tests::actual_core_resume_visits_only_after_persisted_success_and_human_witness",
@@ -84,7 +89,8 @@ def command_for(lane: str, offline: bool) -> list[str]:
     command = ["cargo", "test", "--locked"]
     if offline:
         command.append("--offline")
-    command += ["-p", package, "--lib"]
+    command += ["-p", package]
+    command += ["--test", "hosted_work_resume"] if lane == "workdriver-resume-actual" else ["--lib"]
     if features:
         command += ["--features", features]
     command += [test, "--", "--exact"]
@@ -147,7 +153,8 @@ def prepare_environment(checkout: str, expected_head: str, fixture: str,
     if sys.platform != "linux" and lane == "job-owner":
         return blocked("linux_runner_required")
     if sys.platform not in ("linux", "darwin") and lane in (
-            "goal-source-cpu", "plan-source-cpu", "plan-source-cancel", "goal-plan-link", "approved-work-source"):
+            "goal-source-cpu", "plan-source-cpu", "plan-source-cancel", "goal-plan-link",
+            "approved-work-source", "workdriver-resume-actual"):
         return blocked("linux_or_macos_runner_required")
     if shutil.which("cargo") is None or shutil.which("rustc") is None:
         return blocked("rust_toolchain_unavailable")

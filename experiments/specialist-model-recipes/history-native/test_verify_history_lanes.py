@@ -38,6 +38,14 @@ class ReceiptTest(unittest.TestCase):
             self.assertIn("--offline", command)
             self.assertNotIn("--features", command)
 
+    def test_actual_operation_resume_uses_integration_test_target(self):
+        self.assertEqual(command_for("workdriver-resume-actual", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-runtime",
+            "--test", "hosted_work_resume",
+            "actual_workdriver_enqueue_reaches_original_durable_resume_visitor",
+            "--", "--exact",
+        ])
+
     def test_other_module_same_basename_is_not_proof(self):
         ev = self.evidence(["running 1 test", "test unrelated::tests::fixture ... ok",
             "test result: ok. 1 passed; 0 failed; 0 ignored;"])
