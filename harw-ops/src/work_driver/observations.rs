@@ -1183,6 +1183,11 @@ impl<F:FnMut()->bool> StoreBoundCommandReview<'_,'_,F>{
     pub fn coverage(&self)->&BoundedCommandCoverage{&self.initial.command}
     pub fn source_read_bytes(&self)->u64{self.initial.read_bytes}
     pub fn review(&self)->&harw_types::job_owned_review::JobOwnedReview{&self.review}
+    /// The native owner checks exact allocation before loading any model;
+    /// final readback checks the same stamp again after cleanup.
+    pub fn is_selected_by(&self,reservation:&harw_session_store::job_store::job_owned_policy::BoundedJobOwnedPolicyReservation<'_>)->bool{
+        reservation.owns_stamp(&self.stamp)
+    }
     pub fn finish(mut self,
         reservation:&mut harw_session_store::job_store::job_owned_policy::BoundedJobOwnedPolicyReservation<'_>,
     )->Result<RecheckedStoreBoundCommandReview,harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal>{
@@ -1697,8 +1702,12 @@ mod tests {
                             let mut reservation=approved.reserve_bounded(&jobs,10_000).map_err(ctx("bounded policy"))?;
                             if let Some(goals)=persistent_goals.as_ref(){
                                 use harw_plan::{GoalAction,GoalStore};
+                                assert!(reservation.abort_probe().is_none());
                                 let review=prepare_store_bound_command_review(&mut reservation,&jobs,&issued,goals,&plans,
                                     goal.revision,&sandbox,&verifier,||true).map_err(ctx("store-bound policy"))?;
+                                assert!(review.is_selected_by(&reservation));
+                                let abort=reservation.abort_probe().ok_or(TestError::Missing("abort probe"))?;
+                                assert!(!abort());
                                 assert_ne!(review.review().source.coverage_digest,subject.coverage_digest);
                                 assert_eq!(review.review().source.target_commitment,subject.target_commitment);
                                 assert_eq!(review.coverage().coverage().digest(),verified.coverage().digest());
@@ -1712,6 +1721,7 @@ mod tests {
                                     }
                                     assert!(review.finish(&mut reservation).is_err());
                                     assert!(!reservation.live());
+                                    assert!(abort());
                                     if mode==StoreReviewMode::WithdrawPlan {plans.set_approval(&plan.id,PlanApproval::Confirmed,"human:fixture").map_err(ctx("restore fixture"))?;}
                                 }else{
                                     let first=review.source_read_bytes();
@@ -1720,6 +1730,7 @@ mod tests {
                                     assert_eq!(finished.review().source,expected);
                                     assert!(finished.total_source_bytes()>2*first);
                                     assert!(!reservation.live());
+                                    assert!(abort());
                                 }
                             }else{
                             let review=prepare_bounded_command_review(&mut reservation,&jobs,&issued,&goal,&plan,

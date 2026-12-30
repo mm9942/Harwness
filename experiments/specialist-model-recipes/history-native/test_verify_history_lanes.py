@@ -65,6 +65,19 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_job_policy_native_pool_and_abort_have_exact_fixtures(self):
+        self.assertEqual(command_for("job-policy-abort", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-ops", "--lib",
+            "work_driver::observations::tests::store_bound_command_policy_rechecks_exact_physical_sources",
+            "--", "--exact",
+        ])
+        self.assertEqual(command_for("job-policy-native-pool", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "--features", "native-command-evidence",
+            "native_advisory::tests::command_encoder_links_exact_native_factory_without_dispatch",
+            "--", "--exact",
+        ])
+
     def test_exact_feature_and_lib_target(self):
         self.assertEqual(command_for("job-owner", False), [
             "cargo", "test", "--locked", "-p", "harw-cli", "--lib",

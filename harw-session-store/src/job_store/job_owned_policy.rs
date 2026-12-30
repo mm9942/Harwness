@@ -355,7 +355,8 @@ impl ApprovedJobOwnedPolicy {
         if !bounded_live(&self.binding,&self.revoked,deadline,monotonic){return Err(E::Expired);}
         if !external(){return Err(E::Revoked);}
         Ok(BoundedJobOwnedPolicyReservation{owner:self,row,budget,deadline,monotonic,
-            first_observed:false,attempted:false,selected:None,readback_observed:false,finished:false})
+            first_observed:false,attempted:false,selected:None,readback_observed:false,finished:false,
+            probe_live:Arc::new(AtomicBool::new(true))})
     }
 }
 
@@ -452,6 +453,7 @@ pub struct BoundedJobOwnedPolicyReservation<'a>{
     selected:Option<JobOwnedReview>,
     readback_observed:bool,
     finished:bool,
+    probe_live:Arc<AtomicBool>,
 }
 /// Non-serializable marker of the exact selected policy allocation, not
 /// the selected descriptor or a model grant. Used to reject cross-
@@ -460,7 +462,35 @@ pub struct BoundedJobOwnedPolicyReservation<'a>{
 pub struct BoundedPolicyStamp(harw_job_store::bounded_source::SourceReadBudgetMark);
 
 #[cfg(unix)]
+impl Drop for BoundedJobOwnedPolicyReservation<'_>{
+    fn drop(&mut self){self.probe_live.store(false,Ordering::Release);}
+}
+
+#[cfg(unix)]
 impl BoundedJobOwnedPolicyReservation<'_>{
+    /// Cooperative native cancellation probe after exact source selection.
+    /// No source files, row I/O, Cell budget, or strong owner on the engine
+    /// thread. Physical currentness is still checked by the host at readback.
+    /// Probe becomes permanently true on retirement, drop, completion,
+    /// original worker revocation or either deadline.
+    pub fn abort_probe(&self)->Option<Arc<dyn Fn()->bool+Send+Sync>>{
+        if self.selected.is_none() || !self.live(){return None;}
+        let phase=Arc::downgrade(&self.probe_live);
+        let live=self.owner.binding.owner_live.clone();
+        let revoked=Arc::downgrade(&self.owner.revoked);
+        let (deadline,monotonic)=(self.deadline,self.monotonic);
+        Some(Arc::new(move ||
+            phase.upgrade().is_none_or(|v|!v.load(Ordering::Acquire))
+            || live.upgrade().is_none_or(|v|!v.load(Ordering::Acquire))
+            || revoked.upgrade().is_none_or(|v|v.load(Ordering::Acquire))
+            || Timestamp::now()>=deadline || Instant::now()>=monotonic))
+    }
+
+    fn retire(&self){
+        self.probe_live.store(false,Ordering::Release);
+        self.budget.retire();
+    }
+
     pub fn selected_stamp(&self)->Option<BoundedPolicyStamp>{
         (self.selected.is_some() && self.live()).then(||BoundedPolicyStamp(self.budget.mark()))
     }
@@ -474,14 +504,17 @@ impl BoundedJobOwnedPolicyReservation<'_>{
             && bounded_live(&self.owner.binding,&self.owner.revoked,self.deadline,self.monotonic)
     }
     fn check_current(&mut self,jobs:&JobStore,external:&mut dyn FnMut()->bool)->R<()>{
-        if !self.live() || !external(){self.budget.retire();return Err(E::Revoked);}
+        if !self.live() || !external(){self.retire();return Err(E::Revoked);}
         let binding=&self.owner.binding;
         let revoked=&self.owner.revoked;
         let deadline=self.deadline;
         let monotonic=self.monotonic;
-        let fresh=binding.check_bounded(jobs,&self.budget,&mut ||
-            bounded_live(binding,revoked,deadline,monotonic) && external())?;
-        if fresh!=self.row{self.budget.retire();return Err(E::ClaimChanged);}
+        let fresh=match binding.check_bounded(jobs,&self.budget,&mut ||
+            bounded_live(binding,revoked,deadline,monotonic) && external()){
+            Ok(fresh)=>fresh,
+            Err(error)=>{self.retire();return Err(error);}
+        };
+        if fresh!=self.row{self.retire();return Err(E::ClaimChanged);}
         Ok(())
     }
     /// Synchronously lend the original budget and exact pinned job to a
@@ -504,7 +537,7 @@ impl BoundedJobOwnedPolicyReservation<'_>{
             || self.readback_observed
         {return Err(E::AlreadySelected);}
         if !self.owner.binding.matches_issued(jobs,issued){
-            self.budget.retire();return Err(E::ForeignOwner);
+            self.retire();return Err(E::ForeignOwner);
         }
         self.check_current(jobs,external)?;
         let mark=self.budget.mark();
@@ -515,7 +548,7 @@ impl BoundedJobOwnedPolicyReservation<'_>{
         let value=read(&self.row,usize::from(binding.policy.max_observations),&self.budget,
             &mut ||bounded_live(binding,revoked,deadline,monotonic) && external());
         if !mark.advanced(&self.budget) || value.is_none(){
-            self.budget.retire();return Err(E::InvalidSource);
+            self.retire();return Err(E::InvalidSource);
         }
         self.check_current(jobs,external)?;
         if self.selected.is_some(){self.readback_observed=true;}else{self.first_observed=true;}
@@ -547,8 +580,8 @@ impl BoundedJobOwnedPolicyReservation<'_>{
         })();
         match selected{
             Ok(review) if self.live() && external()=>{self.selected=Some(review.clone());Ok(review)}
-            Ok(_)=>{self.budget.retire();Err(E::Expired)}
-            Err(error)=>{self.budget.retire();Err(error)}
+            Ok(_)=>{self.retire();Err(E::Expired)}
+            Err(error)=>{self.retire();Err(error)}
         }
     }
 
@@ -562,10 +595,11 @@ impl BoundedJobOwnedPolicyReservation<'_>{
         fresh:&JobOwnedReviewSource,external:&mut dyn FnMut()->bool)->R<()>{
         if self.finished{return Err(E::AlreadySelected);}
         if !self.readback_observed || self.selected.as_ref()!=Some(review) || &review.source!=fresh{
-            self.budget.retire();return Err(E::InvalidSource);
+            self.retire();return Err(E::InvalidSource);
         }
         self.check_current(jobs,external)?;
         self.finished=true;
+        self.probe_live.store(false,Ordering::Release);
         Ok(())
     }
 }

@@ -686,3 +686,17 @@ paired with any approved ticket result; there is still no automatic model
 execution, inference, or default installed product. The Rust fixtures are
 for source projection and the exact linked product with a real issued
 synthetic job and decision ticket, not the live Gate activation.
+
+### Distinct job-owned native pool and cancellation
+An explicitly allocated product-local semaphore is separate from the
+hosted-turn pool. Acquire without waiting before spending the human-approved
+policy invocation, then reserve the original budget and use only a typed
+StoreBoundCommandReview from the actual physical source visitor. The
+reservation exposes an owned atomics/deadlines-only cancellation probe
+after exact selection; no path or row I/O inside model cancellation.
+The concrete NativeModel uses the exact verified linked package and
+review-derived scope, stops and drops before source readback and permit
+return. The result remains advisory and carries exact typed readback.
+Neither the pool nor encoding has a default runtime caller yet; tests
+exercise source cancellation/readback and compiled pool capacity without
+running a native model.

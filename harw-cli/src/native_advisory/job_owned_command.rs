@@ -140,6 +140,123 @@ pub(crate) struct ApprovedCommandPolicy<'a>{
     approval:ApprovedJobOwnedPolicy,
 }
 
+/// A distinct explicitly mounted local resource pool for this exact linked
+/// command-evidence product, not the hosted turn pool. Installation checks
+/// only the compiler contract and allocates permits, never constructs an
+/// engine or grants source access. The pool must be shared by its owner.
+#[allow(dead_code)]
+pub(crate) struct CommandPolicyPool<'p>{
+    product:&'p LinkedAdvice<CommandEvidenceCpu>,
+    slots:tokio::sync::Semaphore,
+}
+#[derive(Debug)]
+pub(crate) enum CommandPolicyError{
+    Policy(E),
+    Model(harw_native_model::Error),
+}
+impl std::fmt::Display for CommandPolicyError{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        match self {Self::Policy(e)=>std::fmt::Display::fmt(e,f),Self::Model(e)=>std::fmt::Display::fmt(e,f)}
+    }
+}
+impl std::error::Error for CommandPolicyError{}
+impl From<E> for CommandPolicyError{
+    fn from(error:E)->Self{Self::Policy(error)}
+}
+impl From<harw_native_model::Error> for CommandPolicyError{
+    fn from(error:harw_native_model::Error)->Self{Self::Model(error)}
+}
+
+/// Typed advisory result only after cleanup and exact same-allocation
+/// physical source readback. This is not Goal evidence or a domain effect.
+#[allow(dead_code)]
+pub(crate) struct CommandPolicyEncoding{
+    output:harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings,
+    readback:harw_ops::work_driver::observations::RecheckedStoreBoundCommandReview,
+}
+#[allow(dead_code)]
+impl CommandPolicyEncoding{
+    pub(crate) fn output(&self)->&harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings{&self.output}
+    pub(crate) fn readback(&self)->&harw_ops::work_driver::observations::RecheckedStoreBoundCommandReview{&self.readback}
+}
+#[allow(dead_code)]
+impl<'p> CommandPolicyPool<'p>{
+    pub(crate) fn new(product:&'p LinkedAdvice<CommandEvidenceCpu>)->Option<Self>{
+        SelectedCommandProduct::new(product)?;
+        let budget=product.command_budget()?;
+        Some(Self{product,slots:tokio::sync::Semaphore::new(usize::from(budget.slots))})
+    }
+
+    /// This is a blocking, typed host execution boundary, not a generic
+    /// model or tool operation. The actual work owner supplies the exact
+    /// sealed source visitor and the independent cancellation probe.
+    /// No slot wait, no repeat spending, no raw source passed to the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode<'s,'v:'s,F:FnMut()->bool>(
+        &self,approved:&mut ApprovedCommandPolicy<'p>,jobs:&'s JobStore,max_millis:u32,
+        external_abort:std::sync::Arc<dyn Fn()->bool+Send+Sync>,
+        observe:impl FnOnce(&mut harw_session_store::job_store::job_owned_policy::BoundedJobOwnedPolicyReservation<'_>)
+            ->Result<harw_ops::work_driver::observations::StoreBoundCommandReview<'s,'v,F>,E>,
+    )->Result<CommandPolicyEncoding,CommandPolicyError>{
+        use harw_native_model::{NativeModel,Error,Status};
+        let selected=SelectedCommandProduct::new(self.product).ok_or(E::InvalidDeclaration)?;
+        if !std::ptr::eq(self.product,approved.product) || !selected.matches_policy(&approved.policy)
+            || max_millis==0 || max_millis>approved.policy.max_millis_each
+            || max_millis>self.product.command_budget().ok_or(E::InvalidDeclaration)?.max_millis
+            || external_abort(){return Err(E::Revoked.into());}
+        // Busy is a refusal before spending the policy. Once a slot is
+        // admitted the policy accounts the full requested wall, no refund.
+        let _slot=self.slots.try_acquire().map_err(|_|Error::Busy)?;
+        let mut reservation=approved.approval.reserve_bounded_with_live(jobs,max_millis,||!external_abort())?;
+        let source=observe(&mut reservation)?;
+        if !source.is_selected_by(&reservation){return Err(E::InvalidSource.into());}
+        let review=source.review();
+        if review.asset!=approved.policy.asset || review.release!=approved.policy.release
+            || review.partition!=approved.policy.partition || review.purpose!=approved.policy.purpose
+            || review.max_millis>max_millis || !approved.policy.permits_source(&review.source,Timestamp::now()){
+            return Err(E::ReviewMismatch.into());
+        }
+        let input=source.coverage().coverage().input().clone();
+        if input.rows().is_empty(){return Err(E::InvalidSource.into());}
+        let count=input.rows().len();
+        let scope=ContentDigest::of_domain_stream("harw.job-owned-command-encoding/v1",|writer|
+            serde_json::to_writer(writer,review)).map_err(|_|E::InvalidDeclaration)?;
+        let probe=reservation.abort_probe().ok_or(E::Revoked)?;
+        let owner_abort=external_abort.clone();
+        let abort:std::sync::Arc<dyn Fn()->bool+Send+Sync>=std::sync::Arc::new(move||probe()||owner_abort());
+        if abort(){return Err(E::Revoked.into());}
+        let pin=self.product.package_pin();
+        let factory=self.product.factory();
+        let model=NativeModel::<CommandEvidenceCpu>::default();
+        let started=model.start(pin,factory.interface,self.product.weights(),scope,|package|{
+            if abort(){return Err(Error::Cancelled);}
+            let engine=(factory.construct)(package)?;
+            if abort(){return Err(Error::Cancelled);}
+            Ok(engine)
+        });
+        let result=started.and_then(|()|{
+            if abort(){return Err(Error::Cancelled);}
+            let stop=abort.clone();
+            model.infer_pinned_cancellable(scope,pin,input,move||stop())
+        });
+        // Hold the real pool permit until the concrete engine is stopped
+        // and dropped. No observation or positive result survives failure.
+        let stopped=model.stop();
+        let cleaned=model.status()==Status::Stopped;
+        drop(model);
+        stopped?;
+        if !cleaned{return Err(Error::Unavailable.into());}
+        let output=result?;
+        if abort() || output.rows().len()!=count{return Err(E::Revoked.into());}
+        let deadline=reservation.deadline();
+        let readback=source.finish(&mut reservation)?;
+        // The reservation's phase probe retires on successful finish too;
+        // check the independent control and deadline, not that phase again.
+        if external_abort() || std::time::Instant::now()>=deadline{return Err(E::Revoked.into());}
+        Ok(CommandPolicyEncoding{output,readback})
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests{
     use super::*;
@@ -187,6 +304,15 @@ pub(super) mod tests{
             worker_id:"fixture".into(),lease_ttl:SignedDuration::from_secs(60),now:Timestamp::now(),
         },||true)?;
         let row=jobs.get(&ready.job.id)?;
+        // A pool allocates only permits from the exact compiler contract.
+        let pool=CommandPolicyPool::new(product).ok_or("pool")?;
+        assert!(std::ptr::eq(pool.product,product));
+        assert_eq!(pool.slots.available_permits(),2);
+        let first=pool.slots.try_acquire()?;
+        let second=pool.slots.try_acquire()?;
+        assert!(pool.slots.try_acquire().is_err());
+        drop((first,second));
+        assert_eq!(pool.slots.available_permits(),2);
         let selected=SelectedCommandProduct::new(product).ok_or("compiled product")?;
         let limits=CommandPolicyLimits{max_calls:3,max_millis_each:400,max_total_millis:900,
             max_observations:8,max_source_bytes:4096,max_goal_advance:2,max_age_millis:10000};
@@ -212,10 +338,18 @@ pub(super) mod tests{
             principal:&human,tenant:&tenant,workspace:&workspace,
         })?;
         decision.commit(&human)?;
-        let approved=nomination.try_take()?.ok_or("approved")?;
+        let mut approved=nomination.try_take()?.ok_or("approved")?;
         assert!(std::ptr::eq(approved.product,product));
         assert_eq!(approved.policy,policy);
         assert_eq!(approved.approval.review_digest(),digest);
+        let before=approved.approval.remaining();
+        let first=pool.slots.try_acquire()?;
+        let second=pool.slots.try_acquire()?;
+        let busy=pool.encode::<fn()->bool>(&mut approved,&jobs,250,Arc::new(||false),
+            |_|panic!("busy pool cannot read source or spend policy"));
+        assert!(matches!(busy,Err(CommandPolicyError::Model(harw_native_model::Error::Busy))));
+        assert_eq!(approved.approval.remaining(),before);
+        drop((first,second));
         assert_eq!(jobs.get(&ready.job.id)?,row);
         Ok(())
     }
