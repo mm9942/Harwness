@@ -33,11 +33,12 @@ fn check(graph: &SignalGraph) -> Result<CheckedGraph, GraphError> {
 }
 
 #[test]
-fn catalog_distinguishes_all_77_families() {
-    assert_eq!(StrandKind::ALL.len(), 77);
-    assert_eq!(StrandKind::ALL.into_iter().collect::<std::collections::BTreeSet<_>>().len(), 77);
+fn catalog_distinguishes_all_78_families() {
+    assert_eq!(StrandKind::ALL.len(), 78);
+    assert_eq!(StrandKind::ALL.into_iter().collect::<std::collections::BTreeSet<_>>().len(), 78);
     assert_eq!(StrandKind::Consolidation.default_activation(), Activation::IdleWindow);
     assert_eq!(StrandKind::CommandEvidenceEncoding.default_activation(), Activation::OnDemand);
+    assert_eq!(StrandKind::CommandCognitionReview.default_activation(), Activation::OnDemand);
     assert_eq!(StrandKind::LocalMemoryFeatureEncoding.default_activation(), Activation::OnDemand);
     assert_eq!(StrandKind::LocalDreamFeedbackEncoding.default_activation(), Activation::OnDemand);
     assert_eq!(StrandKind::LocalDiaryDensityEncoding.default_activation(), Activation::OnDemand);

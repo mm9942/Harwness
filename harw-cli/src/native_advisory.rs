@@ -8,6 +8,8 @@ use harw_core::turn_loop::capabilities::tool_suggestion::Choice;
 use harw_native_model::{Engine,Error,PackagePin,VerifiedPackage};
 #[cfg(feature="native-command-evidence")]
 use harw_native_model_bridge::work_state::command_evidence_cpu::{self,CommandEvidenceCpu};
+#[cfg(feature="native-command-cognition")]
+use harw_native_model_bridge::work_state::command_cognition_cpu::{self,CommandCognitionCpu};
 #[cfg(feature="native-local-memory-features")]
 use harw_native_model_bridge::local_memory_cpu::{self,LocalMemoryCpu};
 #[cfg(feature="native-local-dream-feedback")]
@@ -72,7 +74,7 @@ impl<E:Engine<Request=Observation,Response=RelationAdvice>> AdviceFactory<E> {
             Purpose::EvidenceMemory=>evidence_relation::Purpose::MemoryReview,
             Purpose::EvidenceDream=>evidence_relation::Purpose::DreamReview,
             Purpose::EvidenceWork=>evidence_relation::Purpose::WorkReview,
-            Purpose::ToolSelection|Purpose::CommandEvidenceEncoding|Purpose::LocalMemoryFeatureEncoding|Purpose::LocalDreamFeedbackEncoding|Purpose::LocalDiaryDensityEncoding|Purpose::LocalWorkbenchDensityEncoding|Purpose::LocalGoalHistoryEncoding|Purpose::LocalPlanHistoryEncoding|Purpose::LocalJobHistoryEncoding=>return Err(LinkError::Interface),
+            Purpose::ToolSelection|Purpose::CommandEvidenceEncoding|Purpose::CommandCognitionReview|Purpose::LocalMemoryFeatureEncoding|Purpose::LocalDreamFeedbackEncoding|Purpose::LocalDiaryDensityEncoding|Purpose::LocalWorkbenchDensityEncoding|Purpose::LocalGoalHistoryEncoding|Purpose::LocalPlanHistoryEncoding|Purpose::LocalJobHistoryEncoding=>return Err(LinkError::Interface),
         };
         self.link_checked(build,ir,manifest,evidence_relation::interface(purpose))
     }
@@ -96,6 +98,20 @@ pub fn link_command_evidence(build:AdviceBuild<'static>,ir:&[u8],manifest:&[u8],
         construct:command_evidence_cpu::command_evidence_cpu_v1_factory,
     };
     factory.link_checked(build,ir,manifest,command_evidence_cpu::COMMAND_EVIDENCE_INTERFACE_V1)
+}
+
+/// Separate cognitive review linker. No source owner is installed and no
+/// inference, access grant, model activation or generic fallback occurs.
+#[cfg(feature="native-command-cognition")]
+pub fn link_command_cognition(build:AdviceBuild<'static>,ir:&[u8],manifest:&[u8],
+    implementation:ArtifactDigest)->Result<LinkedAdvice<CommandCognitionCpu>,LinkError> {
+    if build.purpose!=Purpose::CommandCognitionReview { return Err(LinkError::Interface); }
+    let factory=AdviceFactory {
+        interface:command_cognition_cpu::COMMAND_COGNITION_INTERFACE_V1,
+        implementation,
+        construct:command_cognition_cpu::command_cognition_cpu_v1_factory,
+    };
+    factory.link_checked(build,ir,manifest,command_cognition_cpu::COMMAND_COGNITION_INTERFACE_V1)
 }
 
 /// The local feature encoder has a unique native ABI and reviewed budget.
@@ -419,6 +435,9 @@ impl<E:Engine> LinkedAdvice<E> {
     pub fn owner(&self)->ArtifactDigest { self.checked.owner() }
     pub fn partition(&self)->ArtifactDigest { self.checked.partition() }
     pub fn release(&self)->ArtifactDigest { self.checked.release() }
+    pub fn command_cognition_budget(&self)->Option<harw_agent_compiler::model_pack::advisory_pack::CommandCognitionBudgetSpec> {
+        self.checked.command_cognition_budget()
+    }
     pub fn command_budget(&self)->Option<harw_agent_compiler::model_pack::advisory_pack::CommandEvidenceBudgetSpec> {
         self.checked.command_budget()
     }
@@ -587,11 +606,45 @@ mod tests {
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
-            pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,dream_feedback_budget:None,diary_density_budget:None,workbench_density_budget:None,goal_history_budget:None,plan_history_budget:None,job_history_budget:None };
+            pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,dream_feedback_budget:None,diary_density_budget:None,workbench_density_budget:None,goal_history_budget:None,plan_history_budget:None,job_history_budget:None,command_cognition_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights:WEIGHTS,storage:Storage::Embedded };
         Ok((build,serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?))
     }
+    #[cfg(feature="native-command-cognition")]
+    #[test]
+    fn command_cognition_links_without_dispatch()->Result<(),Box<dyn std::error::Error>>{
+        use harw_agent_compiler::model_pack::{advisory_pack::CommandCognitionBudgetSpec,
+            signal_graph::StrandKind,signal_planes::Plane};
+        let purpose=Purpose::CommandCognitionReview;
+        let mut bytes=b"HWCCOG01".to_vec();
+        bytes.extend([0u8;702*4]);
+        let weights:&'static [u8]=Box::leak(bytes.into_boxed_slice());
+        let pack=AdvicePack{schema:PackSchema::V1,purpose,
+            product:harw_agent_dsl::ids::DefinitionId::parse("fixture.model.command-cognition@1")?,
+            version:serde_json::from_str(r#""1.0.0""#)?,target:"fixture-target".into(),
+            interface:ArtifactDigest::of(purpose.interface()),implementation:ArtifactDigest::of(SOURCE),
+            weights:Weights{storage:Storage::Embedded,digest:ArtifactDigest::of(weights)}};
+        let budget=CommandCognitionBudgetSpec{slots:1,max_millis:250,max_rows:16};
+        let ir=AdviceIr{schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
+            partition:ArtifactDigest::of(b"cognition partition"),plane:Plane::Cognition,purpose,
+            pack:pack.digest()?,review:Requirement::Required,command_cognition_budget:Some(budget),
+            command_budget:None,memory_budget:None,dream_feedback_budget:None,diary_density_budget:None,
+            workbench_density_budget:None,goal_history_budget:None,plan_history_budget:None,job_history_budget:None};
+        let build=||AdviceBuild{purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
+            release:ir.digest().unwrap(),target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded};
+        let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
+        let linked=link_command_cognition(build(),&i,&p,ArtifactDigest::of(SOURCE))?;
+        assert_eq!(linked.command_cognition_budget(),Some(budget));
+        assert_eq!(linked.command_budget(),None);
+        assert_eq!(linked.installed().kind,StrandKind::CommandCognitionReview);
+        assert_eq!(linked.plane_graph().plane,Plane::Cognition);
+        assert_eq!(link_command_cognition(AdviceBuild{purpose:Purpose::CommandEvidenceEncoding,..build()},
+            &i,&p,ArtifactDigest::of(SOURCE)).err(),Some(LinkError::Interface));
+        assert_eq!(link_command_cognition(build(),&i,&p,ArtifactDigest::of(b"foreign")).err(),Some(LinkError::Implementation));
+        Ok(())
+    }
+
     #[test]
     fn exact_typed_bridge_interface_links_without_loading()->Result<(),Box<dyn std::error::Error>> {
         for purpose in [Purpose::EvidenceMemory,Purpose::EvidenceDream,Purpose::EvidenceWork] {
@@ -628,7 +681,7 @@ mod tests {
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
-            pack:pack.digest()?,review:Requirement::Required,command_budget:Some(harw_agent_compiler::model_pack::advisory_pack::CommandEvidenceBudgetSpec { slots:2,max_millis:250 }),memory_budget:None,dream_feedback_budget:None,diary_density_budget:None,workbench_density_budget:None,goal_history_budget:None,plan_history_budget:None,job_history_budget:None };
+            pack:pack.digest()?,review:Requirement::Required,command_budget:Some(harw_agent_compiler::model_pack::advisory_pack::CommandEvidenceBudgetSpec { slots:2,max_millis:250 }),memory_budget:None,dream_feedback_budget:None,diary_density_budget:None,workbench_density_budget:None,goal_history_budget:None,plan_history_budget:None,job_history_budget:None,command_cognition_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
@@ -661,7 +714,7 @@ mod tests {
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
             pack:pack.digest()?,review:Requirement::Required,command_budget:None,
-            memory_budget:Some(harw_agent_compiler::model_pack::advisory_pack::MemoryFeatureBudgetSpec { slots:2,max_millis:250 }),dream_feedback_budget:None,diary_density_budget:None,workbench_density_budget:None,goal_history_budget:None,plan_history_budget:None,job_history_budget:None };
+            memory_budget:Some(harw_agent_compiler::model_pack::advisory_pack::MemoryFeatureBudgetSpec { slots:2,max_millis:250 }),dream_feedback_budget:None,diary_density_budget:None,workbench_density_budget:None,goal_history_budget:None,plan_history_budget:None,job_history_budget:None,command_cognition_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
@@ -693,7 +746,7 @@ mod tests {
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
             pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,
             dream_feedback_budget:Some(harw_agent_compiler::model_pack::advisory_pack::DreamFeedbackBudgetSpec {
-                slots:2,max_millis:250,max_rows:64 }),diary_density_budget:None,workbench_density_budget:None,goal_history_budget:None,plan_history_budget:None,job_history_budget:None };
+                slots:2,max_millis:250,max_rows:64 }),diary_density_budget:None,workbench_density_budget:None,goal_history_budget:None,plan_history_budget:None,job_history_budget:None,command_cognition_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
@@ -742,7 +795,7 @@ mod tests {
             pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,
             dream_feedback_budget:None,
             diary_density_budget:Some(harw_agent_compiler::model_pack::advisory_pack::DiaryDensityBudgetSpec {
-                slots:1,max_millis:5000,max_rows:8,max_bytes_per_file:65536 }),workbench_density_budget:None,goal_history_budget:None,plan_history_budget:None,job_history_budget:None };
+                slots:1,max_millis:5000,max_rows:8,max_bytes_per_file:65536 }),workbench_density_budget:None,goal_history_budget:None,plan_history_budget:None,job_history_budget:None,command_cognition_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
@@ -834,7 +887,7 @@ mod tests {
             pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,
             dream_feedback_budget:None,diary_density_budget:None,
             workbench_density_budget:Some(harw_agent_compiler::model_pack::advisory_pack::WorkbenchDensityBudgetSpec {
-                slots:2,max_millis:350,max_rows:64,max_bytes_per_file:65536 }),goal_history_budget:None,plan_history_budget:None,job_history_budget:None };
+                slots:2,max_millis:350,max_rows:64,max_bytes_per_file:65536 }),goal_history_budget:None,plan_history_budget:None,job_history_budget:None,command_cognition_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let linked=link_local_workbench_density(build,&serde_json::to_vec(&ir)?,&serde_json::to_vec(&pack)?,

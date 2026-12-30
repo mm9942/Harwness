@@ -802,3 +802,17 @@ from inventing truncated output, contradictions, or temporal changes
 where no verified observations exist. Counts are not classified as goal
 truth or action permission. Python reference fixtures test exact numeric
 layout and masks only; Rust fixture and compiler/host linking remain open.
+
+### Independent command cognition compiler contract
+
+A new opt-in CommandCognitionReview purpose/strand belongs to Cognition,
+not the InternalSystem encoder. HostBudgetKind::CommandCognitionReviewV1
+requires its own nonzero bounded slots/wall/row contract; foreign or
+multiple budgets, explicit null, wrong plane, wrong product pin, wrong
+weight magic/length or nonfinite weights fail independently of the
+CPU factory. The optional field is omitted for existing canonical IRs.
+The typed CLI linker is behind native-command-cognition; it does not
+activate an engine or install a receiver. Its ingress/egress endpoints
+pin the paired cognition ABI, not the original bare encoder response.
+An independently checked paired-source junction and actual receiving
+owner/authorization remain necessary. Rust fixtures have not executed.

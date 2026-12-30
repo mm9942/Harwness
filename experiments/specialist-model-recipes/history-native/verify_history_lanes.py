@@ -144,6 +144,15 @@ LANES = {
         "work_driver::observations::tests::store_bound_command_policy_rechecks_exact_physical_sources",
         "harw-ops/src/work_driver/observations.rs",
     ),
+    "command-cognition-compiler": (
+        "harw-agent-compiler", None, "command_cognition_has_independent_budget_and_pins",
+        "harw-agent-compiler/tests/advisory_pack.rs",
+    ),
+    "command-cognition-linker": (
+        "harw-cli", "native-command-cognition",
+        "native_advisory::tests::command_cognition_links_without_dispatch",
+        "harw-cli/src/native_advisory.rs",
+    ),
     "command-cognition-cpu": (
         "harw-native-model-bridge", "work-state",
         "work_state::command_cognition_cpu::tests::distinct_paths_and_fact_masks_through_pinned_packages",
@@ -390,7 +399,9 @@ def command_for(lane: str, offline: bool) -> list[str]:
     if offline:
         command.append("--offline")
     command += ["-p", package]
-    command += ["--test", "hosted_work_resume"] if lane == "workdriver-resume-actual" else ["--lib"]
+    integration_tests = {"workdriver-resume-actual": "hosted_work_resume",
+                         "command-cognition-compiler": "advisory_pack"}
+    command += ["--test", integration_tests[lane]] if lane in integration_tests else ["--lib"]
     if features:
         command += ["--features", features]
     command += [test, "--", "--exact"]

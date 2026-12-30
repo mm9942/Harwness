@@ -10,7 +10,7 @@ use serde::{Deserialize,Serialize};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="kebab-case")]
-pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection,CommandEvidenceEncoding,LocalMemoryFeatureEncoding,LocalDreamFeedbackEncoding,LocalDiaryDensityEncoding,LocalWorkbenchDensityEncoding,LocalGoalHistoryEncoding,LocalPlanHistoryEncoding,LocalJobHistoryEncoding }
+pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection,CommandEvidenceEncoding,LocalMemoryFeatureEncoding,LocalDreamFeedbackEncoding,LocalDiaryDensityEncoding,LocalWorkbenchDensityEncoding,LocalGoalHistoryEncoding,LocalPlanHistoryEncoding,LocalJobHistoryEncoding,CommandCognitionReview }
 impl Purpose {
     /// Pin exactly the existing typed bridge interface; not a new codec.
     pub const fn interface(self)->&'static [u8] {
@@ -20,6 +20,7 @@ impl Purpose {
             Self::EvidenceWork=>b"harw/native/evidence-relation/work/v1",
             Self::ToolSelection=>b"harw/native/tool-selection/advice/v1",
             Self::CommandEvidenceEncoding=>b"harwness.command-evidence/v1:CommandEvidenceInput->CommandEvidenceEmbeddings;factory/v1:VerifiedPackage->CommandEvidenceCpu",
+            Self::CommandCognitionReview=>b"harwness.command-cognition/v1:CommandEvidenceCognitionInput->CommandCognitionReviews;factory/v1:VerifiedPackage->CommandCognitionCpu",
             Self::LocalMemoryFeatureEncoding=>b"harwness.local-memory-features/v1:LocalMemoryFeatureInput->LocalMemoryEmbeddings;factory/v1:VerifiedPackage->LocalMemoryCpu",
             Self::LocalDreamFeedbackEncoding=>b"harwness.local-dream-feedback/v1:DreamFeedbackFeatures->DreamFeedbackEmbeddings;factory/v1:VerifiedPackage->DreamFeedbackCpu",
             Self::LocalDiaryDensityEncoding=>b"harwness.local-diary-density/v1:DiaryDensityInput->DiaryDensityEmbeddings;factory/v1:VerifiedPackage->DiaryDensityCpu",
@@ -33,7 +34,7 @@ impl Purpose {
         match self {
             Self::EvidenceMemory|Self::EvidenceDream|Self::LocalMemoryFeatureEncoding|Self::LocalDreamFeedbackEncoding|Self::LocalDiaryDensityEncoding|Self::LocalWorkbenchDensityEncoding|Self::LocalGoalHistoryEncoding|Self::LocalPlanHistoryEncoding=>Plane::InternalInformation,
             Self::EvidenceWork|Self::CommandEvidenceEncoding|Self::LocalJobHistoryEncoding=>Plane::InternalSystem,
-            Self::ToolSelection=>Plane::Cognition,
+            Self::ToolSelection|Self::CommandCognitionReview=>Plane::Cognition,
         }
     }
     fn strand(self)->(StrandKind,HostBudgetKind,&'static [u8]) {
@@ -43,6 +44,7 @@ impl Purpose {
             Self::EvidenceWork=>(StrandKind::EvidenceWorkReview,HostBudgetKind::EvidenceWorkReviewV1,b"harwness.signal-graph/evidence-work"),
             Self::ToolSelection=>(StrandKind::ToolSelection,HostBudgetKind::ToolSelectionReviewV1,b"harwness.signal-graph/tool-selection"),
             Self::CommandEvidenceEncoding=>(StrandKind::CommandEvidenceEncoding,HostBudgetKind::CommandEvidenceEncodingV1,b"harwness.signal-graph/command-evidence"),
+            Self::CommandCognitionReview=>(StrandKind::CommandCognitionReview,HostBudgetKind::CommandCognitionReviewV1,b"harwness.signal-graph/command-cognition"),
             Self::LocalMemoryFeatureEncoding=>(StrandKind::LocalMemoryFeatureEncoding,HostBudgetKind::LocalMemoryFeatureEncodingV1,b"harwness.signal-graph/local-memory-features"),
             Self::LocalDreamFeedbackEncoding=>(StrandKind::LocalDreamFeedbackEncoding,HostBudgetKind::LocalDreamFeedbackEncodingV1,b"harwness.signal-graph/local-dream-feedback"),
             Self::LocalDiaryDensityEncoding=>(StrandKind::LocalDiaryDensityEncoding,HostBudgetKind::LocalDiaryDensityEncodingV1,b"harwness.signal-graph/local-diary-density"),
@@ -76,6 +78,24 @@ impl CommandEvidenceBudgetSpec {
 }
 fn present_command_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<CommandEvidenceBudgetSpec>,D::Error> {
     CommandEvidenceBudgetSpec::deserialize(d).map(Some)
+}
+/// A separate cognitive review budget. No reuse of an encoder reservation,
+/// no command execution grant, and no ambient/zero/unbounded default.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandCognitionBudgetSpec {
+    pub slots:u16,
+    pub max_millis:u32,
+    pub max_rows:u16,
+}
+impl CommandCognitionBudgetSpec {
+    pub fn valid(self)->bool {
+        (1..=32).contains(&self.slots) && (1..=60_000).contains(&self.max_millis)
+            && (1..=512).contains(&self.max_rows)
+    }
+}
+fn present_command_cognition_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<CommandCognitionBudgetSpec>,D::Error> {
+    CommandCognitionBudgetSpec::deserialize(d).map(Some)
 }
 /// Independent reviewed budget for anonymous local Memory encoding, not
 /// a Memory read grant, evidence-review budget or Dream admission.
@@ -225,6 +245,8 @@ pub struct AdviceIr {
     /// Omitted for every original advisory ABI; their canonical bytes are unchanged.
     #[serde(default,deserialize_with="present_command_budget",skip_serializing_if="Option::is_none")]
     pub command_budget:Option<CommandEvidenceBudgetSpec>,
+    #[serde(default,deserialize_with="present_command_cognition_budget",skip_serializing_if="Option::is_none")]
+    pub command_cognition_budget:Option<CommandCognitionBudgetSpec>,
     #[serde(default,deserialize_with="present_memory_budget",skip_serializing_if="Option::is_none")]
     pub memory_budget:Option<MemoryFeatureBudgetSpec>,
     #[serde(default,deserialize_with="present_dream_feedback_budget",skip_serializing_if="Option::is_none")]
@@ -266,6 +288,7 @@ impl<'a> CheckedAdvice<'a> {
     pub fn partition(&self)->ArtifactDigest { self.contract.partition }
     pub fn release(&self)->ArtifactDigest { self.release }
     pub fn command_budget(&self)->Option<CommandEvidenceBudgetSpec> { self.contract.command_budget }
+    pub fn command_cognition_budget(&self)->Option<CommandCognitionBudgetSpec> { self.contract.command_cognition_budget }
     pub fn memory_budget(&self)->Option<MemoryFeatureBudgetSpec> { self.contract.memory_budget }
     pub fn dream_feedback_budget(&self)->Option<DreamFeedbackBudgetSpec> { self.contract.dream_feedback_budget }
     pub fn diary_density_budget(&self)->Option<DiaryDensityBudgetSpec> { self.contract.diary_density_budget }
@@ -297,6 +320,7 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
     // No purpose may inherit or borrow another strand's budget.
     let budget_count=[
         contract.command_budget.is_some(),
+        contract.command_cognition_budget.is_some(),
         contract.memory_budget.is_some(),
         contract.dream_feedback_budget.is_some(),
         contract.diary_density_budget.is_some(),
@@ -307,6 +331,7 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
     ].into_iter().filter(|present|*present).count();
     let budget_valid=match contract.purpose {
         Purpose::CommandEvidenceEncoding=>budget_count==1 && contract.command_budget.is_some_and(|budget|budget.valid()),
+        Purpose::CommandCognitionReview=>budget_count==1 && contract.command_cognition_budget.is_some_and(|budget|budget.valid()),
         Purpose::LocalMemoryFeatureEncoding=>budget_count==1 && contract.memory_budget.is_some_and(|budget|budget.valid()),
         Purpose::LocalDreamFeedbackEncoding=>budget_count==1 && contract.dream_feedback_budget.is_some_and(|budget|budget.valid()),
         Purpose::LocalDiaryDensityEncoding=>budget_count==1 && contract.diary_density_budget.is_some_and(|budget|budget.valid()),
@@ -335,6 +360,9 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
     // Generic evidence/tool packages retain their original format rules.
     if build.purpose==Purpose::CommandEvidenceEncoding
         && !valid_command_evidence_weights(build.weights) {
+        return Err(LinkError::Weights);
+    }
+    if build.purpose==Purpose::CommandCognitionReview && !valid_history_weights(build.weights,b"HWCCOG01",2816) {
         return Err(LinkError::Weights);
     }
     if build.purpose==Purpose::LocalMemoryFeatureEncoding

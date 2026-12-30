@@ -140,7 +140,7 @@ mod tests {
         let ir=AdviceIr {schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),partition:ArtifactDigest::of(b"partition"),
             plane:purpose.plane(),purpose,pack:pack.digest()?,review:Requirement::Required,command_budget:None,
             memory_budget:None,dream_feedback_budget:None,diary_density_budget:None,workbench_density_budget:None,
-            goal_history_budget:None,plan_history_budget:None,job_history_budget:Some(spec)};
+            goal_history_budget:None,plan_history_budget:None,job_history_budget:Some(spec),command_cognition_budget:None};
         let build=AdviceBuild {purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,release:ir.digest()?,
             target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded};
         let linked=link_local_job_history(build,&serde_json::to_vec(&ir)?,&serde_json::to_vec(&pack)?,ArtifactDigest::of(SOURCE))?;

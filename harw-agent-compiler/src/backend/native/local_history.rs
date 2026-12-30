@@ -246,7 +246,7 @@ mod tests {
             let mut ir=AdviceIr {schema:IrSchema::V1,owner:artifact.digest(),partition,plane:purpose.plane(),purpose,
                 pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,
                 dream_feedback_budget:None,diary_density_budget:None,workbench_density_budget:None,
-                goal_history_budget:None,plan_history_budget:None,job_history_budget:None};
+                goal_history_budget:None,plan_history_budget:None,job_history_budget:None,command_cognition_budget:None};
             match kind {
                 LocalHistoryKind::Goal=>ir.goal_history_budget=Some(GoalHistoryBudgetSpec {slots:1,max_millis:100,
                     max_events:16,max_entries:32,max_bytes:65536}),

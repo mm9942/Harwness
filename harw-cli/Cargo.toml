@@ -43,6 +43,7 @@ native-work-advice = ["dep:harw-native-model", "dep:harw-native-model-bridge", "
 native-memory-context = ["dep:harw-native-model", "dep:harw-native-model-bridge", "harw-native-model-bridge/session-context"]
 native-advisory = ["dep:harw-native-model", "dep:harw-native-model-bridge", "harw-native-model-bridge/verification", "harw-native-model-bridge/tool-selection"]
 native-command-evidence = ["native-advisory", "harw-native-model-bridge/work-state"]
+native-command-cognition = ["native-advisory", "harw-native-model-bridge/work-state"]
 native-local-memory-features = ["native-advisory", "harw-native-model-bridge/local-memory-features"]
 native-local-dream-feedback = ["native-advisory", "harw-native-model-bridge/local-dream-feedback"]
 native-local-diary-density = ["native-advisory", "harw-native-model-bridge/local-diary-density"]

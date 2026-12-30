@@ -94,6 +94,18 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_command_cognition_compiler_contract(self):
+        self.assertEqual(command_for("command-cognition-compiler", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-agent-compiler",
+            "--test", "advisory_pack",
+            "command_cognition_has_independent_budget_and_pins", "--", "--exact",
+        ])
+        self.assertEqual(command_for("command-cognition-linker", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "--features", "native-command-cognition",
+            "native_advisory::tests::command_cognition_links_without_dispatch", "--", "--exact",
+        ])
+
     def test_command_cognition_cpu_product(self):
         self.assertEqual(command_for("command-cognition-cpu", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-native-model-bridge", "--lib",
