@@ -500,3 +500,16 @@ checks equality with the old pinned projection, revision advancement
 and refusal of wrong scoped tenants without I/O. Both returned objects
 are host-only sources, not permission or truth attestations. No job
 policy call site, model context mount or weight inference is implied.
+
+`physical-worker-plan-owner` checks the actual CLI worker composition
+root. One persistent FilePlanStore allocation is retained alongside its
+ordinary erased trait view; no second store is opened for observation.
+An injected generic store, an ephemeral composition or a separately
+constructed plan-node service has no such concrete owner. The actual
+worker Goal open likewise retains its concrete FileGoalStore allocation.
+The separate optional read-only store-pair helper requires the original
+worker scope, a nonzero deterministic Goal revision pin, the inherited
+workspace root and no project-memory part, released source, plan-only or
+test-generic Goal source. It does not initialize a missing pin, create a
+store, or grant model access. The actual job-owned policy/coverage call
+site and physical issued claim are still separate acceptance work.

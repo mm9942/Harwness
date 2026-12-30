@@ -154,6 +154,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_worker_actual_composition_retains_concrete_plan_owner(self):
+        self.assertEqual(command_for("physical-worker-plan-owner", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "tests::persistent_worker_plan_owner_is_not_reopened_or_inferred",
+            "--", "--exact",
+        ])
+
     def test_authoritative_current_sources_use_real_store_owners(self):
         self.assertEqual(command_for("current-goal-plan-source", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-plan", "--lib",

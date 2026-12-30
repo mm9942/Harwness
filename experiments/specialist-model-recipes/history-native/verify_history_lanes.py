@@ -94,6 +94,11 @@ LANES = {
         "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt",
         "harw-types/src/job_owned_review.rs",
     ),
+    "physical-worker-plan-owner": (
+        "harw-cli", None,
+        "tests::persistent_worker_plan_owner_is_not_reopened_or_inferred",
+        "harw-cli/src/lib.rs",
+    ),
     "current-goal-plan-source": (
         "harw-plan", None,
         "history_source::tests::current_goal_and_plan_are_derived_from_exact_sealed_sources",

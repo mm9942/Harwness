@@ -378,6 +378,9 @@ pub struct JobWorkerContext {
 pub struct PlanNodeServices {
     /// The authoritative plan store of the session that admitted the jobs.
     plan: Arc<dyn PlanStore>,
+    /// Concrete original allocation, only the actual persistent composition
+    /// root provides it. Generic injected or narrowed services do not.
+    physical_plan:Option<Arc<harw_plan::FilePlanStore>>,
     /// The inherited sandbox; a node contract may only reduce this.
     sandbox: SandboxSpec,
     /// Actor recorded on every plan mutation this worker performs.
@@ -405,9 +408,21 @@ impl PlanNodeServices {
     pub fn new(plan: Arc<dyn PlanStore>, sandbox: SandboxSpec, actor: String) -> Self {
         Self {
             plan,
+            physical_plan:None,
             sandbox,
             actor,
         }
+    }
+
+    /// Only the concrete persistent composition root retains this owner.
+    /// Both views point at exactly one original store allocation.
+    pub(crate) fn from_persistent_plan(plan:Arc<harw_plan::FilePlanStore>,sandbox:SandboxSpec,actor:String)->Self{
+        let erased:Arc<dyn PlanStore>=plan.clone();
+        Self{plan:erased,physical_plan:Some(plan),sandbox,actor}
+    }
+
+    pub(crate) fn physical_plan(&self)->Option<&harw_plan::FilePlanStore>{
+        self.physical_plan.as_deref()
     }
 
     /// Borrows the authoritative plan store.

@@ -3238,17 +3238,30 @@ pub(crate) fn build_plan_services(
     plan_space: &str,
     goal_space: &str,
 ) -> Result<PlanServices, String> {
+    build_plan_services_with_physical(project_home,config,plan_space,goal_space)
+        .map(|(services,_)|services)
+}
+
+/// Preserve the concrete persistent allocation before trait erasure, only
+/// for the worker composition root that needs it. Never open a second
+/// store solely for readback. The ordinary service API is unchanged.
+fn build_plan_services_with_physical(
+    project_home:&harw_home::project::ProjectHome,
+    config:&PlanToolConfig,
+    plan_space:&str,
+    goal_space:&str,
+)->Result<(PlanServices,Option<Arc<FilePlanStore>>),String>{
     if !config.is_enabled() {
         tracing::info!(
             reason = "tools.plan.enabled = false",
             "plan.services.skipped"
         );
-        return Ok(PlanServices {
+        return Ok((PlanServices {
             plan: None,
             goal: None,
             findings: None,
             config: config.clone(),
-        });
+        },None));
     }
 
     // Die Pfade eines Teils enthalten dessen Kennung; sie steht in keinem Log
@@ -3264,7 +3277,7 @@ pub(crate) fn build_plan_services(
     let plan_root = project_home.plans_dir().join(plan_space);
     let goal_root = project_home.goals_dir().join(goal_space);
 
-    let (plan, goal): (Arc<dyn PlanStore>, Arc<dyn GoalStore>) = if config.persist {
+    let (plan, goal, physical): (Arc<dyn PlanStore>, Arc<dyn GoalStore>,Option<Arc<FilePlanStore>>) = if config.persist {
         let plan_store =
             FilePlanStore::with_config(&plan_root, config.clone()).map_err(|error| {
                 if part {
@@ -3284,11 +3297,13 @@ pub(crate) fn build_plan_services(
                 goal_root.display()
             )
         })?;
-        (Arc::new(plan_store), Arc::new(goal_store.with_live_reads()))
+        let physical=Arc::new(plan_store);
+        (physical.clone(),Arc::new(goal_store.with_live_reads()),Some(physical))
     } else {
         (
             Arc::new(InMemoryPlanStore::new()),
             Arc::new(InMemoryGoalStore::new()),
+            None,
         )
     };
 
@@ -3310,12 +3325,12 @@ pub(crate) fn build_plan_services(
         );
     }
 
-    Ok(PlanServices {
+    Ok((PlanServices {
         plan: Some(plan),
         goal: Some(goal),
         findings: Some(findings),
         config: config.clone(),
-    })
+    },physical))
 }
 
 /// Registriert Kern-, Planungs- und WorkDriver-Operationen in einer frischen
@@ -3609,8 +3624,8 @@ pub(crate) fn build_plan_home_services(
     project_home: &harw_home::project::ProjectHome,
     project_root: &Path,
 ) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
-    let services =
-        build_plan_services(project_home, config, DEFAULT_PLAN_SPACE, DEFAULT_GOAL_SPACE)?;
+    let (services,physical) =
+        build_plan_services_with_physical(project_home, config, DEFAULT_PLAN_SPACE, DEFAULT_GOAL_SPACE)?;
     let Some(plan) = services.plan else {
         return Ok(None);
     };
@@ -3618,11 +3633,15 @@ pub(crate) fn build_plan_home_services(
     let ceiling = harw_runtime::root_sandbox(EntryKind::JobPlanNode, project_root)
         .map_err(|error| error.to_string())?;
 
-    Ok(Some(Arc::new(job_worker::PlanNodeServices::new(
-        plan,
-        ceiling,
-        PLAN_NODE_JOB_ACTOR.to_owned(),
-    ))))
+    let services=match physical {
+        Some(physical)=>{
+            let erased:Arc<dyn PlanStore>=physical.clone();
+            if !Arc::ptr_eq(&plan,&erased){return Err("worker plan source allocation mismatch".into());}
+            job_worker::PlanNodeServices::from_persistent_plan(physical,ceiling,PLAN_NODE_JOB_ACTOR.to_owned())
+        }
+        None=>job_worker::PlanNodeServices::new(plan,ceiling,PLAN_NODE_JOB_ACTOR.to_owned()),
+    };
+    Ok(Some(Arc::new(services)))
 }
 
 /// Baut die [`RuntimeSpec`] eines lokalen Einstiegs.
@@ -5002,6 +5021,35 @@ mod tests {
         )
         .map_err(ctx("plan services build"))?;
         Ok((home, services))
+    }
+
+    #[test]
+    fn persistent_worker_plan_owner_is_not_reopened_or_inferred()->TestResult {
+        let home=tempfile::tempdir().map_err(ctx("home"))?;
+        let root=harw_home::project::ProjectRoot{root:home.path().to_path_buf(),
+            trust_key:home.path().to_path_buf(),kind:harw_home::project::ProjectKind::Directory};
+        let project=harw_home::project::ProjectHome::at(&root);
+        let mut config=PlanToolConfig::enabled_defaults();config.persist=true;
+        let actual=build_plan_home_services(&config,&project,home.path())
+            .map_err(ctx("worker services"))?.ok_or(TestError::Missing("services"))?;
+        let physical=actual.physical_plan().ok_or(TestError::Missing("physical plan"))?;
+        let erased:&dyn PlanStore=physical;
+        assert!(std::ptr::addr_eq(erased,actual.plan()));
+        let plan_id=PlanId::new("one");
+        physical.apply(PlanAction::Create{plan_id:plan_id.clone(),goal:"synthetic".into()},"human:fixture")
+            .map_err(ctx("create"))?;
+        assert_eq!(actual.plan().current().map_err(ctx("current"))?.id,plan_id);
+        // The helper may be passed an injected store. Even a concrete file
+        // store through the generic constructor does not gain owner custody.
+        let other=Arc::new(FilePlanStore::with_config(&home.path().join("other"),config.clone())
+            .map_err(ctx("other store"))?);
+        let injected=job_worker::PlanNodeServices::new(other,actual.sandbox().clone(),"test".into());
+        assert!(injected.physical_plan().is_none());
+        config.persist=false;
+        let ephemeral=build_plan_home_services(&config,&project,home.path())
+            .map_err(ctx("ephemeral services"))?.ok_or(TestError::Missing("ephemeral"))?;
+        assert!(ephemeral.physical_plan().is_none());
+        Ok(())
     }
 
     #[test]

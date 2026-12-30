@@ -2932,7 +2932,7 @@ pub(super) async fn execute_work_driver_claim(
             };
             (
                 ClaimTarget::Goal(input),
-                GoalStoreSource::Bound(goals),
+                GoalStoreSource::Physical(goals),
                 input.tenant.clone(),
             )
         }
@@ -3457,7 +3457,7 @@ fn open_goal_store(
     jobs: &JobStore,
     goal_id: &str,
     record: &harw_job_runtime::StoredJob,
-) -> Result<Arc<dyn GoalStore>, String> {
+) -> Result<Arc<FileGoalStore>, String> {
     let prepared = has_admitted_launch(record);
     let goals_dir = project_goals_directory(runtime_root, jobs)?;
     // Arbeit aus einer Chat-Nachricht hat ein eigenes Ziel neben dem
@@ -3606,6 +3606,9 @@ impl harw_core::ToolCallMeter for ProjectGuardedMeter {
 }
 
 enum GoalStoreSource {
+    /// Actual allocation opened at the worker's resolved goal path.
+    Physical(Arc<FileGoalStore>),
+    #[cfg(test)]
     Bound(Arc<dyn GoalStore>),
     PlanOnly(PathBuf),
 }
@@ -3639,9 +3642,30 @@ fn collection_artifact_root(jobs: &JobStore) -> PathBuf {
 impl StoreGoalAccess {
     fn bound_goals(&self) -> Result<&dyn GoalStore, String> {
         match &self.goals {
+            GoalStoreSource::Physical(goals) => Ok(goals.as_ref()),
+            #[cfg(test)]
             GoalStoreSource::Bound(goals) => Ok(goals.as_ref()),
             GoalStoreSource::PlanOnly(_) => Err("work-driver has no goal store".into()),
         }
+    }
+
+    // Optional source custody for the separate direct job-owned review.
+    // The pinned revision comes only from the deterministic WorkDriver
+    // gate. No fallback to generic current(), hosted/released/part or
+    // plan-only sources; no model is authorized by this borrow.
+    #[cfg(unix)]
+    fn physical_review_stores(&self,workspace:&Path)
+        ->Option<(&FileGoalStore,&harw_plan::FilePlanStore,u64)> {
+        if self.project.is_some(){return None;}
+        let parent=self.parent.as_ref()?;
+        if *parent.control.cancellation().borrow()
+            || self.tenant.as_ref()!=Some(parent.scope.tenant()){return None;}
+        let revision=(*parent.goal_revision.lock().ok()?)?;
+        if revision==0{return None;}
+        let GoalStoreSource::Physical(goals)=&self.goals else{return None;};
+        let plans=self.plan.as_ref()?;
+        if plans.sandbox().workspace().canonical_root()!=workspace{return None;}
+        Some((goals.as_ref(),plans.physical_plan()?,revision))
     }
 
     /// Sicht mit dem Mandanten, den `work_driver.enqueue` vom Aufrufer in die
@@ -5093,7 +5117,8 @@ mod tests {
             .map_err(ctx("set message goal"))?;
         let opened = open_goal_store(&shop, &jobs, &driver_input.goal_id, &prepared)
             .map_err(TestError::Unexpected)?;
-        let current = opened.current().map_err(ctx("message goal"))?;
+        let physical:&FileGoalStore=opened.as_ref();
+        let current = physical.current().map_err(ctx("message goal"))?;
         assert_eq!(current.id.as_str(), driver_input.goal_id);
 
         // Ein direkter Job sucht weiter nur bei den Zielen des Projekts.
