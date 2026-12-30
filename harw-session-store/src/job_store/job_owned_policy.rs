@@ -35,6 +35,7 @@ type R<T> = Result<T, E>;
 
 struct Binding {
     store: Weak<JobStore>,
+    source:Weak<RecordStore<StoredJob>>,
     owner_live: Weak<AtomicBool>,
     original: JobClaim,
     policy: JobOwnedReviewPolicy,
@@ -47,7 +48,21 @@ impl Binding {
         }
         let live = self.owner_live.upgrade().filter(|v|v.load(Ordering::Acquire)).ok_or(E::Revoked)?;
         if Timestamp::now() >= self.policy.expires_at { return Err(E::Expired); }
-        let (store,row,held) = jobs.lock_live_claim_read(&self.original.token).map_err(|_|E::ClaimChanged)?;
+        let store=self.source.upgrade().ok_or(E::Revoked)?;
+        if !source_root_current(jobs.root(),&store){
+            live.store(false,Ordering::Release);
+            return Err(E::Revoked);
+        }
+        let (row,held)=match jobs.lock_live_claim_read_in(&store,&self.original.token) {
+            Ok(value)=>value,
+            Err(_)=>{
+                if !source_root_current(jobs.root(),&store){
+                    live.store(false,Ordering::Release);
+                    return Err(E::Revoked);
+                }
+                return Err(E::ClaimChanged);
+            }
+        };
         let direct = matches!(driver_launch_origin(&row,&store).ok(),Some(DriverLaunch::Direct));
         if !direct || !matches!(&row.job.kind,harw_job_core::JobKind::Custom(kind) if kind=="work_driver")
             || row.input.get("personal_execution").is_some()
@@ -66,7 +81,13 @@ impl Binding {
             || jobs.job_owned_review_scope(&row).ok() != Some(self.policy.scope_commitment)
             || row.job.budget.check(&row.job.usage).is_err()
         { return Err(E::ClaimChanged); }
-        held.still_live().map_err(|_|E::ClaimChanged)?;
+        if held.still_live().is_err(){
+            if held.root_retired.load(Ordering::Acquire) {
+                live.store(false,Ordering::Release);
+                return Err(E::Revoked);
+            }
+            return Err(E::ClaimChanged);
+        }
         if !live.load(Ordering::Acquire) { return Err(E::Revoked); }
         Ok(row)
     }
@@ -109,7 +130,7 @@ impl JobStore {
             || policy.expires_at <= now || policy.expires_at > latest
         { return Err(E::InvalidDeclaration); }
         let binding = Binding {
-            store: issued.store.clone(), owner_live: Arc::downgrade(&issued.startup_live),
+            store:issued.store.clone(),source:Arc::downgrade(&issued.source),owner_live:Arc::downgrade(&issued.startup_live),
             original: original.clone(), policy,
         };
         binding.check(self)?;

@@ -44,6 +44,11 @@ LANES = {
         "harw-core", None, "turn_loop::work_turn::tests::approved_enqueue_is_turn_local_and_revoked_by_stop_or_new_evidence",
         "harw-core/src/turn_loop/work_turn.rs",
     ),
+    "physical-claim-source": (
+        "harw-session-store", None,
+        "job_store::tests::issued_worker_source_refuses_same_path_replacement_and_never_renews_it",
+        "harw-session-store/src/job_store.rs",
+    ),
     "issued-claim": (
         "harw-session-store", None,
         "job_store::tests::issued_worker_claim_is_bound_to_original_store_and_real_publication",

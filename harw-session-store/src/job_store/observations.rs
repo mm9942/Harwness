@@ -312,6 +312,7 @@ pub(super) type DriverPins =
 /// fill the slot. Neither a consumer nor a recovered record can seed it.
 pub struct DriverStartWatch {
     first: std::sync::OnceLock<(StoredJob, Arc<DriverJournalPin>)>,
+    source:RecordStore<StoredJob>,
 }
 
 impl DriverStartWatch {
@@ -322,6 +323,7 @@ impl DriverStartWatch {
         -> Option<(&'a StoredJob, &'a Arc<DriverJournalPin>)>
     {
         let claim = issued.claim_for(store)?;
+        if !same_source_root(&self.source,&issued.source){return None;}
         let (row, pin) = self.first.get()?;
         if row.job != claim.job || row.scope != claim.scope
             || row.lease.as_ref()? != &claim.lease || claim.lease.token() != claim.token
@@ -339,7 +341,7 @@ impl DriverStartWatch {
 }
 
 /// Process-local continuity witness. No persistence or authorization API.
-pub struct DriverJournalPin(Mutex<JournalCursor>);
+pub struct DriverJournalPin(Mutex<JournalCursor>,RecordStore<StoredJob>);
 
 struct JournalCursor {
     row: StoredJob,
@@ -396,24 +398,28 @@ impl JobStore {
             || ready.lease_epoch != 0 || ready.job.attempts != 0
             || !matches!(&ready.job.kind, harw_job_core::JobKind::Custom(kind) if kind == "work_driver")
             || store.load(work.as_str()).ok()? != *ready
-            || self.has_work_driver_launch_metadata(work).ok()?
+            || store.read_sidecar(WORK_DRIVER_LAUNCHES,work.as_str()).ok()?.is_some()
+            || store.read_sidecar(WORK_DRIVER_PERSONAL_ROUTES,work.as_str()).ok()?.is_some()
+            || !source_root_current(self.root(),&store)
         { return None; }
         let mut starts = self.driver_starts.lock().ok()?;
         starts.retain(|_, slot| slot.strong_count() != 0);
         if starts.contains_key(work) { return None; }
-        let first = Arc::new(DriverStartWatch { first: std::sync::OnceLock::new() });
+        let first = Arc::new(DriverStartWatch {first:std::sync::OnceLock::new(),
+            source:RecordStore::from_dir(store.root_dir().try_clone().ok()?)});
         starts.insert(work.clone(), Arc::downgrade(&first));
         Some(first)
     }
 
-    pub(super) fn observe_driver_start(&self, claim: &JobClaim) -> Option<()> {
+    pub(super) fn observe_driver_start(&self,store:&RecordStore<StoredJob>,claim:&JobClaim)->Option<()> {
         let work = &claim.token.work_id;
         let first = self.driver_starts.lock().ok()?.remove(work)?.upgrade()?;
-        let row = self.get(work).ok()?;
+        if !same_source_root(&first.source,store) || !source_root_current(self.root(),store){return None;}
+        let row = store.load(work.as_str()).ok()?;
         if row.job != claim.job || row.scope != claim.scope
             || row.lease.as_ref()? != &claim.lease || claim.lease.token() != claim.token
         { return None; }
-        let pin = self.pin_driver_first_claim(&row)?;
+        let pin = self.pin_driver_first_claim_in(store,&row)?;
         first.first.set((row, pin)).ok()
     }
 
@@ -421,10 +427,15 @@ impl JobStore {
     /// observe_driver_start (the live Ready watcher) may create this pin
     /// during actual claim publication. Parent-module tests exercise expiry
     /// and journal fencing independently.
+    #[cfg(test)]
     #[must_use]
     pub(super) fn pin_driver_first_claim(&self, first: &StoredJob) -> Option<Arc<DriverJournalPin>> {
+        let store=self.existing_store().ok()??;
+        self.pin_driver_first_claim_in(&store,first)
+    }
+
+    fn pin_driver_first_claim_in(&self,store:&RecordStore<StoredJob>,first:&StoredJob)->Option<Arc<DriverJournalPin>> {
         let work = &first.job.id;
-        let store = self.existing_store().ok()??;
         let _lock = store.lock(work.as_str()).ok()?;
         let lease = first.lease.as_ref()?;
         let now = Timestamp::now();
@@ -432,21 +443,23 @@ impl JobStore {
             || lease.acquired_at != lease.heartbeat_at || lease.acquired_at > now
             || lease.acquired_at.checked_add(lease.ttl).ok()? != lease.expires_at
             || !first.admits_endpoint_attempt(1, 1, lease.token().endpoint_commitment(), now)
-            || self.has_work_driver_launch_metadata(work).ok()?
+            || store.read_sidecar(WORK_DRIVER_LAUNCHES,work.as_str()).ok()?.is_some()
+            || store.read_sidecar(WORK_DRIVER_PERSONAL_ROUTES,work.as_str()).ok()?.is_some()
+            || !source_root_current(self.root(),store)
         {
             return None;
         }
-        let origin = bound_identity(self, &store, first, direct_driver).ok()?;
-        if !history(&store, first, origin).ok()?.entries.is_empty() { return None; }
+        let origin = bound_identity(self,store,first,direct_driver).ok()?;
+        if !history(store,first,origin).ok()?.entries.is_empty() || !source_root_current(self.root(),store) { return None; }
         let mut pins = self.driver_pins.lock().ok()?;
         pins.retain(|_, slot| slot.strong_count() != 0);
         if let Some(pin) = pins.get(work).and_then(Weak::upgrade) {
-            let same = pin.0.lock().ok()?.row == *first;
+            let same = same_source_root(&pin.1,store) && pin.0.lock().ok()?.row == *first;
             return same.then_some(pin);
         }
         let pin = Arc::new(DriverJournalPin(Mutex::new(JournalCursor {
             row: first.clone(), first_deadline: lease.expires_at, startup: false, tip: None,
-        })));
+        }),RecordStore::from_dir(store.root_dir().try_clone().ok()?)));
         pins.insert(work.clone(), Arc::downgrade(&pin));
         Some(pin)
     }
@@ -460,7 +473,8 @@ impl JobStore {
     ) -> Option<()> {
         let pin = self.driver_pins.lock().ok()?.get(&before.job.id)?.upgrade()?;
         let mut cursor = pin.0.lock().ok()?;
-        if cursor.startup || cursor.tip.is_some() || cursor.row != *before
+        if !same_source_root(&pin.1,store) || !source_root_current(self.root(),store)
+            || cursor.startup || cursor.tip.is_some() || cursor.row != *before
             || before.revision != 1 || after.revision != 2
             || !matches!(driver_launch_origin(after, store).ok()?, DriverLaunch::Direct)
         {
@@ -478,8 +492,9 @@ impl JobStore {
 
     // Called only under the successful publisher's job lock, after both
     // syncs. Failure to advance the observer must not erase a durable fact.
-    fn note_driver_commit(&self, row: &StoredJob, log: &History, digest: ContentDigest) -> Option<()> {
+    fn note_driver_commit(&self,store:&RecordStore<StoredJob>,row:&StoredJob,log:&History,digest:ContentDigest)->Option<()> {
         let pin = self.driver_pins.lock().ok()?.get(&row.job.id)?.upgrade()?;
+        if !same_source_root(&pin.1,store) || !source_root_current(self.root(),store){return None;}
         let mut cursor = pin.0.lock().ok()?;
         cursor.follows(row, log, Timestamp::now())?;
         cursor.row = row.clone();
@@ -504,7 +519,8 @@ impl JobStore {
         &self, work: &WorkId, pin: &Arc<DriverJournalPin>, expected: &[DriverObservation],
     ) -> Option<(StoredJob, u64)> {
         if expected.is_empty() || expected.len() > MAX_ENTRIES { return None; }
-        let store = self.existing_store().ok()??;
+        let store=&pin.1;
+        if !source_root_current(self.root(),store){return None;}
         let _lock = store.lock(work.as_str()).ok()?;
         let active = self.driver_pins.lock().ok()?.get(work)?.upgrade()?;
         if !Arc::ptr_eq(&active, pin) { return None; }
@@ -515,14 +531,15 @@ impl JobStore {
             || cursor.expected_row_revision(expected.len())? != row.revision
             || !expected.iter().enumerate().all(|(index, item)|
                 u64::try_from(index).ok().and_then(|i| i.checked_add(first)) == Some(item.revision))
-            || self.has_work_driver_launch_metadata(work).ok()?
+            || store.read_sidecar(WORK_DRIVER_LAUNCHES,work.as_str()).ok()?.is_some()
+            || store.read_sidecar(WORK_DRIVER_PERSONAL_ROUTES,work.as_str()).ok()?.is_some()
         {
             return None;
         }
-        let origin = bound_identity(self, &store, &row, direct_driver).ok()?;
-        let log = history(&store, &row, origin).ok()?;
+        let origin = bound_identity(self,store,&row,direct_driver).ok()?;
+        let log = history(store,&row,origin).ok()?;
         let now = Timestamp::now();
-        if log.unindexed || log.entries != expected || now >= cursor.first_deadline
+        if !source_root_current(self.root(),store) || log.unindexed || log.entries != expected || now >= cursor.first_deadline
             || !row.admits_endpoint_attempt(1, 1, expected.last()?.lease, now)
             || row.lease.as_ref()?.heartbeat_at > now
         {
@@ -564,7 +581,8 @@ impl JobStore {
         if payload.is_empty() || payload.len() > MAX_PAYLOAD { return Err(refused(work)); }
         projected_driver(&self.get(work)?, effective)?;
         let held = self.hold_live_lease(token)?;
-        let store = self.store()?;
+        let store=held.source.as_ref();
+        held.still_live()?;
         let row = store.load(work.as_str())?;
         let attempt = row.job.attempts.checked_add(1).ok_or_else(|| refused(work))?;
         let lease = token.endpoint_commitment();
@@ -573,8 +591,8 @@ impl JobStore {
         {
             return Err(refused(work));
         }
-        let origin = bound_identity(self, &store, &row, effective)?;
-        let log = history(&store, &row, origin)?;
+        let origin = bound_identity(self,store,&row,effective)?;
+        let log = history(store,&row,origin)?;
         let index = log.entries.len();
         if index >= MAX_ENTRIES || payload.len() > MAX_TOTAL - log.size
             || log.entries.last().is_some_and(|p| p.revision >= row.revision)
@@ -596,15 +614,15 @@ impl JobStore {
         let name = slot(&row, index);
         store.write_sidecar_checked(JOURNAL, &name, &serde_json::to_vec(&entry)?, || {
             check(&row)?;
-            if store.load(work.as_str())? != row || bound_identity(self, &store, &row, effective)? != origin
-                || journal(&store)?.ok_or_else(|| damaged(&row))?.read_control(&name, MAX_WIRE)?.is_some()
+            if store.load(work.as_str())? != row || bound_identity(self,store,&row,effective)? != origin
+                || journal(store)?.ok_or_else(|| damaged(&row))?.read_control(&name, MAX_WIRE)?.is_some()
             {
                 return Err(refused(work));
             }
             held.still_live()
         })?;
         write_tip(index + 1, digest)?;
-        let _ = self.note_driver_commit(&row, &log, digest);
+        let _ = self.note_driver_commit(store,&row,&log,digest);
         Ok(())
     }
 

@@ -154,6 +154,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_issued_claim_uses_physical_publisher_and_refuses_replaced_root(self):
+        self.assertEqual(command_for("physical-claim-source", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",
+            "job_store::tests::issued_worker_source_refuses_same_path_replacement_and_never_renews_it",
+            "--", "--exact",
+        ])
+
     def test_bounded_source_and_actual_retained_receipt_have_distinct_lanes(self):
         for lane, package, name in [
             ("bounded-source-reader", "harw-job-store", "tests::bounded_source_reads_charge_actual_bytes_and_refuse_changed_or_oversized_records"),

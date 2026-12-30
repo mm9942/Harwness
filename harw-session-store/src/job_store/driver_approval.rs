@@ -122,7 +122,7 @@ fn commitment(
 }
 
 impl Staged {
-    fn visible(self, jobs: &JobStore, row: &StoredJob) -> SessionStoreResult<Option<JobApproval>> {
+    fn visible(self,jobs:&JobStore,store:&RecordStore<StoredJob>,row:&StoredJob)->SessionStoreResult<Option<JobApproval>> {
         let reject = || mismatch(row);
         let release = &self.release;
         let prior_revision = release.revision.checked_sub(1).ok_or_else(reject)?;
@@ -172,7 +172,7 @@ impl Staged {
         source.revision = prior_revision;
         source.completion = Some(self.blocked);
         source.cancellation = None;
-        let pause = jobs.work_driver_pause(&source)?.ok_or_else(reject)?;
+        let pause = jobs.work_driver_pause_at(&source,Some(store))?.ok_or_else(reject)?;
         if self.work_driver_approval_v1 != commitment(&pause.approval_id, &self.previous, release)?
         {
             return Err(reject());
@@ -206,7 +206,7 @@ impl JobStore {
                 if !matches!(read(store, work)?, Some(Entry::Staged(current)) if current == stage) {
                     return Err(mismatch(&row));
                 }
-                stage.visible(self, &row)
+                stage.visible(self,store,&row)
             }
         }
     }
@@ -262,6 +262,7 @@ impl JobStore {
     // check here so cancellation, checkpoint loss or a stale scan cannot race it.
     pub(super) fn driver_claim_release(
         &self,
+        store:&RecordStore<StoredJob>,
         row: &StoredJob,
         now: Timestamp,
     ) -> SessionStoreResult<Option<Vec<u8>>> {
@@ -270,12 +271,11 @@ impl JobStore {
         {
             return Ok(None);
         }
-        let store = self.store()?;
         let work = &row.job.id;
-        let DriverLaunch::Personal { .. } = driver_launch(row, &store)? else {
+        let DriverLaunch::Personal { .. } = driver_launch(row, store)? else {
             return Ok(None);
         };
-        let approval = read(&store, work)?;
+        let approval = read(store, work)?;
         if row.job.attempts != 0
             || row.lease.is_some()
             || row.cancellation.is_some()
@@ -284,25 +284,25 @@ impl JobStore {
             return Err(mismatch(row));
         }
         if row.lease_epoch == 0 {
-            if approval.is_some() || self.read_work_driver_state(work)?.is_some() {
+            if approval.is_some() || store.read_sidecar("work_driver",work.as_str())?.is_some() {
                 return Err(mismatch(row));
             }
             return Ok(None);
         }
         match approval {
             Some(Entry::Staged(stage)) => {
-                let current = stage.visible(self, row)?.ok_or_else(|| mismatch(row))?;
+                let current = stage.visible(self,store,row)?.ok_or_else(|| mismatch(row))?;
                 if now < current.approved_at {
                     return Err(mismatch(row));
                 }
                 let flat = Published {
-                    work_driver_claim_v1: claim_commitment(&store, row, &current)?,
+                    work_driver_claim_v1: claim_commitment(store, row, &current)?,
                     release: current,
                 };
                 Ok(Some(serde_json::to_vec(&flat)?))
             }
             Some(Entry::Published(entry)) => {
-                if now < entry.visible(&store, row)?.approved_at {
+                if now < entry.visible(store, row)?.approved_at {
                     return Err(mismatch(row));
                 }
                 Ok(None)
@@ -321,7 +321,7 @@ impl JobStore {
                         .is_some_and(|min| release.revision >= min)
                     && matches!(release.approved_by, ApprovalActor::Operator { .. }) =>
             {
-                parked_checkpoint(row, &store)?;
+                parked_checkpoint(row, store)?;
                 Ok(None)
             }
             _ => Err(mismatch(row)),

@@ -355,3 +355,17 @@ the caller or automatically mount an admission in the worker. The existing
 unbounded legacy observer is unchanged. The journal and live claim/Goal/Plan
 reads still need to share this same owner-controlled budget before the whole
 job-owned model coverage path can claim a total source allowance.
+
+### Physical claim publisher custody
+
+`physical-claim-source` exercises the real worker claim publication on Unix:
+the exact descriptor that publishes the lease is retained in the issued
+receipt; a byte-equivalent Ready or Running record at a replaced pathname
+cannot substitute for it. The original source also stays attached to the
+prepared startup, pending policy, claim locks, and publisher-witnessed
+journal cursor. A detected replacement retires the issued proof, including
+after pathname restoration. Release and claim/checkpoint/journal publications
+use the store descriptor that owns their lock. Legacy non-Unix path checks
+are unchanged; the bounded model source route has no non-Unix activation.
+The fixture is a source contract, not evidence that the full runtime is
+compiled or that the aggregate source budget is wired.
