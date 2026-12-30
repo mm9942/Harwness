@@ -74,7 +74,7 @@ pub use durable_approvals::DurableApprovals;
 pub use durable_replay::DurableTranscripts;
 pub use error::HostError;
 pub use host::device_access;
-pub use host::PatchIssuer;
+pub use host::{LocalJobOperatorVisit, PatchIssuer};
 pub use host::{
     AssistantAdmission, AssistantDeliveryGuard, AssistantDeliveryScope, AssistantDeviceGrant,
     AssistantGrantAuthority, AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,

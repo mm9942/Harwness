@@ -94,6 +94,11 @@ LANES = {
         "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt",
         "harw-types/src/job_owned_review.rs",
     ),
+    "local-job-operator-visit": (
+        "harw-session-host", None,
+        "host::tests::local_job_operator::local_job_operator_requires_hello_caps_and_live_transport",
+        "harw-session-host/src/host/tests/local_job_operator.rs",
+    ),
     "job-owned-approval-broker": (
         "harw-session-store", None,
         "job_store::job_owned_policy::broker::tests::real_pending_policy_broker_is_scoped_one_shot_and_nonblocking",

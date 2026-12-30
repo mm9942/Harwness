@@ -8846,6 +8846,8 @@ mod media_preview;
 mod owner_relay;
 mod patch_issuer;
 pub use patch_issuer::PatchIssuer;
+mod local_job_operator;
+pub use local_job_operator::LocalJobOperatorVisit;
 mod persistent_uia;
 pub mod plan_status;
 mod profile_journals;

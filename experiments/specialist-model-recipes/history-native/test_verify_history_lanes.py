@@ -8,6 +8,13 @@ class ReceiptTest(unittest.TestCase):
             evidence.feed(line)
         return evidence
 
+    def test_local_job_operator_visit_is_not_a_broker_or_mount(self):
+        self.assertEqual(command_for("local-job-operator-visit", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-session-host", "--lib",
+            "host::tests::local_job_operator::local_job_operator_requires_hello_caps_and_live_transport",
+            "--", "--exact",
+        ])
+
     def test_exact_feature_and_lib_target(self):
         self.assertEqual(command_for("job-owner", False), [
             "cargo", "test", "--locked", "-p", "harw-cli", "--lib",

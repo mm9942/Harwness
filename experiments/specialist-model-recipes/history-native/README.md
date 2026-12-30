@@ -627,3 +627,15 @@ broker drop and same-directory foreign store. This is a process-local
 rendezvous, not yet exposed by a production authenticated TUI transport.
 Separate-process approval must not be reconstructed from a response
 file or an asserted principal.
+
+### Local job-operator visit (host identity only)
+
+`local-job-operator-visit` exercises the actual SessionHost hello and
+presence registry, independent of an active session/turn. The test uses a
+synthetic listener-provided local identity, not a live Unix socket. It
+rejects unnegotiated and observe-only clients, nonordinary connections,
+retired transport bindings, dropped and draining hosts. An unscoped local
+identity stays unscoped. An explicit tenant is retained unchanged.
+The visit carries no review or scope grant. The worker broker and
+authenticated local ingress are not yet co-mounted: no default TUI/MCP
+method, detached approval, model activation, or runtime acceptance follows.

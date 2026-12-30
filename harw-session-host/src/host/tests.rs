@@ -5,6 +5,7 @@ mod client_domains;
 mod dod_overview;
 mod dod_wake;
 mod legacy_approvals;
+mod local_job_operator;
 mod personal_uia_discovery;
 mod personal_uia_restart;
 mod plan_status;
