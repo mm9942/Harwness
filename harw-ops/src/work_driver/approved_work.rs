@@ -128,6 +128,83 @@ impl ApprovedWork {
         Some(row)
     }
 
+    /// Recheck the exact original admitted claim or its pinned continuation.
+    /// No new lease or detached model use is admitted by this source seam.
+    #[cfg(unix)]
+    fn history_row_current(&self,claim:&JobClaim,expected:&StoredJob)->bool {
+        if self.claimed(claim).as_ref()==Some(expected) { return true; }
+        let Ok(entries)=self.jobs.driver_observations(expected) else {return false;};
+        self.continued(claim,&entries).as_ref()==Some(expected)
+    }
+
+    /// Cheap independent job/lease check usable while a Goal/Plan reader
+    /// holds its physical lock. Never re-enter either planning store here.
+    #[cfg(unix)]
+    fn history_claim_live(&self,claim:&JobClaim,expected:&StoredJob)->bool {
+        let now=Timestamp::now();
+        self.jobs.get(&expected.job.id).ok().as_ref()==Some(expected)
+            && expected.scope==self.admitted.scope && expected.job.id==self.admitted.job.id
+            && expected.lease.as_ref().is_some_and(|lease|lease.matches_token(&claim.token)
+                && lease.acquired_at<=now && lease.heartbeat_at<=now && now<lease.expires_at)
+            && expected.job.attempts.checked_add(1).is_some_and(|attempt|
+                expected.admits_endpoint_attempt(attempt,claim.token.epoch,claim.token.endpoint_commitment(),now))
+            && expected.job.budget.check(&expected.job.usage).is_ok()
+            && !remaining_wall_at(expected,now).is_zero()
+    }
+
+    /// Host-only source projection on the exact approved Work's own store.
+    /// The actual caller must first bind the independent Goal product, source
+    /// policy, CPU reservation and original live turn. The callback must not
+    /// re-enter planning storage or block. No model or authority here.
+    #[cfg(unix)]
+    pub fn local_goal_history(&self,claim:&JobClaim,expected:&StoredJob,
+        limits:harw_plan::goal_history_density::GoalHistoryLimits,mut live:impl FnMut()->bool)
+        ->Result<harw_plan::goal_history_density::GoalHistoryObservation,harw_plan::goal_history_density::GoalHistoryRefusal> {
+        use harw_plan::goal_history_density::{GoalHistorySelection,GoalHistoryRefusal as E,goal_snapshot_digest};
+        if !limits.valid() || !live() {return Err(E::Denied);}
+        if !self.history_row_current(claim,expected) || !self.history_claim_live(claim,expected) {return Err(E::Stale);}
+        let (goal,plan)=self.latest().ok_or(E::Stale)?;
+        let snapshot=goal_snapshot_digest(&goal).ok_or(E::Inconsistent)?;
+        let plan_snapshot=harw_plan::plan_history_density::plan_snapshot_digest(&plan).ok_or(E::Inconsistent)?;
+        let selection=GoalHistorySelection {id:&goal.id,tenant:goal.tenant.as_ref(),revision:goal.revision,snapshot};
+        let store=ScopedGoalStore::new(self.goals.as_ref(),Some(expected.scope.tenant().clone()));
+        let mut current=||live() && self.history_claim_live(claim,expected);
+        let observation=store.observe_local_history(selection,limits,&mut current)?;
+        if !live() || !self.history_row_current(claim,expected) {return Err(E::Stale);}
+        let (after_goal,after_plan)=self.latest().ok_or(E::Stale)?;
+        if goal_snapshot_digest(&after_goal)!=Some(snapshot)
+            || harw_plan::plan_history_density::plan_snapshot_digest(&after_plan)!=Some(plan_snapshot)
+            || !self.history_claim_live(claim,expected) || !live() {return Err(E::Stale);}
+        Ok(observation)
+    }
+
+    /// Separate Plan source: no Goal tensor, Job journal or command receipt
+    /// is substituted. The selected catalogue metadata is independently
+    /// checked by the actual descriptor-bound reader under its physical lock.
+    #[cfg(unix)]
+    pub fn local_plan_history(&self,claim:&JobClaim,expected:&StoredJob,
+        limits:harw_plan::plan_history_density::PlanHistoryLimits,mut live:impl FnMut()->bool)
+        ->Result<harw_plan::plan_history_density::PlanHistoryObservation,harw_plan::plan_history_density::PlanHistoryRefusal> {
+        use harw_plan::plan_history_density::{PlanHistorySelection,PlanHistoryRefusal as E,plan_snapshot_digest};
+        if !limits.valid() || !live() {return Err(E::Denied);}
+        if !self.history_row_current(claim,expected) || !self.history_claim_live(claim,expected) {return Err(E::Stale);}
+        let (goal,plan)=self.latest().ok_or(E::Stale)?;
+        let snapshot=plan_snapshot_digest(&plan).ok_or(E::Inconsistent)?;
+        let goal_snapshot=harw_plan::goal_history_density::goal_snapshot_digest(&goal).ok_or(E::Inconsistent)?;
+        let store=ScopedPlanStore::new(self.plans.as_ref(),Some(expected.scope.tenant().clone()));
+        let meta=store.plan_meta(&plan.id).map_err(|_|E::Stale)?;
+        let selection=PlanHistorySelection {id:&plan.id,tenant:plan.tenant.as_ref(),revision:plan.revision,snapshot,meta};
+        let mut current=||live() && self.history_claim_live(claim,expected);
+        let observation=store.observe_local_history(selection,limits,&mut current)?;
+        if !live() || !self.history_row_current(claim,expected) {return Err(E::Stale);}
+        let (after_goal,after_plan)=self.latest().ok_or(E::Stale)?;
+        if plan_snapshot_digest(&after_plan)!=Some(snapshot)
+            || harw_plan::goal_history_density::goal_snapshot_digest(&after_goal)!=Some(goal_snapshot)
+            || store.plan_meta(&plan.id).ok()!=Some(meta)
+            || !self.history_claim_live(claim,expected) || !live() {return Err(E::Stale);}
+        Ok(observation)
+    }
+
     /// Read both current stores through the original tenant view and require
     /// the approved graph to remain retrievable from committed history.
     #[must_use]
@@ -205,7 +282,9 @@ mod tests {
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_plan::goal::{GoalAction, GoalId};
-    use harw_plan::{FilePlanStore, InMemoryGoalStore, PlanAction, PlanId};
+    use harw_plan::{FilePlanStore, PlanAction, PlanId};
+    #[cfg(not(unix))]
+    use harw_plan::InMemoryGoalStore;
     use harw_session_store::job_store::ClaimRequest;
     use harw_types::WorkspaceId;
 
@@ -213,7 +292,8 @@ mod tests {
     fn continuation_requires_a_live_first_pin_and_the_complete_original_journal() -> TestResult {
         let home = tempfile::tempdir().map_err(ctx("home"))?;
         let jobs = Arc::new(JobStore::new(home.path()));
-        let plans = Arc::new(FilePlanStore::new(&home.path().join("plans")).map_err(ctx("plans"))?);
+        let mut config=harw_plan::PlanToolConfig::enabled_defaults();config.persist=true;
+        let plans = Arc::new(FilePlanStore::with_config(&home.path().join("plans"),config).map_err(ctx("plans"))?);
         let id = PlanId::new("source");
         let tenant = TenantId::from_str("tenant");
         plans.create_for_tenant(id.clone(), "original".into(), Some(tenant.clone()), "test")
@@ -221,6 +301,9 @@ mod tests {
         plans.apply(PlanAction::BindGoal { goal_id: "original".into() }, "test")
             .map_err(ctx("bind"))?;
         let plan = plans.current().map_err(ctx("snapshot"))?;
+        #[cfg(unix)]
+        let goals=Arc::new(harw_plan::FileGoalStore::new(home.path().join("goals")).map_err(ctx("goals"))?);
+        #[cfg(not(unix))]
         let goals = Arc::new(InMemoryGoalStore::default());
         let goal = Goal {
             id: GoalId::new("original"), revision: 0, statement: "original".into(),
@@ -273,6 +356,19 @@ mod tests {
         assert!(unpinned.claimed(&claim).is_some());
         let first = original.pin_first_claim(&claim).ok_or(TestError::Missing("first claim"))?;
         assert_eq!(first.revision, 1);
+        #[cfg(unix)]
+        {
+            use harw_plan::goal_history_density::{GoalHistoryLimits,GoalHistoryRefusal};
+            use harw_plan::plan_history_density::{PlanHistoryLimits,PlanHistoryRefusal};
+            let gl=GoalHistoryLimits {max_events:32,max_entries:128,max_bytes:2*1024*1024};
+            let pl=PlanHistoryLimits {max_events:32,max_entries:128,max_bytes:2*1024*1024};
+            assert!(original.local_goal_history(&claim,&first,gl,||true).is_ok());
+            assert!(original.local_plan_history(&claim,&first,pl,||true).is_ok());
+            assert_eq!(original.local_goal_history(&claim,&first,gl,||false).err(),Some(GoalHistoryRefusal::Denied));
+            let mut foreign=claim.clone();foreign.token.nonce.push('x');
+            assert_eq!(original.local_plan_history(&foreign,&first,pl,||true).err(),Some(PlanHistoryRefusal::Stale));
+        }
+
         assert!(original.continued(&claim, &[]).is_none());
         let mut prior = Vec::new();
         for payload in [b"one", b"two"] {
@@ -283,7 +379,18 @@ mod tests {
             assert!(unpinned.pin_first_claim(&claim).is_none());
             assert!(unpinned.continued(&claim, &entries).is_none());
             assert!(original.continued(&claim, &prior).is_none());
-            assert_eq!(original.continued(&claim, &entries), Some(row));
+            assert_eq!(original.continued(&claim, &entries), Some(row.clone()));
+            #[cfg(unix)]
+            {
+                use harw_plan::goal_history_density::{GoalHistoryLimits,GoalHistoryRefusal};
+                use harw_plan::plan_history_density::PlanHistoryLimits;
+                let gl=GoalHistoryLimits {max_events:32,max_entries:128,max_bytes:2*1024*1024};
+                let pl=PlanHistoryLimits {max_events:32,max_entries:128,max_bytes:2*1024*1024};
+                assert_eq!(original.local_goal_history(&claim,&first,gl,||true).err(),Some(GoalHistoryRefusal::Stale));
+                assert_eq!(unpinned.local_goal_history(&claim,&row,gl,||true).err(),Some(GoalHistoryRefusal::Stale));
+                assert!(original.local_goal_history(&claim,&row,gl,||true).is_ok());
+                assert!(original.local_plan_history(&claim,&row,pl,||true).is_ok());
+            }
             let mut forged = entries.clone();
             forged.first_mut().ok_or(TestError::Missing("observation"))?.payload.push(1);
             assert!(original.continued(&claim, &forged).is_none());
