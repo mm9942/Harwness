@@ -65,9 +65,9 @@ impl RuntimeAssembly {
         let delivery=|| selected.delivery_round.is_none_or(|round|
             self.feedback_tracker.as_ref().is_some_and(|tracker|tracker.delivered_project_revision_current(
                 session.id().as_str(),&handle.turn_id,round,selected.name,selected.fact.revision)));
-        let mut live=|| delivery() && self.local_project_fact_source_revision()==Some(selected.source_revision)
+        let mut live=|| self.local_project_fact_source_revision()==Some(selected.source_revision)
             && self.local_project_fact_turn_revision(session,handle)==Some(selected.turn_revision)
-            && current_access(selected)
+            && current_access(selected) && delivery()
             && self.local_project_fact_source_revision()==Some(selected.source_revision)
             && self.local_project_fact_turn_revision(session,handle)==Some(selected.turn_revision)
             && delivery();
