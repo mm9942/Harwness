@@ -242,7 +242,7 @@ mod tests {
     #[tokio::test]
     async fn approved_enqueue_is_turn_local_and_revoked_by_stop_or_new_evidence()
     -> Result<(), Box<dyn std::error::Error>> {
-        for cancel in [false, true] {
+        for invalidation in 0..3 {
             let dir = tempfile::tempdir()?;
             let tenant = TenantId::from_str("test-tenant");
             let workspace = WorkspaceId::from_str("test-workspace");
@@ -344,11 +344,19 @@ mod tests {
             assert_eq!(captured.observation::<u32>().map(|v| *v.0), Some(2));
             assert!(captured.take_advice());
             assert!(!captured.take_advice());
-            if cancel {
-                control.cancel_token().cancel(CancelReason::User);
-            } else {
-                log();
-            }
+            match invalidation {
+                0 => { control.cancel_token().cancel(CancelReason::User); },
+                1 => log(),
+                _ => crate::context_ledger_hook::record_turn(
+                    ledger.as_ref(),
+                    handle.session_id.as_str(),
+                    handle.turn_id.as_str(),
+                    &[],
+                    &crate::context_budget::ContextAssembly::default(),
+                    None,
+                    None,
+                ),
+            };
             assert!(read().is_none());
         }
         Ok(())

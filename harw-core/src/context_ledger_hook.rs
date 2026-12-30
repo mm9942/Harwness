@@ -153,7 +153,8 @@ pub(crate) fn entries_for_turn(
         .collect()
 }
 
-/// Schreibt die Einträge eines Turns in `sink` (leere Turns schreiben nichts).
+/// Record the assembled round. An empty round has no persisted fragments,
+/// but must invalidate earlier live model/WorkDriver context revisions.
 pub(crate) fn record_turn(
     sink: &dyn LedgerSink,
     session_id: &str,
@@ -171,7 +172,9 @@ pub(crate) fn record_turn(
         selected,
         exact_omissions,
     );
-    if !entries.is_empty() {
+    if entries.is_empty() {
+        sink.record_empty_round(session_id, turn_id);
+    } else {
         sink.record(&entries);
     }
 }
@@ -246,6 +249,34 @@ mod tests {
         assert_eq!(entries[0].kind, LedgerKind::Omitted);
         assert_eq!(entries[1].kind, LedgerKind::Offered);
         assert_eq!(entries[1].tokens, Some(50));
+    }
+
+    #[test]
+    fn empty_round_is_observed_without_fabricating_fragment_records() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = harw_context_ledger::FileLedger::open(dir.path(), 4096)?;
+        let ephemeral = harw_context_ledger::EphemeralRootLedger::new("s");
+        for ledger in [&file as &dyn LedgerSink, &ephemeral as &dyn LedgerSink] {
+            let empty = || record_turn(ledger, "s", "t", &[], &ContextAssembly::default(), None, None);
+            assert!(ledger.observed_turn_snapshot("s", "t").is_none());
+            empty();
+            let first = ledger.observed_turn_snapshot("s", "t").ok_or("missing empty round")?;
+            assert_eq!(first.0, harw_context_ledger::TurnActivity::default());
+            ledger.record(&[LedgerEntry::new("s", "t", LedgerKind::Offered, "fact")]);
+            let populated = ledger.observed_turn_snapshot("s", "t").ok_or("missing offered round")?;
+            empty();
+            let next = ledger.observed_turn_snapshot("s", "t").ok_or("missing later round")?;
+            assert_eq!(next.0, populated.0);
+            assert!(next.1 > populated.1 && populated.1 > first.1);
+        }
+        let bytes = std::fs::read_to_string(dir.path().join(harw_context_ledger::LEDGER_FILE))?;
+        assert_eq!(bytes.lines().count(), 1);
+        record_turn(&ephemeral, "foreign", "t", &[], &ContextAssembly::default(), None, None);
+        assert!(ephemeral.observed_turn_snapshot("foreign", "t").is_none());
+        ephemeral.close();
+        record_turn(&ephemeral, "s", "t", &[], &ContextAssembly::default(), None, None);
+        assert!(ephemeral.observed_turn_snapshot("s", "t").is_none());
+        Ok(())
     }
 
     #[test]

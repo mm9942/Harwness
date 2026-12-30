@@ -123,6 +123,12 @@ pub trait LedgerSink: Send + Sync {
     /// Records `entries` (one turn's worth).
     fn record(&self, entries: &[LedgerEntry]);
 
+    /// An actual assembled request with no gathered fragments still advances
+    /// the in-process turn revision. It is not a fragment record, a durable
+    /// receipt, a successful model response or an authorization. Sinks that
+    /// do not expose live observations may ignore it.
+    fn record_empty_round(&self, _session: &str, _turn: &str) {}
+
     /// Optional current-process observation, not a complete historical record.
     /// The trusted caller must supply its own admitted session and turn IDs;
     /// string equality is not authorization. Missing or evicted observations
@@ -212,10 +218,14 @@ struct ObservationState {
 
 impl ObservationState {
     fn observe(&mut self, entry: &LedgerEntry) {
-        if entry.session_id.is_empty()
-            || entry.turn_id.is_empty()
-            || entry.session_id.len() > MAX_OBSERVED_ID_BYTES
-            || entry.turn_id.len() > MAX_OBSERVED_ID_BYTES
+        self.advance(&entry.session_id, &entry.turn_id, Some(entry.kind));
+    }
+
+    fn advance(&mut self, session: &str, turn: &str, kind: Option<LedgerKind>) {
+        if session.is_empty()
+            || turn.is_empty()
+            || session.len() > MAX_OBSERVED_ID_BYTES
+            || turn.len() > MAX_OBSERVED_ID_BYTES
         {
             return;
         }
@@ -227,18 +237,20 @@ impl ObservationState {
         let existing = self
             .recent
             .iter()
-            .position(|(session, turn, ..)| session == &entry.session_id && turn == &entry.turn_id);
+            .position(|(s, t, ..)| s == session && t == turn);
         let mut row = existing
             .and_then(|index| self.recent.remove(index))
             .unwrap_or_else(|| {
                 (
-                    entry.session_id.clone(),
-                    entry.turn_id.clone(),
+                    session.to_owned(),
+                    turn.to_owned(),
                     TurnActivity::default(),
                     next,
                 )
             });
-        row.2.observe(entry.kind);
+        if let Some(kind) = kind {
+            row.2.observe(kind);
+        }
         row.3 = next;
         if self.recent.len() == MAX_OBSERVED_TURNS {
             self.recent.pop_front();
@@ -286,6 +298,17 @@ impl LedgerSink for EphemeralRootLedger {
                 for entry in entries.iter().filter(|entry| entry.session_id == self.session) {
                     state.observe(entry);
                 }
+            }
+        }
+    }
+
+    fn record_empty_round(&self, session: &str, turn: &str) {
+        if session != self.session {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(state) = guard.as_mut() {
+                state.advance(session, turn, None);
             }
         }
     }
@@ -384,6 +407,14 @@ impl LedgerSink for FileLedger {
         }
         // A broken ledger must never break a turn.
         let _ = self.append(entries);
+    }
+
+    fn record_empty_round(&self, session: &str, turn: &str) {
+        // No fragment to persist and no synthetic JSON line. This observation
+        // belongs only to the current process, just like the live sequence.
+        if let Ok(mut state) = self.state.lock() {
+            state.observation.advance(session, turn, None);
+        }
     }
 
     fn observed_turn(&self, session_id: &str, turn_id: &str) -> Option<TurnActivity> {
