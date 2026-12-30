@@ -277,10 +277,11 @@ impl ContextAttempt {
         self.revisions.0.iter().any(|witness| witness.admitted.is_some())
     }
 
-    pub(super) fn observe_response(&self, round: &ItemId, cancel: &CancelToken) {
+    pub(super) fn observe_response(&self, round: &ItemId, cancel: &CancelToken) -> bool {
+        let mut observed=false;
         for witness in &self.revisions.0 {
             let Some(admitted) = &witness.admitted else { continue };
-            if cancel.is_cancelled() { return; }
+            if cancel.is_cancelled() { return false; }
             let Some(source) = witness.source.upgrade() else { continue };
             let request = ContextReadRequest {
                 input: &self.input,
@@ -292,8 +293,10 @@ impl ContextAttempt {
                 && !cancel.is_cancelled()
             {
                 source.observe_context_response(&request, round, witness.revision, admitted);
+                observed=true;
             }
         }
+        observed && !cancel.is_cancelled()
     }
 
     pub(crate) fn is_current(&self) -> bool {

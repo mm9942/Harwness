@@ -219,6 +219,7 @@ pub struct TurnControl {
     pub(super) work_turn: Option<Arc<super::work_turn::WorkTurn>>,
     work_audit: Option<harw_tools::executor::WorkAudit>,
     tool_suggestion_port: Option<Arc<super::capabilities::tool_suggestion::port::SuggestionPort>>,
+    accepted_context_port: Option<Arc<super::accepted_context::AcceptedContextPort>>,
     rewind_media: Option<Arc<RewindMediaCheck>>,
     rewrite_replacement_id: Option<harw_types::ItemId>,
     // Only the trusted hosted driver sets source provenance; not model metadata.
@@ -336,6 +337,7 @@ impl TurnControl {
             work_turn: None,
             work_audit: None,
             tool_suggestion_port: None,
+            accepted_context_port: None,
             rewind_media: None,
             rewrite_replacement_id: None,
             title_seed_human: None,
@@ -363,6 +365,47 @@ impl TurnControl {
         if let Some(port)=self.tool_suggestion_port.as_ref() {
             let status=port.try_offer(session,tools,round_number,self.cancel_token());
             tracing::debug!(?status,"turn_loop.tool_suggestion_offer");
+        }
+    }
+
+    /// Optional response observation mailbox for an independently admitted
+    /// local host. The turn never awaits the receiver. No authority follows.
+    #[must_use]
+    pub fn with_accepted_context_port(mut self,port:Arc<super::accepted_context::AcceptedContextPort>)->Self {
+        if let Some(previous)=&self.accepted_context_port
+            && !Arc::ptr_eq(previous,&port) { previous.retire(); }
+        self.accepted_context_port=Some(port);
+        self
+    }
+
+    pub(crate) fn invalidate_accepted_context(&self) {
+        if let Some(port)=&self.accepted_context_port { let _=port.invalidate(); }
+    }
+
+    pub(crate) fn retire_accepted_context(&self) {
+        if let Some(port)=&self.accepted_context_port { port.retire(); }
+    }
+    /// Replacing the actual active control, rather than cloning it, must not
+    /// leave an old response mailbox alive under the same TurnId.
+    pub(crate) fn retire_replaced_accepted_context(&self,replacement:&Self) {
+        if let Some(port)=&self.accepted_context_port
+            && (!Arc::ptr_eq(&self.meter,&replacement.meter)
+                || replacement.accepted_context_port.as_ref().is_none_or(|next|!Arc::ptr_eq(port,next))) {
+            port.retire();
+        }
+    }
+
+    pub(super) fn begin_accepted_context_round(&self,session:&AgentSession,handle:&crate::TurnHandle)->Option<u64> {
+        self.accepted_context_port.as_ref()?.begin(session,handle,self.cancel_token())
+    }
+
+    pub(super) fn offer_accepted_context_round(&self,session:&AgentSession,handle:&crate::TurnHandle,
+        round:&harw_types::ItemId,epoch:u64) {
+        let started=std::time::Instant::now();
+        if let Some(port)=&self.accepted_context_port
+            && let Some(remaining)=self.native_work_remaining_wall() {
+            let status=port.try_offer(session,handle,round,epoch,self.cancel_token(),started,remaining);
+            tracing::debug!(?status,"turn_loop.accepted_context_offer");
         }
     }
 

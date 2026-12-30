@@ -2281,6 +2281,9 @@ impl AgentSession {
     /// - `control` (`TurnControl`): der Steuerblock des soeben gestarteten
     ///   Turns (Ownership).
     pub(crate) fn set_active_turn_control(&mut self, control: TurnControl) {
+        if let Some(previous)=&self.active_turn_control {
+            previous.retire_replaced_accepted_context(&control);
+        }
         self.active_turn_control = Some(control);
     }
 
@@ -2391,6 +2394,7 @@ impl AgentSession {
             )));
         }
         self.total_usage.add(&usage);
+        if let Some(control)=&self.active_turn_control { control.retire_accepted_context(); }
         self.state = SessionState::Idle;
         self.current_turn = None;
         self.explorer_result = None;
@@ -2440,6 +2444,7 @@ impl AgentSession {
             selection,
         });
         self.handoff_started_at = Some(std::time::Instant::now());
+        if let Some(control)=&self.active_turn_control { control.invalidate_accepted_context(); }
         self.state = SessionState::WaitingForChild;
         Ok(())
     }
@@ -2562,6 +2567,7 @@ impl AgentSession {
             requested_at: now,
             timeout_at,
         });
+        if let Some(control)=&self.active_turn_control { control.invalidate_accepted_context(); }
         self.state = SessionState::WaitingForApproval;
         Ok(())
     }
@@ -2893,6 +2899,7 @@ impl AgentSession {
     pub fn fail(&mut self, reason: String) {
         if let Some(control) = &self.active_turn_control {
             control.retire_tool_suggestion();
+            control.retire_accepted_context();
         }
         self.state = SessionState::Failed(reason.clone());
         self.explorer_result = None;

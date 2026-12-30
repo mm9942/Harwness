@@ -529,6 +529,7 @@
 //! - `TurnEvent::ContextUpdated` trägt zusätzlich Schätzung, Schwelle und
 //!   Reserve.
 //!
+pub mod accepted_context;
 mod api;
 mod background_results;
 mod cancelled_reply;
@@ -4585,6 +4586,7 @@ async fn drive_turn(
             session, &request, round_context.registered_tools,
         );
         let capture = cancelled_reply::PartialReply::attach(&mut request, personal_compose);
+        let mut accepted_context=None;
         let response = tokio::select! {
             biased;
             _ = control.cancel_token().cancelled() => {
@@ -4621,6 +4623,9 @@ async fn drive_turn(
                         legacy_context_bytes = request_size.legacy_context_bytes,
                         "model.request"
                     );
+                    let accepted_epoch=if personal_compose { None } else {
+                        control.begin_accepted_context_round(session,&handle)
+                    };
                     let observation_round = if personal_compose { None } else {
                         retrieval::begin_response(session, &handle.turn_id)
                     };
@@ -4640,7 +4645,9 @@ async fn drive_turn(
                             | crate::model::StopReason::StopSequence)
                         && !control.cancel_token().is_cancelled()
                     {
-                        attempt.observe_response(observation_round, control.cancel_token());
+                        if attempt.observe_response(observation_round,control.cancel_token()) {
+                            accepted_context=accepted_epoch.map(|epoch|(epoch,(*observation_round).clone()));
+                        }
                     }
                     Ok::<_, CoreError>(response)
                 },
@@ -4743,6 +4750,9 @@ async fn drive_turn(
         };
         control.record_model_round();
         control.record_usage(&response.usage);
+        if let Some((epoch,observation_round))=accepted_context.take() {
+            control.offer_accepted_context_round(session,&handle,&observation_round,epoch);
+        }
         notify_round_progress(session, &response.usage);
         total_usage.add(&response.usage);
         round += 1;

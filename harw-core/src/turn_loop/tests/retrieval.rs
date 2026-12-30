@@ -917,3 +917,81 @@ async fn complete_unversioned_declaration_cannot_emit_a_hidden_label() -> TestRe
     assert!(gather_context(&session, &input).await.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn accepted_context_port_observes_real_response_without_blocking_primary_tool_round()->TestResult {
+    use harw_context_ledger::LedgerSink;
+    use crate::turn_loop::accepted_context::AcceptedContextPort;
+    use std::time::Duration;
+    let source=Arc::new(VersionedContext { observe:true,..Default::default() });
+    let template=session_with_source(source.clone(),SessionId::new())?;
+    let spawn=template.spawn_context().cloned().ok_or(TestError::Missing("fixture scope"))?;
+    let executions=Arc::new(AtomicUsize::new(0));
+    let provider=StubParallelProvider::joined(&["lookup"],Arc::clone(&executions),2);
+    let barrier=provider.barrier.clone().ok_or(TestError::Missing("tool barrier"))?;
+    let registry=ExtensionRegistryBuilder::default()
+        .tool_provider(provider)
+        .approval_handler(Arc::new(CountingApproval::allow_everything()))
+        .context_provider(source.clone()).map_err(ctx("accepted round context"))?
+        .build();
+    let (events,_)=mpsc::unbounded_channel();
+    let mut session=AgentSession::new(AgentRole::Assistant,None,registry,events)
+        .with_spawn_context(spawn)
+        .with_tool_permission_check(|_,_|harw_tools::discovery::Gate::CheckAtDispatch);
+    let ledger:Arc<dyn LedgerSink>=Arc::new(harw_context_ledger::EphemeralRootLedger::new(session.id().as_str()));
+    let alien:Arc<dyn LedgerSink>=Arc::new(harw_context_ledger::EphemeralRootLedger::new(session.id().as_str()));
+    session=session.with_context_ledger(Some(Arc::clone(&ledger)));
+    let (port,mut receiver)=AcceptedContextPort::new(session.id().clone(),Duration::from_secs(5),2)
+        .ok_or(TestError::Missing("accepted context port"))?;
+    let control=TurnControl::new().with_accepted_context_port(Arc::new(port));
+    let model=ScriptedModel::new(vec![response_with(vec![call(&ToolCallId::new(),"lookup")]),
+        crate::model::ModelResponse::text("done")]);
+    let store=crate::state_store::InMemoryStateStore::new();
+    let owner=async {
+        let work=receiver.recv().await.ok_or(TestError::Missing("actual accepted round"))?;
+        assert!(work.is_live());
+        assert!(work.snapshot_for(&ledger).is_some());
+        assert!(work.snapshot_for(&alien).is_none());
+        assert_eq!(source.response_rounds.lock().map_err(ctx("response round"))?.as_slice(),
+            &[work.round_id().clone()]);
+        // The real tool has to reach this barrier without awaiting the
+        // advisory receiver or its held ticket. Next dispatch retires it.
+        barrier.wait().await;
+        Ok::<_,TestError>(work)
+    };
+    let (outcome,work)=tokio::time::timeout(Duration::from_secs(6),async {
+        tokio::join!(run_turn(&mut session,&model,&store,TurnInput::user("accepted context").with_control(control)),owner)
+    }).await.map_err(ctx("actual port and foreground completed"))?;
+    assert!(matches!(outcome?,TurnOutcome::Completed));
+    let work=work?;
+    assert!(!work.is_live());
+    assert!(work.snapshot_for(&ledger).is_none());
+    assert_eq!(executions.load(Ordering::SeqCst),1);
+    // The old ticket was held throughout round two, so no replacement
+    // worker ticket could have been allocated while it was draining.
+    assert!(receiver.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_response_produces_no_accepted_context_ticket()->TestResult {
+    use crate::turn_loop::accepted_context::AcceptedContextPort;
+    use std::time::Duration;
+    struct Refused;
+    impl ModelProvider for Refused {
+        fn respond<'a>(&'a self,_:ModelRequest)->crate::model::ModelFuture<'a> {
+            Box::pin(async { Err(crate::model::ModelError::Cancelled) })
+        }
+    }
+    let source=Arc::new(VersionedContext { observe:true,..Default::default() });
+    let mut session=session_with_source(source,SessionId::new())?;
+    let ledger=Arc::new(harw_context_ledger::EphemeralRootLedger::new(session.id().as_str()));
+    session=session.with_context_ledger(Some(ledger));
+    let (port,mut receiver)=AcceptedContextPort::new(session.id().clone(),Duration::from_secs(1),1)
+        .ok_or(TestError::Missing("accepted context port"))?;
+    let control=TurnControl::new().with_accepted_context_port(Arc::new(port));
+    let store=crate::state_store::InMemoryStateStore::new();
+    let _=run_turn(&mut session,&Refused,&store,TurnInput::user("cancelled response").with_control(control)).await;
+    assert!(receiver.try_recv().is_err());
+    Ok(())
+}
