@@ -87,18 +87,25 @@ impl<E: Engine<Request = FeatureRow, Response = ContextAdvice>> LinkedMemoryCont
     /// The caller supplies the actual independently verified consuming owner
     /// and a fresh live authorization callback on the existing isolated model
     /// runtime. The callback must bind resource admission and current grants
-    /// to the product proof; a matching owner digest alone never permits read
+    /// to the product proof, including the reserved deadline and stop signal;
+    /// a matching owner digest alone never permits read
     /// or load. No context or model output is persisted by this entry.
     pub fn review<'store, 'turn>(&self, actual_owner: ArtifactDigest,
         selection: &Selection<'_, 'store>,
+        deadline: std::time::Instant,
+        owner_abort: impl Fn() -> bool + Send + Sync + 'static,
         mut current: impl FnMut(&ReviewBinding, &ContextAdmission,
             MemorySpaceRef<'store>, &str, &Layout) -> Option<Grant<'turn>>,
     ) -> Result<Option<ContextAdvice>, ContextRefusal> {
         let binding = self.binding();
         if binding.owner != actual_owner { return Err(ContextRefusal::Denied); }
-        Advisor::<E>::review_selected(self.layout, self.pin, self.checked.weights(), selection,
+        let turn = selection.session.native_turn_abort_probe(selection.handle)
+            .ok_or(ContextRefusal::Denied)?;
+        // The owner supplies a reservation deadline, not a model-selected
+        // timeout. This predicate carries no source bytes or permission.
+        Advisor::<E>::review_selected_cancellable(self.layout, self.pin, self.checked.weights(), selection,
             |admission, source, name, layout| current(&binding, admission, source, name, layout),
-            self.factory.construct)
+            self.factory.construct, move || std::time::Instant::now() >= deadline || turn() || owner_abort())
     }
 }
 

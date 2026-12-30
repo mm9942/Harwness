@@ -1722,36 +1722,6 @@ impl FactStore {
         })
     }
 
-    /// Native local recall against this store's own trusted origin. The
-    /// mounted access layer must check the caller before and after this read.
-    pub(crate) fn read_mounted_native_recall(
-        &self,
-        name: &str,
-    ) -> MemoryResult<Option<NativeRecallSnapshot>> {
-        let Some(expected) = self.origin_label() else {
-            return Ok(None);
-        };
-        if self.scope != FactScope::Project || !matches!(expected, OriginLabel::Project(_)) {
-            return Ok(None);
-        }
-        let path = self.path_for(name)?;
-        let Some(bytes) = read_optional_no_symlink(
-            &path,
-            FactRead::Mounted {
-                max_bytes: MAX_RECALL_BYTES,
-            },
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(Self::decode_mounted_native_recall(
-            name,
-            &bytes,
-            expected,
-            OffsetDateTime::now_utc(),
-        ))
-    }
-
     /// An expired record reads like a missing one.
     pub(crate) fn read_mounted(&self, name: &str, max_bytes: usize) -> MemoryResult<Option<Fact>> {
         Ok(self

@@ -225,6 +225,7 @@ pub struct Advisor<E> {
     model: NativeModel<E>,
     layout: Layout,
     scope: ContentDigest,
+    pin: PackagePin,
 }
 
 impl<E: Engine<Request = FeatureRow, Response = ContextAdvice>> Advisor<E> {
@@ -243,6 +244,7 @@ impl<E: Engine<Request = FeatureRow, Response = ContextAdvice>> Advisor<E> {
             model,
             layout,
             scope,
+            pin,
         })
     }
 
@@ -268,9 +270,9 @@ impl<E: Engine<Request = FeatureRow, Response = ContextAdvice>> Advisor<E> {
         let Some(row) = FeatureRow::project(self.layout, &before.fact, before.activity.map(|row| row.0)) else {
             return Ok(None);
         };
-        let advice = self
-            .model
-            .infer(self.scope, row)
+        let turn = selection.session.native_turn_abort_probe(selection.handle);
+        let advice = self.model.infer_pinned_cancellable(self.scope, self.pin, row,
+            move || turn.as_ref().is_some_and(|probe| probe()))
             .map_err(ContextRefusal::Model)?;
         if selection.snapshot(&self.layout, &mut current)? != before {
             return Err(ContextRefusal::Stale);
@@ -289,38 +291,73 @@ impl<E: Engine<Request = FeatureRow, Response = ContextAdvice>> Advisor<E> {
         pin: PackagePin,
         weights: &[u8],
         selection: &Selection<'_, 'store>,
-        mut current: impl FnMut(
+        current: impl FnMut(
             &ContextAdmission, MemorySpaceRef<'store>, &str, &Layout,
         ) -> Option<Grant<'turn>>,
         load: impl FnOnce(VerifiedPackage<'_>) -> Result<E, ModelError>,
     ) -> Result<Option<ContextAdvice>, ContextRefusal> {
+        let turn = selection.session.native_turn_abort_probe(selection.handle);
+        Self::review_selected_cancellable(layout, pin, weights, selection, current, load,
+            move || turn.as_ref().is_some_and(|probe| probe()))
+    }
+
+    /// The real owner also supplies its independently reserved cancellation
+    /// and deadline. It is not a permission check; grants and both snapshots
+    /// must still be revalidated around every model phase.
+    pub fn review_selected_cancellable<'store, 'turn>(
+        layout: Layout,
+        pin: PackagePin,
+        weights: &[u8],
+        selection: &Selection<'_, 'store>,
+        mut current: impl FnMut(
+            &ContextAdmission, MemorySpaceRef<'store>, &str, &Layout,
+        ) -> Option<Grant<'turn>>,
+        load: impl FnOnce(VerifiedPackage<'_>) -> Result<E, ModelError>,
+        abort: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Option<ContextAdvice>, ContextRefusal> {
+        let abort = std::sync::Arc::new(abort);
+        let check = || if abort() { Err(ContextRefusal::Model(ModelError::Cancelled)) } else { Ok(()) };
+        check()?;
         if !layout.uses_context() && selection.expected.context.is_some() {
             return Err(ContextRefusal::Denied);
         }
         let before = selection.snapshot(&layout, &mut current)?;
+        check()?;
         let Some(row) = FeatureRow::project(layout, &before.fact, before.activity.map(|r| r.0))
             else { return Ok(None); };
         let scope = selection.admission.scope();
         let model = NativeModel::default();
-        model.start(pin, &layout.interface(), weights, scope, load)
-            .map_err(ContextRefusal::Model)?;
+        model.start(pin, &layout.interface(), weights, scope, |package| {
+            if abort() { return Err(ModelError::Cancelled); }
+            let engine = load(package)?;
+            if abort() { return Err(ModelError::Cancelled); }
+            Ok(engine)
+        }).map_err(ContextRefusal::Model)?;
         let result = (|| {
+            check()?;
             if selection.snapshot(&layout, &mut current)? != before {
                 return Err(ContextRefusal::Stale);
             }
-            let advice = model.infer_pinned(scope, pin, row).map_err(ContextRefusal::Model)?;
+            check()?;
+            let engine_abort = abort.clone();
+            let advice = model.infer_pinned_cancellable(scope, pin, row, move || engine_abort())
+                .map_err(ContextRefusal::Model)?;
+            check()?;
             if selection.snapshot(&layout, &mut current)? != before {
                 return Err(ContextRefusal::Stale);
             }
+            check()?;
             Ok(advice)
         })();
         // Always stop a successfully loaded one-shot worker, including denied
         // or failed reviews. A stop failure can never publish advice.
         model.stop().map_err(ContextRefusal::Model)?;
         let advice = result?;
+        check()?;
         if selection.snapshot(&layout, &mut current)? != before {
             return Err(ContextRefusal::Stale);
         }
+        check()?;
         Ok(Some(advice))
     }
 

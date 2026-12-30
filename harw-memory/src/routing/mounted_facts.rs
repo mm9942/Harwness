@@ -422,16 +422,38 @@ impl<'store> MountedFactSource<'store> {
             .map_err(MountedFactError::ProcessingDenied)
         };
         revalidate()?;
-        let snapshot = self.store.read_mounted_native_recall(name);
+        let Some(origin) = self.store.origin_label().filter(|origin|
+            matches!(origin, crate::project_part::OriginLabel::Project(_))) else {
+            revalidate()?;
+            return Ok(None);
+        };
+        let path = self.store.path_for(name).map_err(MountedFactError::Store)?;
+        let directory = self.native_directory.as_ref().ok_or(MountedFactError::ReadDenied)?;
+        let relative = PathBuf::from(format!("{name}.md"));
+        let opened = directory.read(&relative);
         revalidate()?;
-        Ok(snapshot
-            .map_err(MountedFactError::Store)?
-            .map(|s| NativeRecallMetadata {
-                revision: s.digest(),
-                fact_type: s.fact().fact_type,
-                updated: s.fact().updated,
-                confidence: s.fact().confidence,
-            }))
+        let (descriptor, bytes, version) = match opened {
+            Ok(record) => record,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(MountedFactError::Store(MemoryError::Io {
+                path: path.clone(), source,
+            })),
+        };
+        // The metadata path feeds a model too. Do not retain an old record
+        // merely because the same inode still exists after reauthorization.
+        let (current, current_version) = directory.read_snapshot(&relative, &descriptor)
+            .map_err(|source| MountedFactError::Store(MemoryError::Io { path, source }))?;
+        if bytes != current || version != current_version {
+            return Err(MountedFactError::ReadDenied);
+        }
+        Ok(FactStore::decode_mounted_native_recall(
+            name, &bytes, origin, time::OffsetDateTime::now_utc(),
+        ).map(|s| NativeRecallMetadata {
+            revision: s.digest(),
+            fact_type: s.fact().fact_type,
+            updated: s.fact().updated,
+            confidence: s.fact().confidence,
+        }))
     }
 
     /// Read one explicitly selected literal from the very same bounded,
@@ -739,6 +761,37 @@ mod tests {
             Err(MountedFactError::ReadDenied)
         ));
         assert_eq!(checks, 2);
+        // A metadata-only model still needs the exact mounted object and
+        // live revision; no path reopen after a grant callback.
+        let record_path = store.path_for("allowed-note").map_err(ctx("path"))?;
+        let original = std::fs::read(&record_path).map_err(ctx("record bytes"))?;
+        let mut calls = 0;
+        let mut changed = Ok(());
+        let stale = mounted.read_native_metadata("allowed-note", SOURCE.storage_node, |source, name| {
+            calls += 1;
+            if calls == 2 {
+                let mut bytes = original.clone();
+                bytes[0] ^= 1;
+                changed = std::fs::write(&record_path, bytes);
+            }
+            allow(source, name)
+        });
+        changed.map_err(ctx("same inode change"))?;
+        assert_eq!(calls, 2);
+        assert!(matches!(stale, Err(MountedFactError::ReadDenied)));
+        std::fs::write(&record_path, &original).map_err(ctx("restore record"))?;
+        let facts = record_path.parent().ok_or(TestError::Missing("facts"))?;
+        let retired = facts.with_file_name("metadata-retired");
+        std::fs::rename(facts, &retired).map_err(ctx("retire directory"))?;
+        std::fs::create_dir(facts).map_err(ctx("replacement directory"))?;
+        std::fs::copy(retired.join("allowed-note.md"), &record_path).map_err(ctx("copy record"))?;
+        assert!(mounted.read_native_metadata("allowed-note", SOURCE.storage_node, allow).is_err());
+        let replacement = MountedFactSource::from_verified_mount(SOURCE, &store).map_err(ctx("new mount"))?;
+        assert!(replacement.read_native_metadata("allowed-note", SOURCE.storage_node, allow)
+            .map_err(ctx("fresh read"))?.is_some());
+        std::fs::remove_dir_all(facts).map_err(ctx("remove replacement"))?;
+        std::fs::rename(&retired, facts).map_err(ctx("restore directory"))?;
+
         store
             .write_with_terms(
                 &fact,

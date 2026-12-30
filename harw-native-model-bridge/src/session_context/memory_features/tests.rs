@@ -48,6 +48,10 @@ struct Probe {
     calls: Arc<AtomicUsize>,
     context: bool,
     stored_update: i128,
+    drops: Arc<AtomicUsize>,
+}
+impl Drop for Probe {
+    fn drop(&mut self) { self.drops.fetch_add(1, SeqCst); }
 }
 
 impl Engine for Probe {
@@ -104,6 +108,10 @@ enum Scenario {
     UnboundCounts,
     Revoke,
     RevokeDuringLoad,
+    AbortBeforeLoad,
+    AbortDuringLoad,
+    AbortDuringInference,
+    AbortDuringCleanup,
     Regrant,
     NewContextRevision,
     ReplayedCounts,
@@ -193,6 +201,7 @@ fn exercise_mode(scenario: Scenario, one_shot: bool) -> (Result<Option<ContextAd
     }
     let calls = Arc::new(AtomicUsize::new(0));
     let loads = AtomicUsize::new(0);
+    let drops = Arc::new(AtomicUsize::new(0));
     let load = |_: VerifiedPackage<'_>| {
         loads.fetch_add(1, SeqCst);
         Ok(Probe {
@@ -200,6 +209,7 @@ fn exercise_mode(scenario: Scenario, one_shot: bool) -> (Result<Option<ContextAd
             context,
             // FactStore stamps the write. Use the independent mounted read.
             stored_update: metadata.updated.unix_timestamp_nanos(),
+            drops: drops.clone(),
         })
     };
     let mut changed = false;
@@ -250,7 +260,19 @@ fn exercise_mode(scenario: Scenario, one_shot: bool) -> (Result<Option<ContextAd
         })
     };
     let outcome = if one_shot {
-        Advisor::<Probe>::review_selected(spec, pin(spec), WEIGHTS, &selection, current, load)
+        let abort_calls = calls.clone();
+        let abort_drops = drops.clone();
+        let aborted = Arc::new(std::sync::atomic::AtomicBool::new(scenario == Scenario::AbortBeforeLoad));
+        let load_flag = aborted.clone();
+        let load_with_flag = |package: VerifiedPackage<'_>| {
+            let engine = load(package)?;
+            if scenario == Scenario::AbortDuringLoad { load_flag.store(true, SeqCst); }
+            Ok(engine)
+        };
+        Advisor::<Probe>::review_selected_cancellable(spec, pin(spec), WEIGHTS, &selection,
+            current, load_with_flag, move || aborted.load(SeqCst)
+                || (scenario == Scenario::AbortDuringInference && abort_calls.load(SeqCst) > 0)
+                || (scenario == Scenario::AbortDuringCleanup && abort_drops.load(SeqCst) > 0))
     } else {
         let advisor = Advisor::start(spec, scope, pin(spec), WEIGHTS, load).unwrap();
         advisor.infer(&selection, current)
@@ -266,6 +288,11 @@ fn one_shot_load_requires_current_nonempty_observation() {
     assert_eq!(exercise_mode(Scenario::Revoke, true), (Err(ContextRefusal::Denied), 1, 1));
     assert_eq!(exercise_mode(Scenario::RevokeDuringLoad, true), (Err(ContextRefusal::Denied), 0, 1));
     assert_eq!(exercise_mode(Scenario::NewFact, true), (Err(ContextRefusal::Stale), 1, 1));
+    let cancelled = Err(ContextRefusal::Model(ModelError::Cancelled));
+    assert_eq!(exercise_mode(Scenario::AbortBeforeLoad, true), (cancelled, 0, 0));
+    assert_eq!(exercise_mode(Scenario::AbortDuringLoad, true), (cancelled, 0, 1));
+    assert_eq!(exercise_mode(Scenario::AbortDuringInference, true), (cancelled, 1, 1));
+    assert_eq!(exercise_mode(Scenario::AbortDuringCleanup, true), (cancelled, 1, 1));
 }
 
 #[test]
