@@ -1356,6 +1356,17 @@ impl AgentSession {
         Some(move || cancel.reason().is_some())
     }
 
+    /// Optional local native processing shares the actual installed turn
+    /// control's running wall meter. No synthetic turn or new timer.
+    #[must_use]
+    pub fn native_optional_remaining_wall(&self,handle:&TurnHandle)->Option<std::time::Duration> {
+        if self.state != SessionState::Running || self.id != handle.session_id
+            || self.current_turn.as_ref() != Some(&handle.turn_id) {
+            return None;
+        }
+        self.active_turn_control.as_ref()?.native_work_remaining_wall()
+    }
+
     /// Current-process context activity for this exact running turn, for a
     /// trusted host's native experience processing. An absent, paused, failed,
     /// completed, foreign or stale turn cannot select ledger observations.

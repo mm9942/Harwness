@@ -125,7 +125,8 @@ use harw_types::{
 use tokio::sync::mpsc::UnboundedSender;
 
 mod local_memory_features;
-pub use local_memory_features::{LocalMemoryFeatureSelection,LocalMemoryFeatureSnapshot,LocalMemoryProductPin};
+pub use local_memory_features::{LocalMemoryFeatureSelection,LocalMemoryFeatureSnapshot,LocalMemoryProductPin,
+    LocalMemoryFeaturePolicy,LocalMemoryFeatureReservation,LocalMemoryFeatureRefusal};
 mod personal_uia;
 use personal_uia::PersonalAssemblySelection;
 pub use personal_uia::data as personal_data;
@@ -5277,6 +5278,7 @@ impl RuntimeAssemblyBuilder {
             home_project,
             home_context,
             local_project_fact_source,
+            local_memory_feature_gate:std::sync::OnceLock::new(),
             sandbox,
             ceiling,
             spawn_context,
@@ -9624,6 +9626,7 @@ pub struct RuntimeAssembly {
     /// stammt daraus.
     home_context: Arc<harw_home::ResolvedHomeContext>,
     local_project_fact_source: Option<crate::memory_wiring::LocalProjectFactSource>,
+    local_memory_feature_gate: std::sync::OnceLock<Option<Arc<local_memory_features::LocalMemoryFeatureGate>>>,
     sandbox: SandboxSpec,
     ceiling: ContextCeiling,
     spawn_context: SpawnContext,
@@ -10967,6 +10970,7 @@ impl RuntimeAssembly {
             if let Some(source) = &self.local_project_fact_source {
                 source.close();
             }
+            self.revoke_local_memory_feature_policy();
             if let Some(ledger) = &self.local_context_ledger {
                 ledger.close();
             }
@@ -17305,6 +17309,26 @@ requires = ["fs.read"]"#,
         assert_eq!(snapshot.features().feedback(),harw_memory::revision_feedback::SelectedFeedback::NotSelected);
         let wire=serde_json::to_string(snapshot.features()).map_err(ctx("anonymous row"))?;
         assert!(!wire.contains("PRIVATE_")&&!wire.contains("feature-fixture")&&!wire.contains(&revision.to_string()));
+        // A linked product or matching source alone cannot reserve work.
+        assert!(matches!(assembly.reserve_local_memory_features(&root.session,&turn,selection,1,100),
+            Err(LocalMemoryFeatureRefusal::Disabled)));
+        let scope=assembly.local_memory_feature_policy_scope()
+            .ok_or(TestError::Missing("local feature policy scope"))?;
+        let policy=LocalMemoryFeaturePolicy { scope,product:selection.product,
+            allow_revision_feedback:false,allow_turn_context:true,slots:1,max_millis:100 };
+        assert_eq!(assembly.install_local_memory_feature_policy(LocalMemoryFeaturePolicy {
+            scope:ContentDigest::of(b"foreign scope"),..policy }),Err(LocalMemoryFeatureRefusal::Denied));
+        assert_eq!(assembly.install_local_memory_feature_policy(policy),Ok(()));
+        assert_eq!(assembly.install_local_memory_feature_policy(policy),Err(LocalMemoryFeatureRefusal::Denied));
+        let foreign=LocalMemoryFeatureSelection { product:LocalMemoryProductPin {
+            release:ContentDigest::of(b"foreign release"),..selection.product },..selection };
+        assert!(matches!(assembly.reserve_local_memory_features(&root.session,&turn,foreign,1,100),
+            Err(LocalMemoryFeatureRefusal::Denied)));
+        // A synthetic try_start_turn lacks the original metered control.
+        assert!(matches!(assembly.reserve_local_memory_features(&root.session,&turn,selection,1,100),
+            Err(LocalMemoryFeatureRefusal::Stale)));
+        assembly.revoke_local_memory_feature_policy();
+        assert_eq!(assembly.install_local_memory_feature_policy(policy),Err(LocalMemoryFeatureRefusal::Denied));
         assert!(!world.home.join("context-ledger").exists());
         ledger.record(&[harw_context_ledger::LedgerEntry::new(
             root.session.id().as_str(), turn.turn_id.as_str(),

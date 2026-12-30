@@ -58,9 +58,17 @@ is asserted. The compiler contract now uses a separate LocalMemoryFeatureEncodin
 InternalInformation plane, LocalMemoryFeatureEncodingV1 budget owner, reviewed
 explicit memory_budget, and independent package layout validation. The separate
 CLI feature native-local-memory-features links the concrete verified factory;
-linking alone does not grant source or execution authority. Before installation,
-independent live owner admission, actual resource reservation, positive
-current-source inference fixture and downstream evaluation are required.
+linking alone does not grant source or execution authority. The explicit host entry now installs an independently selected project,
+part, policy-revision and principal scope once in the actual local root
+RuntimeAssembly, with exact product release/partition and separate optional
+feedback/context rights. The assembly-owned CPU semaphore narrows the reviewed
+budget to its own and the actual turn meter; revocation, source/turn changes
+and expiration fail closed. The typed local host entry reserves before source
+projection, rechecks before/after the concrete CPU inference and drops the
+engine before releasing the slot. The ordinary TUI has no default policy or
+automatic dispatch; embedded roots remain excluded. A reviewed deployment
+configuration and positive current-source native runtime fixture, trained
+weights and downstream evaluation are still required.
 
 ```sh
 python3 -m unittest -v test_local_memory_cpu_v1.py

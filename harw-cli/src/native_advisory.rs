@@ -88,6 +88,94 @@ pub fn link_local_memory_features(build:AdviceBuild<'static>,ir:&[u8],manifest:&
     factory.link_checked(build,ir,manifest,local_memory_cpu::LOCAL_MEMORY_INTERFACE_V1)
 }
 
+#[cfg(feature="native-local-memory-features")]
+pub mod local_memory_owner {
+    use super::*;
+    use harw_core::{AgentSession,TurnHandle};
+    use harw_runtime::assembly::{RuntimeAssembly,LocalMemoryProductPin,LocalMemoryFeaturePolicy,
+        LocalMemoryFeatureSelection,LocalMemoryFeatureRefusal};
+    use harw_types::ContentDigest;
+    use local_memory_cpu::LocalMemoryEmbeddings;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    pub enum EncodeRefusal {
+        Admission(LocalMemoryFeatureRefusal),
+        Model(Error),
+    }
+    pub struct EncodedLocalMemory {
+        observation:ContentDigest,
+        embeddings:LocalMemoryEmbeddings,
+    }
+    impl EncodedLocalMemory {
+        pub fn observation(&self)->ContentDigest { self.observation }
+        pub fn embeddings(&self)->&LocalMemoryEmbeddings { &self.embeddings }
+    }
+    fn pin(product:&LinkedAdvice<LocalMemoryCpu>)->Option<LocalMemoryProductPin> {
+        Some(LocalMemoryProductPin {
+            owner:product.owner().to_hex().parse().ok()?,
+            release:product.release().to_hex().parse().ok()?,
+            partition:product.partition().to_hex().parse().ok()?,
+        })
+    }
+
+    /// The trusted local host separately selects the policy and exact
+    /// verified release; the model cannot install its own authorization.
+    /// Currently this is an explicit host entry, not an installed TUI tool.
+    pub fn install(assembly:&RuntimeAssembly,product:&LinkedAdvice<LocalMemoryCpu>,
+        policy:LocalMemoryFeaturePolicy)->Result<(),LocalMemoryFeatureRefusal> {
+        let ceiling=product.memory_budget().ok_or(LocalMemoryFeatureRefusal::Denied)?;
+        if product.purpose()!=Purpose::LocalMemoryFeatureEncoding || Some(policy.product)!=pin(product)
+            || policy.slots>ceiling.slots || policy.max_millis>ceiling.max_millis {
+            return Err(LocalMemoryFeatureRefusal::Denied);
+        }
+        assembly.install_local_memory_feature_policy(policy)
+    }
+
+    /// Run only the admitted local CPU encoder against the actual original
+    /// root and turn, with the assembly-owned permit held through stop/drop.
+    /// This does not schedule another agent, send text to a provider, learn,
+    /// store a result or give the embeddings any execution authority.
+    pub fn encode<'a>(assembly:&'a RuntimeAssembly,session:&'a AgentSession,handle:&'a TurnHandle,
+        product:&LinkedAdvice<LocalMemoryCpu>,selection:LocalMemoryFeatureSelection<'a>)
+        ->Result<EncodedLocalMemory,EncodeRefusal> {
+        let denied=||EncodeRefusal::Admission(LocalMemoryFeatureRefusal::Denied);
+        let stale=||EncodeRefusal::Admission(LocalMemoryFeatureRefusal::Stale);
+        if product.purpose()!=Purpose::LocalMemoryFeatureEncoding || Some(selection.product)!=pin(product) {
+            return Err(denied());
+        }
+        let ceiling=product.memory_budget().ok_or_else(denied)?;
+        let permit=assembly.reserve_local_memory_features(session,handle,selection,ceiling.slots,ceiling.max_millis)
+            .map_err(EncodeRefusal::Admission)?;
+        let abort:Arc<dyn Fn()->bool+Send+Sync>=Arc::new(permit.abort_probe().ok_or_else(stale)?);
+        if abort() || !permit.current() { return Err(stale()); }
+        let observation=permit.revision();
+        let package=product.package_pin();
+        let factory=product.factory();
+        let model=harw_native_model::NativeModel::default();
+        model.start(package,factory.interface,product.weights(),observation,|verified| {
+            if abort() { return Err(Error::Cancelled); }
+            let engine=(factory.construct)(verified)?;
+            if abort() { return Err(Error::Cancelled); }
+            Ok(engine)
+        }).map_err(EncodeRefusal::Model)?;
+        let result=if abort() || !permit.current() {
+            Err(stale())
+        } else {
+            let stop=Arc::clone(&abort);
+            model.infer_pinned_cancellable(observation,package,permit.features().clone(),move ||stop())
+                .map_err(EncodeRefusal::Model)
+        };
+        let stopped=model.stop().map_err(EncodeRefusal::Model);
+        drop(model);
+        stopped?;
+        let embeddings=result?;
+        if abort() || !permit.current() || abort() { return Err(stale()); }
+        drop(permit);
+        Ok(EncodedLocalMemory { observation,embeddings })
+    }
+}
+
 impl<E:Engine> LinkedAdvice<E> {
     pub fn purpose(&self)->Purpose { self.checked.purpose() }
     pub fn owner(&self)->ArtifactDigest { self.checked.owner() }

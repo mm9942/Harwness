@@ -5,6 +5,8 @@ use harw_core::{AgentSession,TurnHandle};
 use harw_memory::routing::mounted_facts::{LocalMemoryFactSelection,LocalMemoryFeatureInput};
 use harw_types::ContentDigest;
 use time::OffsetDateTime;
+use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
+use tokio::sync::{OwnedSemaphorePermit,Semaphore};
 
 /// Pins supplied by the independently authorized local Memory model owner.
 /// Matching values alone grant nothing; the owner must check the actual
@@ -16,6 +18,7 @@ pub struct LocalMemoryProductPin {
     pub partition:ContentDigest,
 }
 
+#[derive(Clone,Copy)]
 pub struct LocalMemoryFeatureSelection<'a> {
     pub product:LocalMemoryProductPin,
     pub name:&'a str,
@@ -78,5 +81,210 @@ impl RuntimeAssembly {
             selected.reference_time.unix_timestamp_nanos(),&features)).ok()?;
         if !live() { return None; }
         Some(LocalMemoryFeatureSnapshot { revision:ContentDigest::of(&bytes),features })
+    }
+}
+
+/// Explicit configuration from the independently authorized local product
+/// host. This type is not deserializable from model requests or registered
+/// as a tool. A scope is an exact project/part/policy/principal commitment,
+/// not a wildcard, storage node or generic Memory/Dream permission.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub struct LocalMemoryFeaturePolicy {
+    pub scope:ContentDigest,
+    pub product:LocalMemoryProductPin,
+    pub allow_revision_feedback:bool,
+    pub allow_turn_context:bool,
+    pub slots:u16,
+    pub max_millis:u32,
+}
+impl LocalMemoryFeaturePolicy {
+    pub fn valid(self)->bool {
+        [self.scope,self.product.owner,self.product.release,self.product.partition]
+            .iter().all(|d| d.as_bytes()!=&[0;32])
+            && (1..=256).contains(&self.slots) && self.max_millis!=0
+    }
+    fn admits(self,selected:&LocalMemoryFeatureSelection<'_>,scope:ContentDigest)->bool {
+        self.scope==scope && self.product==selected.product
+            && (!selected.fact.feedback || self.allow_revision_feedback)
+            && (!selected.include_context || self.allow_turn_context)
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum LocalMemoryFeatureRefusal { Disabled,Denied,Busy,Stale }
+
+/// One actual runtime assembly owns the whole pool. Revocation is terminal;
+/// an expired or revoked permit still occupies its slot until actual cleanup.
+pub(super) struct LocalMemoryFeatureGate {
+    policy:LocalMemoryFeaturePolicy,
+    slots:Arc<Semaphore>,
+    revoked:AtomicBool,
+}
+impl LocalMemoryFeatureGate {
+    fn new(policy:LocalMemoryFeaturePolicy)->Option<Self> {
+        policy.valid().then(||Self { policy,slots:Arc::new(Semaphore::new(usize::from(policy.slots))),
+            revoked:AtomicBool::new(false) })
+    }
+    fn live(&self)->bool { !self.revoked.load(Ordering::Acquire) }
+    fn revoke(&self) { self.revoked.store(true,Ordering::Release); }
+    fn hold(&self,reviewed_slots:u16,reviewed_millis:u32)->Result<OwnedSemaphorePermit,LocalMemoryFeatureRefusal> {
+        if !self.live() { return Err(LocalMemoryFeatureRefusal::Stale); }
+        if reviewed_slots==0 || reviewed_slots>256 || reviewed_millis==0
+            || self.policy.slots>reviewed_slots || self.policy.max_millis>reviewed_millis {
+            return Err(LocalMemoryFeatureRefusal::Denied);
+        }
+        let permit=Arc::clone(&self.slots).try_acquire_owned().map_err(|_|LocalMemoryFeatureRefusal::Busy)?;
+        if !self.live() { return Err(LocalMemoryFeatureRefusal::Stale); }
+        Ok(permit)
+    }
+}
+
+/// Non-cloneable permit for one exact selected anonymous input, carrying
+/// the original root/turn and owned pool slot. Never construct from JSON.
+pub struct LocalMemoryFeatureReservation<'a> {
+    assembly:&'a RuntimeAssembly,
+    session:&'a AgentSession,
+    handle:&'a TurnHandle,
+    selected:LocalMemoryFeatureSelection<'a>,
+    gate:Arc<LocalMemoryFeatureGate>,
+    deadline:Instant,
+    snapshot:LocalMemoryFeatureSnapshot,
+    _permit:OwnedSemaphorePermit,
+}
+impl LocalMemoryFeatureReservation<'_> {
+    pub fn revision(&self)->ContentDigest { self.snapshot.revision() }
+    pub fn features(&self)->&LocalMemoryFeatureInput { self.snapshot.features() }
+    pub fn deadline(&self)->Instant { self.deadline }
+
+    /// The actual original control and installed owner revocation can stop
+    /// cooperative computation even while the host is borrowing the turn.
+    pub fn abort_probe(&self)->Option<impl Fn()->bool+Send+Sync+'static> {
+        let abort=self.session.native_turn_abort_probe(self.handle)?;
+        let gate=Arc::clone(&self.gate);
+        let deadline=self.deadline;
+        Some(move || !gate.live() || Instant::now()>=deadline || abort())
+    }
+
+    /// Repeat the exact descriptor/fact/feedback/context projection, not
+    /// just the scope digest. A stale/revoked/expired result is discarded.
+    pub fn current(&self)->bool {
+        let live=|| self.gate.live() && Instant::now()<self.deadline
+            && self.assembly.local_memory_feature_policy_scope().is_some_and(|scope|
+                self.gate.policy.admits(&self.selected,scope))
+            && self.session.native_optional_remaining_wall(self.handle).is_some();
+        live() && self.assembly.read_local_memory_feature_snapshot(self.session,self.handle,&self.selected,
+            |_|live()).is_some_and(|fresh|fresh.revision()==self.snapshot.revision())
+            && live()
+    }
+}
+
+impl RuntimeAssembly {
+    /// Resolve a live local scope for the trusted host to compare against
+    /// its separately selected policy. Merely reading this pin grants nothing.
+    pub fn local_memory_feature_policy_scope(&self)->Option<ContentDigest> {
+        self.local_context_ledger.as_ref()?;
+        let source=self.local_project_fact_source_revision()?;
+        let memory=&self.home_context.memory;
+        memory.recheck_pinned_policy().ok()?;
+        if !self.sandbox.permissions().contains(harw_authority::Permission::ReadWorkspace)
+            || self.sandbox.workspace().canonical_root()!=memory.project_root() { return None; }
+        let bytes=serde_json::to_vec(&("harw.memory.local-feature-policy-scope/v1",
+            &self.spec.principal,memory.project_root(),memory.project()?.as_str(),memory.part()?.as_str(),
+            memory.policy_revision()?)).ok()?;
+        if self.local_project_fact_source_revision()?!=source { return None; }
+        Some(ContentDigest::of(&bytes))
+    }
+
+    /// Host-only opt-in, after the actual root has been issued. The caller
+    /// must select the policy independently of prompt/model arguments.
+    /// No default, replacement, project-file override or new service.
+    pub fn install_local_memory_feature_policy(&self,policy:LocalMemoryFeaturePolicy)
+        ->Result<(),LocalMemoryFeatureRefusal> {
+        if !policy.valid() || self.local_memory_feature_policy_scope()!=Some(policy.scope) {
+            return Err(LocalMemoryFeatureRefusal::Denied);
+        }
+        let gate=Arc::new(LocalMemoryFeatureGate::new(policy).ok_or(LocalMemoryFeatureRefusal::Denied)?);
+        self.local_memory_feature_gate.set(Some(Arc::clone(&gate))).map_err(|_|LocalMemoryFeatureRefusal::Denied)?;
+        // A root close or policy change racing installation cannot revive it.
+        if !gate.live() || self.local_memory_feature_policy_scope()!=Some(policy.scope) {
+            gate.revoke();
+            return Err(LocalMemoryFeatureRefusal::Stale);
+        }
+        Ok(())
+    }
+
+    /// Terminal for this assembly, including any outstanding permits.
+    pub fn revoke_local_memory_feature_policy(&self) {
+        // Sealing an empty slot is terminal too; installation racing a
+        // close cannot create a fresh pool after this call.
+        let _=self.local_memory_feature_gate.set(None);
+        if let Some(Some(gate))=self.local_memory_feature_gate.get() { gate.revoke(); }
+    }
+
+    /// Admit a real optional operation under the original local control and
+    /// installed policy. The reviewed package ceilings come from the trusted
+    /// typed linker. No raw fact transfer, Dream, learning or provider call.
+    pub fn reserve_local_memory_features<'a>(&'a self,session:&'a AgentSession,handle:&'a TurnHandle,
+        selected:LocalMemoryFeatureSelection<'a>,reviewed_slots:u16,reviewed_millis:u32)
+        ->Result<LocalMemoryFeatureReservation<'a>,LocalMemoryFeatureRefusal> {
+        let gate=self.local_memory_feature_gate.get().and_then(Option::as_ref).ok_or(LocalMemoryFeatureRefusal::Disabled)?;
+        let scope=self.local_memory_feature_policy_scope().ok_or(LocalMemoryFeatureRefusal::Stale)?;
+        if !gate.policy.admits(&selected,scope) { return Err(LocalMemoryFeatureRefusal::Denied); }
+        let started=Instant::now();
+        let remaining=session.native_optional_remaining_wall(handle).ok_or(LocalMemoryFeatureRefusal::Stale)?;
+        let deadline=started.checked_add(remaining.min(Duration::from_millis(u64::from(gate.policy.max_millis))))
+            .ok_or(LocalMemoryFeatureRefusal::Stale)?;
+        let permit=gate.hold(reviewed_slots,reviewed_millis)?;
+        let live=|| gate.live() && Instant::now()<deadline
+            && self.local_memory_feature_policy_scope()==Some(scope)
+            && session.native_optional_remaining_wall(handle).is_some();
+        let snapshot=self.read_local_memory_feature_snapshot(session,handle,&selected,
+            |_|live()).ok_or(LocalMemoryFeatureRefusal::Stale)?;
+        if !live() { return Err(LocalMemoryFeatureRefusal::Stale); }
+        Ok(LocalMemoryFeatureReservation { assembly:self,session,handle,selected,gate:Arc::clone(gate),
+            deadline,snapshot,_permit:permit })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn policy()->LocalMemoryFeaturePolicy {
+        let digest=|s:&[u8]|ContentDigest::of(s);
+        LocalMemoryFeaturePolicy { scope:digest(b"scope"),product:LocalMemoryProductPin {
+            owner:digest(b"owner"),release:digest(b"release"),partition:digest(b"partition") },
+            allow_revision_feedback:false,allow_turn_context:true,slots:1,max_millis:100 }
+    }
+
+    #[test]
+    fn installed_pool_is_bounded_and_revocation_does_not_replace_a_holder() {
+        let p=policy();
+        let gate=LocalMemoryFeatureGate::new(p).unwrap();
+        assert!(matches!(gate.hold(1,99),Err(LocalMemoryFeatureRefusal::Denied)));
+        assert!(matches!(gate.hold(0,100),Err(LocalMemoryFeatureRefusal::Denied)));
+        let permit=gate.hold(2,200).unwrap();
+        assert!(matches!(gate.hold(1,100),Err(LocalMemoryFeatureRefusal::Busy)));
+        gate.revoke();
+        assert_eq!(gate.slots.available_permits(),0);
+        assert!(matches!(gate.hold(1,100),Err(LocalMemoryFeatureRefusal::Stale)));
+        drop(permit);
+        assert_eq!(gate.slots.available_permits(),1);
+        assert!(matches!(gate.hold(1,100),Err(LocalMemoryFeatureRefusal::Stale)));
+    }
+
+    #[test]
+    fn policy_does_not_admit_other_product_scope_or_optional_channels() {
+        let p=policy();
+        let mut s=LocalMemoryFeatureSelection { product:p.product,name:"fixture",
+            fact:LocalMemoryFactSelection { revision:ContentDigest::of(b"fact"),feedback:false },
+            source_revision:ContentDigest::of(b"source"),turn_revision:ContentDigest::of(b"turn"),
+            include_context:true,reference_time:OffsetDateTime::UNIX_EPOCH };
+        assert!(p.admits(&s,p.scope));
+        assert!(!p.admits(&s,ContentDigest::of(b"other scope")));
+        s.fact.feedback=true;
+        assert!(!p.admits(&s,p.scope));
+        s.fact.feedback=false;
+        s.product.release=ContentDigest::of(b"other release");
+        assert!(!p.admits(&s,p.scope));
     }
 }
