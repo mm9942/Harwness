@@ -196,6 +196,8 @@ pub mod native_memory_context;
 pub mod native_advisory;
 #[cfg(all(feature = "native-command-evidence", feature = "native-work-advice"))]
 pub mod native_command_evidence_entry;
+#[cfg(all(unix,any(feature="native-local-goal-history",feature="native-local-plan-history",feature="native-local-job-history")))]
+pub mod native_history_entry;
 #[cfg(feature = "native-work-advice")]
 pub mod native_work_claim;
 #[cfg(feature = "native-work-advice")]
