@@ -228,6 +228,19 @@ impl ApprovalStore {
             harw_types::hosted_work_review::ReviewPurpose::EncodeCommandEvidenceV1).is_some()
     }
 
+    /// Distinct original human witnesses for the two local history sources.
+    #[must_use]
+    pub fn witnessed_goal_history(&self,response:&ApprovalResolutionRecord,payload:&serde_json::Value,clock:&dyn Clock)->bool {
+        self.review_witness(response,payload,clock,
+            harw_types::hosted_work_review::ReviewPurpose::EncodeGoalHistoryV1).is_some()
+    }
+
+    #[must_use]
+    pub fn witnessed_plan_history(&self,response:&ApprovalResolutionRecord,payload:&serde_json::Value,clock:&dyn Clock)->bool {
+        self.review_witness(response,payload,clock,
+            harw_types::hosted_work_review::ReviewPurpose::EncodePlanHistoryV1).is_some()
+    }
+
     fn review_witness(
         &self, response: &ApprovalResolutionRecord, payload: &serde_json::Value, clock: &dyn Clock,
         purpose: harw_types::hosted_work_review::ReviewPurpose,
@@ -1605,9 +1618,13 @@ mod tests {
         let asset=ContentDigest::of(b"asset");
         let release=ContentDigest::of(b"release");
         let partition=ContentDigest::of(b"partition");
-        for encoding in [false,true] {
-            let mut review=serde_json::json!({"purpose":if encoding {
-                "encode_command_evidence_v1" } else { "review_command_history_v1" },
+        for purpose in ["review_command_history_v1","encode_command_evidence_v1",
+            "encode_goal_history_v1","encode_plan_history_v1"] {
+            let encoding=purpose!="review_command_history_v1";
+            let command=purpose=="encode_command_evidence_v1";
+            let goal=purpose=="encode_goal_history_v1";
+            let plan=purpose=="encode_plan_history_v1";
+            let mut review=serde_json::json!({"purpose":purpose,
                 "asset":asset,"release":release,"through_revision":3});
             if encoding { review["partition"]=serde_json::json!(partition); }
             let wire = serde_json::json!({"id":r.request.as_str(), "timeout_at":end.now(),
@@ -1627,13 +1644,25 @@ mod tests {
                         None, expected, &clock)?
                 };
                 assert_eq!(store.witnessed_history_review(&decision, &wire, &clock),attested&&!encoding);
-                assert_eq!(store.witnessed_command_evidence(&decision, &wire, &clock),attested&&encoding);
+                assert_eq!(store.witnessed_command_evidence(&decision, &wire, &clock),attested&&command);
+                assert_eq!(store.witnessed_goal_history(&decision,&wire,&clock),attested&&goal);
+                assert_eq!(store.witnessed_plan_history(&decision,&wire,&clock),attested&&plan);
+                assert!(!store.witnessed_goal_history(&decision,&wire,&end));
+                assert!(!store.witnessed_plan_history(&decision,&wire,&end));
                 assert!(!store.witnessed_history_review(&decision, &wire, &end));
                 assert!(!store.witnessed_command_evidence(&decision, &wire, &end));
                 let mut other = wire.clone();
                 other["kind"]["arguments"]["hosted_review"]["through_revision"] = serde_json::json!(129);
                 assert!(!store.witnessed_history_review(&decision, &other, &clock));
                 assert!(!store.witnessed_command_evidence(&decision, &other, &clock));
+                assert!(!store.witnessed_goal_history(&decision,&other,&clock));
+                assert!(!store.witnessed_plan_history(&decision,&other,&clock));
+                let mut cross=wire.clone();
+                let changed=&mut cross["kind"]["arguments"]["hosted_review"];
+                changed["purpose"]=serde_json::json!(if goal {"encode_plan_history_v1"} else {"encode_goal_history_v1"});
+                changed["partition"]=serde_json::json!(partition);
+                assert!(!store.witnessed_goal_history(&decision,&cross,&clock));
+                assert!(!store.witnessed_plan_history(&decision,&cross,&clock));
                 let mut other=wire.clone();
                 let changed=&mut other["kind"]["arguments"]["hosted_review"];
                 if encoding {

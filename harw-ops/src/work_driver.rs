@@ -584,10 +584,10 @@ impl harw_operations::OpArgsSchema for WorkDriverEnqueueArgs {
                 ("hosted_review", described_object_schema(
                     "Optional single purpose-specific hosted model operation on journal-only revisions of this frozen goal. No grant to act or learn.",
                     vec![
-                        ("purpose", string_schema("Exactly review_command_history_v1 or encode_command_evidence_v1.")),
+                        ("purpose", string_schema("Exactly review_command_history_v1, encode_command_evidence_v1, encode_goal_history_v1 or encode_plan_history_v1.")),
                         ("asset", string_schema("Exact consuming Agent artifact digest.")),
                         ("release", string_schema("Approved compiled model release digest.")),
-                        ("partition", string_schema("Exact execution partition digest; required only for encode_command_evidence_v1, omit for history.")),
+                        ("partition", string_schema("Exact execution partition digest; required for each encode_* purpose, omit for review_command_history_v1.")),
                         ("through_revision", integer_schema("Last job revision, 2 through 129 inclusive.")),
                     ], &["purpose", "asset", "release", "through_revision"],
                 )),
@@ -3455,6 +3455,17 @@ mod tests {
         assert!(!encoded.permits(asset.as_bytes(),release.as_bytes(),3));
         assert!(encoded.permits_encoding(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),3));
         assert!(!encoded.permits_encoding(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),4));
+        for (purpose,goal) in [("encode_goal_history_v1",true),("encode_plan_history_v1",false)] {
+            let mut next=encoder.clone();
+            next["hosted_review"]["purpose"]=serde_json::json!(purpose);
+            let grant=parse(next.clone()).map_err(ctx("history encoder"))?.hosted_review
+                .ok_or(TestError::Missing("history encoder purpose"))?;
+            assert_eq!(grant.permits_goal_history(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),3),goal);
+            assert_eq!(grant.permits_plan_history(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),3),!goal);
+            assert!(!grant.permits_encoding(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),3));
+            next["hosted_review"].as_object_mut().unwrap().remove("partition");
+            assert!(parse(next).is_err());
+        }
         encoder["hosted_review"]["partition"]=serde_json::Value::Null;
         assert!(parse(encoder).is_err());
         let mut other = wire;

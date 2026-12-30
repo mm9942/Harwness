@@ -386,6 +386,18 @@ impl TurnOwner for HostedTurnOwner<'_> {
                     bytes.extend_from_slice(grant.release.as_bytes());
                     bytes.extend_from_slice(grant.partition?.as_bytes());
                 }
+                harw_ops::work_driver::ReviewPurpose::EncodeGoalHistoryV1 => {
+                    bytes.extend_from_slice(b"/encode-goal-history/v1");
+                    bytes.extend_from_slice(grant.asset.as_bytes());
+                    bytes.extend_from_slice(grant.release.as_bytes());
+                    bytes.extend_from_slice(grant.partition?.as_bytes());
+                }
+                harw_ops::work_driver::ReviewPurpose::EncodePlanHistoryV1 => {
+                    bytes.extend_from_slice(b"/encode-plan-history/v1");
+                    bytes.extend_from_slice(grant.asset.as_bytes());
+                    bytes.extend_from_slice(grant.release.as_bytes());
+                    bytes.extend_from_slice(grant.partition?.as_bytes());
+                }
             }
             bytes.extend_from_slice(&row.revision.to_be_bytes());
             bytes.extend_from_slice(digest.as_bytes());

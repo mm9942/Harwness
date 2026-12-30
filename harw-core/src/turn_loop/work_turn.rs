@@ -263,7 +263,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         for (invalidation, purpose) in [(0, None), (1, None), (2, None),
             (0, Some("review_command_history_v1")), (2, Some("review_command_history_v1")),
-            (0, Some("encode_command_evidence_v1")), (2, Some("encode_command_evidence_v1"))] {
+            (0, Some("encode_command_evidence_v1")), (2, Some("encode_command_evidence_v1")),
+            (0,Some("encode_goal_history_v1")),(2,Some("encode_goal_history_v1")),
+            (0,Some("encode_plan_history_v1")),(2,Some("encode_plan_history_v1"))] {
             let history=purpose.is_some();
             let dir = tempfile::tempdir()?;
             let tenant = TenantId::from_str("test-tenant");
@@ -325,7 +327,7 @@ mod tests {
                             "release": "b".repeat(64),
                             "through_revision": 5
                         });
-                        if purpose=="encode_command_evidence_v1" {
+                        if purpose!="review_command_history_v1" {
                             review["partition"]=serde_json::json!("c".repeat(64));
                         }
                         serde_json::json!({"hosted_review":review})

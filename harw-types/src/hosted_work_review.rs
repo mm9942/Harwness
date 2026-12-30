@@ -10,6 +10,10 @@ pub enum ReviewPurpose {
     ReviewCommandHistoryV1,
     #[serde(rename = "encode_command_evidence_v1")]
     EncodeCommandEvidenceV1,
+    #[serde(rename = "encode_goal_history_v1")]
+    EncodeGoalHistoryV1,
+    #[serde(rename = "encode_plan_history_v1")]
+    EncodePlanHistoryV1,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -19,7 +23,7 @@ pub struct HostedReview {
     pub asset: ContentDigest,
     pub release: ContentDigest,
     pub through_revision: u64,
-    /// Only the encoder requires a separately selected execution partition.
+    /// Each encoder requires a separately selected execution partition.
     /// Omission is legacy history; explicit null is not omission.
     #[serde(default, deserialize_with = "present_partition")]
     pub partition: Option<ContentDigest>,
@@ -37,7 +41,8 @@ impl HostedReview {
             && self.release.as_bytes() != &[0;32]
             && match self.purpose {
                 ReviewPurpose::ReviewCommandHistoryV1 => self.partition.is_none(),
-                ReviewPurpose::EncodeCommandEvidenceV1 =>
+                ReviewPurpose::EncodeCommandEvidenceV1 | ReviewPurpose::EncodeGoalHistoryV1
+                | ReviewPurpose::EncodePlanHistoryV1 =>
                     self.partition.is_some_and(|p| p.as_bytes() != &[0;32]),
             }
     }
@@ -72,6 +77,22 @@ impl HostedReview {
             && self.partition.is_some_and(|p| p.as_bytes() == partition)
     }
 
+    #[must_use]
+    pub fn permits_goal_history(&self,asset:&[u8;32],release:&[u8;32],partition:&[u8;32],revision:u64)->bool {
+        self.purpose==ReviewPurpose::EncodeGoalHistoryV1
+            && self.contains_revision(revision)
+            && self.asset.as_bytes()==asset && self.release.as_bytes()==release
+            && self.partition.is_some_and(|p|p.as_bytes()==partition)
+    }
+
+    #[must_use]
+    pub fn permits_plan_history(&self,asset:&[u8;32],release:&[u8;32],partition:&[u8;32],revision:u64)->bool {
+        self.purpose==ReviewPurpose::EncodePlanHistoryV1
+            && self.contains_revision(revision)
+            && self.asset.as_bytes()==asset && self.release.as_bytes()==release
+            && self.partition.is_some_and(|p|p.as_bytes()==partition)
+    }
+
     /// Preserve the original history notice byte-for-byte; the new purpose
     /// gets its own human-visible action and exact immutable pins.
     pub fn notice(&self) -> Option<String> {
@@ -83,6 +104,14 @@ impl HostedReview {
             ReviewPurpose::EncodeCommandEvidenceV1 => {
                 let partition = self.partition?;
                 format!("Also allow one local model encoding of independently checked command observations, separated by Goal revision, in this turn, job revisions 2 through {through}. Agent {asset}, model release {release}, execution partition {partition}. No learning, additional actions or authorization of a result. ")
+            }
+            ReviewPurpose::EncodeGoalHistoryV1 => {
+                let partition=self.partition?;
+                format!("Also allow one local model encoding of the exact approved Goal's current sealed history in this turn, job revisions 2 through {through}. Agent {asset}, model release {release}, execution partition {partition}. No previous Goal cohort, learning, additional actions or authorization of a result. ")
+            }
+            ReviewPurpose::EncodePlanHistoryV1 => {
+                let partition=self.partition?;
+                format!("Also allow one local model encoding of the exact approved Plan's recorded history, separated by strategy epoch, in this turn, job revisions 2 through {through}. Agent {asset}, model release {release}, execution partition {partition}. No other Plan, learning, additional actions or authorization of a result. ")
             }
         })
     }
@@ -113,6 +142,28 @@ mod tests {
         assert!(!b.permits_encoding(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),4));
         assert!(a.notice().unwrap().starts_with("Also allow one model review of command history"));
         assert!(b.notice().unwrap().contains(&partition.to_string()));
+    }
+
+    #[test]
+    fn goal_and_plan_reviews_have_unique_exact_pins_and_notices() {
+        let asset=ContentDigest::of(b"asset");
+        let release=ContentDigest::of(b"release");
+        let partition=ContentDigest::of(b"partition");
+        for (purpose,goal) in [("encode_goal_history_v1",true),("encode_plan_history_v1",false)] {
+            let mut wire=json!({"hosted_review":{"purpose":purpose,"asset":asset,"release":release,"through_revision":3}});
+            assert!(HostedReview::from_arguments(&wire).is_none());
+            wire["hosted_review"]["partition"]=json!(partition);
+            let grant=HostedReview::from_arguments(&wire).unwrap();
+            assert_eq!(grant.permits_goal_history(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),2),goal);
+            assert_eq!(grant.permits_plan_history(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),2),!goal);
+            assert!(!grant.permits_encoding(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),2));
+            assert!(!grant.permits(asset.as_bytes(),release.as_bytes(),2));
+            assert!(!grant.permits_goal_history(asset.as_bytes(),release.as_bytes(),asset.as_bytes(),2));
+            assert!(!grant.permits_plan_history(asset.as_bytes(),release.as_bytes(),partition.as_bytes(),4));
+            assert!(grant.notice().unwrap().contains(if goal {"current sealed history"} else {"strategy epoch"}));
+            wire["hosted_review"]["partition"]=serde_json::Value::Null;
+            assert!(HostedReview::from_arguments(&wire).is_none());
+        }
     }
 
     #[test]

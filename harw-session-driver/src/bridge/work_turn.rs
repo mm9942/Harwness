@@ -79,6 +79,10 @@ pub(super) fn approved(
                 store.witnessed_history_review(&decision,&payload,&harw_types::SystemClock),
             ReviewPurpose::EncodeCommandEvidenceV1 =>
                 store.witnessed_command_evidence(&decision,&payload,&harw_types::SystemClock),
+            ReviewPurpose::EncodeGoalHistoryV1 =>
+                store.witnessed_goal_history(&decision,&payload,&harw_types::SystemClock),
+            ReviewPurpose::EncodePlanHistoryV1 =>
+                store.witnessed_plan_history(&decision,&payload,&harw_types::SystemClock),
         };
         if !witnessed { return None; }
         Some(review.notice()?)
@@ -124,6 +128,10 @@ mod tests {
         let notice=history_notice(&args).unwrap();
         assert!(notice.contains("one local model encoding"));
         assert!(notice.contains(&partition.to_string()));
+        args["hosted_review"]["purpose"]=serde_json::json!("encode_goal_history_v1");
+        assert!(history_notice(&args).unwrap().contains("sealed history"));
+        args["hosted_review"]["purpose"]=serde_json::json!("encode_plan_history_v1");
+        assert!(history_notice(&args).unwrap().contains("strategy epoch"));
         args["hosted_review"]["purpose"]=serde_json::json!("review_command_history_v1");
         assert!(history_notice(&args).is_none());
         args["hosted_review"].as_object_mut().unwrap().remove("partition");
