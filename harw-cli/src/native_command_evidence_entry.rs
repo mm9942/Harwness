@@ -20,7 +20,7 @@ pub struct EmbeddedCommandEvidenceRound<'a> {
     pub session:&'a harw_core::session::AgentSession,
     pub handle:&'a harw_core::session::TurnHandle,
     pub jobs:&'a harw_session_store::JobStore,
-    pub claim:&'a harw_job_runtime::JobClaim,
+    pub claim:&'a harw_session_store::job_store::IssuedWorkerClaim,
 }
 impl EmbeddedCommandEvidenceRound<'_> {
     fn run(self,embedded:&EmbeddedUia,product:&LinkedAdvice<CommandEvidenceCpu>)

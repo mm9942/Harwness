@@ -153,7 +153,7 @@ pub struct EmbeddedWorkRound<'a> {
     pub session: &'a harw_core::session::AgentSession,
     pub handle: &'a harw_core::session::TurnHandle,
     pub jobs: &'a harw_session_store::JobStore,
-    pub claim: &'a harw_job_runtime::JobClaim,
+    pub claim: &'a harw_session_store::job_store::IssuedWorkerClaim,
     pub input: &'a harw_plan_bridge::work_driver::WorkDriveInput<'a>,
     pub plan: &'a harw_plan::Plan,
 }

@@ -33,15 +33,31 @@ pub struct CommandEvidenceSelection {
 }
 
 impl<'a> HostedTurnOwner<'a> {
-    /// Observe an existing claim without claiming, renewing or changing it.
+    /// Observe an existing actually issued worker claim without claiming,
+    /// renewing or changing it. The serialized JobClaim alone is not
+    /// sufficient, even if its fields exactly match the durable current row.
+    ///
+    /// ```compile_fail
+    /// use harw_cli::native_work_claim::turn::HostedTurnOwner;
+    /// fn cannot_join_raw<'a>(
+    ///     driver:&'a harw_session_driver::CoreTurnDriver,
+    ///     session:&'a harw_core::session::AgentSession,
+    ///     handle:&'a harw_core::session::TurnHandle,
+    ///     jobs:&'a harw_session_store::JobStore,
+    ///     raw:&'a harw_job_runtime::JobClaim,
+    /// )->Option<HostedTurnOwner<'a>> {
+    ///     HostedTurnOwner::from_claim(driver,session,handle,jobs,raw)
+    /// }
+    /// ```
     #[must_use]
     pub fn from_claim(
         driver: &'a CoreTurnDriver,
         session: &'a AgentSession,
         handle: &'a TurnHandle,
         jobs: &'a JobStore,
-        claim: &'a JobClaim,
+        issued: &'a harw_session_store::job_store::IssuedWorkerClaim,
     ) -> Option<Self> {
+        let claim=issued.claim_for(jobs)?;
         let work = driver.current_work(session, handle)?;
         if session.native_turn_abort_probe(handle)?() { return None; }
         let owner = Self {

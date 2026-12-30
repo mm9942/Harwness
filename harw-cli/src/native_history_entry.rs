@@ -61,7 +61,7 @@ pub struct EmbeddedHistoryRound<'a> {
     pub session:&'a harw_core::session::AgentSession,
     pub handle:&'a harw_core::session::TurnHandle,
     pub jobs:&'a harw_session_store::JobStore,
-    pub claim:&'a harw_job_runtime::JobClaim,
+    pub claim:&'a harw_session_store::job_store::IssuedWorkerClaim,
 }
 #[cfg(any(feature="native-local-goal-history",feature="native-local-plan-history"))]
 impl<'a> EmbeddedHistoryRound<'a> {

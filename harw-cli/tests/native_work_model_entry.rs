@@ -349,9 +349,9 @@ mod turn {
 
     struct Live {
         owner: Owner,
-        jobs: JobStore,
+        jobs: Arc<JobStore>,
         token: LeaseToken,
-        issued: harw_job_runtime::JobClaim,
+        issued: harw_session_store::job_store::IssuedWorkerClaim,
         session: AgentSession,
         turn: TurnHandle,
         _dir: tempfile::TempDir,
@@ -378,7 +378,7 @@ mod turn {
             usage: (u64, SignedDuration),
         ) -> ResultOf<Self> {
             let dir = tempfile::tempdir()?;
-            let jobs = JobStore::new(dir.path());
+            let jobs = Arc::new(JobStore::new(dir.path()));
             let ledger = Arc::new(FileLedger::open(dir.path(), 4096).map_err(|_| "ledger")?);
             let (events, _) = tokio::sync::mpsc::unbounded_channel();
             let mut session = AgentSession::new(
@@ -444,17 +444,19 @@ mod turn {
                 trace: None,
             })
             .map_err(|_| "admit")?;
+            let ready=jobs.get(&work_id)?;
             let issued = jobs
-                .claim(
-                    &work_id,
+                .claim_worker_exact_issued(
+                    &ready,
                     &ClaimRequest {
                         worker_id: "fixture-worker".into(),
                         lease_ttl: SignedDuration::from_secs(60),
                         now,
                     },
+                    ||true,
                 )
                 .map_err(|_| "claim")?;
-            let token = issued.token.clone();
+            let token = issued.claim_for(&jobs).ok_or("claim provenance")?.token.clone();
             let admission =
                 ContextAdmission::new(ContentDigest::of(b"fixture session scope"), &session, &turn)
                     .ok_or("admission")?;
