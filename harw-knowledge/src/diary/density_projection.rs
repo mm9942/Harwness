@@ -93,26 +93,26 @@ pub fn validate_selector(selector: &DiaryDensitySelector<'_>) -> Result<(), Diar
     Ok(())
 }
 
-/// Check the bounded canonical Markdown and structured sidecar pair. The
-/// caller holds the original source lease, checks it before reading either
-/// file, and rechecks it plus both exact byte streams before consumption.
-/// This function cannot establish that lease or the filesystem's integrity.
-///
-/// No self-only, descendant-tree or operator-only artifacts are accepted;
-/// this lane requires a positively matched explicit reader role AND an
-/// independently admitted local purpose. The frontmatter must identify
-/// the exact owner and day, rather than relying on legacy optional fields.
-pub fn project_admitted_day(
+/// Validate the day and its explicit visibility before opening its sidecar.
+/// The caller still needs source custody and a live, independent grant. This
+/// is intentionally not an artifact read or access decision by itself.
+pub fn check_admitted_markdown(
     selector: &DiaryDensitySelector<'_>,
     markdown: &[u8],
-    sidecar: &[u8],
-) -> Result<DiaryDensityFeatures, DiaryProjectionError> {
+) -> Result<(), DiaryProjectionError> {
+    admitted_markdown(selector, markdown).map(|_| ())
+}
+
+fn admitted_markdown<'a>(
+    selector: &DiaryDensitySelector<'_>,
+    markdown: &'a [u8],
+) -> Result<(&'a str, u64), DiaryProjectionError> {
     use DiaryProjectionError as E;
     validate_selector(selector)?;
-    if markdown.len() > selector.max_bytes_per_file || sidecar.len() > selector.max_bytes_per_file {
+    if markdown.len() > selector.max_bytes_per_file {
         return Err(E::BudgetExceeded);
     }
-    if markdown.is_empty() || sidecar.is_empty() {
+    if markdown.is_empty() {
         return Err(E::Unavailable);
     }
     let markdown = std::str::from_utf8(markdown).map_err(|_| E::Inconsistent)?;
@@ -141,6 +141,32 @@ pub fn project_admitted_day(
     if count == 0 {
         return Err(E::Inconsistent);
     }
+    Ok((body, count))
+}
+
+/// Check the bounded canonical Markdown and structured sidecar pair. The
+/// caller holds the original source lease, checks it before reading either
+/// file, and rechecks it plus both exact byte streams before consumption.
+/// This function cannot establish that lease or the filesystem's integrity.
+///
+/// No self-only, descendant-tree or operator-only artifacts are accepted;
+/// this lane requires a positively matched explicit reader role AND an
+/// independently admitted local purpose. The frontmatter must identify
+/// the exact owner and day, rather than relying on legacy optional fields.
+pub fn project_admitted_day(
+    selector: &DiaryDensitySelector<'_>,
+    markdown: &[u8],
+    sidecar: &[u8],
+) -> Result<DiaryDensityFeatures, DiaryProjectionError> {
+    use DiaryProjectionError as E;
+    validate_selector(selector)?;
+    if markdown.len() > selector.max_bytes_per_file || sidecar.len() > selector.max_bytes_per_file {
+        return Err(E::BudgetExceeded);
+    }
+    if markdown.is_empty() || sidecar.is_empty() {
+        return Err(E::Unavailable);
+    }
+    let (body, count) = admitted_markdown(selector, markdown)?;
     let structured = std::str::from_utf8(sidecar).map_err(|_| E::Inconsistent)?;
     if !structured.ends_with('\n') {
         return Err(E::Inconsistent);

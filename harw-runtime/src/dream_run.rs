@@ -61,6 +61,8 @@ use crate::project_memory::{
 };
 
 mod local_feedback;
+#[cfg(unix)]
+mod local_diary_source;
 pub use local_feedback::{LocalDreamFeedbackPolicy,LocalDreamFeedbackProduct,LocalDreamFeedbackObserver,
     DreamFeedbackRequirement,DreamFeedbackLimits,DreamFeedbackJob,DreamJobFeedbackSnapshot,
     DreamFeedbackReservation,DreamFeedbackComputeLease,DreamComputeRefusal};
