@@ -60,6 +60,12 @@ impl HostConnection {
 }
 
 impl LocalJobOperatorVisit {
+    /// The trusted composition must bind this exact SessionHost allocation,
+    /// not an unrelated listener which happens to authenticate the same uid.
+    pub fn belongs_to(&self, host: &SessionHost) -> bool {
+        self.host.ptr_eq(&Arc::downgrade(&host.inner)) && self.current_identity().is_some()
+    }
+
     /// Current authenticated identity, not a permission to execute a job or
     /// a proof of the user's answer. A trusted broker adapter must derive
     /// its own exact mount scope, check for matching explicit tenant if any,

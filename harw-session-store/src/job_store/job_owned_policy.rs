@@ -238,6 +238,9 @@ impl PendingJobOwnedPolicy {
     pub fn request(&self)->&ItemId { &self.request }
     pub fn digest(&self)->ContentDigest { self.digest }
     pub fn notice(&self)->Option<String> { self.binding.policy.notice() }
+    pub fn matches_scope(&self,tenant:&TenantId,workspace:&WorkspaceId)->bool{
+        self.binding.original.scope.tenant()==tenant && self.binding.original.scope.workspace()==workspace
+    }
 
     /// Consume the exact pending review only at the independently
     /// authenticated local TUI ingress. The human must explicitly approve

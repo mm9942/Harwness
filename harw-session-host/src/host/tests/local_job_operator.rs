@@ -8,6 +8,9 @@ async fn local_job_operator_requires_hello_caps_and_live_transport() -> TestResu
     assert!(operator.local_job_operator_visit().is_err());
     hello(&operator).await?;
     let first = operator.local_job_operator_visit()?;
+    let foreign_host = fixture()?;
+    assert!(first.belongs_to(&f.host));
+    assert!(!first.belongs_to(&foreign_host.host));
     let identity = first.current_identity().ok_or("identity")?;
     assert_eq!(identity.principal.id(), "uid:42");
     assert!(identity.tenant.is_none());

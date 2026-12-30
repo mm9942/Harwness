@@ -15,6 +15,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_job_policy_worker_mount_is_separate_from_host_visit(self):
+        self.assertEqual(command_for("job-policy-worker-mount", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "job_worker::job_policy_owner::tests::mount_requires_exact_active_profile_and_worker_lifetime",
+            "--", "--exact",
+        ])
+
     def test_exact_feature_and_lib_target(self):
         self.assertEqual(command_for("job-owner", False), [
             "cargo", "test", "--locked", "-p", "harw-cli", "--lib",

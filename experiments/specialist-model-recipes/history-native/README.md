@@ -639,3 +639,13 @@ identity stays unscoped. An explicit tenant is retained unchanged.
 The visit carries no review or scope grant. The worker broker and
 authenticated local ingress are not yet co-mounted: no default TUI/MCP
 method, detached approval, model activation, or runtime acceptance follows.
+
+### Explicit job-policy worker mount
+
+`job-policy-worker-mount` checks the same-profile worker owner: one declared
+ordinary entry, exact original JobStore allocation, profile/jobs/workspace
+directory identities and monotone shutdown retirement. The weak operator
+inbox is read-only and uses the separate authenticated host visit. Normal
+WorkerBindings remains absent; project parts clear the owner. This is an
+opt-in in-process composition point only: no session daemon transport,
+operator answer handler, product nomination or actual model activation yet.

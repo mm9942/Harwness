@@ -150,7 +150,7 @@ pub(crate) fn build(home: &Path, cwd: &Path) -> Option<SandboxVerifier> {
 /// a profile receipt. An explicit unrelated legacy store is left unchanged;
 /// a matching but unsafe profile path is refused without fallback.
 #[cfg(target_os = "linux")]
-fn profile_verify_storage_home(home:&Path,jobs:&harw_session_store::JobStore)
+pub(crate) fn profile_verify_storage_home(home:&Path,jobs:&harw_session_store::JobStore)
     ->Result<Option<PathBuf>,String>{
     let profile=harw_home::profile_dir(home,&harw_home::active_profile_name(home))
         .map_err(|error|error.to_string())?;

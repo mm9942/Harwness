@@ -232,6 +232,8 @@ pub(crate) use work_driver_job::limits_from_spec;
 pub(crate) use work_driver_job::checkout;
 #[cfg(target_os = "linux")]
 pub(crate) mod checkout_owner;
+#[cfg(target_os = "linux")]
+pub(crate) mod job_policy_owner;
 
 #[path = "job_worker_intent_cycle.rs"]
 mod intent_cycle_job;
@@ -545,6 +547,8 @@ pub struct JobWorkerService {
     pub(crate) checkout: Option<Arc<checkout::Registration>>,
     #[cfg(target_os = "linux")]
     pub(crate) checkout_review: Option<Arc<checkout_owner::Review>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) job_policy_review: Option<Arc<job_policy_owner::Review>>,
     /// Only the trusted boot host can attach live reviewed execution owners.
     #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
     pub(crate) reviewed: Option<reviewed::ReviewedOwners>,
@@ -593,6 +597,8 @@ type ClaimExecutor = Arc<dyn Fn(ClaimTask) -> ClaimFuture + Send + Sync>;
 #[derive(Clone)]
 struct WorkerServices {
     #[cfg(target_os = "linux")]
+    job_policy_review: Option<Arc<job_policy_owner::Review>>,
+    #[cfg(target_os = "linux")]
     checkout: Option<checkout::Mount>,
     #[cfg(target_os = "linux")]
     checkout_review: Option<Arc<checkout_owner::Review>>,
@@ -632,6 +638,8 @@ impl WorkerServices {
             checkout: None,
             #[cfg(target_os = "linux")]
             checkout_review: None,
+            #[cfg(target_os = "linux")]
+            job_policy_review: None,
             driver_model_route: WorkDriverModelRoute::Configured,
         }
     }
@@ -1325,6 +1333,8 @@ async fn drive_worker_loop(
         checkout,
         #[cfg(target_os = "linux")]
         checkout_review,
+        #[cfg(target_os = "linux")]
+        job_policy_review,
         #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
         reviewed,
     } = service;
@@ -1336,6 +1346,8 @@ async fn drive_worker_loop(
         checkout: checkout.map(|owner| (owner, shutdown.clone())),
         #[cfg(target_os = "linux")]
         checkout_review: checkout_review.filter(|review| review.start(&services.store, shutdown.clone())),
+        #[cfg(target_os = "linux")]
+        job_policy_review: job_policy_review.filter(|review| review.start(&services.store, shutdown.clone())),
         #[cfg(feature = "reviewed-python-worker")]
         python: reviewed.as_ref().map(|owners| owners.python_slot(shutdown.clone())),
         #[cfg(feature = "frontend-projection-worker")]
@@ -1344,6 +1356,8 @@ async fn drive_worker_loop(
     };
     #[cfg(any(target_os = "linux", feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
     let services = &mounted;
+    #[cfg(target_os = "linux")]
+    let _job_policy_owner = services.job_policy_review.as_ref();
     let mut lane =
         WorkDriverLane::with_lanes(JobLanes::new(options.lane_limit(), options.memory_limit()));
     let mut parts = parts.map(PartLanes::new);
@@ -1795,6 +1809,8 @@ fn open_part(
             checkout: None,
             #[cfg(target_os = "linux")]
             checkout_review: None,
+            #[cfg(target_os = "linux")]
+            job_policy_review: None,
             #[cfg(feature = "reviewed-python-worker")]
             python: None,
             #[cfg(feature = "frontend-projection-worker")]
@@ -8233,6 +8249,8 @@ mod tests {
                 checkout: None,
                 #[cfg(target_os = "linux")]
                 checkout_review: None,
+                #[cfg(target_os = "linux")]
+                job_policy_review: None,
                 driver_model_route: WorkDriverModelRoute::Configured,
             };
             (

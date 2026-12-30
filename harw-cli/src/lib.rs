@@ -2108,6 +2108,8 @@ pub use job_worker::reviewed::Consume as ProjectionConsumer;
 
 #[cfg(target_os = "linux")]
 pub use job_worker::checkout_owner::{PatchReviewBootstrap, PatchReviews, PatchTicket};
+#[cfg(target_os = "linux")]
+pub use job_worker::job_policy_owner::{JobPolicyReviewBootstrap, JobPolicyReviews};
 
 #[cfg(target_os = "linux")]
 type CheckoutBootstrap = Box<
@@ -2127,6 +2129,9 @@ pub struct WorkerBindings {
     /// This cannot register a checkout writer.
     #[cfg(target_os = "linux")]
     pub patch_reviews: Option<PatchReviewBootstrap>,
+    /// A separately mounted job-local policy broker, not a hosted turn or executor.
+    #[cfg(target_os = "linux")]
+    pub job_policy_reviews: Option<JobPolicyReviewBootstrap>,
 }
 
 #[cfg(test)]
@@ -2138,6 +2143,8 @@ mod worker_binding_tests {
         assert!(bindings.checkout.is_none());
         #[cfg(target_os = "linux")]
         assert!(bindings.patch_reviews.is_none());
+        #[cfg(target_os = "linux")]
+        assert!(bindings.job_policy_reviews.is_none());
         #[cfg(any(feature = "frontend-projection-worker", feature = "reviewed-python-worker"))]
         assert!(bindings.reviewed.is_none());
         let _ = bindings;
@@ -2315,6 +2322,12 @@ pub fn serve_mcp_with_owners(
         Ok(registry)
     }).transpose()?;
     #[cfg(target_os = "linux")]
+    let job_policy_review = if let Some(bootstrap) = owners.job_policy_reviews {
+        if parts.is_none() { return Err("job policy review requires the active profile service".into()); }
+        let root = worker_context.runtime_root.as_ref().ok_or("missing job policy runtime")?;
+        Some(job_worker::job_policy_owner::bind(Arc::clone(&store), &root.home, &root.cwd, bootstrap)?)
+    } else { None };
+    #[cfg(target_os = "linux")]
     let checkout_review = if let Some(attach) = owners.patch_reviews {
         if parts.is_none() {
             return Err("patch review requires the active profile service".into());
@@ -2389,6 +2402,8 @@ pub fn serve_mcp_with_owners(
                 checkout,
                 #[cfg(target_os = "linux")]
                 checkout_review,
+                #[cfg(target_os = "linux")]
+                job_policy_review,
                 options: worker_options,
                 parts,
             },
