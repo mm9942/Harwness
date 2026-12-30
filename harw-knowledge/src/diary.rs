@@ -56,6 +56,8 @@ use crate::lock::KnowledgeLock;
 use crate::store::{KnowledgeStore, hide_unverifiable_origin, parse_frontmatter};
 use crate::visibility::{AgentId, VisibilityScope};
 
+pub mod density_projection;
+
 /// Why a diary entry was appended rather than edited in place.
 ///
 /// Serialisiert als [`Self::label`] (`end-of-session`, `compaction`,
