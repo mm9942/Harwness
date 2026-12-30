@@ -341,10 +341,14 @@ pub(crate) mod seal {
             std::process::id()
         ));
         let result = (|| -> PlanResult<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temporary)?;
             file.write_all(bytes)?;
             file.flush()?;
             file.sync_all()?;
@@ -528,7 +532,12 @@ pub(crate) struct RootLock {
 impl RootLock {
     // Status readers may neither create a missing lock nor open for writing.
     pub(crate) fn observe(path: &Path) -> PlanResult<Self> {
-        let file = std::fs::File::open(path)?;
+        Self::observe_file(std::fs::File::open(path)?)
+    }
+
+    /// The already anchored read-only lock descriptor is provided by an
+    /// independently admitted source owner. No path reopen or creation.
+    pub(crate) fn observe_file(file: std::fs::File) -> PlanResult<Self> {
         match FileExt::try_lock_shared(&file) {
             Ok(()) => Ok(Self { file }),
             Err(fs4::TryLockError::WouldBlock) => Err(PlanError::StoreContended),
@@ -545,12 +554,14 @@ impl RootLock {
     }
 
     fn open(path: &Path, shared: bool) -> PlanResult<Self> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
         let lock = if shared {
             FileExt::try_lock_shared(&file)
         } else {

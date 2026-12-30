@@ -835,10 +835,14 @@ impl FileGoalStore {
             .unwrap_or_default();
         let tmp_path = path.with_extension(format!("tmp-{}-{}", std::process::id(), nonce));
         let write_result = (|| -> PlanResult<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp_path)?;
             file.write_all(content)?;
             file.flush()?;
             file.sync_all()?;
@@ -874,10 +878,14 @@ impl FileGoalStore {
             std::fs::create_dir_all(parent)?;
         }
         let line = serde_json::to_string(event)?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
         let original_len = file.metadata()?.len();
         let append_result = (|| -> PlanResult<()> {
             writeln!(file, "{line}")?;

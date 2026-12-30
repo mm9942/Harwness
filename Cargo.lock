@@ -5148,8 +5148,10 @@ name = "harw-plan"
 version = "0.11.0"
 dependencies = [
  "fs4",
+ "harw-fsutil",
  "harw-macros",
  "harw-types",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "tempfile",
