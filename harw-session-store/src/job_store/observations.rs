@@ -252,10 +252,40 @@ fn history(
 // reattach to a live turn. Only an already present observer of the exact
 // first claim can follow the same store instance across journal renewals.
 pub(super) type DriverStarts =
-    Mutex<std::collections::HashMap<WorkId, Weak<std::sync::OnceLock<(StoredJob, Arc<DriverJournalPin>)>>>>;
+    Mutex<std::collections::HashMap<WorkId, Weak<DriverStartWatch>>>;
 
 pub(super) type DriverPins =
     Mutex<std::collections::HashMap<WorkId, Weak<DriverJournalPin>>>;
+
+/// Read-only Ready observer. Only the original store's publication path can
+/// fill the slot. Neither a consumer nor a recovered record can seed it.
+pub struct DriverStartWatch {
+    first: std::sync::OnceLock<(StoredJob, Arc<DriverJournalPin>)>,
+}
+
+impl DriverStartWatch {
+    /// A borrowed witness, not a permission or a new claim. The caller must
+    /// still verify the current lease and its own live source/turn fences.
+    #[must_use]
+    pub fn observed<'a>(&'a self, store: &'a JobStore, issued: &'a IssuedWorkerClaim)
+        -> Option<(&'a StoredJob, &'a Arc<DriverJournalPin>)>
+    {
+        let claim = issued.claim_for(store)?;
+        let (row, pin) = self.first.get()?;
+        if row.job != claim.job || row.scope != claim.scope
+            || row.lease.as_ref()? != &claim.lease || claim.lease.token() != claim.token
+        { return None; }
+        // A watch from a different opened store cannot be combined with a
+        // current receipt even if the underlying directory is the same.
+        let active = store.driver_pins.lock().ok()?.get(&row.job.id)?.upgrade()?;
+        Arc::ptr_eq(&active, pin).then_some((row,pin))
+    }
+
+    #[cfg(test)]
+    pub(super) fn get(&self) -> Option<&(StoredJob, Arc<DriverJournalPin>)> {
+        self.first.get()
+    }
+}
 
 /// Process-local continuity witness. No persistence or authorization API.
 pub struct DriverJournalPin(Mutex<JournalCursor>);
@@ -295,7 +325,7 @@ impl JobStore {
     /// persisted lookup, reattachment, authority or lease extension.
     #[must_use]
     pub fn watch_driver_start(&self, ready: &StoredJob)
-        -> Option<Arc<std::sync::OnceLock<(StoredJob, Arc<DriverJournalPin>)>>>
+        -> Option<Arc<DriverStartWatch>>
     {
         let work = &ready.job.id;
         let store = self.existing_store().ok()??;
@@ -309,7 +339,7 @@ impl JobStore {
         let mut starts = self.driver_starts.lock().ok()?;
         starts.retain(|_, slot| slot.strong_count() != 0);
         if starts.contains_key(work) { return None; }
-        let first = Arc::new(std::sync::OnceLock::new());
+        let first = Arc::new(DriverStartWatch { first: std::sync::OnceLock::new() });
         starts.insert(work.clone(), Arc::downgrade(&first));
         Some(first)
     }
@@ -322,7 +352,7 @@ impl JobStore {
             || row.lease.as_ref()? != &claim.lease || claim.lease.token() != claim.token
         { return None; }
         let pin = self.pin_driver_first_claim(&row)?;
-        first.set((row, pin)).ok()
+        first.first.set((row, pin)).ok()
     }
 
     /// Internal publisher-side pin, not a public attach operation. Only

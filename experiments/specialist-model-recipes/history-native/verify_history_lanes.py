@@ -49,6 +49,11 @@ LANES = {
         "job_store::tests::issued_worker_claim_is_bound_to_original_store_and_real_publication",
         "harw-session-store/src/job_store.rs",
     ),
+    "driver-start-watch": (
+        "harw-session-store", None,
+        "job_store::tests::driver_start_watch_requires_its_original_issued_claim_and_store",
+        "harw-session-store/src/job_store.rs",
+    ),
     "approved-work-source": (
         "harw-ops", None,
         "work_driver::approved_work::tests::continuation_requires_a_live_first_pin_and_the_complete_original_journal",

@@ -96,3 +96,10 @@ current callback has no already-issued corresponding claim, it must omit
 the optional review, not wait, reconstruct a claim, claim a job itself or
 transfer the prior in-turn review to a different process. A job-owned
 future review would need its own explicit contract and authorization.
+
+The `driver-start-watch` lane checks the read-only original Ready watcher
+against an actual issued first claim, a separately opened store and a
+different job. The existing `approved-work-source` lane also refuses both
+first-revision Goal and Plan reads without the pre-claim watcher. Neither
+receipt alone demonstrates physical profile admission or a live scheduler
+to hosted-turn handoff; detached execution is still excluded.

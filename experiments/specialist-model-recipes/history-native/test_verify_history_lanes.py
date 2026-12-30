@@ -39,6 +39,13 @@ class ReceiptTest(unittest.TestCase):
             self.assertIn("--offline", command)
             self.assertNotIn("--features", command)
 
+    def test_start_watch_requires_exact_fixture(self):
+        self.assertEqual(command_for("driver-start-watch", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",
+            "job_store::tests::driver_start_watch_requires_its_original_issued_claim_and_store",
+            "--", "--exact",
+        ])
+
     def test_actual_operation_resume_uses_integration_test_target(self):
         self.assertEqual(command_for("workdriver-resume-actual", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-runtime",

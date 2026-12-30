@@ -32,7 +32,7 @@ mod driver_approval;
 mod driver_control;
 mod observed_control;
 mod observations;
-pub use observations::{DriverJournalPin, DriverObservation};
+pub use observations::{DriverJournalPin, DriverObservation, DriverStartWatch};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2517,6 +2517,36 @@ mod tests {
         drop(shared);
         // The provenance object does not keep a retired store alive.
         assert!(issued.claim_for(&reopened).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn driver_start_watch_requires_its_original_issued_claim_and_store() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let original = Arc::new(JobStore::new(temp.path()));
+        let reopened = Arc::new(JobStore::new(temp.path()));
+        let mut row = record("start-watch")?;
+        row.job.kind = JobKind::Custom("work_driver".into());
+        original.admit(&row)?;
+        let watch = original.watch_driver_start(&row).ok_or(TestError::Missing("watch"))?;
+        // Both stores may see Ready, but only the claiming store publishes.
+        let foreign_watch = reopened.watch_driver_start(&row).ok_or(TestError::Missing("foreign watch"))?;
+        let request = ClaimRequest {
+            worker_id: "fixture-worker".into(), lease_ttl: SignedDuration::from_secs(60),
+            now: Timestamp::now(),
+        };
+        let issued = original.claim_worker_exact_issued(&row, &request, || true)?;
+        let (seen, _) = watch.observed(&original, &issued).ok_or(TestError::Missing("observed"))?;
+        assert_eq!(seen, &original.get(&row.job.id)?);
+        assert!(watch.observed(&reopened, &issued).is_none());
+        assert!(foreign_watch.observed(&original, &issued).is_none());
+        assert!(original.watch_driver_start(&row).is_none());
+        let mut other = record("other-start-watch")?;
+        other.job.kind = JobKind::Custom("work_driver".into());
+        reopened.admit(&other)?;
+        let other_issued = reopened.claim_worker_exact_issued(&other, &request, || true)?;
+        assert!(watch.observed(&original, &other_issued).is_none());
+        assert!(watch.observed(&reopened, &other_issued).is_none());
         Ok(())
     }
 

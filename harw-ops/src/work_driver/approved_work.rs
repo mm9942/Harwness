@@ -3,8 +3,7 @@
 use super::*;
 use harw_job_runtime::JobClaim;
 use harw_plan::goal::Goal;
-use harw_session_store::job_store::{DriverJournalPin, DriverObservation, IssuedWorkerClaim};
-use std::sync::OnceLock;
+use harw_session_store::job_store::{DriverStartWatch, DriverObservation, IssuedWorkerClaim};
 
 /// Non-wire admission kept on the executing control. No public constructor.
 pub struct ApprovedWork {
@@ -13,7 +12,7 @@ pub struct ApprovedWork {
     plans: Arc<dyn PlanStore>,
     admitted: StoredJob,
     goal_revision: u64,
-    first: Arc<OnceLock<(StoredJob, Arc<DriverJournalPin>)>>,
+    first: Option<Arc<DriverStartWatch>>,
 }
 
 impl ApprovedWork {
@@ -48,9 +47,9 @@ impl ApprovedWork {
         // and after capture. A discarded capture drops the only strong
         // observer. No command, lease or new right is issued by this watch.
         let first = if args.hosted_review.is_some() {
-            jobs.watch_driver_start(&admitted)?
+            Some(jobs.watch_driver_start(&admitted)?)
         } else {
-            Arc::new(OnceLock::new())
+            None
         };
         let work = Self {
             jobs,
@@ -103,7 +102,7 @@ impl ApprovedWork {
     /// reconstructed or newly attached continuity chain.
     #[must_use]
     pub fn pin_first_claim(&self, issued: &IssuedWorkerClaim) -> Option<StoredJob> {
-        let (saved,_pin)=self.first.get()?;
+        let (saved,_pin)=self.first.as_ref()?.observed(&self.jobs,issued)?;
         let first = self.claimed(issued)?;
         if *saved != first {return None;}
         self.latest()?;
@@ -118,7 +117,7 @@ impl ApprovedWork {
         &self, issued: &IssuedWorkerClaim, expected: &[DriverObservation],
     ) -> Option<StoredJob> {
         let claim=self.issued_for(issued)?;
-        let (first, pin) = self.first.get()?;
+        let (first, pin) = self.first.as_ref()?.observed(&self.jobs,issued)?;
         if expected.is_empty() || !first_claim(&self.admitted, first, claim, Timestamp::now()) {
             return None;
         }
@@ -142,10 +141,11 @@ impl ApprovedWork {
     #[cfg(unix)]
     fn history_row_current(&self,issued:&IssuedWorkerClaim,expected:&StoredJob)->bool {
         if self.issued_for(issued).is_none()
+            || self.first.as_ref().and_then(|watch|watch.observed(&self.jobs,issued)).is_none()
             || expected.job.id!=self.admitted.job.id || expected.scope!=self.admitted.scope {
             return false;
         }
-        if self.claimed(issued).as_ref()==Some(expected) { return true; }
+        if self.pin_first_claim(issued).as_ref()==Some(expected) { return true; }
         let Ok(entries)=self.jobs.driver_observations(expected) else {return false;};
         self.continued(issued,&entries).as_ref()==Some(expected)
     }
@@ -363,8 +363,8 @@ mod tests {
             jobs: Arc::clone(&jobs), goals: goals.clone(), plans: plans.clone(),
             admitted: admitted.clone(), goal_revision: goals.revision(), first,
         };
-        let original = control(watch);
-        let unpinned = control(Arc::new(OnceLock::new()));
+        let original = control(Some(watch));
+        let unpinned = control(None);
         let request=ClaimRequest {
             worker_id:"worker".into(),lease_ttl:SignedDuration::from_secs(60),
             now:Timestamp::now(),
@@ -397,6 +397,10 @@ mod tests {
             let pl=PlanHistoryLimits {max_events:32,max_entries:128,max_bytes:2*1024*1024};
             assert!(original.local_goal_history(&issued,&first,gl,||true).is_ok());
             assert!(original.local_plan_history(&issued,&first,pl,||true).is_ok());
+            // A real issued claim is not a substitute for the pre-claim watch,
+            // even before the first journal append. No history source is admitted.
+            assert_eq!(unpinned.local_goal_history(&issued,&first,gl,||true).err(),Some(GoalHistoryRefusal::Stale));
+            assert_eq!(unpinned.local_plan_history(&issued,&first,pl,||true).err(),Some(PlanHistoryRefusal::Stale));
             assert_eq!(original.local_goal_history(&issued,&first,gl,||false).err(),Some(GoalHistoryRefusal::Denied));
             let mut forged_raw=claim.clone();forged_raw.token.nonce.push('x');
             assert!(!first_claim(&admitted,&first,&forged_raw,Timestamp::now()));
