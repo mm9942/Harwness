@@ -78,6 +78,8 @@
 //! for recovery.
 
 pub mod python;
+#[cfg(unix)]
+pub mod job_history;
 use python::{Dispatch, ReviewedPythonSpec};
 
 use std::collections::HashMap;
@@ -460,6 +462,8 @@ struct Inner<S, E> {
     /// Only the one-shot Python entry may set this. No process record
     /// or restart can create a reviewed completion channel.
     python: std::sync::OnceLock<(WorkId, ReviewedPythonSpec)>,
+    #[cfg(unix)]
+    history:std::sync::OnceLock<Arc<job_history::Policy>>,
 }
 
 /// Coordinates a job store and an executor (Job-Runtime-Doc §14).
@@ -663,6 +667,8 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
                 outputs: Mutex::new(HashMap::new()),
                 handoffs: Mutex::new(HashMap::new()),
                 python: std::sync::OnceLock::new(),
+                #[cfg(unix)]
+                history:std::sync::OnceLock::new(),
             }),
         })
     }

@@ -290,6 +290,31 @@ async fn echo_succeeds_and_is_recorded() -> TestResult {
         let unrelated_coordinator=fixture.coordinator(&self::runner("other-owner")?,
             LinuxExecutorOptions::default(),Duration::from_secs(3))?;
         assert_eq!(unrelated_coordinator.observe_local_job_history(&stored,limits,||true).err(),Some(AttemptObservationRefusal::Denied));
+        use super::runner::job_history::{JobHistoryBudget,JobHistoryMode,JobHistoryProductPin};
+        use harw_types::ContentDigest;
+        let pin=JobHistoryProductPin {owner:ContentDigest::of(b"test-owner"),
+            partition:ContentDigest::of(b"test-partition"),release:ContentDigest::of(b"test-release")};
+        let reviewed=JobHistoryBudget::new(1,5000,limits).ok_or(TestError::Missing("budget"))?;
+        assert_eq!(coordinator.reserve_local_job_history(pin,reviewed,&stored,||true).err(),Some(AttemptObservationRefusal::Denied));
+        coordinator.install_local_job_history(stored.scope.clone(),pin,reviewed,JobHistoryMode::Terminal)
+            .map_err(|why|TestError::Unexpected(format!("policy: {why:?}")))?;
+        assert_eq!(coordinator.reserve_local_job_history(JobHistoryProductPin {release:pin.owner,..pin},
+            reviewed,&stored,||true).err(),Some(AttemptObservationRefusal::Denied));
+        let mut held=coordinator.reserve_local_job_history(pin,reviewed,&stored,||true)
+            .map_err(|why|TestError::Unexpected(format!("reserve: {why:?}")))?;
+        assert_eq!(coordinator.clone().reserve_local_job_history(pin,reviewed,&stored,||true).err(),Some(AttemptObservationRefusal::Busy));
+        let first=coordinator.observe_reserved_job_history(&mut held,||true)
+            .map_err(|why|TestError::Unexpected(format!("read: {why:?}")))?;
+        let second=coordinator.clone().observe_reserved_job_history(&mut held,||true)
+            .map_err(|why|TestError::Unexpected(format!("readback: {why:?}")))?;
+        assert_eq!(first.source_commitment(),second.source_commitment());
+        assert_eq!(coordinator.observe_reserved_job_history(&mut held,||true).err(),Some(AttemptObservationRefusal::Denied));
+        assert!(coordinator.revoke_local_job_history());
+        assert!(!coordinator.local_job_history_current(&held));
+        assert_eq!(coordinator.reserve_local_job_history(pin,reviewed,&stored,||true).err(),Some(AttemptObservationRefusal::Denied));
+        assert_eq!(coordinator.install_local_job_history(stored.scope.clone(),pin,reviewed,JobHistoryMode::Terminal).err(),Some(AttemptObservationRefusal::Busy));
+        drop(held);
+
     }
 
     let mut changed = stored.clone();
