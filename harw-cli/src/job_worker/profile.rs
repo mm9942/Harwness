@@ -349,31 +349,39 @@ impl WorkerServices {
                 lease_ttl: ttl,
                 now: Timestamp::now(),
             };
-            let acquired = store.claim_worker_exact(&record, &request, || {
+            let acquired = store.claim_worker_exact_issued(&record, &request, || {
                 current().is_ok() && !admitting.is_closed()
             });
-            let claim = match acquired {
-                Ok(claim) => claim,
+            let issued = match acquired {
+                Ok(issued) => issued,
                 Err(
                     SessionStoreError::JobClaimChanged { .. }
                     | SessionStoreError::JobLockContended { .. },
                 ) => return Ok(None),
                 Err(error) => return Err(error.to_string()),
             };
-            let permit = seat.activate(&claim).map_err(|error| error.to_string())?;
-            Ok(Some((claim.token, record.input, permit)))
+            let claim=issued.claim_for(&store).ok_or("Original claim store unavailable.")?;
+            let permit = seat.activate(claim).map_err(|error| error.to_string())?;
+            Ok(Some((claim.token.clone(), record.input, permit,issued)))
         })
         .await
         .map_err(|_| "Profile lane admission task failed.")??;
         drop(live);
-        let Some((token, input, _permit)) = claimed else {
+        let Some((token, input, _permit,issued)) = claimed else {
             return Ok(false);
         };
         let runner = DurableJobRunner::new(Arc::clone(&self.store), Arc::clone(&self.executions));
         let services = self.clone();
         runner
             .run_existing_claim(token, ttl, move |claim, _| {
-                services.execution(claim, input, None)
+                // Preserve the actual publication provenance on this worker
+                // execution, not a reconstruction from run_existing_claim's
+                // revalidated row. No native consumer or model is installed.
+                let (control,future)=services.execution(claim,input,None);
+                (control,async move {
+                    let _issued=issued;
+                    future.await
+                })
             })
             .await
             .map_err(|error| error.to_string())?;

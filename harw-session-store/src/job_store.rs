@@ -179,6 +179,27 @@ pub struct CompleteRequest {
     pub outcome: JobOutcome,
 }
 
+/// Process-local provenance of a successful exact worker claim. Unlike the
+/// serializable JobClaim/StoredJob, this value cannot be constructed from a
+/// row, from a restored lease, or from the worker name. It is not a renewed
+/// lease, admission to a model, or proof that the original claim is live.
+pub struct IssuedWorkerClaim {
+    store:std::sync::Weak<JobStore>,
+    claim:JobClaim,
+}
+
+impl IssuedWorkerClaim {
+    /// Borrow the issued claim only against the original live store instance.
+    /// Callers must still prove the exact live lease, revision and permissions.
+    /// A reopened handle to the same directory is intentionally not sufficient.
+    #[must_use]
+    pub fn claim_for(&self,store:&JobStore)->Option<&JobClaim> {
+        self.store.upgrade()
+            .filter(|owner|std::ptr::eq(owner.as_ref(),store))
+            .map(|_|&self.claim)
+    }
+}
+
 /// A cancellation command accepted only from a trusted authority boundary.
 ///
 /// The request must be constructed from an authenticated operator or paired
@@ -768,6 +789,19 @@ impl JobStore {
             }
             Ok(())
         })
+    }
+
+    /// Same exact worker claim and shutdown/launch fence, with an opaque
+    /// in-process proof that it was actually issued by this store. Do not
+    /// mint this from get(), renew(), recovery or a deserialized claim.
+    pub fn claim_worker_exact_issued(
+        self:&Arc<Self>,
+        expected:&StoredJob,
+        request:&ClaimRequest,
+        still_current:impl FnOnce()->bool,
+    )->SessionStoreResult<IssuedWorkerClaim> {
+        let claim=self.claim_worker_exact(expected,request,still_current)?;
+        Ok(IssuedWorkerClaim {store:Arc::downgrade(self),claim})
     }
 
     /// Read the original immutable observation from this ledger after a
@@ -2451,6 +2485,38 @@ mod tests {
             store.claim_exact(&current, &request),
             Err(SessionStoreError::JobClaimChanged { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn issued_worker_claim_is_bound_to_original_store_and_real_publication() -> TestResult {
+        let temp=tempfile::tempdir()?;
+        let original=Arc::new(JobStore::new(temp.path()));
+        let row=record("issued-worker-proof")?;
+        original.admit(&row)?;
+        let request=ClaimRequest {
+            worker_id:"fixture-worker".into(),lease_ttl:SignedDuration::from_secs(60),
+            now:Timestamp::now(),
+        };
+        assert!(matches!(original.claim_worker_exact_issued(&row,&request,||false),
+            Err(SessionStoreError::JobClaimChanged {..})));
+        assert_eq!(original.get(&row.job.id)?,row);
+        let issued=original.claim_worker_exact_issued(&row,&request,||true)?;
+        let shared=Arc::clone(&original);
+        let claim=issued.claim_for(&shared).ok_or(TestError::Missing("issued claim"))?;
+        assert_eq!(claim.job.id,row.job.id);
+        assert_eq!(claim.token.epoch,1);
+        let current=original.get(&row.job.id)?;
+        assert_eq!(current.lease.as_ref(),Some(&claim.lease));
+        let reopened=Arc::new(JobStore::new(temp.path()));
+        assert_eq!(reopened.get(&row.job.id)?,current);
+        assert!(issued.claim_for(&reopened).is_none());
+        assert!(original.claim_worker_exact_issued(&row,&request,||true).is_err());
+        assert_eq!(original.get(&row.job.id)?,current);
+        drop(original);
+        drop(shared);
+        // The provenance object does not keep a retired store alive.
+        assert!(issued.claim_for(&reopened).is_none());
         Ok(())
     }
 
