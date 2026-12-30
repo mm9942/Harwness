@@ -789,3 +789,16 @@ pairing constructor alone does not establish provenance. No raw text,
 identifier, additional inference, new model permission or V1 ABI change.
 This is the input boundary for a future dedicated cognitive fusion strand,
 not an installed downstream cognition product.
+
+### Independent command cognition CPU candidate
+
+Separate HWCCOG01 package, 702 f32 weights (2816 bytes including magic),
+new v1 cognitive ABI, unchanged command encoder and WorkStateV1. Current
+and prior 22-feature paths have independent parameters, then a signed
+difference, fused embedding and obligation kind enter a separate cross
+layer. One output per obligation; six uncalibrated inspection scores.
+Deterministic factual eligibility prevents even extreme learned scores
+from inventing truncated output, contradictions, or temporal changes
+where no verified observations exist. Counts are not classified as goal
+truth or action permission. Python reference fixtures test exact numeric
+layout and masks only; Rust fixture and compiler/host linking remain open.

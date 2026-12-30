@@ -13,6 +13,7 @@ use harw_plan_bridge::native_work_state::{
 use harw_plan_bridge::work_driver::{VerificationState, WorkDriveInput};
 mod claimed;
 pub mod command_evidence_cpu;
+pub mod command_cognition_cpu;
 mod graph_cpu;
 pub use graph_cpu::graph_cpu_v1_factory;
 mod specialist;

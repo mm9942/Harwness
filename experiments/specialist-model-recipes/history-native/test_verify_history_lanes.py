@@ -94,6 +94,14 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_command_cognition_cpu_product(self):
+        self.assertEqual(command_for("command-cognition-cpu", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-native-model-bridge", "--lib",
+            "--features", "work-state",
+            "work_state::command_cognition_cpu::tests::distinct_paths_and_fact_masks_through_pinned_packages",
+            "--", "--exact",
+        ])
+
     def test_command_cognition_paired_input(self):
         self.assertEqual(command_for("command-cognition-paired-input", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-native-model-bridge", "--lib",

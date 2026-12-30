@@ -144,6 +144,11 @@ LANES = {
         "work_driver::observations::tests::store_bound_command_policy_rechecks_exact_physical_sources",
         "harw-ops/src/work_driver/observations.rs",
     ),
+    "command-cognition-cpu": (
+        "harw-native-model-bridge", "work-state",
+        "work_state::command_cognition_cpu::tests::distinct_paths_and_fact_masks_through_pinned_packages",
+        "harw-native-model-bridge/src/work_state/command_cognition_cpu.rs",
+    ),
     "command-cognition-paired-input": (
         "harw-native-model-bridge", "work-state",
         "work_state::command_evidence_cpu::tests::paired_cognition_preserves_facts_despite_equal_embeddings",
