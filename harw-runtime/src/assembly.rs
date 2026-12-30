@@ -128,6 +128,10 @@ mod local_memory_features;
 mod local_accepted_observation;
 #[cfg(unix)]
 mod local_workbench_features;
+#[cfg(unix)]
+pub use local_workbench_features::{LocalWorkbenchProductPin,LocalWorkbenchDensityPolicy,
+    LocalWorkbenchDensityLimits,LocalWorkbenchDensityRefusal,LocalWorkbenchResponsePort,
+    LocalWorkbenchReservation,LocalWorkbenchComputeLease};
 pub use local_memory_features::{LocalMemoryFeatureSelection,LocalMemoryFeatureSnapshot,LocalMemoryProductPin,
     LocalMemoryFeaturePolicy,LocalMemoryFeatureReservation,LocalMemoryFeatureRefusal,LocalMemoryDeliveredSelection,LocalMemoryResponsePort,AcceptedLocalMemoryReservation};
 mod personal_uia;
@@ -5304,6 +5308,8 @@ impl RuntimeAssemblyBuilder {
             local_accepted_mailbox:local_accepted_observation::RootAcceptedMailbox::default(),
             #[cfg(unix)]
             local_workbench_root,
+            #[cfg(unix)]
+            local_workbench_gate:std::sync::OnceLock::new(),
             sandbox,
             ceiling,
             spawn_context,
@@ -9655,6 +9661,8 @@ pub struct RuntimeAssembly {
     local_accepted_mailbox:local_accepted_observation::RootAcceptedMailbox,
     #[cfg(unix)]
     local_workbench_root:Option<local_workbench_features::LocalWorkbenchRoot>,
+    #[cfg(unix)]
+    local_workbench_gate:std::sync::OnceLock<Option<Arc<local_workbench_features::LocalWorkbenchGate>>>,
     sandbox: SandboxSpec,
     ceiling: ContextCeiling,
     spawn_context: SpawnContext,
@@ -11002,6 +11010,8 @@ impl RuntimeAssembly {
                 source.close();
             }
             self.revoke_local_memory_feature_policy();
+            #[cfg(unix)]
+            self.revoke_local_workbench_density_policy();
             #[cfg(unix)]
             if let Some(source)=&self.local_workbench_root { source.close(); }
             if let Some(ledger) = &self.local_context_ledger {
@@ -17299,6 +17309,7 @@ requires = ["fs.read"]"#,
             assembly.new_root_session(assembly.root_session_id().clone(), events, turn_events, None)
         };
         assert!(assembly.local_project_fact_source_revision().is_none());
+        assert!(assembly.local_workbench_density_policy_scope().is_none());
         let mut root = open_root(&assembly)?;
         assert!(!world.home.join("context-ledger").exists());
         let ledger = root.session.context_ledger().cloned()
@@ -17356,9 +17367,40 @@ requires = ["fs.read"]"#,
             scope:ContentDigest::of(b"foreign scope"),..policy }),Err(LocalMemoryFeatureRefusal::Denied));
         assert_eq!(assembly.install_local_memory_feature_policy(policy),Ok(()));
         assert_eq!(assembly.install_local_memory_feature_policy(policy),Err(LocalMemoryFeatureRefusal::Denied));
-        let (_port,mut response_receiver)=assembly.open_local_memory_response_port(policy.product,1)
+        let (port,mut response_receiver)=assembly.open_local_memory_response_port(policy.product,1)
             .map_err(|why|TestError::Unexpected(format!("local response port: {why:?}")))?;
         assert!(response_receiver.try_recv().is_err());
+        // The actual issued root and one exact shared mailbox can carry
+        // both independently granted lanes. No Workbench source read is
+        // admitted by this synthetic turn or by the Memory product.
+        let wb_scope=assembly.local_workbench_density_policy_scope()
+            .ok_or(TestError::Missing("issued Workbench scope"))?;
+        let wb_product=LocalWorkbenchProductPin { owner:ContentDigest::of(b"wb owner"),
+            release:ContentDigest::of(b"wb release"),partition:ContentDigest::of(b"wb partition") };
+        let wb_policy=LocalWorkbenchDensityPolicy { scope:wb_scope,product:wb_product,
+            manifest_author:harw_knowledge::AgentId::new("operator"),
+            hypotheses_author:harw_knowledge::AgentId::new(format!("model@{}",assembly.root_session_id().as_str())),
+            allow_complete_projection:true,
+            limits:LocalWorkbenchDensityLimits { slots:1,max_millis:100,max_rows:8,max_bytes_per_file:65536 } };
+        assert_eq!(assembly.install_local_workbench_density_policy(LocalWorkbenchDensityPolicy {
+            allow_complete_projection:false,..wb_policy.clone() }),Err(LocalWorkbenchDensityRefusal::Denied));
+        assert_eq!(assembly.install_local_workbench_density_policy(wb_policy.clone()),Ok(()));
+        assert_eq!(assembly.install_local_workbench_density_policy(wb_policy),Err(LocalWorkbenchDensityRefusal::Denied));
+        let shared=port.turn_port();
+        let wb_port=assembly.bind_local_workbench_response_port(wb_product,&shared)
+            .map_err(|why|TestError::Unexpected(format!("Workbench port: {why:?}")))?;
+        assert!(Arc::ptr_eq(&shared,&wb_port.turn_port()));
+        assert!(matches!(assembly.open_local_workbench_response_port(wb_product,1),Err(LocalWorkbenchDensityRefusal::Busy)));
+        let (unregistered,_)=harw_core::turn_loop::accepted_context::AcceptedContextPort::new(
+            assembly.root_session_id().clone(),std::time::Duration::from_secs(1),1)
+            .ok_or(TestError::Missing("unregistered fixture port"))?;
+        assert!(matches!(assembly.bind_local_workbench_response_port(wb_product,&Arc::new(unregistered)),
+            Err(LocalWorkbenchDensityRefusal::Denied)));
+        assembly.revoke_local_workbench_density_policy();
+        assert!(!shared.is_retired());
+        assert!(assembly.bind_local_workbench_response_port(wb_product,&shared).is_err());
+        assert!(assembly.bind_local_memory_response_port(policy.product,&shared).is_ok());
+
         let wrong_product=LocalMemoryProductPin { release:ContentDigest::of(b"foreign release"),..policy.product };
         assert!(matches!(assembly.open_local_memory_response_port(wrong_product,1),
             Err(LocalMemoryFeatureRefusal::Denied)));
