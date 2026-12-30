@@ -14,6 +14,28 @@ impl CoreTurnDriver {
         self.hosted_work_visitor=Some(visitor);
         self
     }
+    /// Compose an explicitly chosen in-process host from this exact driver.
+    /// The callback receives only the original live driver/session/turn and
+    /// the revalidated source, borrowed for the synchronous visit. A weak
+    /// back-reference avoids a driver → visitor → driver ownership cycle.
+    /// The callback must not re-enter the session slot or wait for a claim.
+    /// Missing or retired control is an ordinary omission, not admission.
+    #[must_use]
+    pub fn into_scoped_hosted_work_driver(
+        self,
+        visit:impl for<'a> Fn(&'a CoreTurnDriver,&'a AgentSession,&'a TurnHandle,&'a WorkTurn)
+            +Send+Sync+'static,
+    )->Arc<Self> {
+        Arc::new_cyclic(|owner:&std::sync::Weak<Self>| {
+            let weak=owner.clone();
+            self.with_hosted_work_visitor(Arc::new(move |session,handle| {
+                let Some(driver)=weak.upgrade() else {return;};
+                let Some(work)=driver.current_work(session,handle) else {return;};
+                visit(driver.as_ref(),session,handle,work.as_ref());
+            }))
+        })
+    }
+
     pub(super) fn work_origin(
         &self,
         input: &TurnInput,
@@ -124,6 +146,36 @@ pub(super) fn approved(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scoped_hosted_visitor_refuses_unmounted_turn_and_does_not_retain_driver()
+        ->Result<(),Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let temp=tempfile::tempdir()?;
+        let original=CoreTurnDriver::new(CoreDriverConfig::new(temp.path().to_owned()))?;
+        assert!(original.hosted_work_visitor.is_none());
+        let visits=Arc::new(AtomicUsize::new(0));
+        let shared=original.into_scoped_hosted_work_driver({
+            let visits=visits.clone();
+            move |_,_,_,_| {visits.fetch_add(1,Ordering::AcqRel);}
+        });
+        let retained=shared.hosted_work_visitor.clone().ok_or("visitor")?;
+        let weak=Arc::downgrade(&shared);
+        let (events,_receiver)=tokio::sync::mpsc::unbounded_channel();
+        let mut session=harw_core::session::AgentSession::new(harw_types::AgentRole::Assistant,
+            None,harw_extension_api::ExtensionRegistryBuilder::default().build(),events);
+        let handle=session.try_start_turn().map_err(|_|"fixture turn")?;
+        // A public session with the right shape is not the driver's actual
+        // admitted control. Direct invocation must not reach host code.
+        retained(&session,&handle);
+        assert_eq!(visits.load(Ordering::Acquire),0);
+        drop(shared);
+        assert!(weak.upgrade().is_none());
+        // Holding the installed callback does not preserve old authority.
+        retained(&session,&handle);
+        assert_eq!(visits.load(Ordering::Acquire),0);
+        Ok(())
+    }
+
     #[test]
     fn approval_notice_discloses_only_valid_specific_purpose_and_partition() {
         let asset=harw_types::ContentDigest::of(b"asset");
