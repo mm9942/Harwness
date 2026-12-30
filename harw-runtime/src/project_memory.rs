@@ -1116,14 +1116,17 @@ impl ReleasedReads {
     /// # Errors
     /// One is not, or this cannot be verified.
     pub fn check(&self) -> Result<(), String> {
-        let used = self.used_sources();
+        self.check_sources(&self.used_sources())
+    }
+
+    fn check_sources(&self, used: &[ReleasedSource]) -> Result<(), String> {
         if used.is_empty() {
             return Ok(());
         }
         self.context
             .memory
             .narrowed(&harw_home::ReadGrant {
-                sources: used,
+                sources: used.to_vec(),
                 ..harw_home::ReadGrant::default()
             })
             .recheck()
@@ -1682,18 +1685,35 @@ impl ReleasedModelGate {
 }
 
 impl ModelProvider for ReleasedModelGate {
-    fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+    fn respond<'a>(&'a self, mut request: ModelRequest) -> ModelFuture<'a> {
         Box::pin(async move {
-            if self.reads.check().is_err() {
-                return Err(ModelError::Refusal {
-                    detail: Some(
-                        "a project whose released knowledge this chat used no longer releases it; \
-                         open the chat again to continue without it"
-                            .to_owned(),
-                    ),
-                });
+            let refused = || ModelError::Refusal {
+                detail: Some(
+                    "a project whose released knowledge this chat used no longer releases it; \
+                     open the chat again to continue without it"
+                        .to_owned(),
+                ),
+            };
+            let used = self.reads.used_sources();
+            self.reads.check_sources(&used).map_err(|_| refused())?;
+            if self.reads.used_sources() != used {
+                return Err(refused());
             }
-            self.inner.respond(request).await
+            // A live delta would bypass the completed-response check and
+            // could already expose text, reasoning or tool fragments when
+            // a release ends during inference. Use the existing per-round
+            // delivery fallback for every release-bound assembly, including
+            // a reader whose old sources were withheld on reopening.
+            request.stream = None;
+            let response = self.inner.respond(request).await;
+            // Keep the exact pre-call release epochs, not just the current
+            // set of projects. Regranting a release is not the old grant.
+            // Check even on error: provider error details may contain data.
+            self.reads.check_sources(&used).map_err(|_| refused())?;
+            if self.reads.used_sources() != used {
+                return Err(refused());
+            }
+            response
         })
     }
 
@@ -2768,6 +2788,67 @@ mod tests {
         )
         .map_err(ctx("rebuild"))?;
         assert_eq!((foreign.0.len(), foreign.1), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn released_model_return_is_fenced_across_inference_and_regrant() -> TestResult {
+        use harw_core::{ModelResponse, ModelStreamEvent, StreamSink};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DuringResponse<F>(F);
+        impl<F: Fn() -> Result<(), ModelError> + Send + Sync> ModelProvider for DuringResponse<F> {
+            fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+                Box::pin(async move {
+                    if let Some(sink) = request.stream {
+                        sink.emit(ModelStreamEvent::TextDelta("fixture delta".into()));
+                    }
+                    (self.0)()?;
+                    Ok(ModelResponse::text("fixture answer"))
+                })
+            }
+        }
+
+        for regrant in [false, true] {
+            let world = Arc::new(World::new()?);
+            let principal = World::principal()?;
+            let source = world.released("garden", &principal)?;
+            let folder = world.reader("shop", &principal, &[&source])?;
+            let inner = state_store(&world);
+            inner.save_turn(&chat(), &message(true, "q"))
+                .await.map_err(ctx("save turn"))?;
+            let reads = world.reads(&folder, &chat())?;
+            World::admit_all(&reads)?;
+            let deltas = Arc::new(AtomicUsize::new(0));
+            let request = || {
+                let deltas = Arc::clone(&deltas);
+                ModelRequest::new(
+                    harw_extension_api::LoadedInstructions::default(), Vec::new(),
+                    ConversationHistory::from_items(Vec::new()), Vec::new(),
+                ).with_stream_sink(StreamSink::new(move |_| {
+                    deltas.fetch_add(1, Ordering::Relaxed);
+                }))
+            };
+
+            let stable = ReleasedModelGate::wrap(
+                Arc::new(DuringResponse(|| Ok(()))), Some(&reads));
+            let result = stable.respond(request()).await.map_err(ctx("stable response"))?;
+            assert_eq!(result.message.as_deref(), Some("fixture answer"));
+            assert_eq!(deltas.load(Ordering::Relaxed), 0);
+
+            let changed = ReleasedModelGate::wrap(Arc::new(DuringResponse(move || {
+                let withdrawn = world.set_released(&source, &principal, false)
+                    .map_err(|e| ModelError::RequestFailed(e.to_string()))?;
+                if regrant {
+                    world.set_released(&withdrawn, &principal, true)
+                        .map_err(|e| ModelError::RequestFailed(e.to_string()))?;
+                }
+                Ok(())
+            })), Some(&reads));
+            assert!(matches!(changed.respond(request()).await,
+                Err(ModelError::Refusal { detail: Some(_) })));
+            assert_eq!(deltas.load(Ordering::Relaxed), 0);
+        }
         Ok(())
     }
 
