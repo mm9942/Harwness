@@ -10,7 +10,7 @@ use serde::{Deserialize,Serialize};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="kebab-case")]
-pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection,CommandEvidenceEncoding,LocalMemoryFeatureEncoding,LocalDreamFeedbackEncoding,LocalDiaryDensityEncoding,LocalWorkbenchDensityEncoding }
+pub enum Purpose { EvidenceMemory,EvidenceDream,EvidenceWork,ToolSelection,CommandEvidenceEncoding,LocalMemoryFeatureEncoding,LocalDreamFeedbackEncoding,LocalDiaryDensityEncoding,LocalWorkbenchDensityEncoding,LocalGoalHistoryEncoding,LocalPlanHistoryEncoding,LocalJobHistoryEncoding }
 impl Purpose {
     /// Pin exactly the existing typed bridge interface; not a new codec.
     pub const fn interface(self)->&'static [u8] {
@@ -24,12 +24,15 @@ impl Purpose {
             Self::LocalDreamFeedbackEncoding=>b"harwness.local-dream-feedback/v1:DreamFeedbackFeatures->DreamFeedbackEmbeddings;factory/v1:VerifiedPackage->DreamFeedbackCpu",
             Self::LocalDiaryDensityEncoding=>b"harwness.local-diary-density/v1:DiaryDensityInput->DiaryDensityEmbeddings;factory/v1:VerifiedPackage->DiaryDensityCpu",
             Self::LocalWorkbenchDensityEncoding=>b"harwness.local-workbench-density/v1:WorkbenchDensityInput->WorkbenchDensityEmbeddings;factory/v1:VerifiedPackage->WorkbenchDensityCpu",
+            Self::LocalGoalHistoryEncoding=>b"harwness.local-goal-history/v1:GoalHistoryInput->GoalHistoryEmbeddings;factory/v1:VerifiedPackage->GoalHistoryCpu",
+            Self::LocalPlanHistoryEncoding=>b"harwness.local-plan-history/v1:PlanHistoryInput->PlanHistoryEmbeddings;factory/v1:VerifiedPackage->PlanHistoryCpu",
+            Self::LocalJobHistoryEncoding=>b"harwness.local-job-history/v1:JobHistoryInput->JobHistoryEmbeddings;factory/v1:VerifiedPackage->JobHistoryCpu",
         }
     }
     pub const fn plane(self)->Plane {
         match self {
-            Self::EvidenceMemory|Self::EvidenceDream|Self::LocalMemoryFeatureEncoding|Self::LocalDreamFeedbackEncoding|Self::LocalDiaryDensityEncoding|Self::LocalWorkbenchDensityEncoding=>Plane::InternalInformation,
-            Self::EvidenceWork|Self::CommandEvidenceEncoding=>Plane::InternalSystem,
+            Self::EvidenceMemory|Self::EvidenceDream|Self::LocalMemoryFeatureEncoding|Self::LocalDreamFeedbackEncoding|Self::LocalDiaryDensityEncoding|Self::LocalWorkbenchDensityEncoding|Self::LocalGoalHistoryEncoding|Self::LocalPlanHistoryEncoding=>Plane::InternalInformation,
+            Self::EvidenceWork|Self::CommandEvidenceEncoding|Self::LocalJobHistoryEncoding=>Plane::InternalSystem,
             Self::ToolSelection=>Plane::Cognition,
         }
     }
@@ -44,6 +47,9 @@ impl Purpose {
             Self::LocalDreamFeedbackEncoding=>(StrandKind::LocalDreamFeedbackEncoding,HostBudgetKind::LocalDreamFeedbackEncodingV1,b"harwness.signal-graph/local-dream-feedback"),
             Self::LocalDiaryDensityEncoding=>(StrandKind::LocalDiaryDensityEncoding,HostBudgetKind::LocalDiaryDensityEncodingV1,b"harwness.signal-graph/local-diary-density"),
             Self::LocalWorkbenchDensityEncoding=>(StrandKind::LocalWorkbenchDensityEncoding,HostBudgetKind::LocalWorkbenchDensityEncodingV1,b"harwness.signal-graph/local-workbench-density"),
+            Self::LocalGoalHistoryEncoding=>(StrandKind::LocalGoalHistoryEncoding,HostBudgetKind::LocalGoalHistoryEncodingV1,b"harwness.signal-graph/local-goal-history"),
+            Self::LocalPlanHistoryEncoding=>(StrandKind::LocalPlanHistoryEncoding,HostBudgetKind::LocalPlanHistoryEncodingV1,b"harwness.signal-graph/local-plan-history"),
+            Self::LocalJobHistoryEncoding=>(StrandKind::LocalJobHistoryEncoding,HostBudgetKind::LocalJobHistoryEncodingV1,b"harwness.signal-graph/local-job-history"),
         }
     }
 }
@@ -144,6 +150,73 @@ impl WorkbenchDensityBudgetSpec {
 fn present_workbench_density_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<WorkbenchDensityBudgetSpec>,D::Error> {
     WorkbenchDensityBudgetSpec::deserialize(d).map(Some)
 }
+/// Reviewed Goal history CPU and source ceilings. No source authorization.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalHistoryBudgetSpec {
+    pub slots:u16,
+    pub max_millis:u32,
+    pub max_events:u16,
+    pub max_entries:u16,
+    pub max_bytes:u32,
+}
+impl GoalHistoryBudgetSpec {
+    pub fn valid(self)->bool {
+        (1..=256).contains(&self.slots) && self.max_millis!=0
+            && (1..=512).contains(&self.max_events)
+            && (1..=2_048).contains(&self.max_entries)
+            && (1..=67_108_864).contains(&self.max_bytes)
+    }
+}
+fn present_goal_history_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<GoalHistoryBudgetSpec>,D::Error> {
+    GoalHistoryBudgetSpec::deserialize(d).map(Some)
+}
+/// Reviewed Plan history CPU and source ceilings. No source authorization.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanHistoryBudgetSpec {
+    pub slots:u16,
+    pub max_millis:u32,
+    pub max_events:u16,
+    pub max_entries:u16,
+    pub max_bytes:u32,
+}
+impl PlanHistoryBudgetSpec {
+    pub fn valid(self)->bool {
+        (1..=256).contains(&self.slots) && self.max_millis!=0
+            && (1..=512).contains(&self.max_events)
+            && (1..=2_048).contains(&self.max_entries)
+            && (1..=67_108_864).contains(&self.max_bytes)
+    }
+}
+fn present_plan_history_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<PlanHistoryBudgetSpec>,D::Error> {
+    PlanHistoryBudgetSpec::deserialize(d).map(Some)
+}
+/// Reviewed Job history CPU and source ceilings. No source authorization.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobHistoryBudgetSpec {
+    pub slots:u16,
+    pub max_millis:u32,
+    pub max_slots:u16,
+    pub max_record_bytes:u32,
+    pub max_attempt_bytes:u32,
+    pub max_total_bytes:u32,
+    pub max_transitions_per_attempt:u8,
+}
+impl JobHistoryBudgetSpec {
+    pub fn valid(self)->bool {
+        (1..=256).contains(&self.slots) && self.max_millis!=0
+            && (1..=512).contains(&self.max_slots)
+            && (1..=1_048_576).contains(&self.max_record_bytes)
+            && (1..=1_048_576).contains(&self.max_attempt_bytes)
+            && (1..=67_108_864).contains(&self.max_total_bytes)
+            && (1..=32).contains(&self.max_transitions_per_attempt)
+    }
+}
+fn present_job_history_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<JobHistoryBudgetSpec>,D::Error> {
+    JobHistoryBudgetSpec::deserialize(d).map(Some)
+}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdviceIr {
@@ -160,6 +233,12 @@ pub struct AdviceIr {
     pub diary_density_budget:Option<DiaryDensityBudgetSpec>,
     #[serde(default,deserialize_with="present_workbench_density_budget",skip_serializing_if="Option::is_none")]
     pub workbench_density_budget:Option<WorkbenchDensityBudgetSpec>,
+    #[serde(default,deserialize_with="present_goal_history_budget",skip_serializing_if="Option::is_none")]
+    pub goal_history_budget:Option<GoalHistoryBudgetSpec>,
+    #[serde(default,deserialize_with="present_plan_history_budget",skip_serializing_if="Option::is_none")]
+    pub plan_history_budget:Option<PlanHistoryBudgetSpec>,
+    #[serde(default,deserialize_with="present_job_history_budget",skip_serializing_if="Option::is_none")]
+    pub job_history_budget:Option<JobHistoryBudgetSpec>,
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -191,6 +270,9 @@ impl<'a> CheckedAdvice<'a> {
     pub fn dream_feedback_budget(&self)->Option<DreamFeedbackBudgetSpec> { self.contract.dream_feedback_budget }
     pub fn diary_density_budget(&self)->Option<DiaryDensityBudgetSpec> { self.contract.diary_density_budget }
     pub fn workbench_density_budget(&self)->Option<WorkbenchDensityBudgetSpec> { self.contract.workbench_density_budget }
+    pub fn goal_history_budget(&self)->Option<GoalHistoryBudgetSpec> { self.contract.goal_history_budget }
+    pub fn plan_history_budget(&self)->Option<PlanHistoryBudgetSpec> { self.contract.plan_history_budget }
+    pub fn job_history_budget(&self)->Option<JobHistoryBudgetSpec> { self.contract.job_history_budget }
     pub fn pack(&self)->&AdvicePack { &self.pack }
     pub fn weights(&self)->&'a [u8] { self.weights }
     pub fn signal_profile(&self)->&BoundProfile { &self.signal_profile }
@@ -212,25 +294,29 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
         || build.purpose.plane()!=build.plane || contract.review==Requirement::Forbidden {
         return Err(LinkError::Contract);
     }
-    if match contract.purpose {
-        Purpose::CommandEvidenceEncoding => contract.memory_budget.is_some() || contract.dream_feedback_budget.is_some()
-            || contract.diary_density_budget.is_some() || contract.workbench_density_budget.is_some()
-            || !contract.command_budget.is_some_and(|budget|budget.valid()),
-        Purpose::LocalMemoryFeatureEncoding => contract.command_budget.is_some() || contract.dream_feedback_budget.is_some()
-            || contract.diary_density_budget.is_some() || contract.workbench_density_budget.is_some()
-            || !contract.memory_budget.is_some_and(|budget|budget.valid()),
-        Purpose::LocalDreamFeedbackEncoding => contract.command_budget.is_some() || contract.memory_budget.is_some()
-            || contract.diary_density_budget.is_some() || contract.workbench_density_budget.is_some()
-            || !contract.dream_feedback_budget.is_some_and(|budget|budget.valid()),
-        Purpose::LocalDiaryDensityEncoding => contract.command_budget.is_some() || contract.memory_budget.is_some()
-            || contract.dream_feedback_budget.is_some() || contract.workbench_density_budget.is_some()
-            || !contract.diary_density_budget.is_some_and(|budget|budget.valid()),
-        Purpose::LocalWorkbenchDensityEncoding => contract.command_budget.is_some() || contract.memory_budget.is_some()
-            || contract.dream_feedback_budget.is_some() || contract.diary_density_budget.is_some()
-            || !contract.workbench_density_budget.is_some_and(|budget|budget.valid()),
-        _ => contract.command_budget.is_some() || contract.memory_budget.is_some() || contract.dream_feedback_budget.is_some()
-            || contract.diary_density_budget.is_some() || contract.workbench_density_budget.is_some(),
-    } { return Err(LinkError::Contract); }
+    // No purpose may inherit or borrow another strand's budget.
+    let budget_count=[
+        contract.command_budget.is_some(),
+        contract.memory_budget.is_some(),
+        contract.dream_feedback_budget.is_some(),
+        contract.diary_density_budget.is_some(),
+        contract.workbench_density_budget.is_some(),
+        contract.goal_history_budget.is_some(),
+        contract.plan_history_budget.is_some(),
+        contract.job_history_budget.is_some(),
+    ].into_iter().filter(|present|*present).count();
+    let budget_valid=match contract.purpose {
+        Purpose::CommandEvidenceEncoding=>budget_count==1 && contract.command_budget.is_some_and(|budget|budget.valid()),
+        Purpose::LocalMemoryFeatureEncoding=>budget_count==1 && contract.memory_budget.is_some_and(|budget|budget.valid()),
+        Purpose::LocalDreamFeedbackEncoding=>budget_count==1 && contract.dream_feedback_budget.is_some_and(|budget|budget.valid()),
+        Purpose::LocalDiaryDensityEncoding=>budget_count==1 && contract.diary_density_budget.is_some_and(|budget|budget.valid()),
+        Purpose::LocalWorkbenchDensityEncoding=>budget_count==1 && contract.workbench_density_budget.is_some_and(|budget|budget.valid()),
+        Purpose::LocalGoalHistoryEncoding=>budget_count==1 && contract.goal_history_budget.is_some_and(|budget|budget.valid()),
+        Purpose::LocalPlanHistoryEncoding=>budget_count==1 && contract.plan_history_budget.is_some_and(|budget|budget.valid()),
+        Purpose::LocalJobHistoryEncoding=>budget_count==1 && contract.job_history_budget.is_some_and(|budget|budget.valid()),
+        Purpose::EvidenceMemory|Purpose::EvidenceDream|Purpose::EvidenceWork|Purpose::ToolSelection=>budget_count==0,
+    };
+    if !budget_valid { return Err(LinkError::Contract); }
     let pack:AdvicePack=decode(manifest).ok_or(LinkError::Manifest)?;
     if pack.digest()?!=contract.pack { return Err(LinkError::Manifest); }
     if pack.purpose!=build.purpose || pack.interface!=ArtifactDigest::of(build.purpose.interface()) {
@@ -262,6 +348,15 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
         return Err(LinkError::Weights);
     }
     if build.purpose==Purpose::LocalWorkbenchDensityEncoding && !valid_workbench_density_weights(build.weights) {
+        return Err(LinkError::Weights);
+    }
+    if build.purpose==Purpose::LocalGoalHistoryEncoding && !valid_history_weights(build.weights,b"HWGOAL01",3176) {
+        return Err(LinkError::Weights);
+    }
+    if build.purpose==Purpose::LocalPlanHistoryEncoding && !valid_history_weights(build.weights,b"HWPLAN01",5832) {
+        return Err(LinkError::Weights);
+    }
+    if build.purpose==Purpose::LocalJobHistoryEncoding && !valid_history_weights(build.weights,b"HWJOBH01",4392) {
         return Err(LinkError::Weights);
     }
     let (kind,budget,domain)=build.purpose.strand();
@@ -317,6 +412,16 @@ fn valid_diary_density_weights(weights:&[u8])->bool {
 // Independent compiler check; the native factory validates again.
 fn valid_workbench_density_weights(weights:&[u8])->bool {
     weights.len()==1192 && weights.starts_with(b"HWWBEN01")
+        && weights[8..].chunks_exact(4).all(|chunk| {
+            let Ok(raw)=<[u8;4]>::try_from(chunk) else { return false; };
+            let value=f32::from_le_bytes(raw);
+            value.is_finite() && value.abs()<=10_000.0
+        })
+}
+
+// Independent host-independent layout check. Each CPU factory checks its own ABI again.
+fn valid_history_weights(weights:&[u8],magic:&[u8;8],size:usize)->bool {
+    weights.len()==size && weights.starts_with(magic)
         && weights[8..].chunks_exact(4).all(|chunk| {
             let Ok(raw)=<[u8;4]>::try_from(chunk) else { return false; };
             let value=f32::from_le_bytes(raw);

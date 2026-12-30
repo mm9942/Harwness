@@ -206,7 +206,7 @@ mod tests {
             weights:Weights { storage:Storage::Embedded,digest:ArtifactDigest::of(&weights) } };
         let ir=AdviceIr { schema:IrSchema::V1,owner:artifact.digest(),partition,plane:Plane::InternalSystem,
             purpose,pack:pack.digest()?,review:Requirement::Required,
-            command_budget:Some(CommandEvidenceBudgetSpec { slots:1,max_millis:100 }),memory_budget:None,dream_feedback_budget:None,diary_density_budget:None,workbench_density_budget:None };
+            command_budget:Some(CommandEvidenceBudgetSpec { slots:1,max_millis:100 }),memory_budget:None,dream_feedback_budget:None,diary_density_budget:None,workbench_density_budget:None,goal_history_budget:None,plan_history_budget:None,job_history_budget:None };
         let release=ir.digest()?.to_hex();
         let partition_text=partition.to_hex();
         std::fs::write(root.join("model-ir.json"),serde_json::to_vec(&ir)?)?;
