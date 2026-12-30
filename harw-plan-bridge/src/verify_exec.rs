@@ -524,7 +524,7 @@ impl RetainedVerifierSource<'_> {
     /// Budget/lifetime/read failures remain errors rather than unavailable
     /// observations. No model or process is invoked here.
     pub fn disposition(&self,raw:&str,job:&harw_types::WorkId,attempt:&harw_job_runtime::AttemptId,
-        code:i32,expected:ContentDigest,budget:&mut harw_job_store::bounded_source::SourceReadBudget,
+        code:i32,expected:ContentDigest,budget:&harw_job_store::bounded_source::SourceReadBudget,
         live:&mut dyn FnMut()->bool)
         ->Result<Option<RetainedProcessDisposition>,harw_job_store::bounded_source::SourceReadRefusal> {
         let mut gate=|| self.current() && live();
@@ -652,7 +652,7 @@ pub fn retained_command_disposition_bounded(
     store:&harw_job_store::RecordStore<harw_job_runtime::StoredJob>,
     workspace:&Path,raw:&str,job:&harw_types::WorkId,
     attempt:&harw_job_runtime::AttemptId,code:i32,expected:ContentDigest,
-    budget:&mut harw_job_store::bounded_source::SourceReadBudget,
+    budget:&harw_job_store::bounded_source::SourceReadBudget,
     live:&mut dyn FnMut()->bool,
 )->Result<Option<RetainedProcessDisposition>,harw_job_store::bounded_source::SourceReadRefusal> {
     use harw_job_runtime::{CoordinatorConfig,RunnerId};
@@ -667,7 +667,7 @@ fn retained_command_disposition_bounded_config(
     store:&harw_job_store::RecordStore<harw_job_runtime::StoredJob>,
     config:&harw_job_runtime::CoordinatorConfig,raw:&str,job:&harw_types::WorkId,
     attempt:&harw_job_runtime::AttemptId,code:i32,expected:ContentDigest,
-    budget:&mut harw_job_store::bounded_source::SourceReadBudget,
+    budget:&harw_job_store::bounded_source::SourceReadBudget,
     live:&mut dyn FnMut()->bool,
 )->Result<Option<RetainedProcessDisposition>,harw_job_store::bounded_source::SourceReadRefusal> {
     use harw_job_runtime::coordinator::{ATTEMPTS_SIDECAR,AttemptRecord,attempt_id_for};
@@ -3112,36 +3112,36 @@ mod tests {
                 let bytes=2*(row_len+attempt_len);
                 let mut live=||true;
                 let new=|n| SourceReadBudget::new(n).ok_or(TestError::Missing("source budget"));
-                let mut budget=new(2*bytes+1)?;
+                let budget=new(2*bytes+1)?;
                 for _ in 0..2 {
                     assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
-                        &terminal.job,&terminal.attempt,code,digest,&mut budget,&mut live),
+                        &terminal.job,&terminal.attempt,code,digest,&budget,&mut live),
                         Ok(Some(expected_disposition)));
                 }
                 assert_eq!(budget.used_bytes(),2*bytes);
                 assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
-                    &terminal.job,&terminal.attempt,code,digest,&mut budget,&mut live),Err(E::Budget));
+                    &terminal.job,&terminal.attempt,code,digest,&budget,&mut live),Err(E::Budget));
                 assert!(!budget.available());
-                let mut short=new(bytes)?;
+                let short=new(bytes)?;
                 assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
-                    &terminal.job,&terminal.attempt,code,digest,&mut short,&mut live),Err(E::Budget));
+                    &terminal.job,&terminal.attempt,code,digest,&short,&mut live),Err(E::Budget));
                 assert!(short.used_bytes()<bytes);
-                let mut wrong=new(bytes+1)?;
+                let wrong=new(bytes+1)?;
                 assert_eq!(retained_command_disposition_bounded(records,dir.path(),"other",
-                    &terminal.job,&terminal.attempt,code,digest,&mut wrong,&mut live),Ok(None));
+                    &terminal.job,&terminal.attempt,code,digest,&wrong,&mut live),Ok(None));
                 assert_eq!(wrong.used_bytes(),row_len+attempt_len);
-                let mut revoked=new(bytes+1)?;
+                let revoked=new(bytes+1)?;
                 assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
-                    &terminal.job,&terminal.attempt,code,digest,&mut revoked,&mut ||false),Err(E::Denied));
+                    &terminal.job,&terminal.attempt,code,digest,&revoked,&mut ||false),Err(E::Denied));
                 assert_eq!(revoked.used_bytes(),0);
                 let source=runner.retained_source(home.path(),dir.path())
                     .ok_or(TestError::Missing("actual coordinator source"))?;
                 assert!(source.matches_scope(home.path(),dir.path()));
                 assert!(!source.matches_scope(home.path().join("other").as_path(),dir.path()));
                 assert!(runner.retained_source(home.path(),&dir.path().join("other")).is_none());
-                let mut bounded=new(bytes+1)?;
+                let bounded=new(bytes+1)?;
                 assert_eq!(source.disposition("check",&terminal.job,&terminal.attempt,code,digest,
-                    &mut bounded,&mut ||true),Ok(Some(expected_disposition)));
+                    &bounded,&mut ||true),Ok(Some(expected_disposition)));
                 assert_eq!(bounded.used_bytes(),bytes);
                 // Replace the pathname with byte-equivalent retained data.
                 // The old capability is never redirected to that copy.
@@ -3153,9 +3153,9 @@ mod tests {
                 replacement.write_sidecar(harw_job_runtime::coordinator::ATTEMPTS_SIDECAR,
                     terminal.attempt.as_str(),&rec.to_bytes().map_err(ctx("copy attempt"))?)
                     .map_err(ctx("write copy"))?;
-                let mut replaced=new(bytes+1)?;
+                let replaced=new(bytes+1)?;
                 assert_eq!(source.disposition("check",&terminal.job,&terminal.attempt,code,digest,
-                    &mut replaced,&mut ||true),Err(E::Denied));
+                    &replaced,&mut ||true),Err(E::Denied));
                 assert_eq!(replaced.used_bytes(),0);
                 assert!(!replaced.available());
                 std::fs::rename(&verifier_root,home.path().join("copy-verifier")).map_err(ctx("move copy"))?;
@@ -3172,9 +3172,9 @@ mod tests {
             #[cfg(unix)]
             {
                 use harw_job_store::bounded_source::{SourceReadBudget,SourceReadRefusal as E};
-                let mut budget=SourceReadBudget::new(1024*1024).ok_or(TestError::Missing("source budget"))?;
+                let budget=SourceReadBudget::new(1024*1024).ok_or(TestError::Missing("source budget"))?;
                 assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
-                    &terminal.job,&terminal.attempt,code,digest,&mut budget,&mut ||true),Err(E::Invalid));
+                    &terminal.job,&terminal.attempt,code,digest,&budget,&mut ||true),Err(E::Invalid));
                 assert!(!budget.available());
             }
             assert!(retained_exit(&config, "check", &row, &rec, code, digest));

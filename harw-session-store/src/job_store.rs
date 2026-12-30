@@ -3065,41 +3065,41 @@ mod tests {
         let tip_bytes=fs::metadata(journal.join("tip-issued-bounded.json"))?.len();
         let bytes=2*row_bytes+entry_bytes+tip_bytes;
         let new=|n|SourceReadBudget::new(n).ok_or(TestError::Missing("source budget"));
-        let mut budget=new(2*bytes+1)?;
-        let first=jobs.bounded_issued_driver_source(&issued,&current,1,&mut budget,||true)?;
+        let budget=new(2*bytes+1)?;
+        let first=jobs.bounded_issued_driver_source(&issued,&current,1,&budget,||true)?;
         assert_eq!(first.len(),1);
         assert!(first==jobs.driver_observations(&current)?);
         assert_eq!(budget.used_bytes(),bytes);
-        let again=jobs.bounded_issued_driver_source(&issued,&current,1,&mut budget,||true)?;
+        let again=jobs.bounded_issued_driver_source(&issued,&current,1,&budget,||true)?;
         assert!(first==again);
         assert_eq!(budget.used_bytes(),2*bytes);
         assert_eq!(jobs.get(&row.job.id)?,current);
         for (limit,max_records) in [(bytes,1),(1024*1024,0)]{
-            let mut short=new(limit)?;
-            assert!(jobs.bounded_issued_driver_source(&issued,&current,max_records,&mut short,||true).is_err());
+            let short=new(limit)?;
+            assert!(jobs.bounded_issued_driver_source(&issued,&current,max_records,&short,||true).is_err());
             assert!(!short.available());
             assert!(short.used_bytes()<=limit);
         }
-        let mut canceled=new(1024*1024)?;
-        assert!(jobs.bounded_issued_driver_source(&issued,&current,1,&mut canceled,||false).is_err());
+        let canceled=new(1024*1024)?;
+        assert!(jobs.bounded_issued_driver_source(&issued,&current,1,&canceled,||false).is_err());
         assert_eq!(canceled.used_bytes(),0);
         let reopened=Arc::new(JobStore::new(temp.path()));
-        let mut foreign=new(1024*1024)?;
-        assert!(reopened.bounded_issued_driver_source(&issued,&current,1,&mut foreign,||true).is_err());
+        let foreign=new(1024*1024)?;
+        assert!(reopened.bounded_issued_driver_source(&issued,&current,1,&foreign,||true).is_err());
         assert_eq!(foreign.used_bytes(),0);
 
         // A real exclusive lock blocks the bounded shared reader, with
         // neither a retry nor a payload read. A missing lock stays missing.
         let exclusive=issued.source.lock(row.job.id.as_str()).map_err(ctx("exclusive"))?;
-        let mut busy=new(1024*1024)?;
-        assert!(jobs.bounded_issued_driver_source(&issued,&current,1,&mut busy,||true).is_err());
+        let busy=new(1024*1024)?;
+        assert!(jobs.bounded_issued_driver_source(&issued,&current,1,&busy,||true).is_err());
         assert_eq!(busy.used_bytes(),0);
         assert!(!busy.available());
         drop(exclusive);
         let lock=root.join("locks").join("issued-bounded.lock");
         fs::remove_file(&lock)?;
-        let mut missing=new(1024*1024)?;
-        assert!(jobs.bounded_issued_driver_source(&issued,&current,1,&mut missing,||true).is_err());
+        let missing=new(1024*1024)?;
+        assert!(jobs.bounded_issued_driver_source(&issued,&current,1,&missing,||true).is_err());
         assert_eq!(missing.used_bytes(),0);
         assert!(!lock.exists());
         assert_eq!(jobs.get(&row.job.id)?,current);
@@ -3138,6 +3138,129 @@ mod tests {
         assert!(!stopped.available());
         assert!(jobs.bounded_direct_driver_observations(&current,&claim.token,&mut stopped,||true).is_err());
         assert_eq!(jobs.get(&row.job.id)?,current);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_job_policy_owns_one_source_budget_across_selection_and_readback()->TestResult{
+        use harw_job_store::bounded_source::SourceReadBudget;
+        use harw_types::job_owned_review::{JobOwnedReviewPolicy,JobOwnedReviewPurpose,JobOwnedReviewSource};
+        use harw_types::ReviewDecision;
+        use job_owned_policy::{JobOwnedPolicyRefusal as E,JobOwnedPolicyResponse};
+        let human=Principal::trusted_ingress(PrincipalKind::Human,"test-operator",IngressSurface::Tui,PermissionTier::Operator);
+        let tenant=TenantId::from_str("test-tenant");
+        let workspace=WorkspaceId::from_str("test-workspace");
+        let digest=ContentDigest::of(b"bounded fixture policy");
+        for case in ["success","short","replacement","no-read","revoked","changed"]{
+            let temp=tempfile::tempdir()?;
+            let jobs=Arc::new(JobStore::new(temp.path()));
+            let mut row=record(case)?;
+            row.job.kind=JobKind::Custom("work_driver".into());
+            row.input=serde_json::json!({"goal_id":"g","plan_id":"p","requested_by":"test-operator","tenant":"test-tenant"});
+            jobs.admit(&row)?;
+            let issued=jobs.claim_worker_exact_issued(&row,&ClaimRequest {
+                worker_id:"fixture".into(),lease_ttl:SignedDuration::from_secs(60),now:Timestamp::now(),
+            },||true)?;
+            let token=issued.claim_for(&jobs).ok_or(TestError::Missing("issued"))?.token.clone();
+            jobs.append_driver_observation(&token,b"fixture source",|_|Ok(()))?;
+            let current=jobs.get(&row.job.id)?;
+            let policy=JobOwnedReviewPolicy{
+                purpose:JobOwnedReviewPurpose::EncodeCommandEvidenceV1,work:row.job.id.clone(),
+                scope_commitment:jobs.job_owned_review_scope(&row)?,target_commitment:digest,
+                epoch:token.epoch,attempt:1,from_goal_revision:2,through_goal_revision:5,plan_revision:3,
+                asset:digest,release:digest,partition:digest,max_calls:2,max_millis_each:10_000,
+                max_total_millis:15_000,max_observations:8,max_source_bytes:if case=="short"{64}else{1024*1024},
+                expires_at:Timestamp::now().checked_add(SignedDuration::from_secs(120)).map_err(ctx("expiry"))?,
+            };
+            let pending=jobs.prepare_job_owned_policy(&issued,policy.clone()).map_err(ctx("pending"))?;
+            let request=pending.request().clone();
+            let review_digest=pending.digest();
+            let mut owner=pending.resolve(&jobs,JobOwnedPolicyResponse{
+                request:&request,digest:review_digest,decision:ReviewDecision::ApprovedOnce,
+                principal:&human,tenant:&tenant,workspace:&workspace,
+            }).map_err(ctx("approved"))?;
+            let stop=owner.revocation();
+            if case=="short" {
+                assert!(owner.reserve_bounded(&jobs,5000).is_err());
+                // The actual row was too large; even reservation failure
+                // has consumed the invocation and entire requested time.
+                assert_eq!(owner.remaining(),(1,10_000));
+                assert_eq!(jobs.get(&row.job.id)?,current);
+                continue;
+            }
+            let mut first_stamp=None;
+            {
+                let mut held=owner.reserve_bounded(&jobs,5000).map_err(ctx("bounded reservation"))?;
+                let initial=held.used_source_bytes();
+                let row_len=std::fs::metadata(jobs.root().join("records").join(format!("{}.json",row.job.id)))?.len();
+                assert_eq!(initial,2*row_len);
+                if case=="revoked"{stop.revoke();}
+                let observed=held.observe(&jobs,&issued,|current,max,budget,live|{
+                    if case=="no-read"{return Some(Vec::new());}
+                    if case=="replacement"{
+                        // A trusted but mistaken host can attempt unrelated
+                        // I/O; it cannot overwrite the approved borrowed
+                        // allocation or return those bytes as its progress.
+                        let other=SourceReadBudget::new(u64::from(policy.max_source_bytes))?;
+                        return jobs.bounded_issued_driver_source(&issued,current,max,&other,live).ok();
+                    }
+                    jobs.bounded_issued_driver_source(&issued,current,max,budget,live).ok()
+                });
+                if matches!(case,"replacement"|"no-read"|"revoked"){
+                    assert!(observed.is_err());
+                    assert!(!held.live());
+                }else{
+                    let entries=observed.map_err(ctx("bounded source"))?;
+                    assert_eq!(entries.len(),1);
+                    assert!(held.used_source_bytes()>initial+4*row_len);
+                    let source=JobOwnedReviewSource{
+                        work:row.job.id.clone(),job_revision:current.revision,attempt:1,epoch:token.epoch,
+                        lease_commitment:token.endpoint_commitment(),scope_commitment:policy.scope_commitment,
+                        target_commitment:policy.target_commitment,goal_revision:4,plan_revision:3,
+                        coverage_digest:digest,observations:1,
+                    };
+                    let selected=held.select_source(&jobs,&source).map_err(ctx("select measured source"))?;
+                    let stamp=held.selected_stamp().ok_or(TestError::Missing("selected allocation"))?;
+                    assert!(held.owns_stamp(&stamp));
+                    first_stamp=Some(stamp);
+                    let after_selection=held.used_source_bytes();
+                    if case=="changed"{
+                        drop(jobs.hold_live_lease(&token)?);
+                        assert!(held.observe(&jobs,&issued,|current,max,budget,live|
+                            jobs.bounded_issued_driver_source(&issued,current,max,budget,live).ok()).is_err());
+                        assert!(!held.live());
+                    }else{
+                        assert!(matches!(held.select_source(&jobs,&source),Err(E::AlreadySelected)));
+                        let again=held.observe(&jobs,&issued,|current,max,budget,live|
+                            jobs.bounded_issued_driver_source(&issued,current,max,budget,live).ok())
+                            .map_err(ctx("bounded readback"))?;
+                        assert!(again==entries);
+                        assert!(held.used_source_bytes()>after_selection);
+                        held.recheck_selected(&jobs,&selected,&source).map_err(ctx("final exact source"))?;
+                        assert!(!held.live());
+                        assert!(matches!(held.recheck_selected(&jobs,&selected,&source),Err(E::AlreadySelected)));
+                    }
+                }
+            }
+            assert_eq!(owner.remaining(),(1,10_000));
+            if case=="success"{
+                let old_stamp=first_stamp.ok_or(TestError::Missing("first allocation"))?;
+                let mut second=owner.reserve_bounded(&jobs,5000).map_err(ctx("second allocation"))?;
+                let entries=second.observe(&jobs,&issued,|row,max,budget,live|
+                    jobs.bounded_issued_driver_source(&issued,row,max,budget,live).ok()).map_err(ctx("second source"))?;
+                let source=JobOwnedReviewSource{
+                    work:row.job.id.clone(),job_revision:current.revision,attempt:1,epoch:token.epoch,
+                    lease_commitment:token.endpoint_commitment(),scope_commitment:policy.scope_commitment,
+                    target_commitment:policy.target_commitment,goal_revision:4,plan_revision:3,
+                    coverage_digest:digest,observations:u16::try_from(entries.len()).map_err(ctx("count"))?,
+                };
+                let _selected=second.select_source(&jobs,&source).map_err(ctx("second selection"))?;
+                assert!(!second.owns_stamp(&old_stamp));
+                assert!(second.selected_stamp().is_some_and(|stamp|second.owns_stamp(&stamp)));
+            }
+            if case!="changed"{assert_eq!(jobs.get(&row.job.id)?,current);}
+        }
         Ok(())
     }
 

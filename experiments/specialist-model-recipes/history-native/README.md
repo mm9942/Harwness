@@ -416,3 +416,38 @@ actual filesystem byte counts, repeat/exhaustion/revocation/foreign-owner
 and corrupt receipt refusal. The Goal/Plan objects are still supplied by
 the caller; authoritative current source, policy, resource pool, and
 actual WorkDriver model placement must be wired independently.
+
+### Policy-owned bounded invocation
+
+`bounded-job-policy` uses the authentic locally approved policy fixture,
+deducts a call and requested wall ceiling before actual source reads, and
+keeps one original cumulative SourceReadBudget inside a distinct Unix
+reservation. The bounded policy row/route check uses the issued physical
+store, an existing shared ID lock, two real record reads and proof of no
+launch/personal/approval route. Each lending window checks the exact row
+before and after, rejects a reset/replacement budget via its opaque mark
+or a callback without real charged bytes, and never accepts a caller's
+asserted byte count. One pre-selection and one post-selection readback
+are permitted; a changed row or revoked/expired owner refuses the result.
+The fixture covers actual journal reads, short-budget charge/no refund,
+same-cap replacement, empty callback, revocation and changed revision.
+This is a descriptive policy-local reservation, not the actual linked
+model pool or a model grant. Authoritative Goal/Plan and host wiring remain.
+
+All SourceReadBudget readers now receive an immutable borrow of a non-Sync
+owner allocation; private Cell counters only spend or retire. The
+compile-fail example forbids directly replacing that borrowed allocation.
+A trusted callback using an unrelated budget cannot substitute its charge
+for the original; no source progress is accepted. The typed
+BoundedCommandReview wrapper selects only the actual bounded coverage and
+requires its exact typed readback on the policy-owned allocation. The
+source fixture exercises this wrapper using an authenticated operator
+decision, with no inference. Goal/Plan freshness and linked host pool
+remain independent prerequisites.
+
+The selected command review carries the exact non-serializable policy
+allocation stamp. A later reservation cannot finish it even if the
+descriptive source is identical. Successful final readback yields a
+different RecheckedBoundedCommandReview type, not a model-quality verdict.
+External cancellation is checked alongside owner lifetime during reservation,
+policy rows, coverage, selection, and final readback.

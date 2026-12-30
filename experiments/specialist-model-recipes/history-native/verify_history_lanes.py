@@ -94,6 +94,11 @@ LANES = {
         "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt",
         "harw-types/src/job_owned_review.rs",
     ),
+    "bounded-job-policy": (
+        "harw-session-store", None,
+        "job_store::tests::bounded_job_policy_owns_one_source_budget_across_selection_and_readback",
+        "harw-session-store/src/job_store.rs",
+    ),
     "job-owned-policy-custody": (
         "harw-session-store", None,
         "job_store::tests::job_owned_policy_requires_exact_human_review_and_spends_before_source",

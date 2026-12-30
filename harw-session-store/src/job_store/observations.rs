@@ -684,7 +684,7 @@ impl JobStore {
     /// or renew the job. Refusal is never returned as an empty journal.
     #[cfg(unix)]
     pub fn bounded_issued_driver_source(&self,issued:&IssuedWorkerClaim,row:&StoredJob,
-        max_records:usize,budget:&mut harw_job_store::bounded_source::SourceReadBudget,
+        max_records:usize,budget:&harw_job_store::bounded_source::SourceReadBudget,
         mut live:impl FnMut()->bool)->SessionStoreResult<Vec<DriverObservation>> {
         use std::sync::atomic::Ordering;
         const MAX_ROW:u64=1024*1024;
@@ -721,7 +721,7 @@ impl JobStore {
                 }
                 gate()
             };
-            let read_row=|budget:&mut harw_job_store::bounded_source::SourceReadBudget,
+            let read_row=|budget:&harw_job_store::bounded_source::SourceReadBudget,
                 live:&mut dyn FnMut()->bool|->SessionStoreResult<()> {
                 let actual=store.read_bounded_record(row.job.id.as_str(),MAX_ROW,budget,live)
                     .map_err(|_|deny())?.ok_or_else(deny)?;

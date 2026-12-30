@@ -517,7 +517,7 @@ fn claimed_projection_from_entries(row:&StoredJob,token:&LeaseToken,plan:&Plan,
 #[cfg(unix)]
 fn bounded_claimed_projection(jobs:&JobStore,issued:&harw_session_store::job_store::IssuedWorkerClaim,
     row:&StoredJob,token:&LeaseToken,plan:&Plan,source:&Source,max_records:usize,
-    budget:&mut harw_job_store::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+    budget:&harw_job_store::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
     ->Option<ClaimedProjection> {
     if !live(){return None;}
     let entries=jobs.bounded_issued_driver_source(issued,row,max_records,budget,&mut *live).ok()?;
@@ -899,7 +899,7 @@ impl BoundedCommandCoverage {
 #[cfg(unix)]
 fn bounded_coverage_records(entries:&[DriverObservation],source:&Source,goal:&Goal,
     verifier:&harw_plan_bridge::verify_exec::RetainedVerifierSource<'_>,
-    budget:&mut harw_job_store::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
+    budget:&harw_job_store::bounded_source::SourceReadBudget,live:&mut dyn FnMut()->bool)
     ->Option<Vec<CoverageRecord>> {
     coverage_records_with(entries,source,goal,|event,entry|{
         let cmd=retained_step(event,goal,true)?;
@@ -921,7 +921,7 @@ pub fn bounded_claimed_command_coverage(
     jobs:&JobStore,issued:&harw_session_store::job_store::IssuedWorkerClaim,row:&StoredJob,
     goal:&Goal,plan:&Plan,sandbox:&harw_authority::SandboxSpec,
     verifier:&harw_plan_bridge::verify_exec::RetainedVerifierSource<'_>,max_records:usize,
-    budget:&mut harw_job_store::bounded_source::SourceReadBudget,mut live:impl FnMut()->bool,
+    budget:&harw_job_store::bounded_source::SourceReadBudget,mut live:impl FnMut()->bool,
 )->Option<BoundedCommandCoverage> {
     use harw_plan_bridge::native_work_state::command_evidence::MAX_RECORDS;
     let start_bytes=budget.used_bytes();
@@ -953,6 +953,78 @@ pub fn bounded_claimed_command_coverage(
     })();
     if result.is_none(){budget.retire();}
     result
+}
+
+/// A policy-selected bounded command observation. Host-local, non-clone
+/// and not a grant to invoke a linked product or accept a model result.
+/// Construction requires the actual typed coverage, never a caller's
+/// asserted bytes or a legacy unbounded projection.
+#[cfg(unix)]
+pub struct BoundedCommandReview {
+    coverage:BoundedCommandCoverage,
+    review:harw_types::job_owned_review::JobOwnedReview,
+    stamp:harw_session_store::job_store::job_owned_policy::BoundedPolicyStamp,
+}
+#[cfg(unix)]
+impl BoundedCommandReview {
+    pub fn coverage(&self)->&BoundedCommandCoverage{&self.coverage}
+    pub fn review(&self)->&harw_types::job_owned_review::JobOwnedReview{&self.review}
+}
+
+#[cfg(unix)]
+pub fn prepare_bounded_command_review(
+    reservation:&mut harw_session_store::job_store::job_owned_policy::BoundedJobOwnedPolicyReservation<'_>,
+    jobs:&JobStore,issued:&harw_session_store::job_store::IssuedWorkerClaim,
+    goal:&Goal,plan:&Plan,sandbox:&harw_authority::SandboxSpec,
+    verifier:&harw_plan_bridge::verify_exec::RetainedVerifierSource<'_>,mut live:impl FnMut()->bool,
+)->Result<BoundedCommandReview,harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal>{
+    use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal as E;
+    let coverage=reservation.observe_with_live(jobs,issued,&mut live,|row,max_records,budget,gate|{
+        bounded_claimed_command_coverage(jobs,issued,row,goal,plan,sandbox,verifier,max_records,budget,gate)
+    })?;
+    let review=reservation.select_source_with_live(jobs,coverage.coverage().job_source().ok_or(E::InvalidSource)?,&mut live)?;
+    let stamp=reservation.selected_stamp().ok_or(E::Revoked)?;
+    Ok(BoundedCommandReview{coverage,review,stamp})
+}
+
+/// The successful final source readback has its own type. It still makes
+/// no claim about model correctness, acceptance or authority for effects.
+#[cfg(unix)]
+pub struct RecheckedBoundedCommandReview {
+    coverage:BoundedCommandCoverage,
+    review:harw_types::job_owned_review::JobOwnedReview,
+    total_source_bytes:u64,
+}
+#[cfg(unix)]
+impl RecheckedBoundedCommandReview{
+    pub fn coverage(&self)->&BoundedCommandCoverage{&self.coverage}
+    pub fn review(&self)->&harw_types::job_owned_review::JobOwnedReview{&self.review}
+    pub fn total_source_bytes(&self)->u64{self.total_source_bytes}
+}
+
+#[cfg(unix)]
+impl BoundedCommandReview {
+    /// After separately authorized inference and cleanup, the host must
+    /// derive the same typed source again using the original reservation.
+    /// No source change, new allowance, or legacy coverage can satisfy it.
+    /// This does not yet authenticate supplied Goal/Plan objects; the caller
+    /// must independently read their exact current sealed stores.
+    pub fn finish(self,
+        reservation:&mut harw_session_store::job_store::job_owned_policy::BoundedJobOwnedPolicyReservation<'_>,
+        jobs:&JobStore,issued:&harw_session_store::job_store::IssuedWorkerClaim,
+        goal:&Goal,plan:&Plan,sandbox:&harw_authority::SandboxSpec,
+        verifier:&harw_plan_bridge::verify_exec::RetainedVerifierSource<'_>,mut live:impl FnMut()->bool,
+    )->Result<RecheckedBoundedCommandReview,harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal>{
+        use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal as E;
+        if !reservation.owns_stamp(&self.stamp){return Err(E::InvalidSource);}
+        let fresh=reservation.observe_with_live(jobs,issued,&mut live,|row,max_records,budget,gate|{
+            bounded_claimed_command_coverage(jobs,issued,row,goal,plan,sandbox,verifier,max_records,budget,gate)
+        })?;
+        reservation.recheck_selected_with_live(jobs,&self.review,
+            fresh.coverage().job_source().ok_or(E::InvalidSource)?,&mut live)?;
+        Ok(RecheckedBoundedCommandReview{coverage:fresh,review:self.review,
+            total_source_bytes:reservation.used_source_bytes()})
+    }
 }
 
 fn assemble_command_coverage(jobs:&JobStore,row:&StoredJob,token:&LeaseToken,goal:&Goal,plan:&Plan,
@@ -1329,9 +1401,9 @@ mod tests {
                     let verifier=runner.retained_source(home.path(),sandbox.workspace().canonical_root())
                         .ok_or(TestError::Missing("actual verifier"))?;
                     let new=|n|SourceReadBudget::new(n).ok_or(TestError::Missing("source budget"));
-                    let mut budget=new(16*1024*1024)?;
+                    let budget=new(16*1024*1024)?;
                     let first=bounded_claimed_command_coverage(&jobs,&issued,&live,&goal,&plan,&sandbox,
-                        &verifier,128,&mut budget,||true).ok_or(TestError::Missing("bounded unavailable coverage"))?;
+                        &verifier,128,&budget,||true).ok_or(TestError::Missing("bounded unavailable coverage"))?;
                     assert_eq!(first.coverage().digest(),coverage.digest());
                     let cost=first.read_bytes();
                     let row_len=std::fs::metadata(jobs.root().join("records").join(format!("{work}.json")))
@@ -1339,22 +1411,22 @@ mod tests {
                     assert!(cost>=6*row_len);
                     assert_eq!(first.total_source_bytes(),cost);
                     let again=bounded_claimed_command_coverage(&jobs,&issued,&live,&goal,&plan,&sandbox,
-                        &verifier,128,&mut budget,||true).ok_or(TestError::Missing("second bounded coverage"))?;
+                        &verifier,128,&budget,||true).ok_or(TestError::Missing("second bounded coverage"))?;
                     assert_eq!(again.coverage().digest(),first.coverage().digest());
                     assert_eq!(again.read_bytes(),cost);
                     assert_eq!(again.total_source_bytes(),2*cost);
-                    let mut short=new(cost)?;
+                    let short=new(cost)?;
                     assert!(bounded_claimed_command_coverage(&jobs,&issued,&live,&goal,&plan,&sandbox,
-                        &verifier,128,&mut short,||true).is_none());
+                        &verifier,128,&short,||true).is_none());
                     assert!(!short.available());
-                    let mut revoked=new(16*1024*1024)?;
+                    let revoked=new(16*1024*1024)?;
                     assert!(bounded_claimed_command_coverage(&jobs,&issued,&live,&goal,&plan,&sandbox,
-                        &verifier,128,&mut revoked,||false).is_none());
+                        &verifier,128,&revoked,||false).is_none());
                     assert_eq!(revoked.used_bytes(),0);
                     let foreign=Arc::new(JobStore::new(home.path()));
-                    let mut foreign_budget=new(16*1024*1024)?;
+                    let foreign_budget=new(16*1024*1024)?;
                     assert!(bounded_claimed_command_coverage(&foreign,&issued,&live,&goal,&plan,&sandbox,
-                        &verifier,128,&mut foreign_budget,||true).is_none());
+                        &verifier,128,&foreign_budget,||true).is_none());
                     assert_eq!(foreign_budget.used_bytes(),0);
 
                     if let Some((stored,attempt,bytes))=receipt {
@@ -1366,9 +1438,9 @@ mod tests {
                             attempt.as_str(),&bytes).map_err(ctx("process attempt"))?;
                         let record_bytes=std::fs::metadata(root.join("records").join(format!("{}.json",stored.job.id)))
                             .map_err(ctx("receipt bytes"))?.len();
-                        let mut verified_budget=new(16*1024*1024)?;
+                        let verified_budget=new(16*1024*1024)?;
                         let verified=bounded_claimed_command_coverage(&jobs,&issued,&live,&goal,&plan,&sandbox,
-                            &verifier,128,&mut verified_budget,||true)
+                            &verifier,128,&verified_budget,||true)
                             .ok_or(TestError::Missing("bounded verified receipt"))?;
                         let current=verified.coverage().input().rows()[0].current();
                         assert_eq!(current.coverage(),EvidenceCoverage::AllRecordedVerified);
@@ -1376,13 +1448,56 @@ mod tests {
                             else{EvidenceRelation::Contradicts});
                         assert_eq!(verified.read_bytes(),cost+4*(record_bytes+bytes.len() as u64));
                         assert_ne!(verified.coverage().digest(),first.coverage().digest());
+
+                        // The actual policy owns this budget, not the
+                        // caller's independently created fixture budget.
+                        use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyResponse;
+                        use harw_types::{IngressSurface,PermissionTier,ReviewDecision,
+                            job_owned_review::{JobOwnedReviewPolicy,JobOwnedReviewPurpose}};
+                        let subject=verified.coverage().job_source()
+                            .ok_or(TestError::Missing("verified source"))?;
+                        let product=ContentDigest::of(b"fixture local product");
+                        let policy=JobOwnedReviewPolicy{
+                            purpose:JobOwnedReviewPurpose::EncodeCommandEvidenceV1,work:work.clone(),
+                            scope_commitment:subject.scope_commitment,target_commitment:subject.target_commitment,
+                            attempt:subject.attempt,epoch:subject.epoch,from_goal_revision:goal.revision,
+                            through_goal_revision:goal.revision,plan_revision:plan.revision.value(),
+                            asset:product,release:product,partition:product,max_calls:1,max_millis_each:10_000,
+                            max_total_millis:10_000,max_observations:128,max_source_bytes:16*1024*1024,
+                            expires_at:Timestamp::now().checked_add(SignedDuration::from_secs(120)).map_err(ctx("expiry"))?,
+                        };
+                        let pending=jobs.prepare_job_owned_policy(&issued,policy).map_err(ctx("pending policy"))?;
+                        let request=pending.request().clone();
+                        let digest=pending.digest();
+                        let human=Principal::trusted_ingress(PrincipalKind::Human,"owner",IngressSurface::Tui,PermissionTier::Operator);
+                        let mut approved=pending.resolve(&jobs,JobOwnedPolicyResponse{
+                            request:&request,digest,decision:ReviewDecision::ApprovedOnce,
+                            principal:&human,tenant:&tenant,workspace:&WorkspaceId::from_str("ws"),
+                        }).map_err(ctx("approved policy"))?;
+                        {
+                            let mut reservation=approved.reserve_bounded(&jobs,10_000).map_err(ctx("bounded policy"))?;
+                            let review=prepare_bounded_command_review(&mut reservation,&jobs,&issued,&goal,&plan,
+                                &sandbox,&verifier,||true).map_err(ctx("typed selected coverage"))?;
+                            assert_eq!(&review.review().source,subject);
+                            assert_eq!(review.coverage().coverage().digest(),verified.coverage().digest());
+                            // No model is run in this fixture. This only
+                            // checks the required post-cleanup source fence.
+                            let finished=review.finish(&mut reservation,&jobs,&issued,&goal,&plan,
+                                &sandbox,&verifier,||true).map_err(ctx("exact readback"))?;
+                            assert_eq!(&finished.review().source,subject);
+                            assert_eq!(finished.coverage().coverage().digest(),verified.coverage().digest());
+                            assert_eq!(finished.total_source_bytes(),reservation.used_source_bytes());
+                            assert!(reservation.used_source_bytes()>2*verified.read_bytes());
+                            assert!(!reservation.live());
+                        }
+                        assert_eq!(approved.remaining(),(0,0));
                         // A damaged receipt is a refused source window,
                         // not an unavailable record or a partial result.
                         records.write_sidecar(harw_job_runtime::coordinator::ATTEMPTS_SIDECAR,
                             attempt.as_str(),b"{}").map_err(ctx("corrupt receipt"))?;
-                        let mut corrupted=new(16*1024*1024)?;
+                        let corrupted=new(16*1024*1024)?;
                         assert!(bounded_claimed_command_coverage(&jobs,&issued,&live,&goal,&plan,&sandbox,
-                            &verifier,128,&mut corrupted,||true).is_none());
+                            &verifier,128,&corrupted,||true).is_none());
                         assert!(!corrupted.available());
                     }
                     assert_eq!(jobs.get(&work).map_err(ctx("current source"))?,live);

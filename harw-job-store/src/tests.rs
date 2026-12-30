@@ -1103,52 +1103,52 @@ fn bounded_source_reads_charge_actual_bytes_and_refuse_changed_or_oversized_reco
     store.write_control("tip",b"tip")?;
     let row_len=fs::metadata(records_path(temp.path()).join("one.json"))?.len();
     let new=|n| SourceReadBudget::new(n).ok_or(TestError::Missing("budget"));
-    let mut budget=new(2*row_len+2*6+3+1)?;
+    let budget=new(2*row_len+2*6+3+1)?;
     let mut live=||true;
     for _ in 0..2 {
-        assert_eq!(store.read_bounded_record("one",1024,&mut budget,&mut live),Ok(Some(original.clone())));
-        assert_eq!(store.read_bounded_sidecar("attempts","one",6,&mut budget,&mut live),Ok(Some(b"abcdef".to_vec())));
+        assert_eq!(store.read_bounded_record("one",1024,&budget,&mut live),Ok(Some(original.clone())));
+        assert_eq!(store.read_bounded_sidecar("attempts","one",6,&budget,&mut live),Ok(Some(b"abcdef".to_vec())));
     }
-    assert_eq!(store.read_bounded_control("tip",3,&mut budget,&mut live),Ok(Some(b"tip".to_vec())));
+    assert_eq!(store.read_bounded_control("tip",3,&budget,&mut live),Ok(Some(b"tip".to_vec())));
     assert_eq!(budget.used_bytes(),2*row_len+15);
-    assert_eq!(store.read_bounded_control("absent",3,&mut budget,&mut live),Ok(None));
-    assert_eq!(store.read_bounded_control("tip",3,&mut budget,&mut live),Err(E::Budget));
+    assert_eq!(store.read_bounded_control("absent",3,&budget,&mut live),Ok(None));
+    assert_eq!(store.read_bounded_control("tip",3,&budget,&mut live),Err(E::Budget));
     assert!(!budget.available());
     assert_eq!(budget.used_bytes(),2*row_len+15);
-    assert_eq!(store.read_bounded_record("one",1024,&mut budget,&mut live),Err(E::Denied));
+    assert_eq!(store.read_bounded_record("one",1024,&budget,&mut live),Err(E::Denied));
 
     // Refuse the known size before payload I/O; no sentinel outside the cap.
-    let mut short=new(row_len)?;
-    assert_eq!(store.read_bounded_record("one",1024,&mut short,&mut live),Err(E::Budget));
+    let short=new(row_len)?;
+    assert_eq!(store.read_bounded_record("one",1024,&short,&mut live),Err(E::Budget));
     assert_eq!(short.used_bytes(),0);
     // Prove cancellation after actual read retires even a complete document.
-    let mut first=new(1024)?;
+    let first=new(1024)?;
     let count=Cell::new(0);
     let mut cancel=||{count.set(count.get()+1); count.get()<3};
-    assert_eq!(store.read_bounded_control("tip",3,&mut first,&mut cancel),Err(E::Denied));
+    assert_eq!(store.read_bounded_control("tip",3,&first,&mut cancel),Err(E::Denied));
     assert_eq!(first.used_bytes(),3);
     assert!(!first.available());
 
     // Replace the name after the first actual read, before the EOF probe.
     // The old descriptor may still be readable but it no longer binds tip.
-    let mut replaced=new(1024)?;
+    let replaced=new(1024)?;
     let calls=Cell::new(0);
     let mut replace=||{
         calls.set(calls.get()+1);
         calls.get()!=3 || store.write_control("tip",b"new").is_ok()
     };
-    assert_eq!(store.read_bounded_control("tip",3,&mut replaced,&mut replace),Err(E::Changed));
+    assert_eq!(store.read_bounded_control("tip",3,&replaced,&mut replace),Err(E::Changed));
     assert_eq!(replaced.used_bytes(),3);
     assert!(!replaced.available());
     assert_eq!(store.read_control("tip",3)?,Some(b"new".to_vec()));
 
-    let mut foreign=new(1024)?;
+    let foreign=new(1024)?;
     symlink(records_path(temp.path()).join("one.json"),temp.path().join("notes").join("link.json"))?;
-    assert!(store.read_bounded_control("link",1024,&mut foreign,&mut live).is_err());
+    assert!(store.read_bounded_control("link",1024,&foreign,&mut live).is_err());
     assert_eq!(foreign.used_bytes(),0);
-    let mut malformed=new(1024)?;
+    let malformed=new(1024)?;
     fs::write(records_path(temp.path()).join("one.json"),b"{}")?;
-    assert_eq!(store.read_bounded_record("one",1024,&mut malformed,&mut live),Err(E::Invalid));
+    assert_eq!(store.read_bounded_record("one",1024,&malformed,&mut live),Err(E::Invalid));
     assert!(!malformed.available());
     assert_eq!(fs::read(records_path(temp.path()).join("one.json"))?,b"{}");
     Ok(())
