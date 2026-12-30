@@ -33,7 +33,7 @@ mod driver_control;
 pub mod job_owned_policy;
 mod observed_control;
 mod observations;
-pub use observations::{DriverJournalPin, DriverObservation, DriverStartWatch};
+pub use observations::{DriverJournalPin, DriverJournalReadBudget, DriverObservation, DriverStartWatch};
 pub use harw_job_store::{CheckedCreateFailure, CheckedCreateStage};
 
 use std::path::{Path, PathBuf};
@@ -2865,6 +2865,41 @@ mod tests {
         assert_eq!(journal.len(), 1);
         assert_eq!(journal[0].revision, renewed.revision + 1);
         assert!(original.continued_driver_row(&row.job.id, pin, &journal).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_direct_journal_counts_repeated_reads_and_refuses_partial_history() -> TestResult {
+        let temp=tempfile::tempdir()?;
+        let jobs=JobStore::new(temp.path());
+        let mut row=record("bounded-driver")?;
+        row.job.kind=harw_job_core::JobKind::Custom("work_driver".into());
+        jobs.admit(&row)?;
+        let claim=claim_for(&jobs,&row.job.id,Timestamp::now())?;
+        jobs.append_driver_observation(&claim.token,b"one evidence",|_|Ok(()))?;
+        let current=jobs.get(&row.job.id)?;
+        let mut budget=DriverJournalReadBudget::new(1_000_000,1).ok_or(TestError::Missing("budget"))?;
+        let first=jobs.bounded_direct_driver_observations(&current,&claim.token,&mut budget,||true)?;
+        let cost=budget.used_bytes();
+        assert_eq!(first.len(),1);
+        assert!(cost>0);
+        let again=jobs.bounded_direct_driver_observations(&current,&claim.token,&mut budget,||true)?;
+        assert!(again==first);
+        assert_eq!(budget.used_bytes(),2*cost);
+        assert_eq!(jobs.get(&row.job.id)?,current);
+        for (bytes,records) in [(cost.saturating_sub(1),1),(1_000_000,0)] {
+            let mut short=DriverJournalReadBudget::new(bytes,records).ok_or(TestError::Missing("short"))?;
+            assert!(jobs.bounded_direct_driver_observations(&current,&claim.token,&mut short,||true).is_err());
+            assert!(!short.available());
+        }
+        let mut stopped=DriverJournalReadBudget::new(1_000_000,1).ok_or(TestError::Missing("stopped"))?;
+        let mut checks=0;
+        assert!(jobs.bounded_direct_driver_observations(&current,&claim.token,&mut stopped,||{
+            checks+=1; checks<4
+        }).is_err());
+        assert!(!stopped.available());
+        assert!(jobs.bounded_direct_driver_observations(&current,&claim.token,&mut stopped,||true).is_err());
+        assert_eq!(jobs.get(&row.job.id)?,current);
         Ok(())
     }
 

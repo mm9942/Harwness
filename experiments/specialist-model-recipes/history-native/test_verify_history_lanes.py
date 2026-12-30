@@ -39,6 +39,13 @@ class ReceiptTest(unittest.TestCase):
             self.assertIn("--offline", command)
             self.assertNotIn("--features", command)
 
+    def test_bounded_journal_has_its_own_real_store_fixture(self):
+        self.assertEqual(command_for("bounded-driver-journal", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",
+            "job_store::tests::bounded_direct_journal_counts_repeated_reads_and_refuses_partial_history",
+            "--", "--exact",
+        ])
+
     def test_job_policy_declaration_and_local_human_custody_are_distinct(self):
         for lane, package, name in [
             ("job-owned-policy-wire", "harw-types", "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt"),

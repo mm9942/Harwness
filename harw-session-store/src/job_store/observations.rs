@@ -194,16 +194,65 @@ struct History {
     unindexed: bool,
 }
 
+/// A cumulative budget for journal control-document bytes and records.
+/// Not an authorization or the total coverage-source budget (job/Plan/Goal
+/// and retained process receipts need their own accounting).
+pub struct DriverJournalReadBudget {
+    remaining: u64,
+    used: u64,
+    max_records: usize,
+    failed: bool,
+}
+impl DriverJournalReadBudget {
+    #[must_use]
+    pub fn new(max_bytes: u64, max_records: usize) -> Option<Self> {
+        (max_bytes > 0 && max_bytes <= 16*1024*1024 && max_records <= MAX_ENTRIES)
+            .then_some(Self {remaining:max_bytes,used:0,max_records,failed:false})
+    }
+    pub fn used_bytes(&self)->u64 { self.used }
+    pub fn available(&self)->bool { !self.failed }
+    fn fail(&mut self) {self.failed=true;self.remaining=0;}
+}
+
+fn read_history_control(dir:&RecordStore<StoredJob>,name:&str,limit:u64,row:&StoredJob,
+    budget:Option<&mut DriverJournalReadBudget>)->SessionStoreResult<Option<Vec<u8>>> {
+    let Some(budget)=budget else {return Ok(dir.read_control(name,limit)?);};
+    if budget.failed || budget.remaining==0 {return Err(refused(&row.job.id));}
+    // read_control may read one sentinel byte to detect growth. Reserve that
+    // byte inside, not in addition to, the caller's remaining allowance.
+    let allowed=limit.min(budget.remaining-1);
+    let bytes=dir.read_control(name,allowed)?;
+    if let Some(ref bytes)=bytes {
+        let n=u64::try_from(bytes.len()).map_err(|_|refused(&row.job.id))?;
+        budget.remaining=budget.remaining.checked_sub(n).ok_or_else(||refused(&row.job.id))?;
+        budget.used=budget.used.checked_add(n).ok_or_else(||refused(&row.job.id))?;
+    }
+    Ok(bytes)
+}
+
 fn history(
     store: &RecordStore<StoredJob>, row: &StoredJob, origin: ContentDigest,
 ) -> SessionStoreResult<History> {
+    history_guarded(store,row,origin,None,||true)
+}
+
+fn history_guarded(
+    store:&RecordStore<StoredJob>,row:&StoredJob,origin:ContentDigest,
+    mut budget:Option<&mut DriverJournalReadBudget>,mut live:impl FnMut()->bool,
+)->SessionStoreResult<History> {
+    if !live() || budget.as_ref().is_some_and(|b|b.failed) {return Err(refused(&row.job.id));}
     let mut result = History { entries: Vec::new(), size: 0, unindexed: false };
     let Some(dir) = journal(store)? else { return Ok(result) };
     let mut previous = origin;
     // Scan the bounded suffix too. An absent internal entry must not look
     // like a shorter history, even if the secondary tip is missing.
     for index in 0..MAX_ENTRIES {
-        let Some(bytes) = dir.read_control(&slot(row, index), MAX_WIRE)? else { continue };
+        if !live() {return Err(refused(&row.job.id));}
+        let Some(bytes) = read_history_control(&dir,&slot(row,index),MAX_WIRE,row,budget.as_deref_mut())?
+            else { continue };
+        if !live() || budget.as_ref().is_some_and(|b|result.entries.len()>=b.max_records) {
+            return Err(refused(&row.job.id));
+        }
         if result.entries.len() != index { return Err(damaged(row)); }
         let item: DriverObservation = serde_json::from_slice(&bytes).map_err(|_| damaged(row))?;
         let prior = result.entries.last();
@@ -230,7 +279,8 @@ fn history(
         result.entries.push(item);
     }
     let count = result.entries.len();
-    let indexed = match dir.read_control(&tip(row), 256)? {
+    if !live() {return Err(refused(&row.job.id));}
+    let indexed = match read_history_control(&dir,&tip(row),256,row,budget.as_deref_mut())? {
         None => 0,
         Some(bytes) => {
             let (n, digest): (usize, ContentDigest) =
@@ -245,6 +295,7 @@ fn history(
     };
     if count > indexed + 1 { return Err(damaged(row)); }
     result.unindexed = count > indexed;
+    if !live() {return Err(refused(&row.job.id));}
     Ok(result)
 }
 
@@ -564,6 +615,31 @@ impl JobStore {
     /// Stale snapshot, changed origin, corrupt or missing links or I/O error.
     pub fn driver_observations(&self, row: &StoredJob) -> SessionStoreResult<Vec<DriverObservation>> {
         self.effective_driver_observations(row, direct_driver)
+    }
+
+    /// Read the complete direct live claim journal with a cumulative byte
+    /// budget, bounded record count and cancellation check. A failed or
+    /// interrupted read invalidates its budget: never return a partial
+    /// prefix or retry it as an empty history.
+    pub fn bounded_direct_driver_observations(&self,row:&StoredJob,token:&LeaseToken,
+        budget:&mut DriverJournalReadBudget,mut live:impl FnMut()->bool)
+        ->SessionStoreResult<Vec<DriverObservation>> {
+        let result=(|| {
+            if !live() || budget.failed || row.job.id!=token.work_id {return Err(refused(&row.job.id));}
+            let (store,current,held)=self.lock_live_claim_read(token)?;
+            if current!=*row || !matches!(driver_launch_origin(row,&store)?,DriverLaunch::Direct) {
+                return Err(refused(&row.job.id));
+            }
+            let origin=bound_identity(self,&store,row,direct_driver)?;
+            let result=history_guarded(&store,row,origin,Some(&mut *budget),
+                || live() && held.still_live().is_ok())?;
+            if result.unindexed {return Err(damaged(row));}
+            if !live(){return Err(refused(&row.job.id));}
+            held.still_live()?;
+            Ok(result.entries)
+        })();
+        if result.is_err(){budget.fail();}
+        result
     }
 
     /// Read the verified journal of the exact **outer** snapshot. The

@@ -323,3 +323,16 @@ route, provider, source reader or model is automatically installed here.
 and operator/owner/counter boundaries, including an intervening ordinary
 lease renewal before the job policy resolution and refusal of stale
 per-source revision afterward.
+
+
+The bounded direct journal reader shares one control-document byte
+allowance across repeated scans, counts every successful journal/tip read,
+and reserves the oversized-read sentinel inside the remaining allowance.
+A short budget, cancelled read, invalid chain, record limit or unindexed
+tail fails the entire read and retires the budget rather than returning a
+partial prefix or retrying. It holds the exact original live read fence,
+without renewing it; the ordinary journal API remains unchanged. This
+is a journal-only budget, not the aggregate source allowance: the
+job record, retained process receipts, Goal/Plan and other filesystem
+reads still need to be accounted before a real job-owned model route
+can be enabled. `bounded-driver-journal` targets actual appended records.

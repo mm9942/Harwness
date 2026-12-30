@@ -59,6 +59,11 @@ LANES = {
         "job_store::tests::checked_direct_driver_admission_refuses_without_publishing_or_reusing_metadata",
         "harw-session-store/src/job_store.rs",
     ),
+    "bounded-driver-journal": (
+        "harw-session-store", None,
+        "job_store::tests::bounded_direct_journal_counts_repeated_reads_and_refuses_partial_history",
+        "harw-session-store/src/job_store.rs",
+    ),
     "job-owned-policy-wire": (
         "harw-types", None,
         "job_owned_review::tests::job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt",
