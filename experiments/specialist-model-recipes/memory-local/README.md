@@ -65,8 +65,13 @@ feedback/context rights. The assembly-owned CPU semaphore narrows the reviewed
 budget to its own and the actual turn meter; revocation, source/turn changes
 and expiration fail closed. The typed local host entry reserves before source
 projection, rechecks before/after the concrete CPU inference and drops the
-engine before releasing the slot. The ordinary TUI has no default policy or
-automatic dispatch; embedded roots remain excluded. A reviewed deployment
+engine before releasing the slot. The response-driven selector obtains only exact own-project revisions from
+the current accepted and completed feedback round (no prior, global or
+legacy delivery). Its observation binding also includes the response ID;
+advancing or closing the round invalidates that route independently of the
+turn context. Explicit host-selected observations remain separate. The
+ordinary TUI has no default policy or automatic dispatch; embedded roots
+remain excluded. A reviewed deployment
 configuration and positive current-source native runtime fixture, trained
 weights and downstream evaluation are still required.
 

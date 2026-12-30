@@ -3,7 +3,7 @@
 use super::RuntimeAssembly;
 use harw_core::{AgentSession,TurnHandle};
 use harw_memory::routing::mounted_facts::{LocalMemoryFactSelection,LocalMemoryFeatureInput};
-use harw_types::ContentDigest;
+use harw_types::{ContentDigest,ItemId};
 use time::OffsetDateTime;
 use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use tokio::sync::{OwnedSemaphorePermit,Semaphore};
@@ -25,6 +25,9 @@ pub struct LocalMemoryFeatureSelection<'a> {
     pub fact:LocalMemoryFactSelection,
     pub source_revision:ContentDigest,
     pub turn_revision:ContentDigest,
+    /// A response-driven selection must remain in this actual accepted round.
+    /// None is the distinct explicit host-selected local observation route.
+    pub delivery_round:Option<&'a ItemId>,
     /// Optional context activity projection; the exact turn revision is
     /// still required as a local source fence when counts are omitted.
     pub include_context:bool,
@@ -59,11 +62,15 @@ impl RuntimeAssembly {
             || selected.reference_time>OffsetDateTime::now_utc() {
             return None;
         }
-        let mut live=|| self.local_project_fact_source_revision()==Some(selected.source_revision)
+        let delivery=|| selected.delivery_round.is_none_or(|round|
+            self.feedback_tracker.as_ref().is_some_and(|tracker|tracker.delivered_project_revision_current(
+                session.id().as_str(),&handle.turn_id,round,selected.name,selected.fact.revision)));
+        let mut live=|| delivery() && self.local_project_fact_source_revision()==Some(selected.source_revision)
             && self.local_project_fact_turn_revision(session,handle)==Some(selected.turn_revision)
             && current_access(selected)
             && self.local_project_fact_source_revision()==Some(selected.source_revision)
-            && self.local_project_fact_turn_revision(session,handle)==Some(selected.turn_revision);
+            && self.local_project_fact_turn_revision(session,handle)==Some(selected.turn_revision)
+            && delivery();
         if !live() { return None; }
         let observation=self.local_project_fact_source.as_ref()?.read_selected_memory_features(
             selected.source_revision,selected.name,selected.fact,&mut live)?;
@@ -74,13 +81,34 @@ impl RuntimeAssembly {
         let features=observation.features(selected.reference_time,context)?;
         // Bind the immutable projection and every selected permission
         // dimension, never serialize the binding to the model.
-        let bytes=serde_json::to_vec(&("harw.memory.local-feature-observation/v1",
+        let bytes=serde_json::to_vec(&("harw.memory.local-feature-observation/v2",
             p.owner,p.release,p.partition,session.id(),&handle.turn_id,
-            selected.source_revision,selected.turn_revision,selected.name,observation.revision(),
+            selected.source_revision,selected.turn_revision,selected.delivery_round,selected.name,observation.revision(),
             selected.fact.feedback,observation.feedback_revision(),selected.include_context,
             selected.reference_time.unix_timestamp_nanos(),&features)).ok()?;
         if !live() { return None; }
         Some(LocalMemoryFeatureSnapshot { revision:ContentDigest::of(&bytes),features })
+    }
+}
+
+/// Host-owned selection from the actual current accepted response, not an
+/// arbitrary model-supplied fact name or a scan of all local memory.
+pub struct LocalMemoryDeliveredSelection {
+    product:LocalMemoryProductPin,
+    name:String,
+    fact:LocalMemoryFactSelection,
+    source_revision:ContentDigest,
+    turn_revision:ContentDigest,
+    delivery_round:ItemId,
+    include_context:bool,
+    reference_time:OffsetDateTime,
+}
+impl LocalMemoryDeliveredSelection {
+    pub fn selection(&self)->LocalMemoryFeatureSelection<'_> {
+        LocalMemoryFeatureSelection { product:self.product,name:&self.name,fact:self.fact,
+            source_revision:self.source_revision,turn_revision:self.turn_revision,
+            delivery_round:Some(&self.delivery_round),include_context:self.include_context,
+            reference_time:self.reference_time }
     }
 }
 
@@ -221,6 +249,36 @@ impl RuntimeAssembly {
         if let Some(Some(gate))=self.local_memory_feature_gate.get() { gate.revoke(); }
     }
 
+    /// Discover only selected project revisions from the actual current
+    /// feedback tracker's accepted model response. This is a source-selection
+    /// step, not compute admission, truth, learning or automatic dispatch.
+    /// The installed policy selects optional lanes; no prompt or raw text
+    /// is needed to reconstruct the accepted facts.
+    pub fn select_delivered_local_memory_features(&self,session:&AgentSession,handle:&TurnHandle,
+        round:&ItemId)->Option<Vec<LocalMemoryDeliveredSelection>> {
+        let gate=self.local_memory_feature_gate.get()?.as_ref()?;
+        let scope=self.local_memory_feature_policy_scope()?;
+        let source_revision=self.local_project_fact_source_revision()?;
+        let turn_revision=self.local_project_fact_turn_revision(session,handle)?;
+        let live=|| gate.live() && gate.policy.scope==scope
+            && self.local_memory_feature_policy_scope()==Some(scope)
+            && self.local_project_fact_source_revision()==Some(source_revision)
+            && self.local_project_fact_turn_revision(session,handle)==Some(turn_revision)
+            && session.native_optional_remaining_wall(handle).is_some();
+        if !live() { return None; }
+        let tracker=self.feedback_tracker.as_ref()?;
+        let rows=tracker.delivered_project_revisions(session.id().as_str(),&handle.turn_id,round)?;
+        let reference_time=OffsetDateTime::now_utc();
+        if !live() || tracker.delivered_project_revisions(session.id().as_str(),&handle.turn_id,round).as_ref()!=Some(&rows)
+            || !live() { return None; }
+        Some(rows.into_iter().map(|(name,revision)|LocalMemoryDeliveredSelection {
+            product:gate.policy.product,name,fact:LocalMemoryFactSelection {
+                revision,feedback:gate.policy.allow_revision_feedback },
+            source_revision,turn_revision,delivery_round:round.clone(),
+            include_context:gate.policy.allow_turn_context,reference_time,
+        }).collect())
+    }
+
     /// Admit a real optional operation under the original local control and
     /// installed policy. The reviewed package ceilings come from the trusted
     /// typed linker. No raw fact transfer, Dream, learning or provider call.
@@ -277,7 +335,7 @@ mod tests {
         let p=policy();
         let mut s=LocalMemoryFeatureSelection { product:p.product,name:"fixture",
             fact:LocalMemoryFactSelection { revision:ContentDigest::of(b"fact"),feedback:false },
-            source_revision:ContentDigest::of(b"source"),turn_revision:ContentDigest::of(b"turn"),
+            source_revision:ContentDigest::of(b"source"),turn_revision:ContentDigest::of(b"turn"),delivery_round:None,
             include_context:true,reference_time:OffsetDateTime::UNIX_EPOCH };
         assert!(p.admits(&s,p.scope));
         assert!(!p.admits(&s,ContentDigest::of(b"other scope")));

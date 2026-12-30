@@ -122,6 +122,7 @@ struct LiveRound {
     turn: TurnId,
     round: ItemId,
     accepted: bool,
+    selection_ready: bool,
     correction_seen: bool,
     completed_text: bool,
     closed: bool,
@@ -202,6 +203,7 @@ impl FeedbackTracker {
             if live.closed || &live.round == round { return; }
             live.round = round.clone();
             live.accepted = false;
+            live.selection_ready = false;
             entry.current.clear();
             return;
         }
@@ -210,7 +212,7 @@ impl FeedbackTracker {
         entry.turn_facts.clear();
         entry.current.clear();
         entry.live = Some(LiveRound {
-            turn: turn.clone(), round: round.clone(), accepted: false,
+            turn: turn.clone(), round: round.clone(), accepted: false, selection_ready: false,
             correction_seen: false, completed_text: false, closed: false,
         });
     }
@@ -249,7 +251,55 @@ impl FeedbackTracker {
                 entry.turn_facts.push(fact.clone());
             }
         }
+        // A syntactically accepted response is not a completed selection
+        // until its exact revision writer has returned and the round is live.
+        if let Some(live)=entry.live.as_mut() { live.selection_ready=true; }
         true
+    }
+
+    /// Host-only opaque source selections from the exact current accepted
+    /// response. None means unavailable/stale/pending, Some(empty) means
+    /// the completed response admitted no own-project revision. No fact text,
+    /// global/released records, prior turns or fallback names are returned.
+    pub fn delivered_project_revisions(&self,session_id:&str,turn:&TurnId,round:&ItemId)
+        ->Option<Vec<(String,ContentDigest)>> {
+        let access=self.revision_access.as_ref()?;
+        let read=|| {
+            let sessions=self.sessions.try_lock().ok()?;
+            let entry=sessions.get(session_id)?;
+            let live=entry.live.as_ref()?;
+            if live.closed || !live.accepted || !live.selection_ready || &live.turn!=turn || &live.round!=round {
+                return None;
+            }
+            let mut rows:Vec<_>=entry.current.iter()
+                .filter(|f| f.scope==DeliveredScope::Project)
+                .filter_map(|f| Some((f.name.clone(),f.revision?)))
+                .take(MAX_FACTS_PER_TURN).collect();
+            rows.sort();
+            rows.dedup();
+            Some(rows)
+        };
+        if !access() { return None; }
+        let rows=read()?;
+        if !access() || read().as_ref()!=Some(&rows) { return None; }
+        Some(rows)
+    }
+
+    /// Revalidate a single selected revision without allocating or cloning
+    /// the round's whole candidate set. The physical fact and feedback
+    /// read must still revalidate their own exact revisions independently.
+    pub fn delivered_project_revision_current(&self,session_id:&str,turn:&TurnId,round:&ItemId,
+        name:&str,revision:ContentDigest)->bool {
+        let Some(access)=self.revision_access.as_ref() else { return false; };
+        let read=|| {
+            let Ok(sessions)=self.sessions.try_lock() else { return false; };
+            let Some(entry)=sessions.get(session_id) else { return false; };
+            let Some(live)=entry.live.as_ref() else { return false; };
+            !live.closed && live.accepted && live.selection_ready && &live.turn==turn && &live.round==round
+                && entry.current.iter().any(|f| f.scope==DeliveredScope::Project
+                    && f.name.as_str()==name && f.revision==Some(revision))
+        };
+        access() && read() && access() && read()
     }
 
     /// On a terminal turn, clear current co-occurrence targets. Only a
@@ -666,6 +716,21 @@ mod tests {
     }
 
     #[test]
+    fn response_selection_distinguishes_completed_empty_from_pending_and_revoked() {
+        use std::sync::atomic::{AtomicBool,Ordering};
+        let allowed=Arc::new(AtomicBool::new(true));
+        let current=Arc::clone(&allowed);
+        let tracker=FeedbackTracker::new(None,None).with_revision_access(move ||current.load(Ordering::Acquire));
+        let turn=TurnId::new();let round=ItemId::new();
+        tracker.begin_response("s",&turn,&round);
+        assert!(tracker.delivered_project_revisions("s",&turn,&round).is_none());
+        assert!(tracker.note_response_delivery("s",&turn,&round,&[]));
+        assert_eq!(tracker.delivered_project_revisions("s",&turn,&round),Some(vec![]));
+        allowed.store(false,Ordering::Release);
+        assert!(tracker.delivered_project_revisions("s",&turn,&round).is_none());
+    }
+
+    #[test]
     fn versioned_rounds_separate_current_outcomes_previous_corrections_and_late_results() -> TestResult {
         let (store, root) = store_with("rounds", "prefer-nextest")?;
         let terms = crate::facts::FactTerms { sensitivity: crate::facts::Sensitivity::Normal, valid_until: None };
@@ -688,16 +753,26 @@ mod tests {
         let first = ItemId::new();
         let second = ItemId::new();
         tracker.begin_response("s", &turn, &first);
+        assert!(tracker.delivered_project_revisions("s",&turn,&first).is_none());
         assert!(tracker.note_response_delivery("s", &turn, &first, &[a.clone()]));
+        assert_eq!(tracker.delivered_project_revisions("s",&turn,&first),
+            Some(vec![(a.name.clone(),a.revision.unwrap())]));
+        assert!(tracker.delivered_project_revision_current("s",&turn,&first,&a.name,a.revision.unwrap()));
+        assert!(!tracker.delivered_project_revision_current("s",&turn,&first,&a.name,b.revision.unwrap()));
         assert!(!tracker.note_response_delivery("s", &turn, &first, &[a.clone()]));
         tracker.on_tool_outcome("s", false);
         assert_eq!((read_a()?.tool_ok, read_a()?.tool_errors), (1, 0));
         // The following dispatch omitted all facts. No co-occurrence credit
         // survives the round boundary, even when the previous delivery was valid.
         tracker.begin_response("s", &turn, &second);
+        assert!(tracker.delivered_project_revisions("s",&turn,&first).is_none());
+        assert!(tracker.delivered_project_revisions("s",&turn,&second).is_none());
+        assert!(!tracker.delivered_project_revision_current("s",&turn,&first,&a.name,a.revision.unwrap()));
         tracker.on_tool_outcome("s", true);
         assert!(!tracker.note_response_delivery("s", &turn, &first, &[a.clone()]));
         assert!(tracker.note_response_delivery("s", &turn, &second, &[b.clone()]));
+        assert_eq!(tracker.delivered_project_revisions("s",&turn,&second),
+            Some(vec![(b.name.clone(),b.revision.unwrap())]));
         tracker.on_user_message("s", "Das ist falsch, nutze nicht cargo nextest dafür!");
         assert_eq!(read_a()?.correction_hints, 0);
         tracker.on_assistant_message("s", "Ich starte die Tests mit cargo nextest.");
@@ -706,6 +781,7 @@ mod tests {
         tracker.on_tool_outcome("s", true);
         assert_eq!((read_a()?.tool_ok, read_a()?.tool_errors), (1, 0));
         assert!(!tracker.note_response_delivery("s", &turn, &second, &[a.clone()]));
+        assert!(tracker.delivered_project_revisions("s",&turn,&second).is_none());
 
         let next = TurnId::new();
         let round = ItemId::new();

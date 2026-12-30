@@ -126,7 +126,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 mod local_memory_features;
 pub use local_memory_features::{LocalMemoryFeatureSelection,LocalMemoryFeatureSnapshot,LocalMemoryProductPin,
-    LocalMemoryFeaturePolicy,LocalMemoryFeatureReservation,LocalMemoryFeatureRefusal};
+    LocalMemoryFeaturePolicy,LocalMemoryFeatureReservation,LocalMemoryFeatureRefusal,LocalMemoryDeliveredSelection};
 mod personal_uia;
 use personal_uia::PersonalAssemblySelection;
 pub use personal_uia::data as personal_data;
@@ -17300,12 +17300,15 @@ requires = ["fs.read"]"#,
                 revision,feedback:false,
             },
             source_revision:assembly.local_project_fact_source_revision().ok_or(TestError::Missing("source"))?,
-            turn_revision,include_context:true,reference_time:time::OffsetDateTime::now_utc(),
+            turn_revision,delivery_round:None,include_context:true,reference_time:time::OffsetDateTime::now_utc(),
         };
         assert!(assembly.read_local_memory_feature_snapshot(&root.session,&turn,&selection,|_|false).is_none());
         let snapshot=assembly.read_local_memory_feature_snapshot(&root.session,&turn,&selection,|_|true)
             .ok_or(TestError::Missing("selected features"))?;
         assert_eq!(snapshot.features().context(),Some([1,0,0]));
+        let nonexistent_round=harw_types::ItemId::new();
+        let unobserved=LocalMemoryFeatureSelection { delivery_round:Some(&nonexistent_round),..selection };
+        assert!(assembly.read_local_memory_feature_snapshot(&root.session,&turn,&unobserved,|_|true).is_none());
         assert_eq!(snapshot.features().feedback(),harw_memory::revision_feedback::SelectedFeedback::NotSelected);
         let wire=serde_json::to_string(snapshot.features()).map_err(ctx("anonymous row"))?;
         assert!(!wire.contains("PRIVATE_")&&!wire.contains("feature-fixture")&&!wire.contains(&revision.to_string()));
