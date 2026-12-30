@@ -69,6 +69,11 @@ LANES = {
         "tests::bounded_source_reads_charge_actual_bytes_and_refuse_changed_or_oversized_records",
         "harw-job-store/src/tests.rs",
     ),
+    "retained-verifier-owner": (
+        "harw-plan-bridge", None,
+        "verify_exec::tests::fenced_process_exit_binds_input_attempt_and_step_for_both_verdicts",
+        "harw-plan-bridge/src/verify_exec.rs",
+    ),
     "bounded-retained-verifier": (
         "harw-plan-bridge", None,
         "verify_exec::tests::fenced_process_exit_binds_input_attempt_and_step_for_both_verdicts",

@@ -386,3 +386,16 @@ This is still a subsystem seam. The WorkDriver coverage builder must call
 it and the retained verifier under one owner-confirmed reservation and
 shared cumulative budget; the other policy/Goal/Plan reads remain outside
 this measured window. No actual model call or policy mount is enabled.
+
+### Actual retained verifier owner
+
+`retained-verifier-owner` checks the borrowed `RetainedVerifierSource`
+from a real coordinator holding an existing verifier store. The fixture
+executor refuses execution, probe and reattach; terminal rows and attempt
+sidecars are seeded, not new process results. The source checks the actual
+configured runner, single-attempt local scope, exact workspace and physical
+profile directory. It charges the same bounded receipt path, and a detected
+directory replacement retires the coordinator's advice source even if the
+old pathname is restored. The production Linux SandboxVerifier exposes
+only its own borrowed source, not a way to open another coordinator.
+Coverage and policy resource admission are not yet integrated.

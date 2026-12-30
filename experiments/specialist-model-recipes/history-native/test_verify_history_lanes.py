@@ -154,6 +154,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_retained_verifier_owner_is_borrowed_from_coordinator(self):
+        self.assertEqual(command_for("retained-verifier-owner", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-plan-bridge", "--lib",
+            "verify_exec::tests::fenced_process_exit_binds_input_attempt_and_step_for_both_verdicts",
+            "--", "--exact",
+        ])
+
     def test_issued_journal_uses_same_actual_source_budget_as_receipts(self):
         self.assertEqual(command_for("shared-driver-source", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",

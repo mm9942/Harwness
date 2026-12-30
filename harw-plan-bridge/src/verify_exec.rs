@@ -382,6 +382,8 @@ impl VerifyRunner for NoSandboxRunner {
 /// einem Tokio-Runtime laufen (Vorgabe von `Coordinator::submit`).
 pub struct CoordinatorVerifyRunner<S, E> {
     coordinator: Coordinator<S, E>,
+    #[cfg(unix)]
+    retained_source_retired:std::sync::atomic::AtomicBool,
     profile: SandboxProfileName,
     resources: ResourceRequest,
     env: Vec<(String, String)>,
@@ -407,6 +409,8 @@ impl<S, E> CoordinatorVerifyRunner<S, E> {
     pub fn new(coordinator: Coordinator<S, E>) -> Self {
         Self {
             coordinator,
+            #[cfg(unix)]
+            retained_source_retired:std::sync::atomic::AtomicBool::new(false),
             profile: SandboxProfileName::WorkspaceBuild,
             resources: ResourceRequest::default(),
             env: Vec::new(),
@@ -457,6 +461,75 @@ impl<S, E> CoordinatorVerifyRunner<S, E> {
         JobSpecEnvelope::new(spec).map_err(|error| RunnerError::Backend {
             reason: format!("invalid job spec: {error}"),
         })
+    }
+}
+
+/// A read-only view borrowed from the actual verifier coordinator, not
+/// a store locator, reusable grant, executable runner or model input.
+/// It cannot be constructed from a persisted receipt or a raw filesystem
+/// path. The current directory check is metadata only; payload I/O is
+/// always through the already opened coordinator-owned descriptor.
+#[cfg(unix)]
+#[must_use]
+pub struct RetainedVerifierSource<'a> {
+    store:&'a harw_job_store::RecordStore<harw_job_runtime::StoredJob>,
+    config:&'a harw_job_runtime::CoordinatorConfig,
+    root:PathBuf,
+    retired:&'a std::sync::atomic::AtomicBool,
+}
+#[cfg(unix)]
+fn verifier_root_current(root:&Path,store:&harw_job_store::RecordStore<harw_job_runtime::StoredJob>)->bool {
+    use std::os::unix::fs::MetadataExt;
+    let opened=store.root_dir().try_clone().ok().and_then(|d|d.into_std_file().metadata().ok());
+    std::fs::symlink_metadata(root).ok().zip(opened).is_some_and(|(path,fd)|
+        path.is_dir() && fd.is_dir() && (path.dev(),path.ino())==(fd.dev(),fd.ino()))
+}
+#[cfg(unix)]
+impl<E:Executor> CoordinatorVerifyRunner<harw_job_store::FsJobRecordStore,E> {
+    /// Only the dedicated normal WorkDriver verifier with the exact current
+    /// configured workspace and physical profile store can lend this view.
+    /// No generic store or nonmatching configuration is silently mounted.
+    pub fn retained_source(&self,home:&Path,workspace:&Path)->Option<RetainedVerifierSource<'_>> {
+        use std::sync::atomic::Ordering;
+        let config=self.coordinator.config();
+        if self.retained_source_retired.load(Ordering::Acquire)
+            || config.runner_id.as_str()!="work-driver-verify"
+            || config.workspace_root.as_path()!=workspace || !workspace.is_absolute()
+        {return None;}
+        let expected=harw_job_runtime::CoordinatorConfig::new(config.runner_id.clone(),workspace);
+        if config.scope!=expected.scope || config.retry!=expected.retry{return None;}
+        let root=home.join("jobs").join("verify").join("records");
+        let store=self.coordinator.store().records();
+        if !root.is_absolute() || !verifier_root_current(&root,store){return None;}
+        Some(RetainedVerifierSource{store,config,root,retired:&self.retained_source_retired})
+    }
+}
+#[cfg(unix)]
+impl RetainedVerifierSource<'_> {
+    fn current(&self)->bool {
+        use std::sync::atomic::Ordering;
+        if self.retired.load(Ordering::Acquire) || !verifier_root_current(&self.root,self.store){
+            self.retired.store(true,Ordering::Release);
+            return false;
+        }
+        true
+    }
+    /// Independently match the caller's already admitted profile and
+    /// workspace before reading any retained process receipt.
+    pub fn matches_scope(&self,home:&Path,workspace:&Path)->bool {
+        self.root==home.join("jobs").join("verify").join("records")
+            && self.config.workspace_root.as_path()==workspace && self.current()
+    }
+    /// Retained normal disposition under this exact coordinator descriptor.
+    /// Budget/lifetime/read failures remain errors rather than unavailable
+    /// observations. No model or process is invoked here.
+    pub fn disposition(&self,raw:&str,job:&harw_types::WorkId,attempt:&harw_job_runtime::AttemptId,
+        code:i32,expected:ContentDigest,budget:&mut harw_job_store::bounded_source::SourceReadBudget,
+        live:&mut dyn FnMut()->bool)
+        ->Result<Option<RetainedProcessDisposition>,harw_job_store::bounded_source::SourceReadRefusal> {
+        let mut gate=|| self.current() && live();
+        retained_command_disposition_bounded_config(self.store,self.config,raw,job,attempt,code,expected,
+            budget,&mut gate)
     }
 }
 
@@ -582,8 +655,22 @@ pub fn retained_command_disposition_bounded(
     budget:&mut harw_job_store::bounded_source::SourceReadBudget,
     live:&mut dyn FnMut()->bool,
 )->Result<Option<RetainedProcessDisposition>,harw_job_store::bounded_source::SourceReadRefusal> {
-    use harw_job_runtime::coordinator::{ATTEMPTS_SIDECAR,AttemptRecord,attempt_id_for};
     use harw_job_runtime::{CoordinatorConfig,RunnerId};
+    use harw_job_store::bounded_source::SourceReadRefusal as E;
+    let runner=RunnerId::new("work-driver-verify").map_err(|_|{budget.retire();E::Invalid})?;
+    let config=CoordinatorConfig::new(runner,workspace);
+    retained_command_disposition_bounded_config(store,&config,raw,job,attempt,code,expected,budget,live)
+}
+
+#[cfg(unix)]
+fn retained_command_disposition_bounded_config(
+    store:&harw_job_store::RecordStore<harw_job_runtime::StoredJob>,
+    config:&harw_job_runtime::CoordinatorConfig,raw:&str,job:&harw_types::WorkId,
+    attempt:&harw_job_runtime::AttemptId,code:i32,expected:ContentDigest,
+    budget:&mut harw_job_store::bounded_source::SourceReadBudget,
+    live:&mut dyn FnMut()->bool,
+)->Result<Option<RetainedProcessDisposition>,harw_job_store::bounded_source::SourceReadRefusal> {
+    use harw_job_runtime::coordinator::{ATTEMPTS_SIDECAR,AttemptRecord,attempt_id_for};
     use harw_job_store::bounded_source::SourceReadRefusal as E;
     const MAX_RECEIPT_BYTES:u64=1024*1024;
     let read=(||{
@@ -596,9 +683,8 @@ pub fn retained_command_disposition_bounded(
         let record=AttemptRecord::<serde_json::Value>::from_bytes(attempt.as_str(),&bytes)
             .map_err(|_|E::Invalid)?;
         budget.check(live)?;
-        let config=CoordinatorConfig::new(RunnerId::new("work-driver-verify").map_err(|_|E::Invalid)?,workspace);
         if &stored.job.id!=job || &record.attempt_id!=attempt
-            || !retained_exit(&config,raw,&stored,&record,code,expected) {
+            || !retained_exit(config,raw,&stored,&record,code,expected) {
             budget.check(live)?;
             return Ok(None);
         }
@@ -2904,6 +2990,24 @@ mod tests {
         Ok(())
     }
 
+    // A real Coordinator owns the receipt descriptor. Its fixture executor
+    // refuses every execution/probe/reattach; no command is run by this test.
+    struct ReceiptOnlyExecutor;
+    impl Executor for ReceiptOnlyExecutor {
+        type Identity=();
+        fn start(&self,_:&JobSpec,_:&harw_job_runtime::coordinator::AttemptContext)
+            ->Result<harw_job_runtime::coordinator::StartedAttempt<Self::Identity>,RuntimeError>{
+            Err(RuntimeError::Unsupported{operation:"fixture start",detail:"receipt-only".into()})
+        }
+        fn probe(&self,_:&Self::Identity)->Result<harw_job_runtime::coordinator::Probe,RuntimeError>{
+            Err(RuntimeError::Unsupported{operation:"fixture probe",detail:"receipt-only".into()})
+        }
+        fn reattach(&self,_:&Self::Identity,_:&harw_job_runtime::coordinator::AttemptContext)
+            ->Result<harw_job_runtime::coordinator::AttemptRun,RuntimeError>{
+            Err(RuntimeError::Unsupported{operation:"fixture reattach",detail:"receipt-only".into()})
+        }
+    }
+
     #[test]
     fn fenced_process_exit_binds_input_attempt_and_step_for_both_verdicts() -> TestResult {
         use harw_job_runtime::{
@@ -2982,9 +3086,11 @@ mod tests {
             assert_eq!(terminal.code, code);
             let digest = terminal.completion_digest();
             let home = tempfile::tempdir().map_err(ctx("verifier store"))?;
-            let records = harw_job_store::RecordStore::<StoredJob>::create_ambient(
-                &home.path().join("jobs").join("verify").join("records"),
-            ).map_err(ctx("records"))?;
+            let verifier_root=home.path().join("jobs").join("verify").join("records");
+            let store=harw_job_store::FsJobRecordStore::create_ambient(&verifier_root).map_err(ctx("records"))?;
+            let runner=CoordinatorVerifyRunner::new(
+                Coordinator::new(store,ReceiptOnlyExecutor,config.clone()).map_err(ctx("coordinator"))?);
+            let records=runner.coordinator.store().records();
             records.create(&row).map_err(ctx("completed job"))?;
             let retained = || retained_command_matches(home.path(), dir.path(), "check",
                 &terminal.job, &terminal.attempt, code, digest);
@@ -3008,26 +3114,55 @@ mod tests {
                 let new=|n| SourceReadBudget::new(n).ok_or(TestError::Missing("source budget"));
                 let mut budget=new(2*bytes+1)?;
                 for _ in 0..2 {
-                    assert_eq!(retained_command_disposition_bounded(&records,dir.path(),"check",
+                    assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
                         &terminal.job,&terminal.attempt,code,digest,&mut budget,&mut live),
                         Ok(Some(expected_disposition)));
                 }
                 assert_eq!(budget.used_bytes(),2*bytes);
-                assert_eq!(retained_command_disposition_bounded(&records,dir.path(),"check",
+                assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
                     &terminal.job,&terminal.attempt,code,digest,&mut budget,&mut live),Err(E::Budget));
                 assert!(!budget.available());
                 let mut short=new(bytes)?;
-                assert_eq!(retained_command_disposition_bounded(&records,dir.path(),"check",
+                assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
                     &terminal.job,&terminal.attempt,code,digest,&mut short,&mut live),Err(E::Budget));
                 assert!(short.used_bytes()<bytes);
                 let mut wrong=new(bytes+1)?;
-                assert_eq!(retained_command_disposition_bounded(&records,dir.path(),"other",
+                assert_eq!(retained_command_disposition_bounded(records,dir.path(),"other",
                     &terminal.job,&terminal.attempt,code,digest,&mut wrong,&mut live),Ok(None));
                 assert_eq!(wrong.used_bytes(),row_len+attempt_len);
                 let mut revoked=new(bytes+1)?;
-                assert_eq!(retained_command_disposition_bounded(&records,dir.path(),"check",
+                assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
                     &terminal.job,&terminal.attempt,code,digest,&mut revoked,&mut ||false),Err(E::Denied));
                 assert_eq!(revoked.used_bytes(),0);
+                let source=runner.retained_source(home.path(),dir.path())
+                    .ok_or(TestError::Missing("actual coordinator source"))?;
+                assert!(source.matches_scope(home.path(),dir.path()));
+                assert!(!source.matches_scope(home.path().join("other").as_path(),dir.path()));
+                assert!(runner.retained_source(home.path(),&dir.path().join("other")).is_none());
+                let mut bounded=new(bytes+1)?;
+                assert_eq!(source.disposition("check",&terminal.job,&terminal.attempt,code,digest,
+                    &mut bounded,&mut ||true),Ok(Some(expected_disposition)));
+                assert_eq!(bounded.used_bytes(),bytes);
+                // Replace the pathname with byte-equivalent retained data.
+                // The old capability is never redirected to that copy.
+                let moved=home.path().join("old-verifier");
+                std::fs::rename(&verifier_root,&moved).map_err(ctx("move actual verifier"))?;
+                let replacement=harw_job_store::RecordStore::<StoredJob>::create_ambient(&verifier_root)
+                    .map_err(ctx("replacement"))?;
+                replacement.create(&row).map_err(ctx("copy row"))?;
+                replacement.write_sidecar(harw_job_runtime::coordinator::ATTEMPTS_SIDECAR,
+                    terminal.attempt.as_str(),&rec.to_bytes().map_err(ctx("copy attempt"))?)
+                    .map_err(ctx("write copy"))?;
+                let mut replaced=new(bytes+1)?;
+                assert_eq!(source.disposition("check",&terminal.job,&terminal.attempt,code,digest,
+                    &mut replaced,&mut ||true),Err(E::Denied));
+                assert_eq!(replaced.used_bytes(),0);
+                assert!(!replaced.available());
+                std::fs::rename(&verifier_root,home.path().join("copy-verifier")).map_err(ctx("move copy"))?;
+                std::fs::rename(&moved,&verifier_root).map_err(ctx("restore actual verifier"))?;
+                assert!(runner.retained_source(home.path(),dir.path()).is_none());
+                assert!(!source.matches_scope(home.path(),dir.path()));
+
             }
 
             records.write_sidecar(harw_job_runtime::coordinator::ATTEMPTS_SIDECAR,
@@ -3038,7 +3173,7 @@ mod tests {
             {
                 use harw_job_store::bounded_source::{SourceReadBudget,SourceReadRefusal as E};
                 let mut budget=SourceReadBudget::new(1024*1024).ok_or(TestError::Missing("source budget"))?;
-                assert_eq!(retained_command_disposition_bounded(&records,dir.path(),"check",
+                assert_eq!(retained_command_disposition_bounded(records,dir.path(),"check",
                     &terminal.job,&terminal.attempt,code,digest,&mut budget,&mut ||true),Err(E::Invalid));
                 assert!(!budget.available());
             }

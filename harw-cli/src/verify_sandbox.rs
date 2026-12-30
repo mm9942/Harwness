@@ -90,6 +90,18 @@ type Inner = NoSandboxRunner;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct SandboxVerifier {
     inner: Arc<Inner>,
+    #[cfg(target_os = "linux")]
+    home:PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl SandboxVerifier {
+    /// Lend the actual verifier source from this context, never a new
+    /// coordinator or an ambient reopening of the verifier's directory.
+    pub(crate) fn retained_source(&self,workspace:&Path)
+        ->Option<harw_plan_bridge::verify_exec::RetainedVerifierSource<'_>> {
+        self.inner.retained_source(&self.home,workspace)
+    }
 }
 
 impl VerifyRunner for SandboxVerifier {
@@ -184,6 +196,7 @@ fn try_build(home: &Path, cwd: &Path) -> Result<SandboxVerifier, String> {
     }
     Ok(SandboxVerifier {
         inner: Arc::new(runner),
+        home:home.to_path_buf(),
     })
 }
 
