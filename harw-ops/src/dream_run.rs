@@ -134,6 +134,19 @@ pub trait DreamReasoner: Send + Sync {
         prompt: &'a str,
     ) -> DreamFuture<'a, Result<String, String>>;
 
+    /// Optional live job fence for a reflection. Existing test/legacy
+    /// adapters may only check before and after; the runtime provider
+    /// cooperatively follows this actual fence during the turn.
+    fn reflect_fenced<'a>(&'a self,label:&'a str,prompt:&'a str,fence:&'a DreamExecutionFence<'_>)
+        ->DreamFuture<'a,Result<String,String>> {
+        Box::pin(async move {
+            fence.ensure_current()?;
+            let result=self.reflect(label,prompt).await;
+            fence.ensure_current()?;
+            result
+        })
+    }
+
     /// Ob der Lauf noch in seinen Speicher schreiben darf; [`run_dream`] fragt
     /// vor jedem Schreibabschnitt.
     ///
@@ -467,6 +480,47 @@ impl fmt::Debug for DreamRunRequest<'_> {
     }
 }
 
+/// Read-only fence for an actual Dream admission, distinct from a
+/// user turn, WorkDriver claim or permission to expose private knowledge.
+/// Constructed by the actual Dream runner, never by a model argument.
+pub struct DreamExecutionFence<'a> {
+    ledger:Option<&'a LedgerJob<'a>>,
+    reasoner:&'a dyn DreamReasoner,
+    deadline:Instant,
+}
+impl DreamExecutionFence<'_> {
+    pub fn deadline(&self)->Instant { self.deadline }
+    pub fn ensure_current(&self)->Result<(),String> {
+        if Instant::now()>=self.deadline { return Err("Traum-Budget überschritten".into()); }
+        self.reasoner.may_write()?;
+        if let Some(job)=self.ledger { job.with_current(||())?; }
+        if Instant::now()>=self.deadline { return Err("Traum-Budget überschritten".into()); }
+        Ok(())
+    }
+    pub fn remaining(&self)->Result<Duration,String> {
+        self.ensure_current()?;
+        let left=self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err("Traum-Budget überschritten".into()); }
+        Ok(left)
+    }
+    /// Exact current JobStore instance, not a same-path substitute.
+    pub fn owns_jobs(&self,jobs:&JobStore)->bool {
+        self.ledger.is_some_and(|job|std::ptr::eq(job.jobs,jobs)) && self.ensure_current().is_ok()
+    }
+    /// Host-only job identity commitment. No endpoint lease secret or raw
+    /// prompt, diary, transcript or goal text is exposed by this interface.
+    pub fn observation_binding(&self)->Option<harw_types::ContentDigest> {
+        self.ensure_current().ok()?;
+        let job=self.ledger?;
+        let row=&job.admitted;
+        let digest=harw_types::ContentDigest::of_domain_stream("harw.dream.live-observation/v1",|writer|
+            serde_json::to_writer(writer,&(job.jobs.root(),&row.job.id,&row.scope,&row.input,
+                &row.job.budget,row.submitted_at,row.lease_epoch,row.revision))).ok()?;
+        self.ensure_current().ok()?;
+        Some(digest)
+    }
+}
+
 /// Führt einen Traumlauf aus (siehe Moduldoku).
 ///
 /// # Fehler
@@ -620,7 +674,9 @@ async fn execute(
     prompt: &str,
     started: Instant,
 ) -> Result<DreamRunOutcome, String> {
-    reasoner.may_write()?;
+    let fence=DreamExecutionFence { ledger,reasoner,deadline:started.checked_add(request.settings.max_wall)
+        .ok_or("Traum-Budget überschritten")? };
+    fence.ensure_current()?;
 
     if estimate_tokens(prompt.len()) >= request.settings.budget_tokens
         || started.elapsed() >= request.settings.max_wall
@@ -628,9 +684,10 @@ async fn execute(
         return Err("Traum-Budget überschritten".to_owned());
     }
     let first = reasoner
-        .reflect(work_id, prompt)
+        .reflect_fenced(work_id,prompt,&fence)
         .await
         .map_err(|error| format!("Reflexions-Turn fehlgeschlagen: {error}"))?;
+    fence.ensure_current()?;
     let mut spent = prompt.len().saturating_add(first.len());
     let parsed = match parse_dream_output(&first) {
         Ok(parsed) => Some(parsed),
@@ -641,9 +698,9 @@ async fn execute(
             {
                 return Err("Kein Budget für die Reparatur".to_owned());
             }
-            reasoner.may_write()?;
+            fence.ensure_current()?;
             let label = format!("{work_id}-repair");
-            match reasoner.reflect(&label, &repair).await {
+            match reasoner.reflect_fenced(&label,&repair,&fence).await {
                 Ok(second) => {
                     spent = spent
                         .saturating_add(repair.len())
@@ -659,7 +716,7 @@ async fn execute(
     };
     // A failed repair is an abstention. Never convert free text into a
     // successful job or run maintenance on the basis of an invalid response.
-    reasoner.may_write()?;
+    fence.ensure_current()?;
     let parsed = parsed.ok_or_else(|| "Traum-Antwort nach Reparatur ungültig".to_owned())?;
     let (summary, model_suggestions) = (parsed.summary, parsed.suggestions);
 
@@ -677,6 +734,7 @@ async fn execute(
         .and_then(|()| budget.charge_wall(&mut usage, signed(started.elapsed())))
         .map_err(|error| format!("Traum-Budget überschritten: {error}"))?;
 
+    fence.ensure_current()?;
     let maintain = || run_maintenance(request.knowledge, request.now, request.settings);
     let (maintenance, stale) = match ledger {
         Some(job) => job.with_current(maintain)?,
@@ -1567,6 +1625,42 @@ mod tests {
         assert!(!prompt.contains("private-agent-entry"));
         assert!(!prompt.contains("foreign-entry"));
         assert!(!prompt.contains("unknown-entry"));
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoked_dream_job_never_repairs_or_publishes_invalid_response()->TestResult {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        struct CancelOnFirst<'a> {
+            jobs:&'a JobStore,
+            calls:AtomicUsize,
+        }
+        impl DreamReasoner for CancelOnFirst<'_> {
+            fn reflect<'a>(&'a self,label:&'a str,_:&'a str)->DreamFuture<'a,Result<String,String>> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1,Ordering::SeqCst);
+                    self.jobs.cancel(&WorkId::from_str(label),&harw_session_store::CancelRequest {
+                        cancelled_at:Timestamp::now(),cancelled_by:ApprovalActor::Operator { id:"fixture".into() },
+                        reason:"fixture revocation".into(),
+                    }).map_err(|error|error.to_string())?;
+                    Ok("invalid response would normally require repair".into())
+                })
+            }
+        }
+        let store=temporary_store("dream-cancel-reflect")?;
+        let root=tempfile::tempdir().map_err(ctx("ledger"))?;
+        let jobs=JobStore::new(root.path());
+        let settings=DreamSettings::default();
+        let reasoner=CancelOnFirst { jobs:&jobs,calls:AtomicUsize::new(0) };
+        let outcome=run_dream(&reasoner,request(&store,Some(&jobs),&settings,Timestamp::now())).await;
+        assert!(outcome.is_err());
+        assert_eq!(reasoner.calls.load(Ordering::SeqCst),1);
+        let state=harw_knowledge::dream::read_scheduler_state(&store).map_err(ctx("state"))?;
+        let id=state.last_work_id.ok_or(TestError::Missing("terminal work id"))?;
+        let row=jobs.get(&WorkId::from_str(&id)).map_err(ctx("cancelled row"))?;
+        assert_eq!(row.job.state,JobState::Cancelled);
+        assert!(state.last_report_id.is_none());
         std::fs::remove_dir_all(store.root()).ok();
         Ok(())
     }

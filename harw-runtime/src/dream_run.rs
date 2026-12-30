@@ -42,7 +42,7 @@ use harw_home::{ProjectMemoryState, ProjectRegistry, ResolvedHomeContext};
 use harw_knowledge::KnowledgeStore;
 use harw_memory::{ProjectPartStore, ReaderSession};
 use harw_ops::dream_run::{
-    DreamFuture, DreamLauncher, DreamReasoner, DreamRunError, DreamRunOutcome, DreamRunRequest,
+    DreamExecutionFence, DreamFuture, DreamLauncher, DreamReasoner, DreamRunError, DreamRunOutcome, DreamRunRequest,
     DreamSettings, DreamTrigger, run_dream,
 };
 use harw_protocol::{
@@ -398,9 +398,12 @@ impl ProviderDreamReasoner {
 /// Keep unrequested actions out of the general turn loop. An empty registry
 /// alone still lets a provider submit tool arguments for persistence and
 /// trigger a follow-up round. Dream's only output is a reviewable text reply.
-struct DreamModel(Arc<dyn ModelProvider>);
+struct DreamModel<'a> {
+    provider:Arc<dyn ModelProvider>,
+    check:Option<&'a (dyn Fn()->Result<(),String>+Send+Sync)>,
+}
 
-impl ModelProvider for DreamModel {
+impl ModelProvider for DreamModel<'_> {
     fn respond<'a>(&'a self, mut request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
         Box::pin(async move {
             if !request.tools.is_empty() {
@@ -409,7 +412,9 @@ impl ModelProvider for DreamModel {
                 ));
             }
             request.stream = None;
-            let mut reply = self.0.respond(request).await?;
+            if let Some(check)=self.check { check().map_err(harw_core::ModelError::RequestFailed)?; }
+            let mut reply = self.provider.respond(request).await?;
+            if let Some(check)=self.check { check().map_err(harw_core::ModelError::RequestFailed)?; }
             if !reply.tool_calls.is_empty() || reply.stop == harw_core::model::StopReason::ToolUse {
                 return Err(harw_core::ModelError::RequestFailed(
                     "Dream cannot request tools".into(),
@@ -421,48 +426,94 @@ impl ModelProvider for DreamModel {
     }
 
     fn pinned_model_id(&self) -> Option<String> {
-        self.0.pinned_model_id()
+        self.provider.pinned_model_id()
     }
 
     fn pinned_provider_id(&self) -> Option<String> {
-        self.0.pinned_provider_id()
+        self.provider.pinned_provider_id()
     }
 
     fn pacing_wait(&self) -> Option<std::time::Duration> {
-        self.0.pacing_wait()
+        self.provider.pacing_wait()
     }
 }
 
-impl DreamReasoner for ProviderDreamReasoner {
-    fn reflect<'a>(
-        &'a self,
-        label: &'a str,
-        prompt: &'a str,
-    ) -> DreamFuture<'a, Result<String, String>> {
+impl ProviderDreamReasoner {
+    fn reflect_turn<'a>(&'a self,label:&'a str,prompt:&'a str,
+        control:Option<harw_core::turn_loop::TurnControl>,
+        check:Option<&'a (dyn Fn()->Result<(),String>+Send+Sync)>)
+        ->DreamFuture<'a,Result<String,String>> {
         Box::pin(async move {
+            if let Some(check)=check { check()?; }
             if let Some(context) = &self.part_context {
                 bind_new_session(context, &self.transcript_root, &dream_session_id(label))
                     .map_err(|error| error.to_string())?;
             }
+            if let Some(check)=check { check()?; }
             let store = build_dream_state_store(&self.transcript_root);
             let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
             let mut session = AgentSession::new_with_id(
-                dream_session_id(label),
-                AgentRole::Assistant,
-                None,
-                empty_extension_registry(),
-                event_tx,
+                dream_session_id(label),AgentRole::Assistant,None,empty_extension_registry(),event_tx,
             );
-            let provider = DreamModel(self.effective_provider());
-            match run_turn(&mut session, &provider, &store, TurnInput::user(prompt)).await {
-                Ok(TurnOutcome::Completed) => {}
-                Ok(other) => return Err(format!("Traum-Turn nicht abgeschlossen ({other:?})")),
-                Err(error) => return Err(error.to_string()),
+            let provider=DreamModel { provider:self.effective_provider(),check };
+            let mut input=TurnInput::user(prompt);
+            if let Some(control)=control { input=input.with_control(control); }
+            match run_turn(&mut session,&provider,&store,input).await {
+                Ok(TurnOutcome::Completed)=>{},
+                Ok(other)=>return Err(format!("Traum-Turn nicht abgeschlossen ({other:?})")),
+                Err(error)=>return Err(error.to_string()),
             }
-            // Während der Antwort kann das Projekt gelöscht worden sein; dann
-            // folgen auf diesen Turn weder Wissenspflege noch Bericht.
             self.may_write()?;
+            if let Some(check)=check { check()?; }
             Ok(last_assistant_text(&session))
+        })
+    }
+}
+
+impl DreamReasoner for ProviderDreamReasoner {
+    fn reflect<'a>(&'a self,label:&'a str,prompt:&'a str)->DreamFuture<'a,Result<String,String>> {
+        self.reflect_turn(label,prompt,None,None)
+    }
+
+    fn reflect_fenced<'a>(&'a self,label:&'a str,prompt:&'a str,fence:&'a DreamExecutionFence<'_>)
+        ->DreamFuture<'a,Result<String,String>> {
+        Box::pin(async move {
+            use harw_core::{cancel::{CancelReason,CancelToken},turn_loop::{TurnControl,TurnLimits}};
+            let remaining=fence.remaining()?;
+            let cancel=CancelToken::new();
+            let control=TurnControl::new().with_cancel(cancel.clone()).with_limits(TurnLimits {
+                wall_time:remaining,max_tool_calls:0,..TurnLimits::unlimited()
+            });
+            let check=||fence.ensure_current();
+            let turn=self.reflect_turn(label,prompt,Some(control),Some(&check));
+            tokio::pin!(turn);
+            let timeout=tokio::time::sleep_until(tokio::time::Instant::from_std(fence.deadline()));
+            tokio::pin!(timeout);
+            let mut pulse=tokio::time::interval(std::time::Duration::from_millis(500));
+            pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _=&mut timeout=>{
+                        cancel.cancel(CancelReason::Budget);
+                        // Let the actual turn observe cancellation and finish
+                        // its own lifecycle. Never detach a reflection.
+                        let _=turn.as_mut().await;
+                        return Err("Traum-Budget überschritten".into());
+                    }
+                    _=pulse.tick()=>{
+                        if let Err(refusal)=check() {
+                            cancel.cancel(CancelReason::Budget);
+                            let _=turn.as_mut().await;
+                            return Err(refusal);
+                        }
+                    }
+                    reply=&mut turn=>{
+                        check()?;
+                        return reply;
+                    }
+                }
+            }
         })
     }
 
@@ -748,6 +799,16 @@ impl DreamReasoner for AdmittedDream<'_> {
         Box::pin(async move {
             self.may_write()?;
             let reply = self.host.reasoner.reflect(label, prompt).await?;
+            self.may_write()?;
+            Ok(reply)
+        })
+    }
+
+    fn reflect_fenced<'a>(&'a self,label:&'a str,prompt:&'a str,fence:&'a DreamExecutionFence<'_>)
+        ->DreamFuture<'a,Result<String,String>> {
+        Box::pin(async move {
+            self.may_write()?;
+            let reply=self.host.reasoner.reflect_fenced(label,prompt,fence).await?;
             self.may_write()?;
             Ok(reply)
         })
@@ -1771,4 +1832,61 @@ mod tests {
         }
         Ok(())
     }
+    #[tokio::test]
+    async fn live_dream_job_cancellation_reaches_actual_provider_turn()->TestResult {
+        use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+        use harw_core::cancel::CancelToken;
+        struct Blocking {
+            started:tokio::sync::Notify,
+            calls:AtomicUsize,
+            cancelled_on_drop:AtomicBool,
+        }
+        struct ObserveDrop<'a> { token:CancelToken, flag:&'a AtomicBool }
+        impl Drop for ObserveDrop<'_> {
+            fn drop(&mut self) { self.flag.store(self.token.is_cancelled(),Ordering::Release); }
+        }
+        impl ModelProvider for Blocking {
+            fn respond<'a>(&'a self,request:harw_core::ModelRequest)->harw_core::ModelFuture<'a> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1,Ordering::SeqCst);
+                    let token=request.cancel.ok_or_else(||harw_core::ModelError::RequestFailed("missing cancel token".into()))?;
+                    let _observe=ObserveDrop { token,flag:&self.cancelled_on_drop };
+                    self.started.notify_one();
+                    std::future::pending::<Result<harw_core::ModelResponse,harw_core::ModelError>>().await
+                })
+            }
+        }
+        let root=tempfile::tempdir().map_err(ctx("fixture root"))?;
+        let jobs=JobStore::new(&root.path().join("jobs-base"));
+        let knowledge=KnowledgeStore::new(&root.path().join("knowledge"));
+        let provider=Arc::new(Blocking { started:tokio::sync::Notify::new(),
+            calls:AtomicUsize::new(0),cancelled_on_drop:AtomicBool::new(false) });
+        let reasoner=ProviderDreamReasoner::new(provider.clone(),root.path().join("sessions"),
+            Arc::new(ResolvedConfig::default()));
+        let settings=DreamSettings { max_wall:std::time::Duration::from_secs(10),..DreamSettings::default() };
+        let request=DreamRunRequest { knowledge:&knowledge,jobs:Some(&jobs),transcript_context:"",
+            settings:&settings,trigger:DreamTrigger::Manual,now:Timestamp::now() };
+        let stop=async {
+            provider.started.notified().await;
+            let state=harw_knowledge::dream::read_scheduler_state(&knowledge).map_err(ctx("running state"))?;
+            let marker=state.running.ok_or(TestError::Missing("admitted dream"))?;
+            let id=harw_types::WorkId::from_str(&marker.work_id);
+            jobs.cancel(&id,&harw_session_store::CancelRequest {
+                cancelled_by:harw_types::ApprovalActor::Operator { id:"fixture".into() },
+                cancelled_at:Timestamp::now(),reason:"stop admitted dream".into(),
+            }).map_err(ctx("cancel actual job"))?;
+            Ok::<_,TestError>(id)
+        };
+        let (outcome,stopped)=tokio::time::timeout(std::time::Duration::from_secs(4),async {
+            tokio::join!(run_dream(&reasoner,request),stop)
+        }).await.map_err(ctx("provider cancellation drains"))?;
+        assert!(outcome.is_err());
+        assert!(provider.cancelled_on_drop.load(Ordering::Acquire));
+        assert_eq!(provider.calls.load(Ordering::SeqCst),1);
+        let row=jobs.get(&stopped?).map_err(ctx("terminal job"))?;
+        assert_eq!(row.job.state,harw_job_core::JobState::Cancelled);
+        assert!(harw_knowledge::dream::read_scheduler_state(&knowledge).map_err(ctx("scheduler"))?.last_report_id.is_none());
+        Ok(())
+    }
+
 }
