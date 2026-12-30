@@ -22,6 +22,8 @@ use harw_native_model_bridge::goal_history_cpu::{self,GoalHistoryCpu};
 use harw_native_model_bridge::plan_history_cpu::{self,PlanHistoryCpu};
 #[cfg(feature="native-local-job-history")]
 use harw_native_model_bridge::job_history_cpu::{self,JobHistoryCpu};
+#[cfg(all(unix,feature="native-local-job-history"))]
+pub mod job_history_owner;
 #[cfg(all(unix,feature="native-local-workbench-density"))]
 pub mod workbench_density_owner;
 #[cfg(all(unix,feature="native-local-memory-features",feature="native-local-workbench-density"))]

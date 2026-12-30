@@ -305,15 +305,23 @@ async fn echo_succeeds_and_is_recorded() -> TestResult {
         assert_eq!(coordinator.clone().reserve_local_job_history(pin,reviewed,&stored,||true).err(),Some(AttemptObservationRefusal::Busy));
         let first=coordinator.observe_reserved_job_history(&mut held,||true)
             .map_err(|why|TestError::Unexpected(format!("read: {why:?}")))?;
+        assert_eq!(coordinator.observe_reserved_job_history(&mut held,||true).err(),Some(AttemptObservationRefusal::Denied));
+        coordinator.take_local_job_history_encoding(&mut held)
+            .map_err(|why|TestError::Unexpected(format!("spend: {why:?}")))?;
+        assert_eq!(coordinator.take_local_job_history_encoding(&mut held).err(),Some(AttemptObservationRefusal::Denied));
         let second=coordinator.clone().observe_reserved_job_history(&mut held,||true)
             .map_err(|why|TestError::Unexpected(format!("readback: {why:?}")))?;
         assert_eq!(first.source_commitment(),second.source_commitment());
         assert_eq!(coordinator.observe_reserved_job_history(&mut held,||true).err(),Some(AttemptObservationRefusal::Denied));
+        let abort=held.abort_probe();
+        assert!(!abort());
+        drop(held);
+        assert_eq!(coordinator.reserve_local_job_history(pin,reviewed,&stored,||true).err(),Some(AttemptObservationRefusal::Denied));
         assert!(coordinator.revoke_local_job_history());
-        assert!(!coordinator.local_job_history_current(&held));
+        assert!(abort());
         assert_eq!(coordinator.reserve_local_job_history(pin,reviewed,&stored,||true).err(),Some(AttemptObservationRefusal::Denied));
         assert_eq!(coordinator.install_local_job_history(stored.scope.clone(),pin,reviewed,JobHistoryMode::Terminal).err(),Some(AttemptObservationRefusal::Busy));
-        drop(held);
+
 
     }
 
