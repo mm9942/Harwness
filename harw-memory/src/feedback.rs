@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::facts::FactStore;
+use harw_types::{ItemId, TurnId};
 use crate::learning::score_correction;
 
 /// Ab diesem Korrektur-Gewicht (`score_correction`, 0–100) gilt eine
@@ -31,6 +32,7 @@ use crate::learning::score_correction;
 pub const CORRECTION_MIN_SCORE: u8 = 60;
 /// Obergrenze gemerkter Sitzungen (älteste Einträge fallen heraus).
 const MAX_TRACKED_SESSIONS: usize = 64;
+const MAX_FACTS_PER_TURN: usize = 128;
 /// Mindestlänge eines aussagekräftigen Stichworts.
 const MIN_TOKEN_LEN: usize = 5;
 
@@ -106,6 +108,29 @@ struct SessionDeliveries {
     current: Vec<DeliveredFact>,
     /// Lieferung des vorherigen Turns (Ziel einer Korrektur).
     previous: Vec<DeliveredFact>,
+    live: Option<LiveRound>,
+    turn_facts: Vec<DeliveredFact>,
+}
+
+#[derive(Debug)]
+struct LiveRound {
+    turn: TurnId,
+    round: ItemId,
+    accepted: bool,
+    correction_seen: bool,
+    completed_text: bool,
+    closed: bool,
+}
+
+fn entry_for<'a>(
+    sessions: &'a mut HashMap<String, SessionDeliveries>, session: &str,
+) -> &'a mut SessionDeliveries {
+    if sessions.len() >= MAX_TRACKED_SESSIONS && !sessions.contains_key(session)
+        && let Some(oldest) = sessions.keys().next().cloned()
+    {
+        sessions.remove(&oldest);
+    }
+    sessions.entry(session.to_owned()).or_default()
 }
 
 /// Verbucht Rückmeldung zu gelieferten Fakten (siehe Moduldoku).
@@ -138,14 +163,74 @@ impl FeedbackTracker {
         let Ok(mut sessions) = self.sessions.lock() else {
             return;
         };
-        if sessions.len() >= MAX_TRACKED_SESSIONS
-            && !sessions.contains_key(session_id)
-            && let Some(oldest) = sessions.keys().next().cloned()
-        {
-            sessions.remove(&oldest);
+        let entry = entry_for(&mut sessions, session_id);
+        // Compatibility callers do not own an active versioned round.
+        if entry.live.is_none() {
+            entry.previous = std::mem::replace(&mut entry.current, facts);
         }
-        let entry = sessions.entry(session_id.to_owned()).or_default();
-        entry.previous = std::mem::replace(&mut entry.current, facts);
+    }
+
+    /// The actual dispatch begins a fresh ephemeral round, even if the
+    /// context provider is disabled, absent from the projection or revoked.
+    pub fn begin_response(&self, session_id: &str, turn: &TurnId, round: &ItemId) {
+        let Ok(mut sessions) = self.sessions.lock() else { return };
+        let entry = entry_for(&mut sessions, session_id);
+        if let Some(live) = entry.live.as_mut()
+            && &live.turn == turn
+        {
+            // A replay of this round or of a closed turn must not reopen it.
+            if live.closed || &live.round == round { return; }
+            live.round = round.clone();
+            live.accepted = false;
+            entry.current.clear();
+            return;
+        }
+        let prior_completed = entry.live.as_ref().is_some_and(|live| live.closed && live.completed_text);
+        entry.previous = if prior_completed { std::mem::take(&mut entry.turn_facts) } else { Vec::new() };
+        entry.turn_facts.clear();
+        entry.current.clear();
+        entry.live = Some(LiveRound {
+            turn: turn.clone(), round: round.clone(), accepted: false,
+            correction_seen: false, completed_text: false, closed: false,
+        });
+    }
+
+    /// Accept exactly one selected, returned observation for the current
+    /// turn/round. No delayed or replayed response may refill a newer round.
+    /// No source truth or causal verdict follows from acceptance.
+    #[must_use]
+    pub fn note_response_delivery(&self, session_id: &str, turn: &TurnId, round: &ItemId,
+        facts: &[DeliveredFact]) -> bool {
+        let Ok(mut sessions) = self.sessions.lock() else { return false };
+        let Some(entry) = sessions.get_mut(session_id) else { return false };
+        let Some(live) = entry.live.as_mut() else { return false };
+        if &live.turn != turn || &live.round != round || live.closed || live.accepted {
+            return false;
+        }
+        live.accepted = true;
+        entry.current.clear();
+        for fact in facts.iter().take(MAX_FACTS_PER_TURN) {
+            if !entry.current.contains(fact) {
+                entry.current.push(fact.clone());
+            }
+            if entry.turn_facts.len() < MAX_FACTS_PER_TURN && !entry.turn_facts.contains(fact) {
+                entry.turn_facts.push(fact.clone());
+            }
+        }
+        true
+    }
+
+    /// On a terminal turn, clear current co-occurrence targets. Only a
+    /// complete answer anchor may become the next turn's correction target.
+    pub fn finish_turn(&self, session_id: &str) {
+        let Ok(mut sessions) = self.sessions.lock() else { return };
+        let Some(entry) = sessions.get_mut(session_id) else { return };
+        let Some(live) = entry.live.as_mut() else { return };
+        live.closed = true;
+        entry.current.clear();
+        if !live.completed_text {
+            entry.turn_facts.clear();
+        }
     }
 
     /// Vergisst eine beendete Sitzung.
@@ -157,12 +242,25 @@ impl FeedbackTracker {
 
     /// Verbucht `used` für gelieferte Fakten, die `answer` aufgreift.
     pub fn on_assistant_message(&self, session_id: &str, answer: &str) {
-        let targets = self.matching(session_id, answer, false);
+        let targets = {
+            let Ok(mut sessions) = self.sessions.lock() else { return };
+            let Some(entry) = sessions.get_mut(session_id) else { return };
+            if let Some(live) = entry.live.as_mut() {
+                if live.closed || live.completed_text { return; }
+                live.completed_text = true;
+                // A final answer can mention facts from earlier rounds of
+                // this same turn. It says nothing about an unrelated turn.
+                Self::matching_pool(&entry.turn_facts, answer, true)
+            } else {
+                Self::matching_pool(&entry.current, answer, false)
+            }
+        };
         self.apply(&targets, |store, names| store.record_used(names));
     }
 
     /// Verbucht das Ergebnis eines Werkzeugaufrufs für die Fakten, die im
-    /// laufenden Turn geliefert wurden (reine Beobachtung).
+    /// aktuellen Modellrunde angeboten wurden (zeitliche Koinzidenz,
+    /// keine Kausalitätsaussage).
     pub fn on_tool_outcome(&self, session_id: &str, is_error: bool) {
         let targets = {
             let Ok(sessions) = self.sessions.lock() else {
@@ -178,29 +276,38 @@ impl FeedbackTracker {
         });
     }
 
-    /// Verbucht `corrected` für gelieferte Fakten (dieses und des vorherigen
-    /// Turns), die eine Korrektur in `message` aufgreift.
+    /// Korrekturhinweise im aktuellen Benutzertext gelten für den vorigen
+    /// vollständig beobachteten Turn. Die unversionierte Alt-API behält
+    /// ihre bisherige Zwei-Lieferungen-Heuristik.
     pub fn on_user_message(&self, session_id: &str, message: &str) {
         if score_correction(message) < CORRECTION_MIN_SCORE {
             return;
         }
-        let targets = self.matching(session_id, message, true);
+        let targets = {
+            let Ok(mut sessions) = self.sessions.lock() else { return };
+            let Some(entry) = sessions.get_mut(session_id) else { return };
+            if let Some(live) = entry.live.as_mut() {
+                if live.closed || live.correction_seen { return; }
+                live.correction_seen = true;
+                // The user message preceded the current turn's deliveries.
+                // It cannot logically correct a fact first selected later.
+                Self::matching_pool(&entry.previous, message, true)
+            } else {
+                let mut pool = entry.current.clone();
+                pool.extend(entry.previous.iter().cloned());
+                Self::matching_pool(&pool, message, false)
+            }
+        };
         self.apply(&targets, |store, names| store.record_corrected(names));
     }
 
-    fn matching(&self, session_id: &str, text: &str, include_previous: bool) -> Vec<DeliveredFact> {
-        let Ok(sessions) = self.sessions.lock() else {
-            return Vec::new();
-        };
-        let Some(entry) = sessions.get(session_id) else {
-            return Vec::new();
-        };
-        let mut pool: Vec<&DeliveredFact> = entry.current.iter().collect();
-        if include_previous {
-            pool.extend(entry.previous.iter());
-        }
+    fn matching_pool(pool: &[DeliveredFact], text: &str, strict: bool) -> Vec<DeliveredFact> {
         let mut seen = HashSet::new();
-        pool.into_iter()
+        pool.iter()
+            // If one name changed description across this turn, do not
+            // guess which version the text mentioned.
+            .filter(|fact| !strict || !pool.iter().any(|other|
+                other.scope == fact.scope && other.name == fact.name && other.description != fact.description))
             .filter(|fact| mentions(&fact.name, &fact.description, text))
             .filter(|fact| seen.insert((fact.scope, fact.name.clone())))
             .cloned()
@@ -451,6 +558,55 @@ mod tests {
             store.outcomes_all(),
             vec![("prefer-nextest".to_owned(), 1, 1)]
         );
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn versioned_rounds_separate_current_outcomes_previous_corrections_and_late_results() -> TestResult {
+        let (store, root) = store_with("rounds", "prefer-nextest")?;
+        let tracker = FeedbackTracker::new(Some(Arc::clone(&store)), None);
+        let a = delivered("prefer-nextest", "Tests mit cargo nextest ausführen");
+        let b = delivered("prefer-bazel", "Builds mit bazel durchführen");
+        let turn = TurnId::new();
+        let first = ItemId::new();
+        let second = ItemId::new();
+        tracker.begin_response("s", &turn, &first);
+        assert!(tracker.note_response_delivery("s", &turn, &first, &[a.clone()]));
+        assert!(!tracker.note_response_delivery("s", &turn, &first, &[a.clone()]));
+        tracker.on_tool_outcome("s", false);
+        assert_eq!(store.outcomes_all(), vec![("prefer-nextest".to_owned(), 1, 0)]);
+        // The following dispatch omitted all facts. No co-occurrence credit
+        // survives the round boundary, even when the previous delivery was valid.
+        tracker.begin_response("s", &turn, &second);
+        tracker.on_tool_outcome("s", true);
+        assert!(!tracker.note_response_delivery("s", &turn, &first, &[a.clone()]));
+        assert!(tracker.note_response_delivery("s", &turn, &second, &[b.clone()]));
+        tracker.on_user_message("s", "Das ist falsch, nutze nicht cargo nextest dafür!");
+        assert_eq!(store.feedback("prefer-nextest").map(|f| f.corrected), Some(0));
+        tracker.on_assistant_message("s", "Ich starte die Tests mit cargo nextest.");
+        assert_eq!(store.feedback("prefer-nextest").map(|f| f.used), Some(1));
+        tracker.finish_turn("s");
+        tracker.on_tool_outcome("s", true);
+        assert_eq!(store.outcomes_all(), vec![("prefer-nextest".to_owned(), 1, 0)]);
+        assert!(!tracker.note_response_delivery("s", &turn, &second, &[a.clone()]));
+
+        let next = TurnId::new();
+        let round = ItemId::new();
+        tracker.begin_response("s", &next, &round);
+        assert!(tracker.note_response_delivery("s", &next, &round, &[b]));
+        // Prior completed turn, not the current model selection. Duplicate
+        // notifications cannot increase the correction count twice.
+        for _ in 0..2 {
+            tracker.on_user_message("s", "Das ist falsch, nutze nicht cargo nextest dafür!");
+        }
+        assert_eq!(store.feedback("prefer-nextest").map(|f| f.corrected), Some(1));
+        tracker.finish_turn("s"); // no complete answer: do not promote inputs
+        tracker.begin_response("s", &TurnId::new(), &ItemId::new());
+        tracker.on_user_message("s", "Das ist falsch, nutze nicht cargo nextest dafür!");
+        assert_eq!(store.feedback("prefer-nextest").map(|f| f.corrected), Some(1));
+        tracker.forget_session("s");
+        assert!(!tracker.note_response_delivery("s", &next, &round, &[a]));
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }

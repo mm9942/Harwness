@@ -11,7 +11,7 @@ use harw_extension_api::TurnInputContext;
 use harw_extension_api::contributors::{
     ContextOutput, ContextProvider, ContextRead, ContextReadRequest, ContextSourceRevision,
 };
-use harw_types::{ApprovalActor, ContentDigest, ModelId, ProviderId, SessionId, TurnId};
+use harw_types::{ApprovalActor, ContentDigest, ItemId, ModelId, ProviderId, SessionId, TurnId};
 
 use crate::activation::SessionActivation;
 use crate::cancel::CancelToken;
@@ -257,6 +257,19 @@ pub(crate) struct ContextAttempt {
 pub(crate) const STALE_CONTEXT: &str =
     "Context source changed before model dispatch. Submit a new turn to read it again.";
 
+/// Begin at the actual model dispatch, not at gather time. Disabled,
+/// unavailable and omitted providers must clear the prior round as well.
+pub(super) fn begin_response(session: &AgentSession, turn: &TurnId) -> Option<ItemId> {
+    let mut round = None;
+    for source in session.registry().context_providers() {
+        if source.observes_context_response() {
+            let id = round.get_or_insert_with(ItemId::new);
+            source.begin_context_response(session.id(), turn, id);
+        }
+    }
+    round
+}
+
 impl ContextAttempt {
     // Called exactly once by the original responding turn, never by a
     // retained tool proposal or a context-cache hit on its own.
@@ -264,7 +277,7 @@ impl ContextAttempt {
         self.revisions.0.iter().any(|witness| witness.admitted.is_some())
     }
 
-    pub(super) fn observe_response(&self, cancel: &CancelToken) {
+    pub(super) fn observe_response(&self, round: &ItemId, cancel: &CancelToken) {
         for witness in &self.revisions.0 {
             let Some(admitted) = &witness.admitted else { continue };
             if cancel.is_cancelled() { return; }
@@ -278,7 +291,7 @@ impl ContextAttempt {
                 && source.context_revision(&request) == ContextSourceRevision::Current(witness.revision)
                 && !cancel.is_cancelled()
             {
-                source.observe_context_response(&request, witness.revision, admitted);
+                source.observe_context_response(&request, round, witness.revision, admitted);
             }
         }
     }

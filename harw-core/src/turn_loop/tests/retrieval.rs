@@ -24,6 +24,8 @@ struct VersionedContext {
     observe: bool,
     padding: usize,
     observations: Mutex<Vec<(ContentDigest, Vec<ContextOutput>)>>,
+    starts: Mutex<Vec<(TurnId, harw_types::ItemId)>>,
+    response_rounds: Mutex<Vec<harw_types::ItemId>>,
     block_read: AtomicBool,
     started: tokio::sync::Notify,
 }
@@ -79,10 +81,19 @@ impl ContextProvider for VersionedContext {
         self.observe
     }
 
+    fn begin_context_response(
+        &self, _: &SessionId, turn: &TurnId, round: &harw_types::ItemId,
+    ) {
+        self.starts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((turn.clone(), round.clone()));
+    }
+
     fn observe_context_response(
-        &self, _: &ContextReadRequest<'_>, revision: ContentDigest,
+        &self, _: &ContextReadRequest<'_>, round: &harw_types::ItemId, revision: ContentDigest,
         admitted: &[ContextOutput],
     ) {
+        self.response_rounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(round.clone());
         self.observations.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((revision, admitted.to_vec()));
     }
@@ -191,6 +202,42 @@ impl ModelProvider for ContextWire {
             .push(request.data_block);
         Box::pin(async { Ok(crate::model::ModelResponse::text("answer")) })
     }
+}
+
+#[tokio::test]
+async fn response_round_starts_when_source_is_disabled_and_no_old_user_text_is_replayed() -> TestResult {
+    #[derive(Default)]
+    struct Texts(Mutex<Vec<(bool, String)>>);
+    impl crate::capture::ToolOutcomeObserver for Texts {
+        fn on_tool_outcome(&self, _: &SessionId, _: &crate::capture::ToolOutcome<'_>) {}
+        fn on_user_message(&self, _: &SessionId, text: &str) {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((true, text.into()));
+        }
+        fn on_assistant_message(&self, _: &SessionId, text: &str) {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((false, text.into()));
+        }
+    }
+    let source = Arc::new(VersionedContext { observe: true, ..Default::default() });
+    let text = Arc::new(Texts::default());
+    let mut session = session_with_source(source.clone(), SessionId::new())?
+        .with_tool_outcome_observer(Some(text.clone()));
+    let wire = ContextWire::default();
+    let store = crate::state_store::InMemoryStateStore::new();
+    assert!(matches!(run_turn(&mut session, &wire, &store, TurnInput::user("fresh input")).await?,
+        TurnOutcome::Completed));
+    session.activation_mut().disable_context(LABEL);
+    // No fresh user item, but a normal model response is still possible.
+    assert!(matches!(run_turn(&mut session, &wire, &store, TurnInput::default()).await?,
+        TurnOutcome::Completed));
+    let starts = source.starts.lock().map_err(ctx("starts"))?;
+    let responses = source.response_rounds.lock().map_err(ctx("responses"))?;
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[0].0, starts[1].0);
+    assert_ne!(starts[0].1, starts[1].1);
+    assert_eq!(responses.as_slice(), &[starts[0].1.clone()]);
+    assert_eq!(text.0.lock().map_err(ctx("text observations"))?.as_slice(),
+        &[(true, "fresh input".to_owned()), (false, "answer".to_owned()), (false, "answer".to_owned())]);
+    Ok(())
 }
 
 #[tokio::test]

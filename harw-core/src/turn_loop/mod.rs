@@ -3087,6 +3087,9 @@ async fn run_turn_with_approvals(
         }
         _ => input.control.clone(),
     };
+    // A caller can reuse a control value; no old input identity may become
+    // this turn's feedback source.
+    control.set_feedback_user(None);
     session.set_active_turn_control(control.clone());
 
     // Outer span covering the entire turn's lifecycle.
@@ -3190,6 +3193,14 @@ async fn run_turn_with_approvals(
             return Err(error);
         }
         session.record_training_user(&ctx.turn_id,store);
+        if !personal_compose && input.rewind_before.is_none()
+            && session.tool_outcome_observer().is_some()
+            && let Some(item @ TurnItem::UserMessage(_)) = session.history().last()
+            && let Some(anchor) = crate::turn_feedback::FeedbackAnchor::capture(item)
+        {
+            control.set_feedback_user(Some((ctx.turn_id.clone(), anchor)));
+            session.set_active_turn_control(control.clone());
+        }
     }
 
     if !personal_compose {
@@ -4330,6 +4341,7 @@ async fn drive_turn(
     // danach angehängt wird (Tool-Ergebnisse), deckt `last_round_usage` noch
     // nicht ab. Wie `last_round_usage` erst nach der ersten Antwort belegt.
     let mut history_mark: usize;
+    let mut feedback_assistant: Option<crate::turn_feedback::FeedbackAnchor>;
     // Wanduhr-Nullpunkt dieses Aufrufs (siehe Moduldoku „Fünfter Nachtrag").
     // Wiederholte Aufrufe (weiterer Schleifendurchlauf) sind ein No-op — nur
     // der erste zählt.
@@ -4609,19 +4621,26 @@ async fn drive_turn(
                         legacy_context_bytes = request_size.legacy_context_bytes,
                         "model.request"
                     );
+                    let observation_round = if personal_compose { None } else {
+                        retrieval::begin_response(session, &handle.turn_id)
+                    };
+                    if control.cancel_token().is_cancelled() {
+                        return Ok::<_, CoreError>(Err(crate::model::ModelError::Cancelled));
+                    }
                     let observation = attempt.as_ref()
                         .filter(|attempt| attempt.has_response_observations()).cloned();
                     let response = crate::model::with_context_attempt(
                         attempt,
                         PERSONAL_PROBE.scope(probe, async { model.respond(request).await }),
                     ).await;
-                    if let (Some(attempt), Ok(answer)) = (observation.as_ref(), response.as_ref())
+                    if let (Some(attempt), Some(observation_round), Ok(answer)) =
+                        (observation.as_ref(), observation_round.as_ref(), response.as_ref())
                         && matches!(&answer.stop, crate::model::StopReason::EndTurn
                             | crate::model::StopReason::ToolUse | crate::model::StopReason::MaxTokens
                             | crate::model::StopReason::StopSequence)
                         && !control.cancel_token().is_cancelled()
                     {
-                        attempt.observe_response(control.cancel_token());
+                        attempt.observe_response(observation_round, control.cancel_token());
                     }
                     Ok::<_, CoreError>(response)
                 },
@@ -4885,6 +4904,7 @@ async fn drive_turn(
         // Ab hier angehängte Tool-Ergebnisse sind in `last_round_usage`
         // noch nicht enthalten — `maybe_compact` schätzt sie ab dieser Marke.
         history_mark = session.history().len();
+        feedback_assistant = None;
 
         // Defense in depth: provider adapters should already remove partial
         // tools and reasoning on an interrupted stream. Never persist or
@@ -4957,6 +4977,16 @@ async fn drive_turn(
                 title_location = persist_title_seed_last(session, store).await?;
             } else {
                 persist_last(session, store).await?;
+            }
+            // Only a persisted, complete answer from this specific model
+            // round can participate in the final turn feedback. Do not
+            // reuse commentary or a prior response when this one has no text.
+            if !personal_compose && session.tool_outcome_observer().is_some()
+                && response_had_no_tool_calls
+                && matches!(&response_stop, crate::model::StopReason::EndTurn | crate::model::StopReason::StopSequence)
+                && let Some(item @ TurnItem::AssistantMessage(_)) = session.history().last()
+            {
+                feedback_assistant = crate::turn_feedback::FeedbackAnchor::capture(item);
             }
             // Genau das gespeicherte Item melden: Live-Ansicht und Verlauf
             // tragen so dieselbe Item-ID.
@@ -5986,6 +6016,10 @@ async fn drive_turn(
             token_usage: total_usage.clone(),
         },
     );
+    if !personal_compose {
+        crate::turn_feedback::notify_turn_texts(session,
+            control.feedback_user(&handle.turn_id), feedback_assistant.as_ref());
+    }
     // Auto-Compaction am Ende eines erfolgreich abgeschlossenen Turns — die
     // zweite sichere Grenze neben der innerhalb der Schleife oben: kein
     // in-flight-Request existiert mehr, der nächste Turn beginnt erst mit
@@ -6010,7 +6044,6 @@ async fn drive_turn(
     // über `notify_tool_outcome` gemeldet; hier, am erfolgreichen Turn-Ende,
     // erfährt der Beobachter, dass die Runde abgeschlossen ist.
     if !personal_compose {
-        crate::turn_feedback::notify_turn_texts(session);
         if let Some(observer) = session.tool_outcome_observer().cloned() {
             observer.on_turn_finished(session.id());
         }

@@ -240,6 +240,15 @@ pub trait ContextProvider: Send + Sync {
         false
     }
 
+    /// Reset the observer's ephemeral round even if this source was not
+    /// requested, selected or available. The ID is minted by the original
+    /// dispatch, not the model or the provider. This carries no content,
+    /// permission, or durable receipt.
+    fn begin_context_response(
+        &self, _session: &harw_types::SessionId, _turn: &harw_types::TurnId,
+        _round: &harw_types::ItemId,
+    ) {}
+
     /// The caller has matched the selected fragment to this provider's
     /// versioned read, with no ambiguous duplicate origin. The exact
     /// original projection request and revision are supplied, not a new
@@ -247,8 +256,8 @@ pub trait ContextProvider: Send + Sync {
     /// Empty admitted outputs are not deliveries. This is intentionally
     /// not called for legacy unversioned reads or refused/cancelled rounds.
     fn observe_context_response(
-        &self, _request: &ContextReadRequest<'_>, _revision: harw_types::ContentDigest,
-        _admitted: &[ContextOutput],
+        &self, _request: &ContextReadRequest<'_>, _round: &harw_types::ItemId,
+        _revision: harw_types::ContentDigest, _admitted: &[ContextOutput],
     ) {}
 
     /// Reuse a versioned pure projection across turns in the same scope.

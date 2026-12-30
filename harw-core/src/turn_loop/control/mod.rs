@@ -224,6 +224,9 @@ pub struct TurnControl {
     // Only the trusted hosted driver sets source provenance; not model metadata.
     title_seed_human: Option<bool>,
     title_seed_pending: bool,
+    // Local observation only: the exact freshly persisted user item for
+    // this turn, never a historical message or a copied raw prompt.
+    feedback_user: Option<(harw_types::TurnId, crate::turn_feedback::FeedbackAnchor)>,
     // PL-100 Phase 4 (B22): DoD-Taint dieses Turns (siehe
     // `crate::dod_taint`); Klone teilen denselben Zustand.
     dod_taint: crate::dod_taint::DodTaint,
@@ -298,6 +301,16 @@ impl TurnControl {
         self.title_seed_pending = pending;
     }
 
+    pub(super) fn set_feedback_user(
+        &mut self, user: Option<(harw_types::TurnId, crate::turn_feedback::FeedbackAnchor)>,
+    ) {
+        self.feedback_user = user;
+    }
+
+    pub(super) fn feedback_user(&self, turn: &harw_types::TurnId) -> Option<&crate::turn_feedback::FeedbackAnchor> {
+        self.feedback_user.as_ref().and_then(|(owner, item)| (owner == turn).then_some(item))
+    }
+
     pub(super) fn tool_call_meter(&self) -> Option<&Arc<dyn ToolCallMeter>> {
         self.tool_call_meter.as_ref()
     }
@@ -327,6 +340,7 @@ impl TurnControl {
             rewrite_replacement_id: None,
             title_seed_human: None,
             title_seed_pending: false,
+            feedback_user: None,
             dod_taint: crate::dod_taint::DodTaint::new(),
         }
     }

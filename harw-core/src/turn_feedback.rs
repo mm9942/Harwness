@@ -1,5 +1,5 @@
-//! Meldet am Turn-Ende den Text der letzten Nutzernachricht und der letzten
-//! Assistentenantwort an den [`crate::capture::ToolOutcomeObserver`].
+//! Meldet am Turn-Ende ausschließlich den Text der belegbar zugehörigen
+//! Nutzernachricht und vollständigen Assistentenantwort an den [`crate::capture::ToolOutcomeObserver`].
 //!
 //! Grundlage der Rückmeldung zu gelieferten Gedächtnisfakten (genutzt oder
 //! korrigiert). Nur Text; leere Texte werden nicht gemeldet.
@@ -19,43 +19,54 @@ fn text_of(parts: &[ContentPart]) -> String {
         .join("\n")
 }
 
-/// Der Text der letzten Nutzernachricht und der letzten Assistentenantwort
-/// nach ihr (jeweils `None`, wenn leer oder nicht vorhanden).
-pub(crate) fn latest_turn_texts(items: &[TurnItem]) -> (Option<String>, Option<String>) {
-    let mut user = None;
-    let mut assistant = None;
-    for item in items.iter().rev() {
-        match item {
-            TurnItem::AssistantMessage(message) if assistant.is_none() && user.is_none() => {
-                let text = text_of(&message.content);
-                if !text.trim().is_empty() {
-                    assistant = Some(text);
-                }
-            }
-            TurnItem::UserMessage(message) if user.is_none() => {
-                let text = text_of(&message.content);
-                if !text.trim().is_empty() {
-                    user = Some(text);
-                }
-                break;
-            }
-            _ => {}
-        }
-    }
-    (user, assistant)
+/// Exact persisted item identity and content revision, not a second copy
+/// of the user or assistant text. Only live in the original turn control.
+#[derive(Clone)]
+pub(crate) struct FeedbackAnchor {
+    id: harw_types::ItemId,
+    revision: harw_types::ContentDigest,
 }
 
-/// Ruft `on_user_message`/`on_assistant_message` des registrierten
-/// Beobachters auf (kein Beobachter: nichts).
-pub(crate) fn notify_turn_texts(session: &AgentSession) {
-    let Some(observer) = session.tool_outcome_observer() else {
-        return;
+impl FeedbackAnchor {
+    pub(crate) fn capture(item: &TurnItem) -> Option<Self> {
+        if !matches!(item, TurnItem::UserMessage(_) | TurnItem::AssistantMessage(_)) {
+            return None;
+        }
+        let bytes = serde_json::to_vec(item).ok()?;
+        Some(Self { id: item.id().clone(), revision: harw_types::ContentDigest::of(&bytes) })
+    }
+
+    fn matches(&self, item: &TurnItem) -> bool {
+        &self.id == item.id() && serde_json::to_vec(item).ok()
+            .is_some_and(|bytes| harw_types::ContentDigest::of(&bytes) == self.revision)
+    }
+}
+
+/// A compacted, missing, ambiguous or changed item cannot be recovered by
+/// searching backward into another turn.
+fn item_text(items: &[TurnItem], anchor: Option<&FeedbackAnchor>, user: bool) -> Option<String> {
+    let anchor = anchor?;
+    let mut hits = items.iter().filter(|item| item.id() == &anchor.id);
+    let item = hits.next()?;
+    if hits.next().is_some() || !anchor.matches(item) { return None; }
+    let text = match item {
+        TurnItem::UserMessage(message) if user => text_of(&message.content),
+        TurnItem::AssistantMessage(message) if !user => text_of(&message.content),
+        _ => return None,
     };
-    let (user, assistant) = latest_turn_texts(session.history().items());
-    if let Some(text) = user {
+    (!text.trim().is_empty()).then_some(text)
+}
+
+pub(crate) fn notify_turn_texts(
+    session: &AgentSession, user: Option<&FeedbackAnchor>,
+    assistant: Option<&FeedbackAnchor>,
+) {
+    let Some(observer) = session.tool_outcome_observer() else { return };
+    let items = session.history().items();
+    if let Some(text) = item_text(items, user, true) {
         observer.on_user_message(session.id(), &text);
     }
-    if let Some(text) = assistant {
+    if let Some(text) = item_text(items, assistant, false) {
         observer.on_assistant_message(session.id(), &text);
     }
 }
@@ -88,29 +99,25 @@ mod tests {
     }
 
     #[test]
-    fn picks_the_last_user_message_and_the_answer_after_it() {
-        let items = [
-            user("first"),
-            assistant("answer one"),
-            user("second"),
-            assistant("answer two"),
-        ];
-        let (u, a) = latest_turn_texts(&items);
-        assert_eq!(u.as_deref(), Some("second"));
-        assert_eq!(a.as_deref(), Some("answer two"));
-    }
-
-    #[test]
-    fn an_empty_history_or_empty_texts_report_nothing() {
-        assert_eq!(latest_turn_texts(&[]), (None, None));
-        let (u, a) = latest_turn_texts(&[user("   "), assistant("")]);
-        assert_eq!((u, a), (None, None));
-    }
-
-    #[test]
-    fn an_answer_before_the_latest_user_message_is_not_reported() {
-        let (u, a) = latest_turn_texts(&[assistant("old"), user("new question")]);
-        assert_eq!(u.as_deref(), Some("new question"));
-        assert_eq!(a, None);
+    fn only_explicit_current_item_ids_and_revisions_are_observed() {
+        let items = [user("first"), assistant("old answer"), user("second"), assistant("new answer")];
+        let u = FeedbackAnchor::capture(&items[2]);
+        let a = FeedbackAnchor::capture(&items[3]);
+        assert_eq!(item_text(&items, u.as_ref(), true).as_deref(), Some("second"));
+        assert_eq!(item_text(&items, a.as_ref(), false).as_deref(), Some("new answer"));
+        assert_eq!(item_text(&items, None, true), None);
+        assert_eq!(item_text(&items, None, false), None);
+        assert_eq!(item_text(&items, u.as_ref(), false), None);
+        let missing = FeedbackAnchor::capture(&user("missing"));
+        assert_eq!(item_text(&items, missing.as_ref(), true), None);
+        let duplicate = [items[2].clone(), items[2].clone()];
+        assert_eq!(item_text(&duplicate, u.as_ref(), true), None);
+        let empty = user("  ");
+        assert_eq!(item_text(std::slice::from_ref(&empty), FeedbackAnchor::capture(&empty).as_ref(), true), None);
+        let mut changed = items[3].clone();
+        if let TurnItem::AssistantMessage(message) = &mut changed {
+            message.content.push(ContentPart::Text { text: "different".into() });
+        }
+        assert_eq!(item_text(&[changed], a.as_ref(), false), None);
     }
 }

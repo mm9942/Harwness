@@ -7427,10 +7427,16 @@ impl MemoryFactsContextProvider {
         &self,
         session_id: &str,
         delivered: Option<Vec<harw_memory::feedback::DeliveredFact>>,
+        response: Option<(&harw_types::TurnId, &harw_types::ItemId)>,
     ) {
         use harw_memory::feedback::DeliveredScope;
         let Some(delivered) = delivered else { return };
         if !crate::project_memory::may_write(self.home_context.as_deref(), "fact usage") {
+            return;
+        }
+        if let (Some(tracker), Some((turn, round))) = (&self.feedback, response)
+            && !tracker.note_response_delivery(session_id, turn, round, &delivered)
+        {
             return;
         }
         for (scope_name, scope, store) in [
@@ -7454,7 +7460,7 @@ impl MemoryFactsContextProvider {
                 );
             }
         }
-        if let Some(tracker) = &self.feedback {
+        if response.is_none() && let Some(tracker) = &self.feedback {
             tracker.note_delivery(session_id, delivered);
         }
     }
@@ -7746,9 +7752,17 @@ impl ContextProvider for MemoryFactsContextProvider {
         true
     }
 
+    fn begin_context_response(
+        &self, session: &SessionId, turn: &harw_types::TurnId, round: &harw_types::ItemId,
+    ) {
+        if let Some(tracker) = &self.feedback {
+            tracker.begin_response(session.as_str(), turn, round);
+        }
+    }
+
     fn observe_context_response(
-        &self, request: &ContextReadRequest<'_>, revision: ContentDigest,
-        admitted: &[ContextOutput],
+        &self, request: &ContextReadRequest<'_>, round: &harw_types::ItemId,
+        revision: ContentDigest, admitted: &[ContextOutput],
     ) {
         // Rebuild using the original query and output set. A changed fact,
         // source or policy cannot receive credit for the prior projection.
@@ -7756,11 +7770,12 @@ impl ContextProvider for MemoryFactsContextProvider {
         if projection.revision() != ContextSourceRevision::Current(revision) {
             return;
         }
+        let response = Some((&request.input.turn_id, round));
         if admitted.contains(&ContextOutput::legacy("memory.facts.preferences")) {
-            self.record_delivery(request.input.session_id.as_str(), projection.delivered);
+            self.record_delivery(request.input.session_id.as_str(), projection.delivered, response);
         } else {
             // A selected file-index fragment is not a delivered fact.
-            self.record_delivery(request.input.session_id.as_str(), Some(Vec::new()));
+            self.record_delivery(request.input.session_id.as_str(), Some(Vec::new()), response);
         }
     }
 
@@ -7791,7 +7806,7 @@ impl ContextProvider for MemoryFactsContextProvider {
         Box::pin(async move {
             let keywords = derive_memory_search_keywords(ctx);
             let projection = self.project(&keywords, true, true);
-            self.record_delivery(ctx.session_id.as_str(), projection.delivered);
+            self.record_delivery(ctx.session_id.as_str(), projection.delivered, None);
             projection.fragments
         })
     }
@@ -10929,6 +10944,9 @@ impl RuntimeAssembly {
     /// Ruft **jeden** Haken, auch wenn ein früherer lange braucht; ein Haken
     /// kann nichts verhindern und nichts überspringen.
     pub fn close_session(&self, id: &SessionId) {
+        if let Some(tracker) = &self.feedback_tracker {
+            tracker.forget_session(id.as_str());
+        }
         if id == &self.root_session_id {
             if let Some(source) = &self.local_project_fact_source {
                 source.close();
@@ -16172,7 +16190,9 @@ requires = ["fs.read"]"#,
                 0.9,
             ), recall_terms())
             .map_err(ctx("write fact"))?;
-        let provider = MemoryFactsContextProvider::new(None, Some(Arc::clone(&store)), None);
+        let tracker = Arc::new(harw_memory::feedback::FeedbackTracker::new(None, Some(Arc::clone(&store))));
+        let provider = MemoryFactsContextProvider::new(None, Some(Arc::clone(&store)), None)
+            .with_feedback(Some(tracker));
         let input = harw_extension_api::TurnInputContext::default();
         let files = [ContextOutput::legacy("memory.files.known")];
         let request = ContextReadRequest {
@@ -16198,9 +16218,18 @@ requires = ["fs.read"]"#,
         let ContextSourceRevision::Current(revision) = provider.context_revision(&request) else {
             return Err(TestError::Missing("memory revision"));
         };
-        provider.observe_context_response(&request, revision, &files);
+        let omitted = harw_types::ItemId::new();
+        provider.begin_context_response(&input.session_id, &input.turn_id, &omitted);
+        provider.observe_context_response(&request, &omitted, revision, &files);
         assert!(store.usage("quartz-policy").is_none());
-        provider.observe_context_response(&request, revision, &facts);
+        let selected = harw_types::ItemId::new();
+        provider.begin_context_response(&input.session_id, &input.turn_id, &selected);
+        for _ in 0..2 {
+            provider.observe_context_response(&request, &selected, revision, &facts);
+        }
+        let next = harw_types::ItemId::new();
+        provider.begin_context_response(&input.session_id, &input.turn_id, &next);
+        provider.observe_context_response(&request, &selected, revision, &facts);
         assert_eq!(store.usage("quartz-policy").map(|(count, _)| count), Some(1));
         Ok(())
     }
@@ -16242,7 +16271,7 @@ requires = ["fs.read"]"#,
             return Err(TestError::Missing("memory revision"));
         };
         let facts = [ContextOutput::legacy("memory.facts.preferences")];
-        provider.observe_context_response(&request, revision, &facts);
+        provider.observe_context_response(&request, &harw_types::ItemId::new(), revision, &facts);
         assert_eq!(
             global.usage("globale-regel").map(|(count, _)| count),
             Some(1)
@@ -16262,7 +16291,7 @@ requires = ["fs.read"]"#,
         let changed = provider.context_revision(&request);
         assert!(matches!(changed, ContextSourceRevision::Current(_)));
         assert_ne!(changed, probed);
-        provider.observe_context_response(&request, revision, &facts);
+        provider.observe_context_response(&request, &harw_types::ItemId::new(), revision, &facts);
         assert_eq!(global.usage("globale-regel").map(|(count, _)| count), Some(1));
 
         index

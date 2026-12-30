@@ -258,10 +258,17 @@ impl ToolOutcomeObserver for MemoryCaptureObserver {
         }
     }
 
-    // `on_turn_finished` bleibt beim No-op-Standard aus
-    // `harw_core::capture::ToolOutcomeObserver` — das Projektgedächtnis
-    // braucht kein eigenes Signal am Turn-Ende, nur am Sitzungsende
-    // ([`MemoryConsolidationHook`]).
+    fn on_turn_finished(&self, session_id: &SessionId) {
+        if let Some(tracker) = &self.feedback {
+            if self.reader().is_some()
+                || !may_capture(self.home_context.as_deref(), &self.capture, "feedback close")
+            {
+                tracker.forget_session(session_id.as_str());
+            } else {
+                tracker.finish_turn(session_id.as_str());
+            }
+        }
+    }
 }
 
 /// Löst beim Ende einer Sitzung Flush und Konsolidierung des
