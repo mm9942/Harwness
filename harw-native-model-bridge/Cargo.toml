@@ -11,6 +11,7 @@ rust-version.workspace = true
 [features]
 default = []
 local-memory-features = []
+local-dream-feedback = []
 os-lifecycle = ["dep:harw-job-runtime", "dep:harw-types"]
 verification = ["dep:harw-plan-bridge"]
 tool-selection = ["dep:harw-core"]

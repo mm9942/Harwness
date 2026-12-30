@@ -24,6 +24,20 @@ pub struct DreamFeedbackFeatures {
     categories:[[u64;6];5],
 }
 impl DreamFeedbackFeatures {
+    /// Construct a validated anonymous feature row. This is a data shape,
+    /// not a source observation or authorization. A real job still needs
+    /// the exact mount/feedback commitment and independently admitted owner.
+    pub fn new(file_present:bool,coverage:[u64;7],categories:[[u64;6];5])->Option<Self> {
+        if coverage[0]>DREAM_FEEDBACK_MAX_ROWS as u64
+            || coverage[1..6].iter().try_fold(0u64,|sum,n|sum.checked_add(*n))!=Some(coverage[0])
+            || coverage[6]>coverage[2]
+            || categories.iter().try_fold(0u64,|sum,row|sum.checked_add(row[0]))!=Some(coverage[1])
+            || categories.iter().any(|row|row[1]<row[0] || (row[0]==0 && row[1..].iter().any(|n|*n!=0)))
+            || (!file_present && (coverage.iter().any(|n|*n!=0) || categories.iter().flatten().any(|n|*n!=0))) {
+            return None;
+        }
+        Some(Self { file_present,coverage,categories })
+    }
     pub fn file_present(&self)->bool { self.file_present }
     pub fn coverage(&self)->&[u64;7] { &self.coverage }
     pub fn categories(&self)->&[[u64;6];5] { &self.categories }
@@ -65,7 +79,8 @@ fn encode(snapshot:&RevisionObservationSnapshot)->Result<DreamFeedbackFeatures,D
             *total=total.checked_add(value).ok_or(DreamFeedbackRefusal::Overflow)?;
         }
     }
-    Ok(DreamFeedbackFeatures { file_present:snapshot.file_revision.is_some(),coverage,categories })
+    DreamFeedbackFeatures::new(snapshot.file_revision.is_some(),coverage,categories)
+        .ok_or(DreamFeedbackRefusal::Unavailable)
 }
 impl LocalFactMountCustody {
     /// Requires a distinct live Dream access callback. A budget violation
