@@ -77,6 +77,9 @@ impl<E:Engine> LinkedAdvice<E> {
     pub fn owner(&self)->ArtifactDigest { self.checked.owner() }
     pub fn partition(&self)->ArtifactDigest { self.checked.partition() }
     pub fn release(&self)->ArtifactDigest { self.checked.release() }
+    pub fn command_budget(&self)->Option<harw_agent_compiler::model_pack::advisory_pack::CommandEvidenceBudgetSpec> {
+        self.checked.command_budget()
+    }
     pub fn signal_profile(&self)->&BoundProfile { self.checked.signal_profile() }
     pub fn plane_graph(&self)->PlaneGraph { self.checked.plane_graph() }
     pub fn installed(&self)->Installed { self.checked.installed() }
@@ -221,7 +224,7 @@ mod tests {
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
-            pack:pack.digest()?,review:Requirement::Required };
+            pack:pack.digest()?,review:Requirement::Required,command_budget:None };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights:WEIGHTS,storage:Storage::Embedded };
         Ok((build,serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?))
@@ -262,11 +265,12 @@ mod tests {
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"owner"),
             partition:ArtifactDigest::of(b"partition"),plane:purpose.plane(),purpose,
-            pack:pack.digest()?,review:Requirement::Required };
+            pack:pack.digest()?,review:Requirement::Required,command_budget:Some(harw_agent_compiler::model_pack::advisory_pack::CommandEvidenceBudgetSpec { slots:2,max_millis:250 }) };
         let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
         let linked=link_command_evidence(build,&i,&p,ArtifactDigest::of(SOURCE))?;
+        assert_eq!(linked.command_budget(),ir.command_budget);
         assert_eq!(linked.purpose(),purpose);
         assert_eq!(linked.installed().kind,StrandKind::CommandEvidenceEncoding);
         assert_eq!(linked.factory().interface,command_evidence_cpu::COMMAND_EVIDENCE_INTERFACE_V1);

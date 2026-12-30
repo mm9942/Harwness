@@ -23,15 +23,18 @@ impl CommandEvidenceBudget {
 
 pub(super) struct Pool {
     slots:Arc<Semaphore>,
-    wall:Duration,
+    budget:CommandEvidenceBudget,
 }
 impl Pool {
     pub(super) fn new(budget:CommandEvidenceBudget)->Self {
-        Self { slots:Arc::new(Semaphore::new(budget.slots.get())),wall:budget.wall }
+        Self { slots:Arc::new(Semaphore::new(budget.slots.get())),budget }
     }
-    fn hold(&self,remaining:Duration)->Result<CommandEvidenceReservation,ReservationRefusal> {
+    fn hold(&self,reviewed:CommandEvidenceBudget,remaining:Duration)->Result<CommandEvidenceReservation,ReservationRefusal> {
+        if self.budget.slots>reviewed.slots || self.budget.wall>reviewed.wall {
+            return Err(ReservationRefusal::Disabled);
+        }
         let start=Instant::now();
-        let allowed=self.wall.min(remaining);
+        let allowed=self.budget.wall.min(remaining);
         if allowed.is_zero() { return Err(ReservationRefusal::Stale); }
         let deadline=start.checked_add(allowed).ok_or(ReservationRefusal::Stale)?;
         let permit=Arc::clone(&self.slots).try_acquire_owned().map_err(|_|ReservationRefusal::Busy)?;
@@ -67,7 +70,7 @@ impl CoreTurnDriver {
     /// job/lease budget before execution. No new job or permission here.
     pub fn reserve_command_evidence(&self,session:&AgentSession,handle:&TurnHandle,
         expected:&Arc<WorkTurn>,asset:&[u8;32],release:&[u8;32],partition:&[u8;32],
-        revision:u64)->Result<CommandEvidenceReservation,ReservationRefusal> {
+        revision:u64,reviewed:CommandEvidenceBudget)->Result<CommandEvidenceReservation,ReservationRefusal> {
         let pool=self.command_evidence.as_ref().ok_or(ReservationRefusal::Disabled)?;
         let read=|| {
             let start=Instant::now();
@@ -79,7 +82,7 @@ impl CoreTurnDriver {
             Some((start,control.native_work_remaining_wall()?))
         };
         let (start,remaining)=read().ok_or(ReservationRefusal::Stale)?;
-        let mut reservation=pool.hold(remaining)?;
+        let mut reservation=pool.hold(reviewed,remaining)?;
         reservation.deadline=reservation.deadline.min(start.checked_add(remaining).unwrap_or(reservation.deadline));
         // Re-read after acquiring; never extend the original reservation.
         let (start,remaining)=read().ok_or(ReservationRefusal::Stale)?;
@@ -97,15 +100,21 @@ mod tests {
     fn actual_pool_never_replaces_busy_or_expired_holder() {
         let budget=CommandEvidenceBudget::new(NonZeroUsize::MIN,Duration::from_secs(2)).unwrap();
         let pool=Pool::new(budget);
-        let mut permit=pool.hold(Duration::from_secs(1)).unwrap();
+        let mut permit=pool.hold(budget,Duration::from_secs(1)).unwrap();
         assert!(permit.deadline()<=Instant::now()+Duration::from_secs(1));
         // Deterministic expiry without a sleep or releasing the physical slot.
         permit.deadline=Instant::now();
-        assert!(matches!(pool.hold(Duration::from_secs(1)),Err(ReservationRefusal::Busy)));
-        assert!(matches!(pool.hold(Duration::ZERO),Err(ReservationRefusal::Stale)));
+        assert!(matches!(pool.hold(budget,Duration::from_secs(1)),Err(ReservationRefusal::Busy)));
+        assert!(matches!(pool.hold(budget,Duration::ZERO),Err(ReservationRefusal::Stale)));
         drop(permit);
-        assert!(pool.hold(Duration::from_secs(1)).is_ok());
+        assert!(pool.hold(budget,Duration::from_secs(1)).is_ok());
         assert!(CommandEvidenceBudget::new(NonZeroUsize::MIN,Duration::ZERO).is_none());
         assert!(CommandEvidenceBudget::new(NonZeroUsize::new(257).unwrap(),Duration::from_secs(1)).is_none());
+        let narrower=CommandEvidenceBudget::new(NonZeroUsize::MIN,Duration::from_secs(1)).unwrap();
+        assert!(matches!(pool.hold(narrower,Duration::from_secs(1)),Err(ReservationRefusal::Disabled)));
+        let smaller=Pool::new(narrower);
+        assert!(smaller.hold(budget,Duration::from_secs(1)).is_ok());
+        let wider=Pool::new(CommandEvidenceBudget::new(NonZeroUsize::new(2).unwrap(),Duration::from_secs(1)).unwrap());
+        assert!(matches!(wider.hold(budget,Duration::from_secs(1)),Err(ReservationRefusal::Disabled)));
     }
 }

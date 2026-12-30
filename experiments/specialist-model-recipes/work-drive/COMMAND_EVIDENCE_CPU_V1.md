@@ -58,7 +58,12 @@ An ordinary enqueue or old history approval supplies none of that.
 
 The CoreTurnDriver now supports an explicitly composed local
 `CommandEvidenceBudget` (nonzero finite slots and wall time) through
-`with_command_evidence_budget`. No default enables it. A real semaphore
+`with_command_evidence_budget`. No default enables it. The reviewed
+AdvisoryIR now requires an explicit `command_budget` object with
+`slots` (1..256) and positive `max_millis` (u32); the release pins both.
+Other purposes must omit it, preserving their canonical bytes.
+A runtime may install a stricter pool, never one wider in either dimension.
+A real semaphore
 permit is acquired nonblocking against the original control and exact human
 purpose; unavailable configuration, busy pool and stale control differ.
 The hosted owner additionally narrows the deadline to the live job budget,

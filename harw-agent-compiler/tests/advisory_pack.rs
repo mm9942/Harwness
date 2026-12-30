@@ -24,11 +24,15 @@ fn separate_purposes_pin_their_actual_plane_interface_and_package()->Result<(),B
             weights:Weights { storage:Storage::Embedded,digest:pin(weights) },
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner,partition,plane,purpose,pack:pack.digest()?,
-            review:Requirement::Required };
+            review:Requirement::Required,command_budget:None };
         let release=ir.digest()?;
         let build=|| AdviceBuild { purpose,plane,owner,partition,release,target:"fixture-target",
             implementation:source,weights,storage:Storage::Embedded };
         let (i,p)=(serde_json::to_vec(&ir)?,serde_json::to_vec(&pack)?);
+        assert!(serde_json::to_value(&ir)?.get("command_budget").is_none());
+        let forbidden=AdviceIr { command_budget:Some(CommandEvidenceBudgetSpec { slots:1,max_millis:100 }),..ir.clone() };
+        assert_eq!(assemble_advice(AdviceBuild { release:forbidden.digest()?,..build() },
+            &serde_json::to_vec(&forbidden)?,&p).err(),Some(LinkError::Contract));
         let checked=assemble_advice(build(),&i,&p)?;
         assert_eq!(checked.purpose(),purpose);
         assert_eq!(checked.plane_graph().plane,plane);
@@ -52,7 +56,7 @@ fn purpose_mismatch_is_not_a_valid_install_even_if_reviewed_bytes_match()->Resul
         weights:Weights { storage:Storage::Embedded,digest:pin(b"weights") },
     };
     let ir=AdviceIr { schema:IrSchema::V1,owner:pin(b"owner"),partition:pin(b"partition"),plane,purpose,
-        pack:pack.digest()?,review:Requirement::Required };
+        pack:pack.digest()?,review:Requirement::Required,command_budget:None };
     let build=AdviceBuild { purpose,plane,owner:ir.owner,partition:ir.partition,release:ir.digest()?,
         target:"fixture-target",implementation:b"source",weights:b"weights",storage:Storage::Embedded };
     assert_eq!(assemble_advice(build,&serde_json::to_vec(&ir)?,&serde_json::to_vec(&pack)?).err(),Some(LinkError::Interface));
@@ -80,7 +84,8 @@ fn command_encoder_has_its_own_layout_purpose_and_budget()->Result<(),Box<dyn st
             weights:Weights { storage:Storage::Embedded,digest:pin(weights) },
         };
         let ir=AdviceIr { schema:IrSchema::V1,owner:pin(b"owner"),partition:pin(b"partition"),
-            plane:Plane::InternalSystem,purpose,pack:pack.digest()?,review:Requirement::Required };
+            plane:Plane::InternalSystem,purpose,pack:pack.digest()?,review:Requirement::Required,
+            command_budget:Some(CommandEvidenceBudgetSpec { slots:2,max_millis:350 }) };
         let build=|| AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
             release:ir.digest().unwrap(),target:"fixture-target",implementation:source,
             weights,storage:Storage::Embedded };
@@ -88,6 +93,21 @@ fn command_encoder_has_its_own_layout_purpose_and_budget()->Result<(),Box<dyn st
         if accept {
             let checked=assemble_advice(build(),&i,&p)?;
             assert_eq!(checked.installed().kind,StrandKind::CommandEvidenceEncoding);
+            assert_eq!(checked.command_budget(),ir.command_budget);
+            // The release binds the concrete ceilings, not just the budget kind.
+            for bad in [None,Some(CommandEvidenceBudgetSpec { slots:0,max_millis:350 }),
+                Some(CommandEvidenceBudgetSpec { slots:257,max_millis:350 }),
+                Some(CommandEvidenceBudgetSpec { slots:2,max_millis:0 })] {
+                let changed=AdviceIr { command_budget:bad,..ir.clone() };
+                let bytes=serde_json::to_vec(&changed)?;
+                assert_eq!(assemble_advice(AdviceBuild { release:changed.digest()?,..build() },&bytes,&p).err(),
+                    Some(LinkError::Contract));
+            }
+            let changed=AdviceIr { command_budget:Some(CommandEvidenceBudgetSpec { slots:3,max_millis:350 }),..ir.clone() };
+            assert_eq!(assemble_advice(build(),&serde_json::to_vec(&changed)?,&p).err(),Some(LinkError::Contract));
+            let mut null=serde_json::to_value(&ir)?;
+            null["command_budget"]=serde_json::Value::Null;
+            assert_eq!(assemble_advice(build(),&serde_json::to_vec(&null)?,&p).err(),Some(LinkError::Contract));
             assert_eq!(checked.signal_profile().graph().strands[0].budget,
                 BudgetPolicy::Inherited(HostBudget { inherit:HostBudgetKind::CommandEvidenceEncodingV1 }));
             assert_eq!(assemble_advice(AdviceBuild { purpose:Purpose::EvidenceWork,..build() },&i,&p).err(),

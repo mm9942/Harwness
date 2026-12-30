@@ -211,9 +211,13 @@ impl<'a> HostedTurnOwner<'a> {
             || self.artifact()!=Some(product.owner()) {
             return Err(WorkRefusal::Stale);
         }
+        let spec=product.command_budget().ok_or(WorkRefusal::Denied)?;
+        let budget=harw_session_driver::bridge::CommandEvidenceBudget::new(
+            std::num::NonZeroUsize::new(usize::from(spec.slots)).ok_or(WorkRefusal::Denied)?,
+            Duration::from_millis(u64::from(spec.max_millis))).ok_or(WorkRefusal::Denied)?;
         let reservation=self.driver.reserve_command_evidence(self.session,self.handle,&self.work,
             product.owner().as_bytes(),product.release().as_bytes(),product.partition().as_bytes(),
-            binding.job_revision.get()).map_err(|why|match why {
+            binding.job_revision.get(),budget).map_err(|why|match why {
                 ReservationRefusal::Disabled=>WorkRefusal::Model(Error::Disabled),
                 ReservationRefusal::Busy=>WorkRefusal::Model(Error::Busy),
                 ReservationRefusal::Stale=>WorkRefusal::Stale,

@@ -49,11 +49,28 @@ pub enum PackSchema {
     #[serde(rename="harwness.advisory-pack/v1")]
     V1,
 }
+/// Reviewed maximum local CPU concurrency and elapsed wall budget.
+/// Concrete runtime configuration may narrow, not enlarge these values.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandEvidenceBudgetSpec {
+    pub slots:u16,
+    pub max_millis:u32,
+}
+impl CommandEvidenceBudgetSpec {
+    pub fn valid(self)->bool { (1..=256).contains(&self.slots) && self.max_millis!=0 }
+}
+fn present_command_budget<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<CommandEvidenceBudgetSpec>,D::Error> {
+    CommandEvidenceBudgetSpec::deserialize(d).map(Some)
+}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdviceIr {
     pub schema:IrSchema,pub owner:ArtifactDigest,pub partition:ArtifactDigest,
     pub plane:Plane,pub purpose:Purpose,pub pack:ArtifactDigest,pub review:Requirement,
+    /// Omitted for every original advisory ABI; their canonical bytes are unchanged.
+    #[serde(default,deserialize_with="present_command_budget",skip_serializing_if="Option::is_none")]
+    pub command_budget:Option<CommandEvidenceBudgetSpec>,
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +97,7 @@ impl<'a> CheckedAdvice<'a> {
     pub fn owner(&self)->ArtifactDigest { self.contract.owner }
     pub fn partition(&self)->ArtifactDigest { self.contract.partition }
     pub fn release(&self)->ArtifactDigest { self.release }
+    pub fn command_budget(&self)->Option<CommandEvidenceBudgetSpec> { self.contract.command_budget }
     pub fn pack(&self)->&AdvicePack { &self.pack }
     pub fn weights(&self)->&'a [u8] { self.weights }
     pub fn signal_profile(&self)->&BoundProfile { &self.signal_profile }
@@ -101,6 +119,10 @@ pub fn assemble_advice<'a>(build:AdviceBuild<'a>,ir:&[u8],manifest:&[u8])->Resul
         || build.purpose.plane()!=build.plane || contract.review==Requirement::Forbidden {
         return Err(LinkError::Contract);
     }
+    if match contract.purpose {
+        Purpose::CommandEvidenceEncoding => !contract.command_budget.is_some_and(|budget|budget.valid()),
+        _ => contract.command_budget.is_some(),
+    } { return Err(LinkError::Contract); }
     let pack:AdvicePack=decode(manifest).ok_or(LinkError::Manifest)?;
     if pack.digest()?!=contract.pack { return Err(LinkError::Manifest); }
     if pack.purpose!=build.purpose || pack.interface!=ArtifactDigest::of(build.purpose.interface()) {
