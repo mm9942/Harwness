@@ -256,11 +256,14 @@ impl PlanStore for ScopedPlanStore<'_> {
         if self.scope.is_none() {
             return self.inner.history(since);
         }
-        match self.current() {
-            Ok(_) => self.inner.history(since),
-            Err(PlanError::PlanNotFound) => Ok(Vec::new()),
-            Err(error) => Err(error),
-        }
+        self.history_guarded(since,&|_|true)
+    }
+
+    fn history_guarded(&self,since:Option<RevisionId>,admit:&dyn Fn(&Plan)->bool)
+        ->PlanResult<Vec<PlanEvent>> {
+        // Compose nested scopes at the actual owner's atomic selection.
+        // Never check current() before separately reading active history.
+        self.inner.history_guarded(since,&|plan|self.admits(plan)&&admit(plan))
     }
 
     fn admission_snapshot(
@@ -744,6 +747,9 @@ mod tests {
         )?;
         let after = scoped.current()?;
         assert!(after.revision > before.revision);
+        let restricted=ScopedPlanStore::new(&store,Some(tenant("tenant-a")));
+        assert!(matches!(restricted.history(None),
+            Err(PlanError::CatalogUnsupported {operation:"history_guarded"})));
         assert!(matches!(
             scoped.apply_batch_checked(
                 &after.id,
@@ -758,6 +764,31 @@ mod tests {
         ));
         assert_eq!(scoped.revision(), after.revision);
         Ok(())
+    }
+
+    #[test]
+    fn guarded_plan_history_follows_only_the_admitted_active_plan() -> TestResult {
+        fn exercise(store:&dyn PlanStore)->TestResult {
+            let a=ScopedPlanStore::new(store,Some(tenant("tenant-a")));
+            let b=ScopedPlanStore::new(store,Some(tenant("tenant-b")));
+            create(&a,"p-a")?;
+            add_node(&a,"t-a")?;
+            assert_eq!(a.history(None)?.len(),2);
+            create(&b,"p-b")?;
+            assert!(a.history(None)?.is_empty());
+            assert_eq!(b.history(None)?.len(),1);
+            // Even a nested unscoped wrapper cannot remove the first
+            // tenant restriction when the active plan switches.
+            let nested=ScopedPlanStore::new(&a,None);
+            assert!(nested.history_guarded(None,&|_|true)?.is_empty());
+            store.switch_plan(&PlanId::new("p-a"),ACTOR)?;
+            assert_eq!(nested.history_guarded(Some(RevisionId::new(2)),&|_|true)?.len(),1);
+            assert!(b.history(None)?.is_empty());
+            Ok(())
+        }
+        exercise(&InMemoryPlanStore::new())?;
+        let dir=tempfile::tempdir()?;
+        exercise(&FilePlanStore::new(dir.path())?)
     }
 
     #[test]

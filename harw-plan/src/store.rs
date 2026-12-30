@@ -298,6 +298,17 @@ pub trait PlanStore: Send + Sync {
     /// - [`PlanError::Io`] / [`PlanError::Serde`] bei Lesefehler.
     fn history(&self, since: Option<RevisionId>) -> PlanResult<Vec<PlanEvent>>;
 
+    /// Read history only if the caller's guard admits the same active
+    /// Plan under the same store lock as the event selection. Returning
+    /// an empty list for absence or denial avoids a scope oracle.
+    /// Foreign stores must implement the atomic contract; a current()
+    /// followed by history() is not a valid fallback. The guard must not
+    /// re-enter the store.
+    fn history_guarded(&self, _since: Option<RevisionId>, _admit: &dyn Fn(&Plan)->bool)
+        -> PlanResult<Vec<PlanEvent>> {
+        Err(PlanError::CatalogUnsupported { operation: "history_guarded" })
+    }
+
     /// Wendet mehrere Aktionen atomar an — alles oder nichts.
     ///
     /// # Description

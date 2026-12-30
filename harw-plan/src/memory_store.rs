@@ -416,10 +416,16 @@ impl PlanStore for InMemoryPlanStore {
     }
 
     fn history(&self, since: Option<RevisionId>) -> PlanResult<Vec<PlanEvent>> {
+        self.history_guarded(since,&|_|true)
+    }
+
+    fn history_guarded(&self,since:Option<RevisionId>,admit:&dyn Fn(&Plan)->bool)
+        ->PlanResult<Vec<PlanEvent>> {
         let inner = self.read()?;
         let Some(slot) = inner.active_slot() else {
             return Ok(Vec::new());
         };
+        if !admit(&slot.plan) { return Ok(Vec::new()); }
         let events = match since {
             None => slot.history.clone(),
             Some(rev) => slot

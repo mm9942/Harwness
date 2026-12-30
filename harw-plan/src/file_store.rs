@@ -1973,12 +1973,18 @@ impl PlanStore for FilePlanStore {
     }
 
     fn history(&self, since: Option<RevisionId>) -> PlanResult<Vec<PlanEvent>> {
+        self.history_guarded(since,&|_|true)
+    }
+
+    fn history_guarded(&self,since:Option<RevisionId>,admit:&dyn Fn(&Plan)->bool)
+        ->PlanResult<Vec<PlanEvent>> {
         let inner = self.read_inner()?;
 
         // Ohne aktiven Plan gibt es keine History.
         let Some(slot) = inner.active_slot() else {
             return Ok(Vec::new());
         };
+        if !admit(&slot.plan) { return Ok(Vec::new()); }
 
         Ok(slot
             .history
