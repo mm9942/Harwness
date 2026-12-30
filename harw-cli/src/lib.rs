@@ -194,6 +194,8 @@ pub use embedded_uia::{HomeChoice, run_with_embedded_uia};
 pub mod native_memory_context;
 #[cfg(feature = "native-advisory")]
 pub mod native_advisory;
+#[cfg(all(feature = "native-command-evidence", feature = "native-work-advice"))]
+pub mod native_command_evidence_entry;
 #[cfg(feature = "native-work-advice")]
 pub mod native_work_claim;
 #[cfg(feature = "native-work-advice")]

@@ -143,3 +143,34 @@ coverage in a running owner, actual product installation,
 real resource reservation and trained downstream evaluations remain open.
 Do not promote journal claims or learned embeddings to independent evidence,
 and do not silently reuse the V1 model grant.
+
+## Explicit product generation and entry
+
+The compiler's separate `harw agent prepare-command-evidence` command
+takes a trusted directory containing exact `agent.harwa`, `model-ir.json`,
+`model-pack.json`, reviewed `host.rs` and explicitly supplied `weights.bin`.
+The operator independently selects the release, execution partition,
+target triple, named home and Harw source checkout. Without `--output` the
+compiler performs preflight only. With it, it creates a **new** standalone
+native crate; it never replaces an existing output or calls Cargo.
+
+```sh
+harw agent prepare-command-evidence ./reviewed-product \
+  --release <reviewed-ir-digest> --partition <reviewed-partition> \
+  --target x86_64-unknown-linux-gnu --home-name encoder \
+  --harw-src /path/to/Harwness --output ./generated-encoder
+```
+
+The generated entry embeds the exact source, weights, typed signal graph
+and consumer artifact. It uses neither the WorkAdvice entry nor a
+generic UIA fallback. The statically checked `CommandEvidenceHost::run`
+signature requires a reviewed host to pass the real original driver,
+session, handle, job store and live claim on its isolated runtime.
+The concrete encoder factory is linked by the product entry, not by an
+arbitrary model-provided symbol. The entry verifies the named consumer,
+offline deployment, release, partition, graph and reviewed concrete budget
+before handing control to the host. A successful exit requires exactly one
+actual admitted, nonempty encoding; calling twice or skipping the callback
+cannot report success. No default host or weights are emitted. A generated
+crate still needs an actual reviewed host implementing the symbol, Cargo
+compilation and runtime acceptance.

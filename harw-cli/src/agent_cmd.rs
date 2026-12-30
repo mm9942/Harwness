@@ -74,6 +74,26 @@ pub fn run(g: &GlobalArgs, a: AgentAction) -> Result<(), String> {
                 report,
             )
         }
+        AgentAction::PrepareCommandEvidence { directory, release, partition, target, home_name, harw_src, output } => {
+            if directory.as_os_str().is_empty() || harw_src.as_os_str().is_empty()
+                || output.as_ref().is_some_and(|p|p.as_os_str().is_empty()) {
+                return Err("explizite nichtleere Produkt- und Quellpfade erforderlich".into());
+            }
+            let cwd=working_dir(g)?;
+            let root=cwd.join(directory);
+            let source=cwd.join(harw_src);
+            let output=output.map(|path|cwd.join(path));
+            let report=harw_agent_compiler::backend::native::prepare_command_evidence_product(
+                &root,&release,&partition,&target,&home_name,&source,output.as_deref(),
+            ).map_err(|error|error.to_string())?;
+            Printer::new(g.output()).value(
+                if output.is_some() {
+                    "Command-Evidence-Produkt geprüft und native Crate erzeugt. Kein Build, keine Aktivierung."
+                } else {
+                    "Command-Evidence-Produkt geprüft. Kein Build, keine Aktivierung."
+                },report,
+            )
+        }
         AgentAction::UiaNew => {
             Printer::new(g.output()).require_text("harw agent uia-new")?;
             crate::uia_bootstrap::run_new_uia_command(g.home.clone())?;
@@ -334,6 +354,7 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
         AgentAction::Tools { .. } => return Err("kein Compiler-Befehl".to_owned()),
         AgentAction::CheckRelations { .. }
         | AgentAction::CheckMemoryContext { .. }
+        | AgentAction::PrepareCommandEvidence { .. }
         | AgentAction::UiaNew
         | AgentAction::UiaExport(_)
         | AgentAction::UiaImport(_)

@@ -81,6 +81,26 @@ pub enum AgentAction {
         #[arg(long, value_name = "TRIPLE")]
         target: String,
     },
+    /// Prüft ein separates lokales Encoder-Produkt und generiert optional dessen native Crate.
+    PrepareCommandEvidence {
+        #[arg(value_name = "VERZEICHNIS", value_hint = ValueHint::DirPath)]
+        directory: PathBuf,
+        /// Separat freigegebener AdvisoryIR-Digest.
+        #[arg(long, value_parser = harw_agent_compiler::commands::parse_work_release)]
+        release: String,
+        /// Separat freigegebener Ausführungspartitions-Digest.
+        #[arg(long, value_parser = harw_agent_compiler::commands::parse_work_release)]
+        partition: String,
+        #[arg(long, value_name = "TRIPLE")]
+        target: String,
+        #[arg(long, value_name = "NAME")]
+        home_name: String,
+        #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+        harw_src: PathBuf,
+        /// Ohne Ausgabe nur prüfen. Neues Verzeichnis, kein Überschreiben.
+        #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+        output: Option<PathBuf>,
+    },
     /// Kompiliert einen Agenten nach `~/.harw/bin/<name>` (versioniert).
     Build {
         /// Definitionsname oder Pfad.
@@ -393,5 +413,36 @@ mod memory_context_args {
         let mut native = args.to_vec();
         native.push("--native");
         assert!(Probe::try_parse_from(native).is_err());
+    }
+}
+
+#[cfg(test)]
+mod command_evidence_cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cue {
+        #[command(subcommand)]
+        action:AgentAction,
+    }
+
+    #[test]
+    fn command_evidence_needs_independent_release_partition_and_explicit_source() {
+        let release="a".repeat(64);
+        let partition="b".repeat(64);
+        let parsed=Cue::try_parse_from(["harw","prepare-command-evidence","input",
+            "--release",&release,"--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","encoder","--harw-src","src"]).unwrap();
+        assert!(matches!(parsed.action,AgentAction::PrepareCommandEvidence { output:None,.. }));
+        assert!(Cue::try_parse_from(["harw","prepare-command-evidence","input",
+            "--release",&release,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","encoder","--harw-src","src"]).is_err());
+        assert!(Cue::try_parse_from(["harw","prepare-command-evidence","input",
+            "--release",&release,"--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","encoder"]).is_err());
+        assert!(Cue::try_parse_from(["harw","prepare-command-evidence","input",
+            "--release","missing","--partition",&partition,"--target","x86_64-unknown-linux-gnu",
+            "--home-name","encoder","--harw-src","src"]).is_err());
     }
 }

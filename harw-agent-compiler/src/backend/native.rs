@@ -17,6 +17,9 @@ use crate::error::CompileError;
 /// Crate-relative path of the embedded artifact.
 pub const NATIVE_ARTIFACT_FILE: &str = "agent.harwa";
 
+mod command_evidence;
+pub use command_evidence::prepare_command_evidence_product;
+
 /// What the generated crate links.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -394,7 +397,9 @@ fn native_crate_with_checks(
             runner_main_rs(spec, checks),
         ),
         NativeFlavor::Harw => (
-            harw_cargo_toml(spec, &package, checks, work.is_some()),
+            harw_cargo_toml(spec, &package, checks, if work.is_some() {
+                NativeProductKind::Work
+            } else { NativeProductKind::None }),
             harw_main_rs(spec, checks, work),
         ),
     };
@@ -499,13 +504,19 @@ fn runner_main_rs(spec: &NativeSpec, checks: IrChecks) -> String {
     )
 }
 
-fn harw_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks, work: bool) -> String {
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum NativeProductKind { None, Work, CommandEvidence }
+
+fn harw_cargo_toml(spec: &NativeSpec, package: &str, checks: IrChecks, product: NativeProductKind) -> String {
+    let work=product!=NativeProductKind::None;
     let dsl_dependency = dsl_dependency(spec, checks);
     let cli_path = toml_path(&spec.harw_src.join("harw-cli"));
     let artifact_path = toml_path(&spec.harw_src.join("harw-agent-artifact"));
     let macros_path = toml_path(&spec.harw_src.join("harw-macros"));
     let msrv = native_transport_msrv(spec);
-    let transport_feature = if work {
+    let transport_feature = if product==NativeProductKind::CommandEvidence {
+        ", features = [\"native-work-advice\", \"native-command-evidence\"]".to_owned()
+    } else if work {
         ", features = [\"native-work-advice\"]".to_owned()
     } else {
         spec.transport.and_then(TransportProfile::cargo_feature)
