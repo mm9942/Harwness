@@ -730,3 +730,20 @@ never waits for the operator and never starts a model. Refusal is
 nonfatal/terminal for this claim; ordinary WorkDriver continues. The
 waiting nomination lives only in the claim Gate, no durable grant.
 The later safe-boundary pump is still required to poll/encode or retire.
+
+### Direct attempt command policy pump
+
+A mounted linked product alone is inert for automatic review. A trusted
+same-process bounded typed consumer must be configured. At a continuing
+round's committed checkpoint the original ticket is polled without waiting;
+the approved path requires an available downstream channel permit before
+any native call. A single tracked blocking task performs the existing
+bounded source/encoding/readback; immutable numeric advisory plus exact
+review descriptor is delivered only while the attempt/target remains live.
+Normal completion stops and joins the task before the ordinary ledger result;
+the stop fence also prevents later publication. No new tool/wire, default
+consumer, domain action, prompt injection, training or persistent evidence.
+The receiver must independently check whether its historical revision is
+still relevant. A receiver disappearing during computation can lose an
+advisory; it never creates another attempt. The Rust fixture is pending
+execution; Python tests cover only the verification runner contract.

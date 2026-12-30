@@ -2,7 +2,7 @@
 //! output, source text, model choice or additional work authority enters
 //! this latch. The actual journal append and original Gate must admit the
 //! event first. This only retains one optional human review request.
-use crate::native_advisory::job_owned_command::CommandPolicyNomination;
+use crate::native_advisory::job_owned_command::{ApprovedCommandPolicy,CommandPolicyNomination};
 use harw_plan_bridge::verify_exec::{NativeCommandObservation,NativeExpectation};
 use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal;
 use harw_types::ContentDigest;
@@ -47,8 +47,20 @@ pub(super) enum Cycle{
     Preparing(Trigger),
     Waiting{trigger:Trigger,nomination:CommandPolicyNomination},
     Retired{trigger:Trigger,refusal:JobOwnedPolicyRefusal},
+    Running(Trigger),
+    Closed,
 }
 impl Cycle{
+    pub(super) fn close(&mut self){*self=Self::Closed;}
+    pub(super) fn take_approved(&mut self)->Option<(Trigger,ApprovedCommandPolicy)>{
+        let Self::Waiting{trigger,nomination}=self else{return None;};
+        let trigger=*trigger;
+        match nomination.try_take(){
+            Ok(None)=>None,
+            Ok(Some(approved))=>{*self=Self::Running(trigger);Some((trigger,approved))},
+            Err(refusal)=>{*self=Self::Retired{trigger,refusal};None},
+        }
+    }
     pub(super) fn idle(&self)->bool{matches!(self,Self::Idle)}
     pub(super) fn begin(&mut self,trigger:Trigger)->bool{
         if !self.idle(){return false;}
@@ -66,9 +78,96 @@ impl Cycle{
     }
 }
 
+use std::sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}};
+#[derive(Default)]
+pub(super) struct Lifetime {
+    stopped:AtomicBool,
+    publish:Mutex<()>,
+}
+impl Lifetime {
+    fn stop(&self){
+        let _guard=self.publish.lock().unwrap_or_else(|poison|poison.into_inner());
+        self.stopped.store(true,Ordering::Release);
+    }
+    pub(super) fn abort_probe(self:&Arc<Self>)->Arc<dyn Fn()->bool+Send+Sync>{
+        let lifetime=self.clone();
+        Arc::new(move||lifetime.stopped.load(Ordering::Acquire))
+    }
+    pub(super) fn publish_if_live(&self,live:impl FnOnce()->bool,send:impl FnOnce())->bool{
+        let Ok(_guard)=self.publish.lock() else{return false;};
+        if self.stopped.load(Ordering::Acquire) || !live(){return false;}
+        send();
+        true
+    }
+}
+/// One owned blocking task per verifier/attempt; never awaited during a
+/// work round. Normal teardown signals stop and joins before ledger finish.
+/// Drop also cancels if the enclosing future is unexpectedly dropped.
+#[derive(Default)]
+pub(super) struct Pump{
+    lifetime:Arc<Lifetime>,
+    task:Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+impl Pump{
+    pub(super) fn busy_or_stopped(&self)->bool{
+        self.lifetime.stopped.load(Ordering::Acquire)
+            || self.task.lock().map_or(true,|task|task.is_some())
+    }
+    pub(super) fn start(&self,run:impl FnOnce(Arc<Lifetime>)+Send+'static){
+        let Ok(mut task)=self.task.lock() else{return;};
+        if task.is_some() || self.lifetime.stopped.load(Ordering::Acquire){return;}
+        let lifetime=self.lifetime.clone();
+        *task=Some(tokio::task::spawn_blocking(move||{
+            if !lifetime.stopped.load(Ordering::Acquire){run(lifetime);}
+        }));
+    }
+    pub(super) fn stop(&self){self.lifetime.stop();}
+    pub(super) async fn join(&self){
+        let task=self.task.lock().unwrap_or_else(|poison|poison.into_inner()).take();
+        if let Some(task)=task{let _=task.await;}
+    }
+}
+impl Drop for Pump{fn drop(&mut self){self.stop();}}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[tokio::test]
+    async fn terminal_cycle_ignores_later_triggers(){
+        let trigger=Trigger{event:ContentDigest::of(b"fixture"),reason:Reason::Both,round:2};
+        let mut cycle=Cycle::default();
+        assert!(cycle.begin(trigger));
+        cycle.close();
+        cycle.finish_prepare(trigger,Err(JobOwnedPolicyRefusal::Revoked));
+        assert!(matches!(cycle,Cycle::Closed));
+        assert!(!cycle.begin(trigger));
+        assert!(cycle.take_approved().is_none());
+        let lifetime=Arc::new(Lifetime::default());
+        let mut count=0;
+        lifetime.publish_if_live(||true,||count+=1);
+        assert_eq!(count,1);
+        lifetime.stop();
+        assert!(lifetime.abort_probe()());
+        lifetime.publish_if_live(||true,||count+=1);
+        assert_eq!(count,1);
+        let pump=Pump::default();
+        let (entered_tx,entered_rx)=tokio::sync::oneshot::channel();
+        let exited=Arc::new(AtomicBool::new(false));
+        let check=exited.clone();
+        pump.start(move|lifetime|{
+            let _=entered_tx.send(());
+            let abort=lifetime.abort_probe();
+            while !abort(){std::thread::sleep(std::time::Duration::from_millis(1));}
+            check.store(true,Ordering::Release);
+        });
+        entered_rx.await.unwrap();
+        assert!(pump.busy_or_stopped());
+        pump.start(|_|panic!("second blocking task must not start"));
+        pump.stop();
+        pump.join().await;
+        assert!(exited.load(Ordering::Acquire));
+        assert!(pump.busy_or_stopped());
+    }
     #[test]
     fn committed_anomalies_arm_only_once(){
         let event=ContentDigest::of(b"committed journal fixture");

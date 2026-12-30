@@ -252,6 +252,8 @@ impl Gate {
         Verifier {
             gate: Arc::clone(self),
             inner,
+            #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+            pump:job_policy_cycle::Pump::default(),
         }
     }
 }
@@ -309,6 +311,19 @@ impl ToolCallMeter for Meter {
 pub(super) struct Verifier<'a> {
     gate: Arc<Gate>,
     inner: &'a dyn VerificationRunner,
+    #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+    pump:job_policy_cycle::Pump,
+}
+
+impl Verifier<'_>{
+    pub(super) async fn finish_policy(&self){
+        #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+        {
+            self.pump.stop();
+            if let Ok(mut cycle)=self.gate.job_policy_cycle.lock(){cycle.close();}
+            self.pump.join().await;
+        }
+    }
 }
 
 use harw_ops::work_driver::observations::{Source, claimed_history, effective_driver};
@@ -411,6 +426,7 @@ impl Gate {
     pub(super) fn encode_job_owned_command(
         &self,approved:&mut crate::native_advisory::job_owned_command::ApprovedCommandPolicy,
         max_millis:u32,
+        stopped:Arc<dyn Fn()->bool+Send+Sync>,
     )->Result<crate::native_advisory::job_owned_command::CommandPolicyEncoding,
         crate::native_advisory::job_owned_command::CommandPolicyError>{
         use harw_session_store::job_store::job_owned_policy::JobOwnedPolicyRefusal as E;
@@ -419,7 +435,7 @@ impl Gate {
         let cancellation=parent.control.cancellation();
         let mount_abort=mount.abort_probe();
         let abort:Arc<dyn Fn()->bool+Send+Sync>=Arc::new(move||
-            *cancellation.borrow() || cancellation.has_changed().is_err() || mount_abort());
+            *cancellation.borrow() || cancellation.has_changed().is_err() || mount_abort() || stopped());
         self.visit_job_policy_mount(|owner,issued,sandbox,verifier,live|{
             if !live() || abort(){return Err(E::Revoked.into());}
             let mounted=owner.command_product().ok_or(E::Revoked)?;
@@ -626,6 +642,44 @@ impl Gate {
 }
 
 impl VerificationRunner for Verifier<'_> {
+    fn optional_policy_checkpoint(&self){
+        #[cfg(all(target_os="linux",feature="native-command-evidence"))]
+        {
+            if self.pump.busy_or_stopped(){return;}
+            let Some(mount)=self.gate.job_policy_review.as_ref() else{return;};
+            // Ticket polling itself is nonblocking. Nothing starts if the
+            // typed downstream consumer has no slot. No waiting or retries
+            // after consuming an approval.
+            let Some((trigger,mut approved))=self.gate.job_policy_cycle.lock().ok()
+                .and_then(|mut cycle|cycle.take_approved()) else{return;};
+            let Some(delivery)=mount.reserve_command_delivery() else{return;};
+            let gate=Arc::clone(&self.gate);
+            self.pump.start(move|lifetime|{
+                let stopped=lifetime.abort_probe();
+                let max_millis=approved.max_millis();
+                let Ok(encoding)=gate.encode_job_owned_command(&mut approved,max_millis,stopped) else{return;};
+                let selected=&encoding.readback().review().source;
+                // The native source owner already performed the bounded
+                // same-reservation readback. Refuse a subsequently changed
+                // target, even if the historical advisory was valid before.
+                let current=gate.observation_source().ok().and_then(|source|source.job_owned_policy_target());
+                if !current.is_some_and(|target|target.commitment()==selected.target_commitment
+                    && target.goal_revision()==selected.goal_revision && target.plan_revision()==selected.plan_revision){
+                    return;
+                }
+                let Some(parent)=gate.goals.parent.as_ref() else{return;};
+                if gate.current().is_err(){return;}
+                let cancellation=parent.control.cancellation();
+                let Some(mount)=gate.job_policy_review.as_ref() else{return;};
+                let mount_abort=mount.abort_probe();
+                if lifetime.publish_if_live(|| !*cancellation.borrow() && cancellation.has_changed().is_ok()
+                    && !mount_abort(),||{let _=delivery.send(encoding.into_signal());}){
+                    tracing::debug!(event=%trigger.event,round=trigger.round,"optional command advisory queued");
+                }
+            });
+        }
+    }
+
     fn verify<'a>(&'a self, steps: &'a [VerificationStep]) -> BoxFuture<'a, VerificationReport> {
         self.verify_obligations(steps, None, 0)
     }

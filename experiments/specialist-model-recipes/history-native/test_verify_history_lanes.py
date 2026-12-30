@@ -94,6 +94,14 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_job_policy_pump_closes_on_terminal(self):
+        self.assertEqual(command_for("job-policy-command-pump", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-cli", "--lib",
+            "--features", "native-command-evidence",
+            "job_worker::work_driver_job::revision::job_policy_cycle::tests::terminal_cycle_ignores_later_triggers",
+            "--", "--exact",
+        ])
+
     def test_exact_feature_and_lib_target(self):
         self.assertEqual(command_for("job-owner", False), [
             "cargo", "test", "--locked", "-p", "harw-cli", "--lib",

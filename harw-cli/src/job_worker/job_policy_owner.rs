@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock, Weak, atomic::{AtomicBool, Ordering}};
 use tokio::sync::watch;
 #[cfg(feature="native-command-evidence")]
 use crate::native_advisory::{
-    LinkedAdvice,job_owned_command::{CommandPolicyLimits,CommandPolicyPool,SelectedCommandProduct}};
+    LinkedAdvice,job_owned_command::{CommandPolicyLimits,CommandPolicyPool,CommandPolicySignal,SelectedCommandProduct}};
 #[cfg(feature="native-command-evidence")]
 use harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCpu;
 
@@ -33,6 +33,8 @@ pub struct JobPolicyReviewBootstrap {
     capacity: usize,
     #[cfg(feature="native-command-evidence")]
     command_product:Option<(Arc<LinkedAdvice<CommandEvidenceCpu>>,CommandPolicyLimits)>,
+    #[cfg(feature="native-command-evidence")]
+    command_consumer:Option<tokio::sync::mpsc::Sender<CommandPolicySignal>>,
     attach: Box<dyn FnOnce(JobPolicyReviews) -> Result<(), String> + Send>,
 }
 impl JobPolicyReviewBootstrap {
@@ -43,6 +45,8 @@ impl JobPolicyReviewBootstrap {
         Self { host: Arc::downgrade(host), entry, capacity, attach: Box::new(attach),
             #[cfg(feature="native-command-evidence")]
             command_product:None,
+            #[cfg(feature="native-command-evidence")]
+            command_consumer:None,
         }
     }
 
@@ -59,6 +63,20 @@ impl JobPolicyReviewBootstrap {
         self.command_product=Some((product,limits));
         Ok(self)
     }
+
+    /// Trusted same-process topology only. A product without an explicitly
+    /// wired bounded receiver cannot nominate or spend for an automatic
+    /// encoding. Do not mount a shared/public transport here.
+    #[cfg(feature="native-command-evidence")]
+    pub fn with_command_consumer(mut self,consumer:tokio::sync::mpsc::Sender<CommandPolicySignal>)
+        ->Result<Self,String>{
+        if self.command_product.is_none() || self.command_consumer.is_some()
+            || consumer.is_closed() || consumer.max_capacity()>32 {
+            return Err(CHANGED.into());
+        }
+        self.command_consumer=Some(consumer);
+        Ok(self)
+    }
 }
 
 /// One physical owner retains the exact linked product and its pool for
@@ -67,6 +85,7 @@ impl JobPolicyReviewBootstrap {
 pub(crate) struct MountedCommandPolicy{
     pub(crate) pool:Arc<CommandPolicyPool>,
     pub(crate) limits:CommandPolicyLimits,
+    pub(crate) consumer:Option<tokio::sync::mpsc::Sender<CommandPolicySignal>>,
 }
 
 /// A weak, scope-bound local operator inbox. It cannot publish a request,
@@ -132,7 +151,7 @@ pub(crate) fn bind(
     #[cfg(feature="native-command-evidence")]
     let command_product=bootstrap.command_product.map(|(product,limits)|
         CommandPolicyPool::new(&product).filter(|_|limits.valid())
-            .map(|pool|MountedCommandPolicy{pool,limits}).ok_or(CHANGED)).transpose()?;
+            .map(|pool|MountedCommandPolicy{pool,limits,consumer:bootstrap.command_consumer}).ok_or(CHANGED)).transpose()?;
     let owner = Arc::new(Review {
         host: bootstrap.host, store, broker, home: home.to_owned(), profile, jobs, workspace_root,
         tenant: spec.workspace().tenant().clone(), workspace: spec.workspace().workspace().clone(),
@@ -158,13 +177,23 @@ impl ReviewClaim {
     #[cfg(feature="native-command-evidence")]
     pub(super) fn command_available(&self)->bool{
         self.owner.upgrade().is_some_and(|owner|
-            owner.live_without_io() && owner.command_product().is_some())
+            owner.live_without_io() && owner.command_product().and_then(|mounted|mounted.consumer.as_ref())
+                .is_some_and(|consumer|!consumer.is_closed() && consumer.capacity()>0))
+    }
+
+    #[cfg(feature="native-command-evidence")]
+    pub(super) fn reserve_command_delivery(&self)->Option<tokio::sync::mpsc::OwnedPermit<CommandPolicySignal>>{
+        let owner=self.owner.upgrade()?;
+        if !owner.live_without_io(){return None;}
+        owner.command_product()?.consumer.as_ref()?.clone().try_reserve_owned().ok()
     }
 
     #[cfg(feature="native-command-evidence")]
     pub(super) fn abort_probe(&self)->Arc<dyn Fn()->bool+Send+Sync>{
         let owner=self.owner.clone();
-        Arc::new(move||owner.upgrade().is_none_or(|owner|!owner.live_without_io()))
+        Arc::new(move||owner.upgrade().is_none_or(|owner|!owner.live_without_io()
+            || owner.command_product().and_then(|mounted|mounted.consumer.as_ref())
+                .is_none_or(|consumer|consumer.is_closed())))
     }
 
     pub(super) fn visit<T>(

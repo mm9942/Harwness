@@ -160,6 +160,23 @@ pub(crate) struct ApprovedCommandPolicy{
     approval:ApprovedJobOwnedPolicy,
 }
 
+impl ApprovedCommandPolicy {
+    pub(crate) fn max_millis(&self)->u32 { self.policy.max_millis_each }
+}
+
+/// Immutable revision-bound advisory for one trusted local host consumer.
+/// No raw command, log, source text, grant, or domain result is included.
+/// This is historical information, not an authorization to act on a later
+/// revision. The receiving subsystem must revalidate its own current scope.
+pub struct CommandPolicySignal {
+    review:harw_types::job_owned_review::JobOwnedReview,
+    output:harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings,
+}
+impl CommandPolicySignal {
+    pub fn review(&self)->&harw_types::job_owned_review::JobOwnedReview { &self.review }
+    pub fn output(&self)->&harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings { &self.output }
+}
+
 /// A distinct explicitly mounted local resource pool for this exact linked
 /// command-evidence product, not the hosted turn pool. Installation checks
 /// only the compiler contract and allocates permits, never constructs an
@@ -196,6 +213,9 @@ pub(crate) struct CommandPolicyEncoding{
 }
 #[allow(dead_code)]
 impl CommandPolicyEncoding{
+    pub(crate) fn into_signal(self)->CommandPolicySignal{
+        CommandPolicySignal{review:self.readback.review().clone(),output:self.output}
+    }
     pub(crate) fn output(&self)->&harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings{&self.output}
     pub(crate) fn readback(&self)->&harw_ops::work_driver::observations::RecheckedStoreBoundCommandReview{&self.readback}
 }
@@ -357,6 +377,14 @@ pub(super) mod tests{
         let installed=mounted.command_product().ok_or("mounted product")?;
         assert!(Arc::ptr_eq(installed.pool.product(),product));
         assert_eq!(installed.pool.slots.available_permits(),2);
+        assert!(installed.consumer.is_none());
+        let (sender,receiver)=tokio::sync::mpsc::channel(1);
+        assert!(bootstrap().with_command_consumer(sender.clone()).is_err());
+        assert!(bootstrap().with_command_product(product.clone(),limits)?
+            .with_command_consumer(sender.clone())?.with_command_consumer(sender.clone()).is_err());
+        drop(receiver);
+        assert!(bootstrap().with_command_product(product.clone(),limits)?
+            .with_command_consumer(sender).is_err());
         assert!(bootstrap().with_command_product(product.clone(),limits)?
             .with_command_product(product.clone(),limits).is_err());
         assert!(bootstrap().with_command_product(product.clone(),

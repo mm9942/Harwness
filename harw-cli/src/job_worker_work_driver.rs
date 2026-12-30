@@ -842,6 +842,10 @@ pub(super) trait VerificationRunner: Send + Sync {
     /// Genau ein Lauf über `steps`.
     fn verify<'a>(&'a self, steps: &'a [VerificationStep]) -> BoxFuture<'a, VerificationReport>;
 
+    // Optional nonblocking, post-commit control step. No synthetic verifier
+    // starts any model simply by implementing the ordinary verification port.
+    fn optional_policy_checkpoint(&self) {}
+
     // A runner that cannot fence individual observations is not an
     // implementation of the live job route.
     fn verify_observed<'a>(&'a self, _steps: &'a [VerificationStep],
@@ -1318,7 +1322,7 @@ async fn run_target_rounds(
         }
         rounds = rounds.saturating_add(1);
         match end {
-            RoundEnd::Next | RoundEnd::Repeat => {}
+            RoundEnd::Next | RoundEnd::Repeat => ports.verifier.optional_policy_checkpoint(),
             RoundEnd::Finish(outcome) => return RoundsEnd::Finished(outcome),
         }
     }
@@ -3205,6 +3209,7 @@ pub(super) async fn execute_work_driver_claim(
             reason: "work-driver stopped without an outcome".to_owned(),
         },
     };
+    guarded_verifier.finish_policy().await;
     // Nicht festschreibbare Usage macht auch einen Erfolg zum Fehlschlag.
     let outcome = if matches!(outcome, JobOutcome::Succeeded { .. })
         && let Err(reason) = gate.validate().await
