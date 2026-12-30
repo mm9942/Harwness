@@ -122,14 +122,15 @@ impl ApprovedWork {
             return None;
         }
         self.latest()?;
-        let row = self.jobs.continued_driver_row(&self.admitted.job.id, pin, expected)?;
+        let (row, first_observation_revision) = self.jobs
+            .continued_driver_row_and_first_revision(&self.admitted.job.id, pin, expected)?;
         let lease = claim.token.endpoint_commitment();
         if !first_claim(&self.admitted, first, claim, Timestamp::now())
             || !row.admits_endpoint_attempt(1, 1, lease, Timestamp::now())
             || !row.lease.as_ref()?.matches_token(&claim.token)
             || !expected.iter().enumerate().all(|(index, item)|
                 item.epoch == 1 && item.attempt == 1 && item.lease == lease
-                    && u64::try_from(index).ok().and_then(|i| i.checked_add(2)) == Some(item.revision))
+                    && u64::try_from(index).ok().and_then(|i| i.checked_add(first_observation_revision)) == Some(item.revision))
         {
             return None;
         }
@@ -305,6 +306,15 @@ mod tests {
 
     #[test]
     fn continuation_requires_a_live_first_pin_and_the_complete_original_journal() -> TestResult {
+        continuation_fixture(false)
+    }
+
+    #[test]
+    fn prepared_startup_keeps_real_goal_plan_history_contiguous() -> TestResult {
+        continuation_fixture(true)
+    }
+
+    fn continuation_fixture(prepared_startup: bool) -> TestResult {
         let home = tempfile::tempdir().map_err(ctx("home"))?;
         let jobs = Arc::new(JobStore::new(home.path()));
         let mut config=harw_plan::PlanToolConfig::enabled_defaults();config.persist=true;
@@ -408,6 +418,24 @@ mod tests {
             assert_eq!(original.local_plan_history(&foreign,&first,pl,||panic!("foreign proof read")).err(),Some(PlanHistoryRefusal::Denied));
         }
 
+        if prepared_startup {
+            let prepared = issued.prepare_worker_start(&jobs).ok_or(TestError::Missing("prepared"))?;
+            let (held, _) = jobs.hold_prepared_worker_start(prepared, request.lease_ttl)
+                .map_err(ctx("startup"))?;
+            held.still_live().map_err(ctx("lease"))?;
+            drop(held);
+            let startup = jobs.get(&admitted.job.id).map_err(ctx("startup row"))?;
+            assert_eq!(startup.revision, 2);
+            assert!(jobs.driver_observations(&startup).map_err(ctx("no startup journal"))?.is_empty());
+            assert!(original.claimed(&issued).is_none());
+            #[cfg(unix)]
+            {
+                use harw_plan::goal_history_density::{GoalHistoryLimits,GoalHistoryRefusal};
+                assert_eq!(original.local_goal_history(&issued,&startup,
+                    GoalHistoryLimits {max_events:32,max_entries:128,max_bytes:2*1024*1024},||true).err(),
+                    Some(GoalHistoryRefusal::Stale));
+            }
+        }
         assert!(original.continued(&issued, &[]).is_none());
         let mut prior = Vec::new();
         for payload in [b"one", b"two"] {
@@ -418,6 +446,7 @@ mod tests {
             assert!(unpinned.pin_first_claim(&issued).is_none());
             assert!(unpinned.continued(&issued, &entries).is_none());
             assert!(original.continued(&issued, &prior).is_none());
+            assert_eq!(entries[0].revision, if prepared_startup { 3 } else { 2 });
             assert_eq!(original.continued(&issued, &entries), Some(row.clone()));
             #[cfg(unix)]
             {

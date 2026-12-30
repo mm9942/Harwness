@@ -59,6 +59,21 @@ LANES = {
         "job_store::tests::checked_direct_driver_admission_refuses_without_publishing_or_reusing_metadata",
         "harw-session-store/src/job_store.rs",
     ),
+    "issued-startup-publisher": (
+        "harw-session-store", None,
+        "job_store::tests::issued_worker_start_preserves_only_the_exact_published_first_renewal",
+        "harw-session-store/src/job_store.rs",
+    ),
+    "prepared-startup-runner": (
+        "harw-core", None,
+        "durable_job_runner::tests::prepared_worker_runner_start_uses_the_actual_store_publisher",
+        "harw-core/src/durable_job_runner.rs",
+    ),
+    "prepared-startup-goal-plan": (
+        "harw-ops", None,
+        "work_driver::approved_work::tests::prepared_startup_keeps_real_goal_plan_history_contiguous",
+        "harw-ops/src/work_driver/approved_work.rs",
+    ),
     "checked-publication-stage": (
         "harw-job-store", None,
         "tests::checked_creation_reports_refusal_visible_unsynced_and_durable_result_loss",

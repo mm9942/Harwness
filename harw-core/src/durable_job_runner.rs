@@ -76,6 +76,7 @@ use harw_job_core::{
 use harw_session_store::{
     ClaimRequest, CompleteRequest, JobStore, RenewalRequest, SessionStoreError,
 };
+use harw_session_store::job_store::PreparedWorkerStart;
 use harw_types::WorkId;
 use jiff::{SignedDuration, Timestamp};
 use std::fmt;
@@ -461,6 +462,26 @@ impl DurableJobRunner {
             })
         })
         .await??;
+        self.drive_claim(claim, lease_ttl, operation).await
+    }
+
+    /// The ordinary profile worker has already obtained an issued claim and
+    /// activated its physical reservation. Carry its one-shot handoff into
+    /// the actual blocking startup lease hold. No generic token-based runner
+    /// or heartbeat can publish this optional continuity transition.
+    pub async fn run_prepared_worker_start<F, Fut>(
+        &self, prepared: PreparedWorkerStart, lease_ttl: SignedDuration, operation: F,
+    ) -> Result<JobCompletion, DurableJobRunnerError>
+    where
+        F: FnOnce(JobClaim, CancelToken) -> (Arc<dyn ExecutionControl>, Fut),
+        Fut: Future<Output = JobOutcome> + Send,
+    {
+        let store = Arc::clone(&self.store);
+        let claim = blocking("validate prepared worker start", move || {
+            let (held, claim) = store.hold_prepared_worker_start(prepared, lease_ttl)?;
+            held.still_live()?;
+            Ok::<_, SessionStoreError>(claim)
+        }).await??;
         self.drive_claim(claim, lease_ttl, operation).await
     }
 
@@ -1102,6 +1123,46 @@ mod tests {
             lease_ttl: SignedDuration::from_secs(60),
             now,
         }
+    }
+
+    #[tokio::test]
+    async fn prepared_worker_runner_start_uses_the_actual_store_publisher() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("temp"))?;
+        let store = Arc::new(JobStore::new(temp.path()));
+        let mut row = record("prepared-runner")?;
+        row.job.kind = JobKind::Custom("work_driver".into());
+        store.admit(&row).map_err(ctx("admit"))?;
+        let watch = store.watch_driver_start(&row).ok_or(TestError::Missing("watch"))?;
+        let request = request(Timestamp::now());
+        let issued = store.claim_worker_exact_issued(&row, &request, || true).map_err(ctx("claim"))?;
+        let (_, pin) = watch.observed(&store, &issued).ok_or(TestError::Missing("pin"))?;
+        let pin = Arc::clone(pin);
+        let prepared = issued.prepare_worker_start(&store).ok_or(TestError::Missing("prepared"))?;
+        let runner = DurableJobRunner::new(Arc::clone(&store), Arc::new(JobExecutionRegistry::new()));
+        let observed = Arc::clone(&store);
+        let completion = runner.run_prepared_worker_start(prepared, request.lease_ttl, move |claim, _| {
+            (FakeControl::new(), async move {
+                let read = tokio::task::spawn_blocking(move || -> Result<(), SessionStoreError> {
+                    let startup = observed.get(&claim.job.id)?;
+                    assert_eq!(startup.revision, 2);
+                    assert!(observed.driver_observations(&startup)?.is_empty());
+                    observed.append_driver_observation(&claim.token, b"real callback observation", |_| Ok(()))?;
+                    let after = observed.get(&claim.job.id)?;
+                    let history = observed.driver_observations(&after)?;
+                    assert_eq!(history.len(), 1);
+                    assert_eq!(observed.continued_driver_row_and_first_revision(&claim.job.id, &pin, &history), Some((after, 3)));
+                    Ok(())
+                }).await;
+                if matches!(read, Ok(Ok(()))) {
+                    JobOutcome::Succeeded { result: serde_json::json!({"fixture":true}) }
+                } else {
+                    JobOutcome::Failed { reason: "startup fixture failed".into() }
+                }
+            })
+        }).await.map_err(ctx("drive"))?;
+        assert!(matches!(completion.outcome, JobOutcome::Succeeded { .. }));
+        assert_eq!(store.get(&row.job.id).map_err(ctx("terminal"))?.completion, Some(completion));
+        Ok(())
     }
 
     #[test]

@@ -187,6 +187,25 @@ pub struct CompleteRequest {
 pub struct IssuedWorkerClaim {
     store:std::sync::Weak<JobStore>,
     claim:JobClaim,
+    startup_taken: std::sync::atomic::AtomicBool,
+    startup_live: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for IssuedWorkerClaim {
+    fn drop(&mut self) {
+        self.startup_live.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Single-use local handoff for the actual runner's initial lease hold.
+/// Only a genuine issued receipt can produce it, without transferring
+/// ownership of the original receipt. No clone, serialization or raw-token
+/// constructor. A prepared handoff is neither a renewed lease nor authority.
+#[must_use]
+pub struct PreparedWorkerStart {
+    store: std::sync::Weak<JobStore>,
+    original: JobClaim,
+    live: std::sync::Weak<std::sync::atomic::AtomicBool>,
 }
 
 impl IssuedWorkerClaim {
@@ -198,6 +217,18 @@ impl IssuedWorkerClaim {
         self.store.upgrade()
             .filter(|owner|std::ptr::eq(owner.as_ref(),store))
             .map(|_|&self.claim)
+    }
+
+    /// Prepare at most one runner startup on this exact store. The actual
+    /// scheduler must keep its physical reservation and all policy gates
+    /// independently; this only carries original publication provenance.
+    #[must_use]
+    pub fn prepare_worker_start(&self, store: &JobStore) -> Option<PreparedWorkerStart> {
+        self.claim_for(store)?;
+        self.startup_taken.compare_exchange(false, true,
+            std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).ok()?;
+        Some(PreparedWorkerStart { store: self.store.clone(), original: self.claim.clone(),
+            live: Arc::downgrade(&self.startup_live) })
     }
 }
 
@@ -849,7 +880,9 @@ impl JobStore {
         still_current:impl FnOnce()->bool,
     )->SessionStoreResult<IssuedWorkerClaim> {
         let claim=self.claim_worker_exact(expected,request,still_current)?;
-        Ok(IssuedWorkerClaim {store:Arc::downgrade(self),claim})
+        Ok(IssuedWorkerClaim {store:Arc::downgrade(self),claim,
+            startup_taken: std::sync::atomic::AtomicBool::new(false),
+            startup_live: Arc::new(std::sync::atomic::AtomicBool::new(true))})
     }
 
     /// Read the original immutable observation from this ledger after a
@@ -1054,10 +1087,49 @@ impl JobStore {
     /// then), [`SessionStoreError::JobLockContended`] once the retries are
     /// used up, or a read/write error. The lock is released on every error.
     pub fn hold_live_lease(&self, token: &LeaseToken) -> SessionStoreResult<JobLeaseGuard> {
+        self.hold_live_lease_inner(token, None).map(|(guard, _)| guard)
+    }
+
+    /// Consume the issued worker handoff in the same initial fenced lease
+    /// hold the runner already requires. The exact publication and readback
+    /// can credit one startup transition to a pre-existing observer, but
+    /// never create it or add a journal entry. Ordinary holds do not do so.
+    ///
+    /// # Errors
+    /// Foreign original store, wrong TTL, or any error of hold_live_lease.
+    pub fn hold_prepared_worker_start(
+        &self, prepared: PreparedWorkerStart, lease_ttl: SignedDuration,
+    ) -> SessionStoreResult<(JobLeaseGuard, JobClaim)> {
+        let original = prepared.original;
+        let token = &original.token;
+        if prepared.store.upgrade().is_none_or(|owner| !std::ptr::eq(owner.as_ref(), self))
+            || original.lease.ttl != lease_ttl
+        {
+            return Err(SessionStoreError::LeaseTokenMismatch { work_id: token.work_id.clone() });
+        }
+        let live = prepared.live.upgrade().filter(|live|
+            live.load(std::sync::atomic::Ordering::Acquire))
+            .ok_or_else(|| SessionStoreError::JobClaimChanged { work_id: token.work_id.clone() })?;
+        let (held, row) = self.hold_live_lease_inner(token, Some((&original, live.as_ref())))?;
+        let lease = row.lease.ok_or_else(|| SessionStoreError::LeaseTokenMismatch {
+            work_id: token.work_id.clone(),
+        })?;
+        if lease.ttl != lease_ttl || !lease.matches_token(token) || row.scope != original.scope {
+            return Err(SessionStoreError::LeaseTokenMismatch { work_id: token.work_id.clone() });
+        }
+        held.still_live()?;
+        if !live.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(SessionStoreError::JobClaimChanged { work_id: token.work_id.clone() });
+        }
+        Ok((held, JobClaim { job: row.job, scope: row.scope, lease, token: token.clone() }))
+    }
+
+    fn hold_live_lease_inner(&self, token: &LeaseToken, startup: Option<(&JobClaim, &std::sync::atomic::AtomicBool)>)
+        -> SessionStoreResult<(JobLeaseGuard, StoredJob)> {
         let id = validate_id(token.work_id.as_str())?;
         let mut attempt = 0_u32;
         loop {
-            match self.renew_and_hold(id, token) {
+            match self.renew_and_hold(id, token, startup) {
                 Err(SessionStoreError::JobLockContended { .. }) if attempt < HOLD_LOCK_RETRIES => {
                     attempt += 1;
                     std::thread::sleep(HOLD_LOCK_RETRY_PAUSE * attempt);
@@ -1069,18 +1141,48 @@ impl JobStore {
 
     // Ein Versuch von `hold_live_lease`: erneuern (persistiert), dann sperren
     // und unter der Sperre erneut prüfen.
-    fn renew_and_hold(&self, id: &str, token: &LeaseToken) -> SessionStoreResult<JobLeaseGuard> {
-        self.with_locked(&token.work_id, |record| {
+    fn renew_and_hold(&self, id: &str, token: &LeaseToken, startup: Option<(&JobClaim, &std::sync::atomic::AtomicBool)>)
+        -> SessionStoreResult<(JobLeaseGuard, StoredJob)> {
+        // Keep the same opened capability directory for the mutation and
+        // readback. A retry or failed sync cannot manufacture a continuity step.
+        let store = self.store()?;
+        let current_startup = || {
+            if startup.is_some_and(|(_, live)| !live.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(SessionStoreError::JobClaimChanged { work_id: token.work_id.clone() });
+            }
+            Ok(())
+        };
+        let delta: Option<(StoredJob, StoredJob)> = store.update_locked_checked(id, |record| {
+            current_startup()?;
+            if startup.is_some_and(|(claim, _)| {
+                record.job.id != claim.job.id || record.scope != claim.scope
+                    || record.job.kind != claim.job.kind
+                    || record.job.created_at != claim.job.created_at
+                    || record.job.budget != claim.job.budget || record.job.retry != claim.job.retry
+                    || record.lease.as_ref().is_none_or(|lease|
+                        lease.holder != claim.lease.holder || lease.acquired_at != claim.lease.acquired_at)
+            }) {
+                return Err(SessionStoreError::JobClaimChanged { work_id: token.work_id.clone() });
+            }
             if mechanics::is_terminal(record.job.state) {
                 return Err(SessionStoreError::JobAlreadyTerminal {
                     work_id: token.work_id.clone(),
                     state: record.job.state,
                 });
             }
-            mechanics::renew(record, token, Timestamp::now()).map_err(SessionStoreError::from)
-        })?;
-        let store = self.store()?;
+            let before = startup.filter(|(claim, _)| record.revision == 1
+                && matches!(&record.job.kind, harw_job_core::JobKind::Custom(kind) if kind == "work_driver")
+                && self.driver_pins.lock().ok().is_some_and(|pins| pins.get(&record.job.id)
+                    .is_some_and(|pin| pin.strong_count() != 0))
+                && record.job == claim.job && record.scope == claim.scope
+                && record.lease.as_ref() == Some(&claim.lease)
+                && claim.lease.token() == claim.token && claim.token == *token)
+                .map(|_| record.clone());
+            mechanics::renew(record, token, Timestamp::now()).map_err(SessionStoreError::from)?;
+            Ok::<_, SessionStoreError>(before.map(|before| (before, record.clone())))
+        }, || current_startup())?;
         let lock = store.lock(id)?;
+        current_startup()?;
         // Unter der Sperre: der Datensatz kann sich bis zum Drop des Guards
         // nicht ändern. Geprüft wird nur die In-Memory-Kopie.
         let mut record = store.load(id)?;
@@ -1091,11 +1193,19 @@ impl JobStore {
             });
         }
         let deadline = mechanics::verify_lease(&mut record, token, Timestamp::now())?.expires_at;
-        Ok(JobLeaseGuard {
+        if let Some((before, after)) = delta
+            && after == record
+            && let Some((_, live)) = startup
+        {
+            // Only the successful, exact original mutation and locked
+            // readback may move the existing in-process observer.
+            let _ = self.note_driver_startup(&store, &before, &after, live);
+        }
+        Ok((JobLeaseGuard {
             _lock: lock,
             work_id: token.work_id.clone(),
             deadline,
-        })
+        }, record))
     }
 
     /// Completes a Running job exactly once with the current non-expired lease.
@@ -2683,6 +2793,78 @@ mod tests {
         assert_eq!(journal.len(), 1);
         assert_eq!(journal[0].revision, renewed.revision + 1);
         assert!(original.continued_driver_row(&row.job.id, pin, &journal).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn issued_worker_start_preserves_only_the_exact_published_first_renewal() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let original = Arc::new(JobStore::new(temp.path()));
+        let reopened = Arc::new(JobStore::new(temp.path()));
+        let request = ClaimRequest {
+            worker_id: "fixture-worker".into(), lease_ttl: SignedDuration::from_secs(60),
+            now: Timestamp::now(),
+        };
+        for (id, prior_heartbeat, foreign_consumer) in [
+            ("exact-start", false, false), ("prior-heartbeat", true, false),
+            ("foreign-start", false, true),
+        ] {
+            let mut row = record(id)?;
+            row.job.kind = JobKind::Custom("work_driver".into());
+            original.admit(&row)?;
+            let watch = original.watch_driver_start(&row).ok_or(TestError::Missing("watch"))?;
+            let request = ClaimRequest { now: Timestamp::now(), ..request.clone() };
+            let issued = original.claim_worker_exact_issued(&row, &request, || true)?;
+            let (first, pin) = watch.observed(&original, &issued).ok_or(TestError::Missing("first"))?;
+            let token = &issued.claim_for(&original).ok_or(TestError::Missing("claim"))?.token;
+            assert!(issued.prepare_worker_start(&reopened).is_none());
+            let prepared = issued.prepare_worker_start(&original).ok_or(TestError::Missing("prepared"))?;
+            assert!(issued.prepare_worker_start(&original).is_none());
+            if foreign_consumer {
+                assert!(reopened.hold_prepared_worker_start(prepared, request.lease_ttl).is_err());
+                assert_eq!(original.get(&row.job.id)?, *first);
+                continue;
+            }
+            if prior_heartbeat {
+                drop(original.hold_live_lease(token)?);
+            }
+            let (held, renewed) = original.hold_prepared_worker_start(prepared, request.lease_ttl)?;
+            held.still_live()?;
+            assert_eq!(renewed.token, *token);
+            drop(held);
+            let startup = original.get(&row.job.id)?;
+            assert_eq!(startup.revision, if prior_heartbeat { 3 } else { 2 });
+            assert!(original.driver_observations(&startup)?.is_empty());
+            assert!(original.continued_driver_row(&row.job.id, pin, &[]).is_none());
+            original.append_driver_observation(token, b"actual observation", |_| Ok(()))?;
+            let after = original.get(&row.job.id)?;
+            let journal = original.driver_observations(&after)?;
+            assert_eq!(journal.len(), 1);
+            assert_eq!(journal[0].revision, startup.revision + 1);
+            let continued = original.continued_driver_row_and_first_revision(&row.job.id, pin, &journal);
+            if prior_heartbeat {
+                assert!(continued.is_none());
+            } else {
+                assert_eq!(continued, Some((after.clone(), 3)));
+                // The startup renewal was not a journal entry and cannot be
+                // repeated as an excuse to accept later ordinary heartbeats.
+                drop(original.hold_live_lease(token)?);
+                original.append_driver_observation(token, b"after unrelated heartbeat", |_| Ok(()))?;
+                let later = original.get(&row.job.id)?;
+                let entries = original.driver_observations(&later)?;
+                assert!(original.continued_driver_row(&row.job.id, pin, &entries).is_none());
+            }
+        }
+        let mut row = record("retired-start")?;
+        row.job.kind = JobKind::Custom("work_driver".into());
+        original.admit(&row)?;
+        let request = ClaimRequest { now: Timestamp::now(), ..request.clone() };
+        let issued = original.claim_worker_exact_issued(&row, &request, || true)?;
+        let prepared = issued.prepare_worker_start(&original).ok_or(TestError::Missing("prepared retire"))?;
+        let before = original.get(&row.job.id)?;
+        drop(issued);
+        assert!(original.hold_prepared_worker_start(prepared, request.lease_ttl).is_err());
+        assert_eq!(original.get(&row.job.id)?, before);
         Ok(())
     }
 

@@ -293,10 +293,21 @@ pub struct DriverJournalPin(Mutex<JournalCursor>);
 struct JournalCursor {
     row: StoredJob,
     first_deadline: Timestamp,
+    // At most one publisher-witnessed runner startup renewal. This is a
+    // separate lifecycle transition, not a journal observation.
+    startup: bool,
     tip: Option<ContentDigest>,
 }
 
 impl JournalCursor {
+    fn first_observation_revision(&self) -> u64 {
+        if self.startup { 3 } else { 2 }
+    }
+
+    fn expected_row_revision(&self, count: usize) -> Option<u64> {
+        u64::try_from(count).ok()?.checked_add(self.first_observation_revision() - 1)
+    }
+
     // hold_live_lease renews once via mechanics::renew. Only the lease
     // heartbeat, its derived expiry and the revision may have changed.
     // In particular, never accept an intervening usage update, standalone
@@ -308,7 +319,7 @@ impl JournalCursor {
         let heartbeat = renewed.heartbeat_at;
         if now >= self.first_deadline || heartbeat < lease.heartbeat_at || heartbeat > now
             || log.unindexed || self.tip != log.entries.last().map(|e| e.digest)
-            || u64::try_from(log.entries.len()).ok()?.checked_add(1)? != self.row.revision
+            || self.expected_row_revision(log.entries.len())? != self.row.revision
             || !row.admits_endpoint_attempt(1, 1, lease.token().endpoint_commitment(), now)
         {
             return None;
@@ -383,10 +394,35 @@ impl JobStore {
             return same.then_some(pin);
         }
         let pin = Arc::new(DriverJournalPin(Mutex::new(JournalCursor {
-            row: first.clone(), first_deadline: lease.expires_at, tip: None,
+            row: first.clone(), first_deadline: lease.expires_at, startup: false, tip: None,
         })));
         pins.insert(work.clone(), Arc::downgrade(&pin));
         Some(pin)
+    }
+
+    /// Only the prepared startup publisher invokes this under its successful
+    /// renewed record's lock with the exact before/after snapshots. No new
+    /// pin is created from a persisted row, no arbitrary renewal is credited.
+    pub(super) fn note_driver_startup(
+        &self, store: &RecordStore<StoredJob>, before: &StoredJob, after: &StoredJob,
+        live: &std::sync::atomic::AtomicBool,
+    ) -> Option<()> {
+        let pin = self.driver_pins.lock().ok()?.get(&before.job.id)?.upgrade()?;
+        let mut cursor = pin.0.lock().ok()?;
+        if cursor.startup || cursor.tip.is_some() || cursor.row != *before
+            || before.revision != 1 || after.revision != 2
+            || !matches!(driver_launch_origin(after, store).ok()?, DriverLaunch::Direct)
+        {
+            return None;
+        }
+        let origin = bound_identity(self, store, after, direct_driver).ok()?;
+        let log = history(store, after, origin).ok()?;
+        if !log.entries.is_empty() { return None; }
+        cursor.follows(after, &log, Timestamp::now())?;
+        if !live.load(std::sync::atomic::Ordering::Acquire) { return None; }
+        cursor.row = after.clone();
+        cursor.startup = true;
+        Some(())
     }
 
     // Called only under the successful publisher's job lock, after both
@@ -406,6 +442,16 @@ impl JobStore {
     pub fn continued_driver_row(
         &self, work: &WorkId, pin: &Arc<DriverJournalPin>, expected: &[DriverObservation],
     ) -> Option<StoredJob> {
+        self.continued_driver_row_and_first_revision(work, pin, expected).map(|(row, _)| row)
+    }
+
+    /// As continued_driver_row, also return the first observation revision
+    /// from the sealed live cursor. The consumer must not infer the offset
+    /// from a persisted journal, or treat a startup renewal as evidence.
+    #[must_use]
+    pub fn continued_driver_row_and_first_revision(
+        &self, work: &WorkId, pin: &Arc<DriverJournalPin>, expected: &[DriverObservation],
+    ) -> Option<(StoredJob, u64)> {
         if expected.is_empty() || expected.len() > MAX_ENTRIES { return None; }
         let store = self.existing_store().ok()??;
         let _lock = store.lock(work.as_str()).ok()?;
@@ -413,8 +459,11 @@ impl JobStore {
         if !Arc::ptr_eq(&active, pin) { return None; }
         let row = store.load(work.as_str()).ok()?;
         let cursor = pin.0.lock().ok()?;
+        let first = cursor.first_observation_revision();
         if cursor.row != row || cursor.tip != Some(expected.last()?.digest)
-            || u64::try_from(expected.len()).ok()?.checked_add(1)? != row.revision
+            || cursor.expected_row_revision(expected.len())? != row.revision
+            || !expected.iter().enumerate().all(|(index, item)|
+                u64::try_from(index).ok().and_then(|i| i.checked_add(first)) == Some(item.revision))
             || self.has_work_driver_launch_metadata(work).ok()?
         {
             return None;
@@ -428,7 +477,7 @@ impl JobStore {
         {
             return None;
         }
-        Some(row)
+        Some((row, first))
     }
 }
 

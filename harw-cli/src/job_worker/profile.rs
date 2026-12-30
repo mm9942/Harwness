@@ -14,7 +14,7 @@ use harw_job_runtime::{
     },
 };
 use harw_ops::memory_job::JobMemoryError;
-use harw_session_store::{SessionStoreError, job_store::IssuedWorkerClaim};
+use harw_session_store::{SessionStoreError, job_store::{IssuedWorkerClaim, PreparedWorkerStart}};
 
 use super::*;
 use crate::runtime_jobs::open_job_memory;
@@ -320,6 +320,11 @@ impl ActiveProfileClaim {
             .claim_for(store)
             .filter(|claim| self.permit.matches_activated_claim(claim))
     }
+
+    fn prepare_start(&self, store: &JobStore) -> Option<PreparedWorkerStart> {
+        self.claim_for(store)?;
+        self.issued.prepare_worker_start(store)
+    }
 }
 
 impl WorkerServices {
@@ -398,15 +403,13 @@ impl WorkerServices {
         let Some((input, active)) = claimed else {
             return Ok(false);
         };
-        let token = active
-            .claim_for(&self.store)
-            .ok_or("Original active profile claim unavailable.")?
-            .token
-            .clone();
+        let prepared = active
+            .prepare_start(&self.store)
+            .ok_or("Original active profile claim unavailable.")?;
         let runner = DurableJobRunner::new(Arc::clone(&self.store), Arc::clone(&self.executions));
         let services = self.clone();
         let completed = runner
-            .run_existing_claim(token, ttl, move |claim, _| {
+            .run_prepared_worker_start(prepared, ttl, move |claim, _| {
                 services.execution(claim, input, None)
             })
             .await;
@@ -475,7 +478,15 @@ mod custody_tests {
         let active = ActiveProfileClaim::activate(&original, seat, issued)?;
         assert!(active.claim_for(&original).is_some());
         assert!(active.claim_for(&reopened).is_none());
+        assert!(active.prepare_start(&reopened).is_none());
+        let prepared = active.prepare_start(&original).ok_or_else(|| io::Error::other("missing prepared start"))?;
+        assert!(active.prepare_start(&original).is_none());
+        let (held, claim) = original.hold_prepared_worker_start(prepared, request.lease_ttl)?;
+        held.still_live()?;
+        assert_eq!(claim.job.id, row.job.id);
+        drop(held);
         let current = original.get(&row.job.id)?;
+        assert_eq!(current.revision, 2);
         assert!(!harw_job_runtime::lanes::profile::abandoned_charge(original.root(), &current)?);
         drop(active);
         assert!(harw_job_runtime::lanes::profile::abandoned_charge(original.root(), &current)?);

@@ -39,6 +39,17 @@ class ReceiptTest(unittest.TestCase):
             self.assertIn("--offline", command)
             self.assertNotIn("--features", command)
 
+    def test_startup_publisher_fixtures_are_distinct(self):
+        for lane, package, name in [
+            ("issued-startup-publisher", "harw-session-store", "job_store::tests::issued_worker_start_preserves_only_the_exact_published_first_renewal"),
+            ("prepared-startup-runner", "harw-core", "durable_job_runner::tests::prepared_worker_runner_start_uses_the_actual_store_publisher"),
+            ("prepared-startup-goal-plan", "harw-ops", "work_driver::approved_work::tests::prepared_startup_keeps_real_goal_plan_history_contiguous"),
+        ]:
+            self.assertEqual(command_for(lane, True), [
+                "cargo", "test", "--locked", "--offline", "-p", package, "--lib",
+                name, "--", "--exact",
+            ])
+
     def test_publication_stage_fixtures_are_distinct(self):
         for lane, package, name in [
             ("checked-publication-stage", "harw-job-store", "tests::checked_creation_reports_refusal_visible_unsynced_and_durable_result_loss"),

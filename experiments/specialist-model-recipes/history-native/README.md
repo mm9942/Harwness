@@ -208,3 +208,37 @@ running Gateway. No failure generates an original WorkTurn observation or
 permission to submit again. A durable result missing from the transcript
 still needs separate host reconciliation; these lanes do not prove that
 Gateway or native model integration is active.
+
+
+## Original issued startup renewal
+
+The actual ordinary profile worker prepares one non-serializable startup
+handoff from the original issued claim while its physical permit is held.
+The blocking runner consumes the handoff on the original store, checks
+the issued owner's lifetime before publication and at locked readback,
+and performs the usual fenced renewal. Dropping the owner revokes a
+pending handoff. A mutation that already reached its publication point
+may still be durable; it is not retroactively erased.
+
+Only a successful original first-revision-to-second-revision renewal and
+exact readback on the same opened store can advance the existing Ready
+watch cursor by one separate startup transition. The original turn/lease
+deadline is not extended; there is no new observation or permission, and
+no source scan before an actual journal entry. The first journal entry
+after this transition is at revision 3; without the prepared transition
+it is at revision 2. Consumers receive the offset from the same live
+cursor, never infer it from stored data. The existing grant revision ceiling
+is unchanged. Arbitrary heartbeats, retries across a changed record,
+usage updates, missing or retired receipts, and foreign reopened stores
+cannot repair a continuity gap.
+
+`issued-startup-publisher` tests the real durable publisher and exact
+watch with the positive case, prior arbitrary renewal, wrong store, owner
+drop and later unrelated heartbeat. `prepared-startup-runner` exercises
+the actual DurableJobRunner callback and durable completion.
+`prepared-startup-goal-plan` runs the real Goal/Plan source fixture with
+the prepared startup and a later actual journal entry; the pre-start and
+old no-startup fixture remain distinct. The profile-worker custody fixture
+also uses the exact handoff while the physical reservation is held.
+No model inference, production Gateway or source review before a genuine
+journal entry is asserted by these fixtures.
