@@ -95,7 +95,6 @@ const HOLD_LOCK_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_mil
 /// therefore checks [`JobLeaseGuard::still_live`] immediately before it
 /// publishes the commit the guard protects. Dropping the guard releases the
 /// lock. Keep it for one short commit only.
-#[derive(Debug)]
 #[must_use = "the lease is only held while the guard lives"]
 pub struct JobLeaseGuard {
     _lock: RecordLock,
@@ -104,6 +103,14 @@ pub struct JobLeaseGuard {
     root_retired:std::sync::atomic::AtomicBool,
     work_id: WorkId,
     deadline: Timestamp,
+}
+
+// Keep Result diagnostics usable without exposing the store, its path,
+// the lock, job identity or lease metadata.
+impl std::fmt::Debug for JobLeaseGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobLeaseGuard").finish_non_exhaustive()
+    }
 }
 
 impl JobLeaseGuard {
