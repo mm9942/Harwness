@@ -94,6 +94,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_command_cognition_followup_declaration(self):
+        self.assertEqual(command_for("command-cognition-followup", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-types", "--lib",
+            "job_owned_review::tests::cognitive_followup_requires_explicit_pinned_declaration",
+            "--", "--exact",
+        ])
+
     def test_command_cognition_payload_commitment(self):
         self.assertEqual(command_for("command-cognition-payload", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-native-model-bridge", "--lib",

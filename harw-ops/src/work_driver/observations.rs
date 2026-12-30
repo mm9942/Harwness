@@ -1687,7 +1687,7 @@ mod tests {
                             attempt:subject.attempt,epoch:subject.epoch,from_goal_revision:goal.revision,
                             through_goal_revision:goal.revision,plan_revision:plan.revision.value(),
                             asset:product,release:product,partition:product,max_calls:1,max_millis_each:10_000,
-                            max_total_millis:10_000,max_observations:128,max_source_bytes:16*1024*1024,
+                            max_total_millis:10_000,max_observations:128,cognition_followup:None,max_source_bytes:16*1024*1024,
                             expires_at:Timestamp::now().checked_add(SignedDuration::from_secs(120)).map_err(ctx("expiry"))?,
                         };
                         let pending=jobs.prepare_job_owned_policy(&issued,policy).map_err(ctx("pending policy"))?;

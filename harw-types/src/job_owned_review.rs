@@ -97,6 +97,53 @@ impl JobOwnedReview {
     }
 }
 
+/// Optional second stage of the same reviewed direct job pipeline.
+/// This never grants tools, additional source reads, a new attempt or a
+/// cognitive verdict. The two compiled products and resource allowances
+/// remain distinct; no legacy encoder approval implies this declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobOwnedCognitionFollowup {
+    pub asset: ContentDigest,
+    pub release: ContentDigest,
+    pub partition: ContentDigest,
+    pub junction_spec: ContentDigest,
+    pub program: ContentDigest,
+    /// Exactly one bounded cognitive invocation, not the encoder budget.
+    pub max_millis: u32,
+    pub max_rows: u16,
+}
+impl JobOwnedCognitionFollowup {
+    fn valid_for(&self, encoder:&JobOwnedReviewPolicy)->bool{
+        (1..=60_000).contains(&self.max_millis) && (1..=512).contains(&self.max_rows)
+            && self.asset!=encoder.asset && self.release!=encoder.release
+            && self.partition!=encoder.partition
+            && [self.asset,self.release,self.partition,self.junction_spec,self.program]
+                .iter().all(|d|d.as_bytes()!=&[0;32])
+    }
+}
+fn present_cognition_followup<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<JobOwnedCognitionFollowup>,D::Error>{
+    JobOwnedCognitionFollowup::deserialize(d).map(Some)
+}
+
+/// Descriptive host-only request after successful exact encoder readback.
+/// No Deserialize: it is not an additional generic tool or wire request.
+/// It does not carry a permission, live witness, reservation or proof.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct JobOwnedCognitionRequest {
+    pub encoder_review: JobOwnedReview,
+    pub encoder_approval: ContentDigest,
+    pub junction_spec: ContentDigest,
+    pub program: ContentDigest,
+    pub encoder_payload: ContentDigest,
+    pub paired_payload: ContentDigest,
+    pub asset: ContentDigest,
+    pub release: ContentDigest,
+    pub partition: ContentDigest,
+    pub rows: u16,
+    pub max_millis: u32,
+}
+
 /// A separate job-level policy declaration. It may cover multiple exact
 /// material observation revisions without approving every observation
 /// individually. It is not a human decision or reservation.
@@ -123,6 +170,9 @@ pub struct JobOwnedReviewPolicy {
     /// the actual source reader before encoding (not a budget receipt).
     pub max_source_bytes: u32,
     pub expires_at: jiff::Timestamp,
+    /// Absent for every legacy encoder-only review. Explicit null is invalid.
+    #[serde(default,deserialize_with="present_cognition_followup",skip_serializing_if="Option::is_none")]
+    pub cognition_followup:Option<JobOwnedCognitionFollowup>,
 }
 
 impl JobOwnedReviewPolicy {
@@ -140,6 +190,7 @@ impl JobOwnedReviewPolicy {
             && self.max_total_millis <= u32::from(self.max_calls) * self.max_millis_each
             && self.max_observations <= 128
             && (1..=16*1024*1024).contains(&self.max_source_bytes)
+            && self.cognition_followup.as_ref().is_none_or(|followup|followup.valid_for(self))
             && [self.scope_commitment,self.target_commitment,self.asset,self.release,self.partition]
                 .iter().all(|digest| digest.as_bytes() != &[0;32])
     }
@@ -151,7 +202,9 @@ impl JobOwnedReviewPolicy {
             return None;
         }
         let policy: Self = serde_json::from_value(args.get("job_owned_review_policy")?.clone()).ok()?;
-        policy.valid().then_some(policy)
+        // A two-stage pipeline is declared by the actual trusted compiled
+        // mount, not enabled by adding a field to an agent argument.
+        (policy.valid() && policy.cognition_followup.is_none()).then_some(policy)
     }
 
     /// Pure comparison only. A legitimate heartbeat can change job revision
@@ -181,16 +234,46 @@ impl JobOwnedReviewPolicy {
         })
     }
 
+    /// Pure comparison for the independently reviewed follow-up. A trusted
+    /// owner must additionally check the live issued claim, exact completed
+    /// encoder allocation/readback, real pair, junction and resource pool.
+    /// No legacy encoder-only declaration authorizes this request.
+    pub fn permits_cognition_request(&self,request:&JobOwnedCognitionRequest,
+        approval:ContentDigest,now:jiff::Timestamp)->bool{
+        let Some(followup)=self.cognition_followup.as_ref() else{return false;};
+        self.valid() && self.permits_source(&request.encoder_review.source,now)
+            && request.encoder_review.valid()
+            && request.encoder_review.purpose==self.purpose
+            && request.encoder_review.asset==self.asset && request.encoder_review.release==self.release
+            && request.encoder_review.partition==self.partition
+            && request.encoder_review.max_millis<=self.max_millis_each
+            && request.encoder_approval==approval
+            && request.asset==followup.asset && request.release==followup.release
+            && request.partition==followup.partition && request.junction_spec==followup.junction_spec
+            && request.program==followup.program
+            && (1..=followup.max_rows).contains(&request.rows)
+            && (1..=followup.max_millis).contains(&request.max_millis)
+            && request.encoder_payload!=request.paired_payload
+            && [approval,request.encoder_payload,request.paired_payload].iter().all(|d|d.as_bytes()!=&[0;32])
+    }
+
     /// The actual decision surface must present and bind this exact policy.
     pub fn notice(&self) -> Option<String> {
         if !self.valid() { return None; }
-        Some(format!(
+        let mut notice=format!(
             "Allow up to {} local command-evidence encodings for job {}, attempt {}, epoch {}, unchanged scope {}, target {}, Goal revisions {} through {}, Plan revision {}. Agent {}, release {}, partition {}. At most {} ms per invocation, {} ms total, {} journal observations and {} source bytes per invocation; expires {}. No additional tools, learning, delegation or authorization of a result.",
             self.max_calls,self.work,self.attempt,self.epoch,self.scope_commitment,self.target_commitment,
             self.from_goal_revision,self.through_goal_revision,self.plan_revision,self.asset,self.release,
             self.partition,self.max_millis_each,self.max_total_millis,self.max_observations,
             self.max_source_bytes,self.expires_at,
-        ))
+        );
+        if let Some(followup)=&self.cognition_followup{
+            notice.push_str(&format!(
+                " Additionally allow exactly one cognitive command review only for the same claim's successfully rechecked, paired encoder result. Cognition agent {}, release {}, partition {}, junction {}, program {}. Independent ceiling {} ms and {} obligation rows; same expiry. No new source reads, tool execution, training, or effect authorization.",
+                followup.asset,followup.release,followup.partition,followup.junction_spec,
+                followup.program,followup.max_millis,followup.max_rows));
+        }
+        Some(notice)
     }
 }
 
@@ -199,6 +282,49 @@ mod tests {
     use super::*;
     use crate::test_support::{TestError,TestResult,ctx};
     use serde_json::json;
+    #[test]
+    fn cognitive_followup_requires_explicit_pinned_declaration()->TestResult{
+        let d=ContentDigest::of(b"encoder");
+        let p=|value:&[u8]|ContentDigest::of(value);
+        let now=jiff::Timestamp::UNIX_EPOCH;
+        let followup=JobOwnedCognitionFollowup{asset:p(b"cognitive owner"),release:p(b"cognitive release"),
+            partition:p(b"cognitive partition"),junction_spec:p(b"junction"),program:p(b"program"),
+            max_millis:250,max_rows:16};
+        let legacy=JobOwnedReviewPolicy{purpose:JobOwnedReviewPurpose::EncodeCommandEvidenceV1,
+            work:WorkId::from_str("job"),scope_commitment:p(b"scope"),target_commitment:p(b"target"),
+            attempt:1,epoch:1,from_goal_revision:2,through_goal_revision:3,plan_revision:1,
+            asset:d,release:d,partition:d,max_calls:1,max_millis_each:500,max_total_millis:500,
+            max_observations:8,max_source_bytes:4096,
+            expires_at:now.checked_add(jiff::SignedDuration::from_secs(30)).map_err(ctx("expiry"))?,
+            cognition_followup:None};
+        let source=JobOwnedReviewSource{work:legacy.work.clone(),job_revision:1,attempt:1,epoch:1,
+            lease_commitment:p(b"lease"),scope_commitment:legacy.scope_commitment,target_commitment:legacy.target_commitment,
+            goal_revision:2,plan_revision:1,coverage_digest:p(b"coverage"),observations:2};
+        let review=legacy.review_for_source(&source,now,100).expect("synthetic exact review");
+        let approval=p(b"approved");
+        let request=JobOwnedCognitionRequest{encoder_review:review,encoder_approval:approval,
+            junction_spec:followup.junction_spec,program:followup.program,encoder_payload:p(b"encoder payload"),
+            paired_payload:p(b"paired payload"),asset:followup.asset,release:followup.release,partition:followup.partition,
+            rows:8,max_millis:100};
+        assert!(legacy.valid());
+        assert!(!legacy.permits_cognition_request(&request,approval,now));
+        let combined=JobOwnedReviewPolicy{cognition_followup:Some(followup.clone()),..legacy.clone()};
+        assert!(combined.permits_cognition_request(&request,approval,now));
+        assert!(!combined.permits_cognition_request(&request,p(b"other approval"),now));
+        assert!(!combined.permits_cognition_request(&JobOwnedCognitionRequest{max_millis:251,..request.clone()},approval,now));
+        assert!(!combined.permits_cognition_request(&JobOwnedCognitionRequest{rows:17,..request.clone()},approval,now));
+        assert!(!combined.permits_cognition_request(&JobOwnedCognitionRequest{paired_payload:request.encoder_payload,..request.clone()},approval,now));
+        assert!(!combined.permits_cognition_request(&JobOwnedCognitionRequest{program:p(b"wrong program"),..request},approval,now));
+        assert!(!(JobOwnedReviewPolicy{cognition_followup:Some(JobOwnedCognitionFollowup{release:d,..followup}),..legacy.clone()}).valid());
+        let serialized=serde_json::to_value(&legacy).map_err(ctx("legacy"))?;
+        assert!(serialized.get("cognition_followup").is_none());
+        let mut malformed=serialized.clone();malformed["cognition_followup"]=serde_json::Value::Null;
+        assert!(serde_json::from_value::<JobOwnedReviewPolicy>(malformed).is_err());
+        assert!(JobOwnedReviewPolicy::from_arguments(&json!({"job_owned_review_policy":combined})).is_none());
+        assert!(combined.notice().is_some_and(|notice|notice.contains("exactly one cognitive command review")));
+        Ok(())
+    }
+
     #[test]
     fn job_policy_only_derives_exact_reviews_for_an_unchanged_target_and_attempt() -> TestResult {
         let d = ContentDigest::of(b"fixture");
@@ -211,7 +337,7 @@ mod tests {
             attempt: 1, epoch: 1, from_goal_revision: 4, through_goal_revision: 8,
             plan_revision: 2, asset: d, release: d, partition: d, max_calls: 2,
             max_millis_each: 100, max_total_millis: 150, max_observations: 8,
-            max_source_bytes: 4096, expires_at,
+            cognition_followup:None,max_source_bytes: 4096, expires_at,
         };
         let mut source = JobOwnedReviewSource {
             work: policy.work.clone(), job_revision: 3, attempt: 1, epoch: 1,

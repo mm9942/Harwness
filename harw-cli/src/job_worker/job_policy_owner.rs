@@ -447,6 +447,9 @@ impl Review {
         if !self.running() || !pending.matches_scope(&self.tenant, &self.workspace) {
             return Err(JobOwnedPolicyRefusal::Denied);
         }
+        // Until an independently authorized actual cognitive owner is mounted,
+        // never publish a two-stage policy through the encoder-only owner.
+        if pending.policy().cognition_followup.is_some(){return Err(JobOwnedPolicyRefusal::InvalidDeclaration);}
         #[cfg(feature="native-command-evidence")]
         if self.command_product.as_ref().is_some_and(|mounted|
             !mounted.pool.matches_pending(&pending)
@@ -647,7 +650,7 @@ mod tests {
                 work:row.job.id.clone(),scope_commitment:jobs.job_owned_review_scope(&row)?,
                 target_commitment:digest,attempt:1,epoch:claim.token.epoch,from_goal_revision:2,
                 through_goal_revision:3,plan_revision:1,asset:digest,release:digest,partition:digest,
-                max_calls:2,max_millis_each:1000,max_total_millis:1500,max_observations:8,max_source_bytes:4096,
+                max_calls:2,max_millis_each:1000,max_total_millis:1500,max_observations:8,cognition_followup:None,max_source_bytes:4096,
                 expires_at:Timestamp::now().checked_add(SignedDuration::from_secs(45))?};
             let before=jobs.get(&row.job.id)?;
             let mut ticket=owner.publish(jobs.prepare_job_owned_policy(&issued,policy)?)?;

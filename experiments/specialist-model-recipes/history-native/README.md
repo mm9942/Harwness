@@ -848,3 +848,26 @@ correlation, not a second source admission, durable receipt, live grant,
 current coverage proof or cognitive inference. A future receiving owner
 must invoke it inside the scoped inbox visit and independently authorize
 the cognitive model.
+
+### Explicit two-stage review declaration and negative control
+
+The legacy encoder-only policy serializes unchanged. A reviewed optional
+cognition follow-up declares the exact second owner/release/partition,
+junction/program and independent row/wall limit for one invocation.
+Explicit null, same encoder identity, foreign approval/payload/product/
+junction or excessive limits refuse. The exact human notice includes
+both stages if selected; tool arguments and the encoder-only physical
+mount cannot enable the new field. The actual rechecked signal now
+retains its original encoder approval digest and can construct the
+descriptive cognitive request from real correlated payloads. A request
+is not an approval, reservation, grant or cognitive execution. Actual
+two-stage custody and receiving product must still be wired.
+
+V1 collision control: met/succeeded truncated + violated/failed complete
+versus met/succeeded complete + violated/failed truncated. Both have the
+same marginal counts and therefore identical paired projection, masks and
+scores with identical weights, despite different joint attribution. Do not
+train an unrepresentable attribution target. Host receipts retain actual
+attribution; any joint feature has to be separately versioned. Compare
+future learned ranking against a mask-only baseline on held-out examples
+with identical eligible inspection kinds.

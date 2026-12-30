@@ -106,7 +106,7 @@ impl SelectedCommandProduct {
             through_goal_revision:target.goal_revision().checked_add(limits.max_goal_advance)?,
             plan_revision:target.plan_revision(),asset:self.owner,release:self.release,partition:self.partition,
             max_calls:limits.max_calls,max_millis_each,max_total_millis,
-            max_observations:limits.max_observations,max_source_bytes:limits.max_source_bytes,
+            max_observations:limits.max_observations,cognition_followup:None,max_source_bytes:limits.max_source_bytes,
             expires_at:deadline,
         };
         policy.valid().then_some(policy)
@@ -170,6 +170,7 @@ impl ApprovedCommandPolicy {
 /// revision. The receiving subsystem must revalidate its own current scope.
 pub struct CommandPolicySignal {
     review:harw_types::job_owned_review::JobOwnedReview,
+    encoder_approval:ContentDigest,
     paired:harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCognitionInput,
 }
 impl CommandPolicySignal {
@@ -215,6 +216,27 @@ impl CommandPolicySignal {
         }
         Ok(candidate)
     }
+
+    /// Build a descriptive second-stage request only from the actual
+    /// encoded, rechecked signal and independently checked junction. It
+    /// carries the real original approval digest (host-only). This is
+    /// still not a witness or resource reservation.
+    pub fn cognition_request(&self,checked:&harw_agent_compiler::model_pack::command_cognition_junction::CheckedCommandCognitionJunction,
+        max_millis:u32)->Result<harw_types::job_owned_review::JobOwnedCognitionRequest,
+            harw_agent_compiler::model_pack::signal_planes::ProgramError>{
+        use harw_agent_compiler::model_pack::signal_planes::ProgramError;
+        if !(1..=60_000).contains(&max_millis){return Err(ProgramError::Projection);}
+        let candidate=self.correlate_cognition(checked)?;
+        let dest=candidate.destination_plane();
+        let digest=|value:harw_agent_artifact::ArtifactDigest|value.to_hex().parse::<ContentDigest>().map_err(|_|ProgramError::Projection);
+        Ok(harw_types::job_owned_review::JobOwnedCognitionRequest{
+            encoder_review:self.review.clone(),encoder_approval:self.encoder_approval,
+            junction_spec:digest(checked.spec_digest())?,program:digest(candidate.program())?,
+            encoder_payload:digest(candidate.source().payload)?,paired_payload:digest(candidate.projection().payload)?,
+            asset:digest(dest.owner)?,release:digest(checked.spec().cognition_release)?,partition:digest(dest.partition)?,
+            rows:u16::try_from(self.paired.rows().len()).map_err(|_|ProgramError::Projection)?,max_millis,
+        })
+    }
 }
 
 /// A distinct explicitly mounted local resource pool for this exact linked
@@ -249,12 +271,13 @@ impl From<harw_native_model::Error> for CommandPolicyError{
 #[allow(dead_code)]
 pub(crate) struct CommandPolicyEncoding{
     paired:harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCognitionInput,
+    encoder_approval:ContentDigest,
     readback:harw_ops::work_driver::observations::RecheckedStoreBoundCommandReview,
 }
 #[allow(dead_code)]
 impl CommandPolicyEncoding{
     pub(crate) fn into_signal(self)->CommandPolicySignal{
-        CommandPolicySignal{review:self.readback.review().clone(),paired:self.paired}
+        CommandPolicySignal{review:self.readback.review().clone(),encoder_approval:self.encoder_approval,paired:self.paired}
     }
     pub(crate) fn output(&self)->&harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceEmbeddings{self.paired.embeddings()}
     pub(crate) fn readback(&self)->&harw_ops::work_driver::observations::RecheckedStoreBoundCommandReview{&self.readback}
@@ -297,6 +320,7 @@ impl CommandPolicyPool{
         // Busy is a refusal before spending the policy. Once a slot is
         // admitted the policy accounts the full requested wall, no refund.
         let _slot=self.slots.try_acquire().map_err(|_|Error::Busy)?;
+        let encoder_approval=approved.approval.review_digest();
         let mut reservation=approved.approval.reserve_bounded_with_live(jobs,max_millis,||!external_abort())?;
         let source=observe(&mut reservation)?;
         if !source.is_selected_by(&reservation){return Err(E::InvalidSource.into());}
@@ -350,7 +374,7 @@ impl CommandPolicyPool{
         let paired=harw_native_model_bridge::work_state::command_evidence_cpu::CommandEvidenceCognitionInput::
             from_rechecked_projection(input,readback.coverage().coverage().input(),output)?;
         if external_abort() || std::time::Instant::now()>=deadline{return Err(E::Revoked.into());}
-        Ok(CommandPolicyEncoding{paired,readback})
+        Ok(CommandPolicyEncoding{paired,encoder_approval,readback})
     }
 }
 

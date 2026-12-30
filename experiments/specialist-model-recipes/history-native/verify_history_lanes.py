@@ -144,6 +144,10 @@ LANES = {
         "work_driver::observations::tests::store_bound_command_policy_rechecks_exact_physical_sources",
         "harw-ops/src/work_driver/observations.rs",
     ),
+    "command-cognition-followup": (
+        "harw-types", None, "job_owned_review::tests::cognitive_followup_requires_explicit_pinned_declaration",
+        "harw-types/src/job_owned_review.rs",
+    ),
     "command-cognition-payload": (
         "harw-native-model-bridge", "work-state",
         "work_state::command_evidence_cpu::tests::paired_payload_pins_include_facts_and_order",

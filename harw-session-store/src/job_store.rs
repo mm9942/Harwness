@@ -3179,7 +3179,7 @@ mod tests {
                 scope_commitment:jobs.job_owned_review_scope(&row)?,target_commitment:digest,
                 epoch:token.epoch,attempt:1,from_goal_revision:2,through_goal_revision:5,plan_revision:3,
                 asset:digest,release:digest,partition:digest,max_calls:2,max_millis_each:10_000,
-                max_total_millis:15_000,max_observations:8,max_source_bytes:if case=="short"{64}else{1024*1024},
+                max_total_millis:15_000,max_observations:8,cognition_followup:None,max_source_bytes:if case=="short"{64}else{1024*1024},
                 expires_at:Timestamp::now().checked_add(SignedDuration::from_secs(120)).map_err(ctx("expiry"))?,
             };
             let pending=jobs.prepare_job_owned_policy(&issued,policy.clone()).map_err(ctx("pending"))?;
@@ -3302,7 +3302,7 @@ mod tests {
                 scope_commitment:jobs.job_owned_review_scope(&row)?,target_commitment:digest,
                 epoch:token.epoch,attempt:1,from_goal_revision:2,through_goal_revision:5,plan_revision:3,
                 asset:digest,release:digest,partition:digest,max_calls:2,max_millis_each:10_000,
-                max_total_millis:15_000,max_observations:8,max_source_bytes:4096,
+                max_total_millis:15_000,max_observations:8,cognition_followup:None,max_source_bytes:4096,
                 expires_at:Timestamp::now().checked_add(SignedDuration::from_secs(120)).map_err(ctx("expiry"))?,
             };
             assert!(matches!(reopened.prepare_job_owned_policy(&issued,policy.clone()),Err(E::ForeignOwner)));

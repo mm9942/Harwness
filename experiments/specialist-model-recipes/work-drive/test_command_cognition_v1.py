@@ -27,6 +27,23 @@ class CommandCognitionTest(unittest.TestCase):
         self.assertIsNone(row[4])
         self.assertIsNotNone(row[1])
 
+    def test_attempt_attribution_collision_is_expected_v1_boundary(self):
+        # Same obligation/epoch. V1 deliberately keeps marginal counts,
+        # not joint event attribution. No neural ranking can separate these.
+        a = [(True, True, True), (False, False, False)]
+        b = [(True, True, False), (False, False, True)]
+        def marginal(attempts):
+            return [sum(met for met,_,_ in attempts),sum(not met for met,_,_ in attempts),
+                    sum(ok for _,ok,_ in attempts),sum(not ok for _,ok,_ in attempts),
+                    sum(truncated for _,_,truncated in attempts),0]
+        self.assertEqual(marginal(a),[1,1,1,1,1,0])
+        self.assertEqual(marginal(a),marginal(b))
+        self.assertNotEqual(sum(not met and truncated for met,_,truncated in a),
+                            sum(not met and truncated for met,_,truncated in b))
+        z=[0.]*WIDTH
+        self.assertEqual(infer(self.fixture(),marginal(a),[0]*6,0,z,z,z),
+                         infer(self.fixture(),marginal(b),[0]*6,0,z,z,z))
+
     def test_artifact_and_embedding_boundaries(self):
         self.assertEqual(COUNT,702)
         with self.assertRaises(ValueError):
