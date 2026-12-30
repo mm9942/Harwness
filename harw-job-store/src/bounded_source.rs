@@ -1,7 +1,8 @@
 //! Byte-accounted, read-only source access through an already opened store.
 //! This is an observation primitive, not a scope or authorization decision.
 use crate::{RecordStore, StoreRecord, LOCKS_DIR, RECORDS_DIR};
-use crate::fsops::{record_name, validate_id};
+use crate::fsops::{lock_name,record_name,validate_id};
+use fs4::FileExt;
 use harw_fsutil::{ensure_owned_directory, ensure_private_regular, entry_type_at,
     open_beneath, open_dir_at, same_file_at, OpenMode};
 use std::{fs::{File,Metadata}, io::{self,Read}, os::{fd::{AsFd,BorrowedFd},unix::fs::MetadataExt},
@@ -11,7 +12,7 @@ const MAX_SOURCE_BYTES:u64=64*1024*1024;
 const MAX_DOCUMENT_BYTES:u64=16*1024*1024;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum SourceReadRefusal { Denied, Budget, Changed, Invalid, Io }
+pub enum SourceReadRefusal { Denied, Budget, Changed, Invalid, Busy, Io }
 use SourceReadRefusal as E;
 type R<T>=Result<T,E>;
 
@@ -123,7 +124,65 @@ fn map_io(error:io::Error)->E {
         _=>E::Io,
     }
 }
+/// An existing per-ID shared reader lock. Never create lock files or
+/// layout and never open a new ambient pathname. Existing writers take the
+/// exclusive lock; independent attempt-sidecar writers still need readback.
+/// This guard is intentionally tied to the borrowed physical store.
+#[must_use]
+pub struct SourceReadLock<'a> {
+    root:BorrowedFd<'a>,
+    dir:File,
+    file:File,
+    name:String,
+}
+impl SourceReadLock<'_> {
+    pub fn current(&self)->bool {
+        same_file_at(self.root,Path::new(LOCKS_DIR),&self.dir).ok()==Some(true)
+            && same_file_at(self.dir.as_fd(),Path::new(&self.name),&self.file).ok()==Some(true)
+            && lock_owned(&self.dir,&self.file).is_ok()
+    }
+}
+impl Drop for SourceReadLock<'_> {
+    fn drop(&mut self){let _=FileExt::unlock(&self.file);}
+}
+fn lock_owned(dir:&File,file:&File)->R<()> {
+    ensure_owned_directory(dir).map_err(|_|E::Denied)?;
+    let dir_meta=dir.metadata().map_err(map_io)?;
+    let meta=file.metadata().map_err(map_io)?;
+    // Legacy locks may be world-readable, but not writable to another
+    // user or linked outside this store. They contain no source bytes.
+    if !meta.is_file() || meta.uid()!=dir_meta.uid() || meta.nlink()!=1 || meta.mode()&0o022!=0 {
+        return Err(E::Denied);
+    }
+    Ok(())
+}
 impl<Rc:StoreRecord> RecordStore<Rc> {
+    /// Acquire an existing shared lock for a bounded source observation.
+    /// No implicit creation, quarantine, renewal, or retry on contention.
+    pub fn lock_existing_source<'a>(&'a self,id:&str,budget:&mut SourceReadBudget,
+        live:&mut dyn FnMut()->bool)->R<SourceReadLock<'a>> {
+        let acquire=(||{
+            budget.check(live)?;
+            let id=validate_id(id).map_err(|_|E::Invalid)?;
+            let root=self.root_dir().as_fd();
+            let dir=open_dir_at(root,Path::new(LOCKS_DIR)).map_err(map_io)?;
+            let name=lock_name(id);
+            let file=open_beneath(dir.as_fd(),Path::new(&name),OpenMode::read_only()).map_err(map_io)?;
+            lock_owned(&dir,&file)?;
+            budget.check(live)?;
+            match FileExt::try_lock_shared(&file){
+                Ok(())=>{},
+                Err(fs4::TryLockError::WouldBlock)=>return Err(E::Busy),
+                Err(fs4::TryLockError::Error(error))=>return Err(map_io(error)),
+            }
+            let held=SourceReadLock{root,dir,file,name};
+            if !held.current(){return Err(E::Changed);}
+            budget.check(live)?;
+            Ok(held)
+        })();
+        budget.finish(acquire)
+    }
+
     /// Missing is distinct from malformed, refused, or exhausted.
     /// No quarantine, writes, directory creation, or ambient reopen.
     pub fn read_bounded_record(&self,id:&str,limit:u64,budget:&mut SourceReadBudget,

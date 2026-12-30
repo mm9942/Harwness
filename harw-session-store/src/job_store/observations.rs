@@ -149,6 +149,11 @@ fn identity(
         DriverLaunch::Local(binding) => Some(("local", ContentDigest::of(&binding))),
         DriverLaunch::Personal { binding, .. } => Some(("personal", binding)),
     };
+    identity_for_launch(jobs,row,launch)
+}
+
+fn identity_for_launch(jobs:&JobStore,row:&StoredJob,
+    launch:Option<(&str,ContentDigest)>)->SessionStoreResult<ContentDigest>{
     let bytes = serde_json::to_vec(&(
         "harw.driver.observations/v1", jobs.root(), &row.job.id, &row.job.kind,
         &row.scope, &row.input, row.submitted_at, row.job.created_at, &row.job.budget,
@@ -241,16 +246,27 @@ fn history_guarded(
     mut budget:Option<&mut DriverJournalReadBudget>,mut live:impl FnMut()->bool,
 )->SessionStoreResult<History> {
     if !live() || budget.as_ref().is_some_and(|b|b.failed) {return Err(refused(&row.job.id));}
-    let mut result = History { entries: Vec::new(), size: 0, unindexed: false };
-    let Some(dir) = journal(store)? else { return Ok(result) };
+    let Some(dir)=journal(store)? else {return Ok(History{entries:Vec::new(),size:0,unindexed:false});};
+    let max_records=budget.as_ref().map_or(MAX_ENTRIES,|b|b.max_records);
+    history_from_reader(row,origin,max_records,&mut live,|name,limit,_live|{
+        read_history_control(&dir,name,limit,row,budget.as_deref_mut())
+    })
+}
+
+fn history_from_reader(row:&StoredJob,origin:ContentDigest,max_records:usize,
+    live:&mut dyn FnMut()->bool,
+    mut read:impl FnMut(&str,u64,&mut dyn FnMut()->bool)->SessionStoreResult<Option<Vec<u8>>>,
+)->SessionStoreResult<History> {
+    if !live() || max_records>MAX_ENTRIES{return Err(refused(&row.job.id));}
+    let mut result=History{entries:Vec::new(),size:0,unindexed:false};
     let mut previous = origin;
     // Scan the bounded suffix too. An absent internal entry must not look
     // like a shorter history, even if the secondary tip is missing.
     for index in 0..MAX_ENTRIES {
         if !live() {return Err(refused(&row.job.id));}
-        let Some(bytes) = read_history_control(&dir,&slot(row,index),MAX_WIRE,row,budget.as_deref_mut())?
+        let Some(bytes) = read(&slot(row,index),MAX_WIRE,live)?
             else { continue };
-        if !live() || budget.as_ref().is_some_and(|b|result.entries.len()>=b.max_records) {
+        if !live() || result.entries.len()>=max_records {
             return Err(refused(&row.job.id));
         }
         if result.entries.len() != index { return Err(damaged(row)); }
@@ -280,7 +296,7 @@ fn history_guarded(
     }
     let count = result.entries.len();
     if !live() {return Err(refused(&row.job.id));}
-    let indexed = match read_history_control(&dir,&tip(row),256,row,budget.as_deref_mut())? {
+    let indexed = match read(&tip(row),256,live)? {
         None => 0,
         Some(bytes) => {
             let (n, digest): (usize, ContentDigest) =
@@ -657,6 +673,79 @@ impl JobStore {
             Ok(result.entries)
         })();
         if result.is_err(){budget.fail();}
+        result
+    }
+
+    /// One actual direct, issued-claim source read, on its retained physical
+    /// publisher. The same cumulative SourceReadBudget charges current job
+    /// rows (including readback), direct route metadata and all journal/tip
+    /// bytes, and can be passed onward to the retained verifier reader.
+    /// Does not authorize a model, establish total Goal/Plan/policy budgets
+    /// or renew the job. Refusal is never returned as an empty journal.
+    #[cfg(unix)]
+    pub fn bounded_issued_driver_source(&self,issued:&IssuedWorkerClaim,row:&StoredJob,
+        max_records:usize,budget:&mut harw_job_store::bounded_source::SourceReadBudget,
+        mut live:impl FnMut()->bool)->SessionStoreResult<Vec<DriverObservation>> {
+        use std::sync::atomic::Ordering;
+        const MAX_ROW:u64=1024*1024;
+        const MAX_ROUTE:u64=64*1024;
+        let deny=||refused(&row.job.id);
+        let result=(||{
+            let claim=issued.claim_for(self).ok_or_else(deny)?;
+            let token=&claim.token;
+            if max_records>MAX_ENTRIES || row.job.id!=token.work_id || row.scope!=claim.scope
+                || !matches!(&row.job.kind,harw_job_core::JobKind::Custom(kind) if kind=="work_driver")
+                || !row.input.is_object() || ["work_kind","personal_execution","admitted_launch_digest","project_observation_origin"]
+                    .iter().any(|key|row.input.get(*key).is_some())
+                || row.job.budget.check(&row.job.usage).is_err()
+                || issued.job_policy_scope.is_none()
+                || self.job_owned_review_scope(row).ok()!=issued.job_policy_scope
+            {return Err(deny());}
+            let attempt=row.job.attempts.checked_add(1).ok_or_else(deny)?;
+            let lease=token.endpoint_commitment();
+            let store=issued.source.as_ref();
+            let mut gate=||{
+                if !source_root_current(self.root(),store){
+                    issued.startup_live.store(false,Ordering::Release);
+                    return false;
+                }
+                issued.startup_live.load(Ordering::Acquire) && live()
+                    && row.admits_endpoint_attempt(attempt,token.epoch,lease,Timestamp::now())
+                    && row.lease.as_ref().is_some_and(|l|l.matches_token(token))
+            };
+            let held=store.lock_existing_source(row.job.id.as_str(),budget,&mut gate).map_err(|_|deny())?;
+            let mut held_gate=||{
+                if !held.current(){
+                    issued.startup_live.store(false,Ordering::Release);
+                    return false;
+                }
+                gate()
+            };
+            let read_row=|budget:&mut harw_job_store::bounded_source::SourceReadBudget,
+                live:&mut dyn FnMut()->bool|->SessionStoreResult<()> {
+                let actual=store.read_bounded_record(row.job.id.as_str(),MAX_ROW,budget,live)
+                    .map_err(|_|deny())?.ok_or_else(deny)?;
+                if actual!=*row{return Err(deny());}
+                // The new job-owned purpose is deliberately narrower than
+                // legacy hosted coverage: direct admission only. A present
+                // route/launch/approval is not reinterpreted as direct.
+                for kind in [WORK_DRIVER_LAUNCHES,WORK_DRIVER_PERSONAL_ROUTES,APPROVALS_KIND] {
+                    if store.read_bounded_sidecar(kind,row.job.id.as_str(),MAX_ROUTE,budget,live)
+                        .map_err(|_|deny())?.is_some(){return Err(deny());}
+                }
+                Ok(())
+            };
+            read_row(budget,&mut held_gate)?;
+            let origin=identity_for_launch(self,row,None)?;
+            let history=history_from_reader(row,origin,max_records,&mut held_gate,|name,limit,live|{
+                store.read_bounded_sidecar(JOURNAL,name,limit,budget,live).map_err(|_|deny())
+            })?;
+            if history.unindexed{return Err(damaged(row));}
+            read_row(budget,&mut held_gate)?;
+            budget.check(&mut held_gate).map_err(|_|deny())?;
+            Ok(history.entries)
+        })();
+        if result.is_err(){budget.retire();}
         result
     }
 

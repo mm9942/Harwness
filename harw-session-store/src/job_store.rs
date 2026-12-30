@@ -3042,6 +3042,70 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn issued_driver_source_counts_rows_and_journal_under_existing_lock() -> TestResult {
+        use harw_job_store::bounded_source::SourceReadBudget;
+        use std::fs;
+        let temp=tempfile::tempdir()?;
+        let jobs=Arc::new(JobStore::new(temp.path()));
+        let mut row=record("issued-bounded")?;
+        row.job.kind=JobKind::Custom("work_driver".into());
+        jobs.admit(&row)?;
+        let issued=jobs.claim_worker_exact_issued(&row,&ClaimRequest {
+            worker_id:"fixture".into(),lease_ttl:SignedDuration::from_secs(60),now:Timestamp::now(),
+        },||true)?;
+        let token=&issued.claim_for(&jobs).ok_or(TestError::Missing("issued"))?.token;
+        jobs.append_driver_observation(token,b"actual source",|_|Ok(()))?;
+        let current=jobs.get(&row.job.id)?;
+        let root=jobs.root();
+        let row_bytes=fs::metadata(root.join("records").join("issued-bounded.json"))?.len();
+        let journal=root.join("work-driver-observations-v1");
+        let entry_bytes=fs::metadata(journal.join("item-000-issued-bounded.json"))?.len();
+        let tip_bytes=fs::metadata(journal.join("tip-issued-bounded.json"))?.len();
+        let bytes=2*row_bytes+entry_bytes+tip_bytes;
+        let new=|n|SourceReadBudget::new(n).ok_or(TestError::Missing("source budget"));
+        let mut budget=new(2*bytes+1)?;
+        let first=jobs.bounded_issued_driver_source(&issued,&current,1,&mut budget,||true)?;
+        assert_eq!(first.len(),1);
+        assert!(first==jobs.driver_observations(&current)?);
+        assert_eq!(budget.used_bytes(),bytes);
+        let again=jobs.bounded_issued_driver_source(&issued,&current,1,&mut budget,||true)?;
+        assert!(first==again);
+        assert_eq!(budget.used_bytes(),2*bytes);
+        assert_eq!(jobs.get(&row.job.id)?,current);
+        for (limit,max_records) in [(bytes,1),(1024*1024,0)]{
+            let mut short=new(limit)?;
+            assert!(jobs.bounded_issued_driver_source(&issued,&current,max_records,&mut short,||true).is_err());
+            assert!(!short.available());
+            assert!(short.used_bytes()<=limit);
+        }
+        let mut canceled=new(1024*1024)?;
+        assert!(jobs.bounded_issued_driver_source(&issued,&current,1,&mut canceled,||false).is_err());
+        assert_eq!(canceled.used_bytes(),0);
+        let reopened=Arc::new(JobStore::new(temp.path()));
+        let mut foreign=new(1024*1024)?;
+        assert!(reopened.bounded_issued_driver_source(&issued,&current,1,&mut foreign,||true).is_err());
+        assert_eq!(foreign.used_bytes(),0);
+
+        // A real exclusive lock blocks the bounded shared reader, with
+        // neither a retry nor a payload read. A missing lock stays missing.
+        let exclusive=issued.source.lock(row.job.id.as_str()).map_err(ctx("exclusive"))?;
+        let mut busy=new(1024*1024)?;
+        assert!(jobs.bounded_issued_driver_source(&issued,&current,1,&mut busy,||true).is_err());
+        assert_eq!(busy.used_bytes(),0);
+        assert!(!busy.available());
+        drop(exclusive);
+        let lock=root.join("locks").join("issued-bounded.lock");
+        fs::remove_file(&lock)?;
+        let mut missing=new(1024*1024)?;
+        assert!(jobs.bounded_issued_driver_source(&issued,&current,1,&mut missing,||true).is_err());
+        assert_eq!(missing.used_bytes(),0);
+        assert!(!lock.exists());
+        assert_eq!(jobs.get(&row.job.id)?,current);
+        Ok(())
+    }
+
     #[test]
     fn bounded_direct_journal_counts_repeated_reads_and_refuses_partial_history() -> TestResult {
         let temp=tempfile::tempdir()?;

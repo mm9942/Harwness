@@ -369,3 +369,20 @@ use the store descriptor that owns their lock. Legacy non-Unix path checks
 are unchanged; the bounded model source route has no non-Unix activation.
 The fixture is a source contract, not evidence that the full runtime is
 compiled or that the aggregate source budget is wired.
+
+### Budgeted issued-worker source
+
+`shared-driver-source` uses the actual issued direct WorkDriver claim and
+its physical publisher, an existing shared per-ID lock (no creation,
+waiting or renewal), and the same byte budget as the bounded retained
+verifier API. It counts both current row reads, the exact direct route
+metadata check, and every journal entry and tip read, preserving the same
+verified journal parser. It refuses approval/launch/personal metadata
+rather than adopting another source. The fixture checks actual filesystem
+lengths, repeat reads, short budget, count cap, revoked/foreign owner,
+exclusive contention and missing lock without creating a replacement.
+
+This is still a subsystem seam. The WorkDriver coverage builder must call
+it and the retained verifier under one owner-confirmed reservation and
+shared cumulative budget; the other policy/Goal/Plan reads remain outside
+this measured window. No actual model call or policy mount is enabled.

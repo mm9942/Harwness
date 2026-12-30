@@ -154,6 +154,13 @@ class ReceiptTest(unittest.TestCase):
             "--", "--exact",
         ])
 
+    def test_issued_journal_uses_same_actual_source_budget_as_receipts(self):
+        self.assertEqual(command_for("shared-driver-source", True), [
+            "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",
+            "job_store::tests::issued_driver_source_counts_rows_and_journal_under_existing_lock",
+            "--", "--exact",
+        ])
+
     def test_issued_claim_uses_physical_publisher_and_refuses_replaced_root(self):
         self.assertEqual(command_for("physical-claim-source", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",

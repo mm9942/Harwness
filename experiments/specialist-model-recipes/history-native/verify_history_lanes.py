@@ -74,6 +74,11 @@ LANES = {
         "verify_exec::tests::fenced_process_exit_binds_input_attempt_and_step_for_both_verdicts",
         "harw-plan-bridge/src/verify_exec.rs",
     ),
+    "shared-driver-source": (
+        "harw-session-store", None,
+        "job_store::tests::issued_driver_source_counts_rows_and_journal_under_existing_lock",
+        "harw-session-store/src/job_store.rs",
+    ),
     "bounded-driver-journal": (
         "harw-session-store", None,
         "job_store::tests::bounded_direct_journal_counts_repeated_reads_and_refuses_partial_history",
