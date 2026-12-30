@@ -81,6 +81,41 @@ mod tests {
     use super::*;
     use harw_digest::ContentDigest;
     use harw_native_model::{NativeModel,PackagePin};
+    #[cfg(all(unix,feature="local-goal-history-source"))]
+    #[test]
+    fn actual_scoped_goal_history_reaches_its_own_cpu_abi()->Result<(),Box<dyn std::error::Error>> {
+        use harw_plan::{FileGoalStore,GoalStore,Goal,GoalId,GoalAction,goal::GoalPatch,
+            tenant_scope::ScopedGoalStore,goal_history_density::{GoalHistoryLimits,GoalHistorySelection,goal_snapshot_digest}};
+        let temp=tempfile::tempdir()?;
+        let store=FileGoalStore::new(temp.path())?;
+        let draft=harw_plan::goal::Goal::draft(GoalId::new("synthetic"),"fixture".into(),None);
+        // Same scope selected explicitly, with a second recorded revision.
+        store.apply(GoalAction::Set{goal:draft},"human:fixture")?;
+        store.apply(GoalAction::Refine{patch:GoalPatch {statement:Some("revised".into()),..GoalPatch::default()}},"human:fixture")?;
+        let scoped=ScopedGoalStore::new(&store,None);
+        let goal=scoped.current()?;
+        let selection=GoalHistorySelection {id:&goal.id,tenant:goal.tenant.as_ref(),revision:goal.revision,
+            snapshot:goal_snapshot_digest(&goal).ok_or("snapshot")?};
+        let limits=GoalHistoryLimits {max_events:32,max_entries:128,max_bytes:2*1024*1024};
+        let observation=scoped.observe_local_history(selection,limits,&mut ||true).map_err(|why|format!("{why:?}"))?;
+        let actual=GoalHistoryInput::from_observation(&observation).ok_or("source mapping")?;
+        assert_eq!(observation.features().committed_rows,2);
+        let mut weights=[0.0_f32;COUNT];
+        weights[CURRENT_END+1]=2.;
+        let mut bytes=MAGIC.to_vec();for w in weights {bytes.extend_from_slice(&w.to_le_bytes());}
+        let pin=PackagePin{interface:ContentDigest::of(GOAL_HISTORY_INTERFACE_V1),weights:ContentDigest::of(&bytes)};
+        let scope=ContentDigest::of(b"synthetic-goal-encoding");
+        let model=NativeModel::<GoalHistoryCpu>::default();
+        model.start(pin,GOAL_HISTORY_INTERFACE_V1,&bytes,scope,goal_history_cpu_v1_factory)?;
+        let output=model.infer_pinned(scope,pin,actual)?;
+        assert!((output.actions()[0]-2.*2f64.ln()).abs()<1e-12);
+        model.stop()?;
+        let repeated=scoped.observe_local_history(selection,limits,&mut ||true).map_err(|why|format!("{why:?}"))?;
+        assert_eq!(observation.source_commitment(),repeated.source_commitment());
+        assert!(GoalHistoryInput::from_observation(&repeated).as_ref()==Some(&actual));
+        Ok(())
+    }
+
     #[test]
     fn exact_package_and_independent_inputs() {
         let mut weights=[0.0_f32;COUNT];

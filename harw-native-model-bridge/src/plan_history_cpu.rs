@@ -117,6 +117,44 @@ mod tests {
         let mut actions=[0;13];for &index in indices {actions[index]+=1;}
         PlanHistoryBandInput::new(indices.len() as u16,actions,[0;49],introduced).unwrap()
     }
+    #[cfg(all(unix,feature="local-plan-history-source"))]
+    #[test]
+    fn actual_plan_wal_epoch_bands_reach_own_cpu_abi()->Result<(),Box<dyn std::error::Error>> {
+        use harw_plan::{FilePlanStore,PlanStore,PlanAction,PlanId,PlanToolConfig,
+            tenant_scope::ScopedPlanStore,plan_history_density::{PlanHistoryLimits,PlanHistorySelection,plan_snapshot_digest}};
+        let temp=tempfile::tempdir()?;
+        let mut config=PlanToolConfig::enabled_defaults();config.persist=true;
+        let store=FilePlanStore::with_config(temp.path(),config)?;
+        let id=PlanId::new("fixture");
+        store.create_for_tenant(id,"synthetic".into(),None,"human:fixture")?;
+        store.apply(PlanAction::BindGoal{goal_id:"goal-1".into()},"human:fixture")?;
+        store.apply(PlanAction::Inspect,"human:fixture")?;
+        let scoped=ScopedPlanStore::new(&store,None);
+        let plan=scoped.current()?;
+        let selection=PlanHistorySelection {id:&plan.id,tenant:plan.tenant.as_ref(),revision:plan.revision,
+            snapshot:plan_snapshot_digest(&plan).ok_or("snapshot")?,meta:scoped.plan_meta(&plan.id)?};
+        let limits=PlanHistoryLimits {max_events:32,max_entries:128,max_bytes:2*1024*1024};
+        let observation=scoped.observe_local_history(selection,limits,&mut ||true).map_err(|why|format!("{why:?}"))?;
+        assert_eq!(observation.features().prior_epochs.rows,1);
+        assert_eq!(observation.features().current_epoch.rows,2);
+        let actual=PlanHistoryInput::from_observation(&observation).ok_or("source mapping")?;
+        let mut weights=[0.0_f32;COUNT];
+        weights[STATE_END+1]=1.;weights[CURRENT_END+1]=2.;
+        let mut bytes=MAGIC.to_vec();for w in weights {bytes.extend_from_slice(&w.to_le_bytes());}
+        let scope=ContentDigest::of(b"synthetic-plan-encoding");
+        let pin=PackagePin{interface:ContentDigest::of(PLAN_HISTORY_INTERFACE_V1),weights:ContentDigest::of(&bytes)};
+        let model=NativeModel::<PlanHistoryCpu>::default();
+        model.start(pin,PLAN_HISTORY_INTERFACE_V1,&bytes,scope,plan_history_cpu_v1_factory)?;
+        let output=model.infer_pinned(scope,pin,actual)?;
+        assert!((output.current()[0]-3f64.ln()).abs()<1e-12);
+        assert!((output.prior()[0]-2.*2f64.ln()).abs()<1e-12);
+        model.stop()?;
+        let repeated=scoped.observe_local_history(selection,limits,&mut ||true).map_err(|why|format!("{why:?}"))?;
+        assert_eq!(observation.source_commitment(),repeated.source_commitment());
+        assert!(PlanHistoryInput::from_observation(&repeated).as_ref()==Some(&actual));
+        Ok(())
+    }
+
     #[test]
     fn prior_absence_skips_positive_bias_and_keeps_current_independent() {
         let mut weights=[0.0_f32;COUNT];
