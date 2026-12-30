@@ -43,6 +43,13 @@ impl AcceptedContextPort {
             retired:Arc::new(AtomicBool::new(false)),occupied:Arc::new(AtomicBool::new(false)),sender },receiver))
     }
 
+    /// Correlate an owned ticket to this exact installed mailbox, not just
+    /// a matching SessionId. This is custody, not source access authority.
+    pub fn owns(&self,work:&AcceptedContextWork)->bool {
+        self.session==work.session && Arc::ptr_eq(&self.epoch,&work.clock)
+            && Arc::ptr_eq(&self.retired,&work.retired)
+    }
+
     /// Retire the existing observation on next dispatch or suspension
     /// without releasing a physically held worker ticket.
     pub(crate) fn invalidate(&self)->Option<u64> {

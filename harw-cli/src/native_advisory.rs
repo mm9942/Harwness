@@ -91,9 +91,10 @@ pub fn link_local_memory_features(build:AdviceBuild<'static>,ir:&[u8],manifest:&
 #[cfg(feature="native-local-memory-features")]
 pub mod local_memory_owner {
     use super::*;
-    use harw_core::{AgentSession,TurnHandle};
+    use harw_core::{AgentSession,TurnHandle,turn_loop::accepted_context::AcceptedContextWork};
     use harw_runtime::assembly::{RuntimeAssembly,LocalMemoryProductPin,LocalMemoryFeaturePolicy,
-        LocalMemoryFeatureSelection,LocalMemoryFeatureRefusal};
+        LocalMemoryFeatureSelection,LocalMemoryFeatureRefusal,LocalMemoryResponsePort};
+    use harw_memory::routing::mounted_facts::LocalMemoryFeatureInput;
     use harw_types::ContentDigest;
     use local_memory_cpu::LocalMemoryEmbeddings;
     use std::sync::Arc;
@@ -132,6 +133,37 @@ pub mod local_memory_owner {
         assembly.install_local_memory_feature_policy(policy)
     }
 
+    /// Optional per-turn mailbox for a real typed linked product. The
+    /// trusted host supplies the control and independently services the
+    /// bounded receiver; no automatic agent/model tool is exposed.
+    pub fn open_response_port(assembly:&RuntimeAssembly,product:&LinkedAdvice<LocalMemoryCpu>,
+        max_offers:u32)->Result<(LocalMemoryResponsePort,tokio::sync::mpsc::Receiver<AcceptedContextWork>),
+            LocalMemoryFeatureRefusal> {
+        if product.purpose()!=Purpose::LocalMemoryFeatureEncoding || product.memory_budget().is_none() {
+            return Err(LocalMemoryFeatureRefusal::Denied);
+        }
+        assembly.open_local_memory_response_port(pin(product).ok_or(LocalMemoryFeatureRefusal::Denied)?,max_offers)
+    }
+
+    /// The actual accepted-response ticket can be moved to a local worker.
+    /// No AgentSession borrow or reconstructed TurnHandle is accepted here.
+    /// The host retains the event until all model engines and permits drain.
+    pub fn encode_accepted<'a>(assembly:&'a RuntimeAssembly,port:&'a LocalMemoryResponsePort,
+        work:&'a AcceptedContextWork,product:&LinkedAdvice<LocalMemoryCpu>,selection:LocalMemoryFeatureSelection<'a>)
+        ->Result<EncodedLocalMemory,EncodeRefusal> {
+        let denied=||EncodeRefusal::Admission(LocalMemoryFeatureRefusal::Denied);
+        if product.purpose()!=Purpose::LocalMemoryFeatureEncoding || Some(selection.product)!=pin(product) {
+            return Err(denied());
+        }
+        let ceiling=product.memory_budget().ok_or_else(denied)?;
+        let permit=assembly.reserve_accepted_local_memory_features(port,work,selection,ceiling.slots,ceiling.max_millis)
+            .map_err(EncodeRefusal::Admission)?;
+        let abort:Arc<dyn Fn()->bool+Send+Sync>=Arc::new(permit.abort_probe());
+        let result=run_encoder(product,permit.revision(),permit.features(),abort,||permit.current());
+        drop(permit);
+        result
+    }
+
     /// Run only the admitted local CPU encoder against the actual original
     /// root and turn, with the assembly-owned permit held through stop/drop.
     /// This does not schedule another agent, send text to a provider, learn,
@@ -148,8 +180,18 @@ pub mod local_memory_owner {
         let permit=assembly.reserve_local_memory_features(session,handle,selection,ceiling.slots,ceiling.max_millis)
             .map_err(EncodeRefusal::Admission)?;
         let abort:Arc<dyn Fn()->bool+Send+Sync>=Arc::new(permit.abort_probe().ok_or_else(stale)?);
-        if abort() || !permit.current() { return Err(stale()); }
-        let observation=permit.revision();
+        let result=run_encoder(product,permit.revision(),permit.features(),abort,||permit.current());
+        drop(permit);
+        result
+    }
+
+    // Shared local execution path. The caller retains its physical
+    // reservation through return, including errors and engine destruction.
+    fn run_encoder(product:&LinkedAdvice<LocalMemoryCpu>,observation:ContentDigest,features:&LocalMemoryFeatureInput,
+        abort:Arc<dyn Fn()->bool+Send+Sync>,current:impl Fn()->bool)
+        ->Result<EncodedLocalMemory,EncodeRefusal> {
+        let stale=||EncodeRefusal::Admission(LocalMemoryFeatureRefusal::Stale);
+        if abort() || !current() { return Err(stale()); }
         let package=product.package_pin();
         let factory=product.factory();
         let model=harw_native_model::NativeModel::default();
@@ -159,19 +201,18 @@ pub mod local_memory_owner {
             if abort() { return Err(Error::Cancelled); }
             Ok(engine)
         }).map_err(EncodeRefusal::Model)?;
-        let result=if abort() || !permit.current() {
+        let result=if abort() || !current() {
             Err(stale())
         } else {
             let stop=Arc::clone(&abort);
-            model.infer_pinned_cancellable(observation,package,permit.features().clone(),move ||stop())
+            model.infer_pinned_cancellable(observation,package,(*features).clone(),move ||stop())
                 .map_err(EncodeRefusal::Model)
         };
         let stopped=model.stop().map_err(EncodeRefusal::Model);
         drop(model);
         stopped?;
         let embeddings=result?;
-        if abort() || !permit.current() || abort() { return Err(stale()); }
-        drop(permit);
+        if abort() || !current() || abort() { return Err(stale()); }
         Ok(EncodedLocalMemory { observation,embeddings })
     }
 }

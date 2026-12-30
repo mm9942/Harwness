@@ -70,8 +70,17 @@ the current accepted and completed feedback round (no prior, global or
 legacy delivery). Its observation binding also includes the response ID;
 advancing or closing the round invalidates that route independently of the
 turn context. Explicit host-selected observations remain separate. The
-ordinary TUI has no default policy or automatic dispatch; embedded roots
-remain excluded. A reviewed deployment
+actual metered foreground turn can now emit a bounded owned context-response
+ticket after a current response observer and usage accounting. A next
+dispatch, pause, failure, cancellation or terminal turn invalidates the
+ticket; it carries no text or model output, and a physically held ticket
+keeps its slot. The independently installed local policy may open the exact
+response port and bind it to its original mount generation. The local
+worker uses the same physical ledger and exact response/turn/source
+observations through selection, reservation, inference and cleanup, without
+borrowing or reconstructing the AgentSession. The ordinary TUI has no
+default policy, installed package loader or automatic worker dispatch;
+embedded roots remain excluded. A reviewed deployment
 configuration and positive current-source native runtime fixture, trained
 weights and downstream evaluation are still required.
 

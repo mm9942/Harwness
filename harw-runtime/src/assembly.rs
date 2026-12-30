@@ -126,7 +126,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 mod local_memory_features;
 pub use local_memory_features::{LocalMemoryFeatureSelection,LocalMemoryFeatureSnapshot,LocalMemoryProductPin,
-    LocalMemoryFeaturePolicy,LocalMemoryFeatureReservation,LocalMemoryFeatureRefusal,LocalMemoryDeliveredSelection};
+    LocalMemoryFeaturePolicy,LocalMemoryFeatureReservation,LocalMemoryFeatureRefusal,LocalMemoryDeliveredSelection,LocalMemoryResponsePort,AcceptedLocalMemoryReservation};
 mod personal_uia;
 use personal_uia::PersonalAssemblySelection;
 pub use personal_uia::data as personal_data;
@@ -17323,6 +17323,12 @@ requires = ["fs.read"]"#,
             scope:ContentDigest::of(b"foreign scope"),..policy }),Err(LocalMemoryFeatureRefusal::Denied));
         assert_eq!(assembly.install_local_memory_feature_policy(policy),Ok(()));
         assert_eq!(assembly.install_local_memory_feature_policy(policy),Err(LocalMemoryFeatureRefusal::Denied));
+        let (_port,mut response_receiver)=assembly.open_local_memory_response_port(policy.product,1)
+            .map_err(|why|TestError::Unexpected(format!("local response port: {why:?}")))?;
+        assert!(response_receiver.try_recv().is_err());
+        let wrong_product=LocalMemoryProductPin { release:ContentDigest::of(b"foreign release"),..policy.product };
+        assert!(matches!(assembly.open_local_memory_response_port(wrong_product,1),
+            Err(LocalMemoryFeatureRefusal::Denied)));
         let foreign=LocalMemoryFeatureSelection { product:LocalMemoryProductPin {
             release:ContentDigest::of(b"foreign release"),..selection.product },..selection };
         assert!(matches!(assembly.reserve_local_memory_features(&root.session,&turn,foreign,1,100),
@@ -17332,6 +17338,8 @@ requires = ["fs.read"]"#,
             Err(LocalMemoryFeatureRefusal::Stale)));
         assembly.revoke_local_memory_feature_policy();
         assert_eq!(assembly.install_local_memory_feature_policy(policy),Err(LocalMemoryFeatureRefusal::Denied));
+        assert!(matches!(assembly.open_local_memory_response_port(policy.product,1),
+            Err(LocalMemoryFeatureRefusal::Denied)));
         assert!(!world.home.join("context-ledger").exists());
         ledger.record(&[harw_context_ledger::LedgerEntry::new(
             root.session.id().as_str(), turn.turn_id.as_str(),

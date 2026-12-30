@@ -1,9 +1,10 @@
 //! Selected own-project Memory neural inputs from the actual local root.
 //! This is an observation interface, not a model grant, job or Dream path.
 use super::RuntimeAssembly;
-use harw_core::{AgentSession,TurnHandle};
+use harw_core::{AgentSession,TurnHandle,turn_loop::accepted_context::{AcceptedContextPort,AcceptedContextWork}};
 use harw_memory::routing::mounted_facts::{LocalMemoryFactSelection,LocalMemoryFeatureInput};
-use harw_types::{ContentDigest,ItemId};
+use harw_types::{ContentDigest,ItemId,SessionId,TurnId};
+use harw_context_ledger::TurnActivity;
 use time::OffsetDateTime;
 use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use tokio::sync::{OwnedSemaphorePermit,Semaphore};
@@ -56,6 +57,18 @@ impl RuntimeAssembly {
         selected:&LocalMemoryFeatureSelection<'_>,
         mut current_access:impl FnMut(&LocalMemoryFeatureSelection<'_>)->bool)
         ->Option<LocalMemoryFeatureSnapshot> {
+        let snapshot=|| {
+            let revision=self.local_project_fact_turn_revision(session,handle)?;
+            let (activity,_)=session.native_context_snapshot(handle)?;
+            (self.local_project_fact_turn_revision(session,handle)==Some(revision)).then_some((revision,activity))
+        };
+        self.read_local_memory_projection(session.id(),&handle.turn_id,selected,snapshot,&mut current_access)
+    }
+
+    fn read_local_memory_projection(&self,session:&SessionId,turn:&TurnId,selected:&LocalMemoryFeatureSelection<'_>,
+        turn_snapshot:impl Fn()->Option<(ContentDigest,TurnActivity)>,
+        mut current_access:impl FnMut(&LocalMemoryFeatureSelection<'_>)->bool)
+        ->Option<LocalMemoryFeatureSnapshot> {
         let p=selected.product;
         if [p.owner,p.release,p.partition,selected.source_revision,selected.turn_revision,selected.fact.revision]
             .iter().any(|digest|digest.as_bytes()==&[0;32])
@@ -64,25 +77,26 @@ impl RuntimeAssembly {
         }
         let delivery=|| selected.delivery_round.is_none_or(|round|
             self.feedback_tracker.as_ref().is_some_and(|tracker|tracker.delivered_project_revision_current(
-                session.id().as_str(),&handle.turn_id,round,selected.name,selected.fact.revision)));
+                session.as_str(),turn,round,selected.name,selected.fact.revision)));
         let mut live=|| self.local_project_fact_source_revision()==Some(selected.source_revision)
-            && self.local_project_fact_turn_revision(session,handle)==Some(selected.turn_revision)
+            && turn_snapshot().is_some_and(|(revision,_)|revision==selected.turn_revision)
             && current_access(selected) && delivery()
             && self.local_project_fact_source_revision()==Some(selected.source_revision)
-            && self.local_project_fact_turn_revision(session,handle)==Some(selected.turn_revision)
+            && turn_snapshot().is_some_and(|(revision,_)|revision==selected.turn_revision)
             && delivery();
         if !live() { return None; }
         let observation=self.local_project_fact_source.as_ref()?.read_selected_memory_features(
             selected.source_revision,selected.name,selected.fact,&mut live)?;
         let context=if selected.include_context {
-            let (activity,_)=session.native_context_snapshot(handle)?;
+            let (revision,activity)=turn_snapshot()?;
+            if revision!=selected.turn_revision { return None; }
             Some([activity.offered_records,activity.omitted_records,activity.used_records])
         } else { None };
         let features=observation.features(selected.reference_time,context)?;
         // Bind the immutable projection and every selected permission
         // dimension, never serialize the binding to the model.
         let bytes=serde_json::to_vec(&("harw.memory.local-feature-observation/v2",
-            p.owner,p.release,p.partition,session.id(),&handle.turn_id,
+            p.owner,p.release,p.partition,session,turn,
             selected.source_revision,selected.turn_revision,selected.delivery_round,selected.name,observation.revision(),
             selected.fact.feedback,observation.feedback_revision(),selected.include_context,
             selected.reference_time.unix_timestamp_nanos(),&features)).ok()?;
@@ -110,6 +124,19 @@ impl LocalMemoryDeliveredSelection {
             delivery_round:Some(&self.delivery_round),include_context:self.include_context,
             reference_time:self.reference_time }
     }
+}
+
+/// The actual local root owns the selected product, source generation
+/// and exact core response port. The host can move this binding and a
+/// received ticket to a local worker, but not create either from a prompt.
+pub struct LocalMemoryResponsePort {
+    core:Arc<AcceptedContextPort>,
+    gate:Arc<LocalMemoryFeatureGate>,
+    scope:ContentDigest,
+    source_revision:ContentDigest,
+}
+impl LocalMemoryResponsePort {
+    pub fn turn_port(&self)->Arc<AcceptedContextPort> { Arc::clone(&self.core) }
 }
 
 /// Explicit configuration from the independently authorized local product
@@ -206,6 +233,35 @@ impl LocalMemoryFeatureReservation<'_> {
     }
 }
 
+/// Borrow only the owned event, runtime owner, and exact selected revision.
+/// No AgentSession/TurnHandle borrow survives the foreground call.
+pub struct AcceptedLocalMemoryReservation<'a> {
+    assembly:&'a RuntimeAssembly,
+    port:&'a LocalMemoryResponsePort,
+    work:&'a AcceptedContextWork,
+    selected:LocalMemoryFeatureSelection<'a>,
+    deadline:Instant,
+    snapshot:LocalMemoryFeatureSnapshot,
+    _permit:OwnedSemaphorePermit,
+}
+impl AcceptedLocalMemoryReservation<'_> {
+    pub fn revision(&self)->ContentDigest { self.snapshot.revision() }
+    pub fn features(&self)->&LocalMemoryFeatureInput { self.snapshot.features() }
+    pub fn deadline(&self)->Instant { self.deadline }
+    pub fn abort_probe(&self)->impl Fn()->bool+Send+Sync+'static {
+        let abort=self.work.abort_probe();
+        let gate=Arc::clone(&self.port.gate);
+        let deadline=self.deadline;
+        move || !gate.live() || Instant::now()>=deadline || abort()
+    }
+    pub fn current(&self)->bool {
+        let live=|| self.port.gate.live() && Instant::now()<self.deadline && self.work.is_live();
+        live() && self.assembly.read_accepted_local_memory_projection(self.port,self.work,&self.selected,
+            |_|live()).is_some_and(|fresh|fresh.revision()==self.snapshot.revision())
+            && live()
+    }
+}
+
 impl RuntimeAssembly {
     /// Resolve a live local scope for the trusted host to compare against
     /// its separately selected policy. Merely reading this pin grants nothing.
@@ -247,6 +303,100 @@ impl RuntimeAssembly {
         // close cannot create a fresh pool after this call.
         let _=self.local_memory_feature_gate.set(None);
         if let Some(Some(gate))=self.local_memory_feature_gate.get() { gate.revoke(); }
+    }
+
+    /// The independent host first installs a local Memory policy. Only its
+    /// actual issued root can create a response mailbox for a selected
+    /// product. Defaults remain off; the host wires this into TurnControl.
+    pub fn open_local_memory_response_port(&self,product:LocalMemoryProductPin,
+        max_offers:u32)->Result<(LocalMemoryResponsePort,tokio::sync::mpsc::Receiver<AcceptedContextWork>),
+            LocalMemoryFeatureRefusal> {
+        let gate=self.local_memory_feature_gate.get().and_then(Option::as_ref)
+            .ok_or(LocalMemoryFeatureRefusal::Disabled)?;
+        let scope=self.local_memory_feature_policy_scope().ok_or(LocalMemoryFeatureRefusal::Stale)?;
+        let source_revision=self.local_project_fact_source_revision().ok_or(LocalMemoryFeatureRefusal::Stale)?;
+        if !gate.live() || gate.policy.product!=product || gate.policy.scope!=scope {
+            return Err(LocalMemoryFeatureRefusal::Denied);
+        }
+        let (core,receiver)=AcceptedContextPort::new(self.root_session_id.clone(),
+            Duration::from_millis(u64::from(gate.policy.max_millis)).min(Duration::from_secs(60)),max_offers)
+            .ok_or(LocalMemoryFeatureRefusal::Denied)?;
+        if !gate.live() || self.local_memory_feature_policy_scope()!=Some(scope)
+            || self.local_project_fact_source_revision()!=Some(source_revision) { return Err(LocalMemoryFeatureRefusal::Stale); }
+        Ok((LocalMemoryResponsePort { core:Arc::new(core),gate:Arc::clone(gate),scope,source_revision },receiver))
+    }
+
+    fn accepted_memory_turn_snapshot(&self,port:&LocalMemoryResponsePort,work:&AcceptedContextWork)
+        ->Option<(ContentDigest,TurnActivity)> {
+        let gate=self.local_memory_feature_gate.get()?.as_ref()?;
+        let live=|| Arc::ptr_eq(gate,&port.gate) && gate.live() && port.core.owns(work)
+            && work.session_id()==&self.root_session_id && work.is_live()
+            && gate.policy.scope==port.scope && self.local_memory_feature_policy_scope()==Some(port.scope)
+            && self.local_project_fact_source_revision()==Some(port.source_revision);
+        self.local_context_ledger.as_ref()?;
+        if !live() { return None; }
+        let ledger=self.context_ledger.as_ref()?;
+        let (activity,sequence)=work.snapshot_for(ledger)?;
+        // Distinct origin from a synchronous manually selected root turn.
+        // Includes the exact observed response ID and physical sink fence.
+        let bytes=serde_json::to_vec(&("harw.memory.accepted-root-turn-observation/v1",
+            port.source_revision,work.session_id(),work.turn_id(),work.round_id(),sequence.get(),
+            activity.offered_records,activity.omitted_records,activity.used_records)).ok()?;
+        if !live() || work.snapshot_for(ledger)!=Some((activity,sequence)) || !live() { return None; }
+        Some((ContentDigest::of(&bytes),activity))
+    }
+
+    /// The actual accepted response ticket is the only input to automatic
+    /// source selection. A bounded tracker returns only exact own-project
+    /// fact revisions. All data remains in the trusted local owner.
+    pub fn select_accepted_local_memory_features(&self,port:&LocalMemoryResponsePort,work:&AcceptedContextWork)
+        ->Option<Vec<LocalMemoryDeliveredSelection>> {
+        let (turn_revision,_)=self.accepted_memory_turn_snapshot(port,work)?;
+        let tracker=self.feedback_tracker.as_ref()?;
+        let rows=tracker.delivered_project_revisions(work.session_id().as_str(),work.turn_id(),work.round_id())?;
+        let reference_time=OffsetDateTime::now_utc();
+        if self.accepted_memory_turn_snapshot(port,work).map(|(revision,_)|revision)!=Some(turn_revision)
+            || tracker.delivered_project_revisions(work.session_id().as_str(),work.turn_id(),work.round_id()).as_ref()!=Some(&rows)
+            || self.accepted_memory_turn_snapshot(port,work).map(|(revision,_)|revision)!=Some(turn_revision) {
+            return None;
+        }
+        Some(rows.into_iter().map(|(name,revision)|LocalMemoryDeliveredSelection {
+            product:port.gate.policy.product,name,fact:LocalMemoryFactSelection {
+                revision,feedback:port.gate.policy.allow_revision_feedback },
+            source_revision:port.source_revision,turn_revision,delivery_round:work.round_id().clone(),
+            include_context:port.gate.policy.allow_turn_context,reference_time,
+        }).collect())
+    }
+
+    fn read_accepted_local_memory_projection(&self,port:&LocalMemoryResponsePort,work:&AcceptedContextWork,
+        selected:&LocalMemoryFeatureSelection<'_>,mut current:impl FnMut(&LocalMemoryFeatureSelection<'_>)->bool)
+        ->Option<LocalMemoryFeatureSnapshot> {
+        if selected.delivery_round!=Some(work.round_id()) || selected.source_revision!=port.source_revision
+            || !port.gate.policy.admits(selected,port.scope) { return None; }
+        self.read_local_memory_projection(work.session_id(),work.turn_id(),selected,
+            ||self.accepted_memory_turn_snapshot(port,work),|selection|port.gate.live() && current(selection))
+    }
+
+    /// Reserve actual compute before projection, under the exact product
+    /// policy, original response ticket, source generation and deadline.
+    /// No duplicate or detached AgentSession construction.
+    pub fn reserve_accepted_local_memory_features<'a>(&'a self,port:&'a LocalMemoryResponsePort,
+        work:&'a AcceptedContextWork,selected:LocalMemoryFeatureSelection<'a>,
+        reviewed_slots:u16,reviewed_millis:u32)->Result<AcceptedLocalMemoryReservation<'a>,LocalMemoryFeatureRefusal> {
+        if !port.gate.policy.admits(&selected,port.scope) || selected.delivery_round!=Some(work.round_id())
+            || selected.source_revision!=port.source_revision { return Err(LocalMemoryFeatureRefusal::Denied); }
+        let started=Instant::now();
+        if self.accepted_memory_turn_snapshot(port,work).map(|(revision,_)|revision)!=Some(selected.turn_revision) {
+            return Err(LocalMemoryFeatureRefusal::Stale);
+        }
+        let deadline=started.checked_add(Duration::from_millis(u64::from(port.gate.policy.max_millis)))
+            .ok_or(LocalMemoryFeatureRefusal::Stale)?.min(work.deadline());
+        let permit=port.gate.hold(reviewed_slots,reviewed_millis)?;
+        let live=|| port.gate.live() && work.is_live() && Instant::now()<deadline;
+        let snapshot=self.read_accepted_local_memory_projection(port,work,&selected,|_|live())
+            .ok_or(LocalMemoryFeatureRefusal::Stale)?;
+        if !live() { return Err(LocalMemoryFeatureRefusal::Stale); }
+        Ok(AcceptedLocalMemoryReservation { assembly:self,port,work,selected,deadline,snapshot,_permit:permit })
     }
 
     /// Discover only selected project revisions from the actual current
