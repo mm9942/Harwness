@@ -76,3 +76,23 @@ public call, naming the expected and found types. Dependency errors,
 missing features, an unrelated compiler diagnostic and cached artifacts
 are not proof. A successful compiler receipt is not a runtime test, claim,
 host activation or inference result.
+
+
+## Explicit host composition, not default activation
+
+A selected local embedding can configure
+`CoreTurnDriver::into_scoped_hosted_work_driver` once. The synchronous
+visitor borrows the exact live driver, session, turn and WorkTurn. The
+`scoped-driver-visitor` lane checks that an unmounted session cannot invoke
+host code and a retained callback cannot keep a retired driver alive.
+
+A Ready observation by itself has no issued worker claim. A native hosted
+review additionally needs the opaque receipt from the original JobStore
+instance, the original Ready watch, live scope and lease, independently
+linked product and reservation, and exact purpose. The ordinary detached
+launcher opens a separate store and owns a separate worker; it is not the
+same in-process composition. No default factory is installed. If the
+current callback has no already-issued corresponding claim, it must omit
+the optional review, not wait, reconstruct a claim, claim a job itself or
+transfer the prior in-turn review to a different process. A job-owned
+future review would need its own explicit contract and authorization.

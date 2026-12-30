@@ -54,6 +54,11 @@ LANES = {
         "work_driver::approved_work::tests::continuation_requires_a_live_first_pin_and_the_complete_original_journal",
         "harw-ops/src/work_driver/approved_work.rs",
     ),
+    "scoped-driver-visitor": (
+        "harw-session-driver", None,
+        "bridge::work_turn::tests::scoped_hosted_visitor_refuses_unmounted_turn_and_does_not_retain_driver",
+        "harw-session-driver/src/bridge/work_turn.rs",
+    ),
     "workdriver-resume-actual": (
         "harw-runtime", None,
         "actual_workdriver_enqueue_reaches_original_durable_resume_visitor",

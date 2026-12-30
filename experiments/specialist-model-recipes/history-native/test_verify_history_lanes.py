@@ -26,6 +26,7 @@ class ReceiptTest(unittest.TestCase):
     def test_named_new_resume_and_wal_lanes(self):
         for lane, package, module in [
             ("core-resume", "harw-core", "turn_loop::work_turn::tests::"),
+            ("scoped-driver-visitor", "harw-session-driver", "bridge::work_turn::tests::"),
             ("issued-claim", "harw-session-store", "job_store::tests::"),
             ("approved-work-source", "harw-ops", "work_driver::approved_work::tests::"),
             ("plan-wal-cancel", "harw-plan", "file_wal::tests::"),
