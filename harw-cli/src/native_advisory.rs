@@ -16,6 +16,8 @@ use harw_native_model_bridge::dream_feedback_cpu::{self,DreamFeedbackCpu};
 use harw_native_model_bridge::diary_density_cpu::{self,DiaryDensityCpu};
 #[cfg(feature="native-local-workbench-density")]
 use harw_native_model_bridge::workbench_density_cpu::{self,WorkbenchDensityCpu};
+#[cfg(all(unix,feature="native-local-workbench-density"))]
+pub mod workbench_density_owner;
 #[cfg(all(unix,feature="native-local-diary-density"))]
 pub mod diary_density_owner;
 #[cfg(feature="native-local-dream-feedback")]
@@ -155,6 +157,17 @@ pub mod local_memory_owner {
         assembly.open_local_memory_response_port(pin(product).ok_or(LocalMemoryFeatureRefusal::Denied)?,max_offers)
     }
 
+    /// Join another independently opened original-root mailbox only after
+    /// this exact Memory product and its budget have been reviewed.
+    pub fn bind_response_port(assembly:&RuntimeAssembly,product:&LinkedAdvice<LocalMemoryCpu>,
+        core:&Arc<harw_core::turn_loop::accepted_context::AcceptedContextPort>)
+        ->Result<LocalMemoryResponsePort,LocalMemoryFeatureRefusal> {
+        if product.purpose()!=Purpose::LocalMemoryFeatureEncoding || product.memory_budget().is_none() {
+            return Err(LocalMemoryFeatureRefusal::Denied);
+        }
+        assembly.bind_local_memory_response_port(pin(product).ok_or(LocalMemoryFeatureRefusal::Denied)?,core)
+    }
+
     /// The actual accepted-response ticket can be moved to a local worker.
     /// No AgentSession borrow or reconstructed TurnHandle is accepted here.
     /// The host retains the event until all model engines and permits drain.
@@ -185,7 +198,7 @@ pub mod local_memory_owner {
     pub struct AcceptedLocalMemoryBatch {
         assembly:Arc<RuntimeAssembly>,
         port:Arc<LocalMemoryResponsePort>,
-        work:AcceptedContextWork,
+        work:Arc<AcceptedContextWork>,
         entries:Vec<BatchEntry>,
         selected_count:usize,
     }
@@ -224,6 +237,15 @@ pub mod local_memory_owner {
     /// compute permits through cooperative cancellation and model destruction.
     pub fn spawn_accepted_memory_worker(assembly:Arc<RuntimeAssembly>,port:Arc<LocalMemoryResponsePort>,
         work:AcceptedContextWork,product:Arc<LinkedAdvice<LocalMemoryCpu>>,max_facts:u8)
+        ->Result<tokio::task::JoinHandle<Result<AcceptedLocalMemoryBatch,EncodeRefusal>>,EncodeRefusal> {
+        spawn_shared_accepted_memory_worker(assembly,port,Arc::new(work),product,max_facts)
+    }
+
+    /// Share the one actual received event with independently admitted
+    /// local observers. The Arc preserves original physical ticket custody;
+    /// each Memory fact still has its own source and compute reservation.
+    pub fn spawn_shared_accepted_memory_worker(assembly:Arc<RuntimeAssembly>,port:Arc<LocalMemoryResponsePort>,
+        work:Arc<AcceptedContextWork>,product:Arc<LinkedAdvice<LocalMemoryCpu>>,max_facts:u8)
         ->Result<tokio::task::JoinHandle<Result<AcceptedLocalMemoryBatch,EncodeRefusal>>,EncodeRefusal> {
         let denied=||EncodeRefusal::Admission(LocalMemoryFeatureRefusal::Denied);
         if product.purpose()!=Purpose::LocalMemoryFeatureEncoding || product.memory_budget().is_none()
@@ -730,6 +752,44 @@ mod tests {
         launcher.revoke_local_diary_observer();
         assert!(launcher.launch(DreamTrigger::Manual).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst),2);
+        Ok(())
+    }
+
+    #[cfg(all(unix,feature="native-local-workbench-density"))]
+    #[test]
+    fn workbench_link_and_observer_construction_do_not_dispatch()->Result<(),Box<dyn std::error::Error>> {
+        let purpose=Purpose::LocalWorkbenchDensityEncoding;
+        let mut bytes=b"HWWBEN01".to_vec();bytes.resize(1192,0);
+        let weights:&'static [u8]=Box::leak(bytes.into_boxed_slice());
+        let pack=AdvicePack { schema:PackSchema::V1,purpose,
+            product:harw_agent_dsl::ids::DefinitionId::parse("fixture.model.workbench-density@1")?,
+            version:serde_json::from_str(r#""1.0.0""#)?,target:"fixture-target".into(),
+            interface:ArtifactDigest::of(purpose.interface()),implementation:ArtifactDigest::of(SOURCE),
+            weights:Weights { storage:Storage::Embedded,digest:ArtifactDigest::of(weights) },
+        };
+        let ir=AdviceIr { schema:IrSchema::V1,owner:ArtifactDigest::of(b"workbench-owner"),
+            partition:ArtifactDigest::of(b"workbench-partition"),plane:purpose.plane(),purpose,
+            pack:pack.digest()?,review:Requirement::Required,command_budget:None,memory_budget:None,
+            dream_feedback_budget:None,diary_density_budget:None,
+            workbench_density_budget:Some(harw_agent_compiler::model_pack::advisory_pack::WorkbenchDensityBudgetSpec {
+                slots:2,max_millis:350,max_rows:64,max_bytes_per_file:65536 }) };
+        let build=AdviceBuild { purpose,plane:ir.plane,owner:ir.owner,partition:ir.partition,
+            release:ir.digest()?,target:"fixture-target",implementation:SOURCE,weights,storage:Storage::Embedded };
+        let linked=link_local_workbench_density(build,&serde_json::to_vec(&ir)?,&serde_json::to_vec(&pack)?,
+            ArtifactDigest::of(SOURCE))?;
+        assert_eq!(linked.workbench_density_budget(),ir.workbench_density_budget);
+        assert_eq!(linked.installed().kind,StrandKind::LocalWorkbenchDensityEncoding);
+        assert_eq!(linked.factory().interface,workbench_density_cpu::WORKBENCH_DENSITY_INTERFACE_V1);
+        let observer=workbench_density_owner::NativeWorkbenchDensityObserver::new(linked,
+            std::sync::Arc::new(|_|panic!("construction cannot observe")))?;
+        assert_eq!(observer.limits().slots,2);
+        assert_eq!(observer.limits().max_millis,350);
+        assert_eq!(observer.limits().max_rows,64);
+        assert_eq!(observer.limits().max_bytes_per_file,65536);
+        assert_eq!(observer.product().owner.to_string(),ir.owner.to_hex());
+        let (foreign,foreign_ir,foreign_pack)=documents(Purpose::EvidenceMemory)?;
+        assert_eq!(link_local_workbench_density(foreign,&foreign_ir,&foreign_pack,ArtifactDigest::of(SOURCE)).err(),
+            Some(LinkError::Interface));
         Ok(())
     }
 
