@@ -254,3 +254,17 @@ first genuine journal entry. Checkpoint writes still take the original
 renewed publication guard; ordinary job heartbeat, usage and other
 effect transitions remain separate, not retrospectively treated as
 journal evidence.
+
+
+The actual predecessor-wave seal is also a read-only comparison. It
+runs on a blocking worker, with the original immutable input, scope,
+authenticated current lease and exact batch receipt compared against
+the same locked record. No revision or heartbeat is advanced by this
+comparison, no predicate is retried and no later effect is authorized
+by the returned boolean. Evidence attachment and other writes retain
+their renewal and publication guards. `live-claim-comparison` checks
+the actual record lock, unchanged snapshot and refusal of a foreign
+token; `sealed-wave-comparison` uses real GoalStore evidence attachment
+and a real claimed WorkDriver row, with wrong input, receipts, work ID
+and cancellation negative cases. This does not claim a cross-store
+atomic Goal/Plan transaction.

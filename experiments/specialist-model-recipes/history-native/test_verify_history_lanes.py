@@ -39,6 +39,16 @@ class ReceiptTest(unittest.TestCase):
             self.assertIn("--offline", command)
             self.assertNotIn("--features", command)
 
+    def test_live_wave_comparison_uses_distinct_store_and_worker_fixtures(self):
+        for lane, package, name in [
+            ("live-claim-comparison", "harw-session-store", "job_store::tests::live_claim_comparison_uses_the_locked_exact_row_without_renewal"),
+            ("sealed-wave-comparison", "harw-cli", "job_worker::work_driver_job::tests::sealed_wave_compares_real_batch_and_live_claim_without_renewal"),
+        ]:
+            self.assertEqual(command_for(lane, True), [
+                "cargo", "test", "--locked", "--offline", "-p", package, "--lib",
+                name, "--", "--exact",
+            ])
+
     def test_checkpoint_read_lane_does_not_infer_a_renewal(self):
         self.assertEqual(command_for("claimed-checkpoint-read", True), [
             "cargo", "test", "--locked", "--offline", "-p", "harw-session-store", "--lib",

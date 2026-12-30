@@ -650,36 +650,63 @@ impl JobStore {
         &self,
         token: &LeaseToken,
     ) -> SessionStoreResult<Option<Vec<u8>>> {
+        let (store, _row, held) = self.lock_live_claim_read(token)?;
+        // Read from the same opened store under the existing job lock,
+        // using only its current deadline.
+        let state = store.read_sidecar("work_driver", token.work_id.as_str())?;
+        held.still_live()?;
+        Ok(state)
+    }
+
+    /// Compare a single exact live record without renewing it. The predicate
+    /// runs once under the original per-ID lock, with the current lease's
+    /// existing deadline checked again before returning true or false. It
+    /// must be a short read-only comparison: no external effects, store
+    /// reentry or model invocation. This grants no authority for later work.
+    /// Blocking: call on a blocking worker, never the async reactor.
+    ///
+    /// # Errors
+    /// Invalid or expired claim, contention or I/O errors; no predicate is
+    /// called after a failed fence acquisition.
+    pub fn check_live_claim_snapshot(
+        &self, token: &LeaseToken, compare: impl FnOnce(&StoredJob) -> bool,
+    ) -> SessionStoreResult<bool> {
+        let (_store, row, held) = self.lock_live_claim_read(token)?;
+        let result = compare(&row);
+        held.still_live()?;
+        Ok(result)
+    }
+
+    // Private read owner: it cannot be confused with the renewed publication
+    // guard exposed by hold_live_lease. Retries concern acquisition only;
+    // a caller's comparison is never retried after execution.
+    fn lock_live_claim_read(&self, token: &LeaseToken)
+        -> SessionStoreResult<(RecordStore<StoredJob>, StoredJob, JobLeaseGuard)> {
         let id = validate_id(token.work_id.as_str())?;
         let mut attempt = 0_u32;
         loop {
-            let result = (|| {
-                let store = self.existing_store()?.ok_or_else(|| SessionStoreError::JobNotFound {
-                    work_id: token.work_id.clone(),
-                })?;
-                let lock = store.lock(id)?;
-                let mut row = store.load(id)?;
-                if mechanics::is_terminal(row.job.state) {
-                    return Err(SessionStoreError::JobAlreadyTerminal {
-                        work_id: token.work_id.clone(), state: row.job.state,
-                    });
-                }
-                let deadline = mechanics::verify_lease(&mut row, token, Timestamp::now())?.expires_at;
-                let held = JobLeaseGuard { _lock: lock, work_id: token.work_id.clone(), deadline };
-                // Read from the same opened store under the existing job lock,
-                // using only its current deadline. Do not extend the lease or
-                // count the missing/available checkpoint as a new observation.
-                let state = store.read_sidecar("work_driver", id)?;
-                held.still_live()?;
-                Ok(state)
-            })();
-            match result {
-                Err(SessionStoreError::JobLockContended { .. }) if attempt < HOLD_LOCK_RETRIES => {
+            let store = self.existing_store()?.ok_or_else(|| SessionStoreError::JobNotFound {
+                work_id: token.work_id.clone(),
+            })?;
+            let lock = match store.lock(id) {
+                Ok(lock) => lock,
+                Err(StoreError::Contended { .. }) if attempt < HOLD_LOCK_RETRIES => {
                     attempt += 1;
                     std::thread::sleep(HOLD_LOCK_RETRY_PAUSE * attempt);
+                    continue;
                 }
-                other => return other,
+                Err(error) => return Err(error.into()),
+            };
+            let mut row = store.load(id)?;
+            if mechanics::is_terminal(row.job.state) {
+                return Err(SessionStoreError::JobAlreadyTerminal {
+                    work_id: token.work_id.clone(), state: row.job.state,
+                });
             }
+            let deadline = mechanics::verify_lease(&mut row, token, Timestamp::now())?.expires_at;
+            let held = JobLeaseGuard { _lock: lock, work_id: token.work_id.clone(), deadline };
+            held.still_live()?;
+            return Ok((store, row, held));
         }
     }
 
@@ -5024,6 +5051,37 @@ mod tests {
             store.read_work_driver_state(&id)?,
             Some(b"new checkpoint".to_vec())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn live_claim_comparison_uses_the_locked_exact_row_without_renewal() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = JobStore::new(temp.path());
+        let mut row = record("compare-live")?;
+        row.job.kind = JobKind::Custom("work_driver".into());
+        store.admit(&row)?;
+        let claim = claim_for(&store, &row.job.id, Timestamp::now())?;
+        let before = store.get(&row.job.id)?;
+        let calls = std::cell::Cell::new(0);
+        let records = store.store()?;
+        assert!(store.check_live_claim_snapshot(&claim.token, |actual| {
+            calls.set(calls.get() + 1);
+            // The comparison has the existing per-ID lock, not a row read
+            // followed by a later unrelated fence.
+            assert!(matches!(records.lock(row.job.id.as_str()), Err(StoreError::Contended { .. })));
+            actual == &before
+        })?);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(store.get(&row.job.id)?, before);
+        assert!(!store.check_live_claim_snapshot(&claim.token, |_| false)?);
+        assert_eq!(store.get(&row.job.id)?, before);
+        let mut foreign = claim.token.clone();
+        foreign.nonce.push('x');
+        assert!(store.check_live_claim_snapshot(&foreign, |_| {
+            panic!("foreign claim must not see the row")
+        }).is_err());
+        assert_eq!(store.get(&row.job.id)?, before);
         Ok(())
     }
 

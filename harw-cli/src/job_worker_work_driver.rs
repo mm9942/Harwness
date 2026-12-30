@@ -698,9 +698,9 @@ pub(super) trait GoalAccess: Send + Sync {
         Err("parent collection artifacts are unavailable".to_owned())
     }
     /// Only the live JobStore owner can retire a predecessor wave.
-    fn sealed_wave(&self, _input: &WorkDriverJobInput, _goal: &Goal,
-        _work: &WorkId, _receipts: &[EvidenceRef]) -> bool {
-        false
+    fn sealed_wave<'a>(&'a self, _input: &'a WorkDriverJobInput, _goal: &'a Goal,
+        _work: &'a WorkId, _receipts: &'a [EvidenceRef]) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
     }
     /// Hängt Nachweise an das Goal (`GoalAction::AttachEvidence`).
     fn attach_evidence(&self, goal_id: &str, evidence: &[EvidenceRef]) -> Result<(), String>;
@@ -1451,7 +1451,7 @@ pub(super) async fn drive_round(
         };
         if work != state.work_id.as_str() || admitted != input || *revision != goal.revision
             || input.goal_id != goal.id.as_str() || input.tenant != goal.tenant
-            || !ports.goals.sealed_wave(input, &goal, &state.work_id, receipts)
+            || !ports.goals.sealed_wave(input, &goal, &state.work_id, receipts).await
         {
             return RoundEnd::Finish(needs_input("Review the current wave and its verification lease."));
         }
@@ -3898,22 +3898,42 @@ impl GoalAccess for StoreGoalAccess {
         Ok(context)
     }
 
-    fn sealed_wave(&self, input: &WorkDriverJobInput, goal: &Goal,
-        work: &WorkId, receipts: &[EvidenceRef]) -> bool {
-        let Ok(parent) = self.checked_parent(input) else { return false };
-        let Ok(row) = parent.jobs.get(work) else { return false };
-        let Ok(batch) = harw_plan::goal::verified_batch(goal) else { return false };
-        let Ok(material) = serde_json::to_vec(&(
-            parent.jobs.root(), &row.job.id, row.submitted_at, &row.scope, &row.input,
-        )) else { return false };
-        work == &parent.token.work_id && batch.work == work.as_str()
-            && row.scope == parent.scope && row.lease_epoch == parent.token.epoch
-            && batch.epoch == parent.token.epoch && batch.revision == goal.revision
-            && batch.scope == harw_types::ContentDigest::of(&material)
-            && batch.items == receipts
-            && parent.jobs.hold_live_lease(&parent.token).is_ok_and(|lease| {
-                !*parent.control.cancellation().borrow() && lease.still_live().is_ok()
-            })
+    fn sealed_wave<'a>(&'a self, input: &'a WorkDriverJobInput, goal: &'a Goal,
+        work: &'a WorkId, receipts: &'a [EvidenceRef]) -> BoxFuture<'a, bool> {
+        let Some(parent) = self.parent.as_ref() else { return Box::pin(async { false }); };
+        if input.tenant != self.tenant || goal.tenant != input.tenant
+            || goal.id.as_str() != input.goal_id || work != &parent.token.work_id
+            || *parent.control.cancellation().borrow()
+        {
+            return Box::pin(async { false });
+        }
+        let (jobs, token, scope, control) = (parent.jobs.clone(), parent.token.clone(),
+            parent.scope.clone(), parent.control.clone());
+        let (input, goal, work, receipts) = (input.clone(), goal.clone(), work.clone(), receipts.to_vec());
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let Ok(batch) = harw_plan::goal::verified_batch(&goal) else { return false };
+                jobs.check_live_claim_snapshot(&token, |row| {
+                    // Verify the exact immutable input, scope and batch
+                    // against the same locked row as the live fence. This
+                    // comparison is not a publication or a new lease.
+                    if *control.cancellation().borrow() || row.job.id != work
+                        || row.scope != scope || row.lease_epoch != token.epoch
+                        || WorkDriverJobInput::from_job(row).ok().as_ref() != Some(&input)
+                    {
+                        return false;
+                    }
+                    let Ok(material) = serde_json::to_vec(&(
+                        jobs.root(), &row.job.id, row.submitted_at, &row.scope, &row.input,
+                    )) else { return false };
+                    batch.work == work.as_str() && batch.epoch == token.epoch
+                        && batch.revision == goal.revision
+                        && batch.scope == harw_types::ContentDigest::of(&material)
+                        && batch.items == receipts.as_slice()
+                        && !*control.cancellation().borrow()
+                }).unwrap_or(false)
+            }).await.unwrap_or(false)
+        })
     }
 
     fn attach_evidence(&self, goal_id: &str, evidence: &[EvidenceRef]) -> Result<(), String> {
@@ -8501,6 +8521,42 @@ mod tests {
         foreign
             .require_plan_unbound(&foreign_plan)
             .map_err(ctx("foreign goal"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sealed_wave_compares_real_batch_and_live_claim_without_renewal() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("job home"))?;
+        let jobs = Arc::new(JobStore::new(temp.path()));
+        let inputs = input_for_tenant(Some("tenant"));
+        let row = driver_row(WorkId::from_str("sealed-wave-read"), &inputs)?;
+        jobs.admit(&row).map_err(ctx("admit"))?;
+        let claim = jobs.claim(&row.job.id, &ClaimRequest {
+            worker_id: "fixture-worker".into(), lease_ttl: SignedDuration::from_secs(60),
+            now: Timestamp::now(),
+        }).map_err(ctx("claim"))?;
+        let goals = Arc::new(InMemoryGoalStore::new());
+        let cmd = "cargo test -p fixture";
+        let mut target = goal(vec![command_criterion("fixture", cmd)]);
+        target.tenant = inputs.tenant.clone();
+        goals.apply(GoalAction::Set { goal: target }, "human:fixture").map_err(ctx("goal"))?;
+        let control = WorkerExecutionControl::new();
+        let access = StoreGoalAccess::for_input(goals.clone(), None, &inputs)
+            .with_parent_claim(jobs.clone(), claim.token.clone(), claim.scope.clone(), control.clone());
+        let receipts = vec![evidence(cmd)];
+        access.attach_evidence(&inputs.goal_id, &receipts).map_err(TestError::Unexpected)?;
+        let sealed = access.goal(&inputs.goal_id).map_err(TestError::Unexpected)?;
+        let before = jobs.get(&row.job.id).map_err(ctx("before"))?;
+        assert!(access.sealed_wave(&inputs, &sealed, &row.job.id, &receipts).await);
+        assert_eq!(jobs.get(&row.job.id).map_err(ctx("after read"))?, before);
+        let mut altered = inputs.clone();
+        altered.spec.max_iterations += 1;
+        assert!(!access.sealed_wave(&altered, &sealed, &row.job.id, &receipts).await);
+        assert!(!access.sealed_wave(&inputs, &sealed, &row.job.id, &[evidence("other")]).await);
+        assert!(!access.sealed_wave(&inputs, &sealed, &WorkId::from_str("other-work"), &receipts).await);
+        harw_core::execution_registry::ExecutionControl::request_graceful_cancel(control.as_ref());
+        assert!(!access.sealed_wave(&inputs, &sealed, &row.job.id, &receipts).await);
+        assert_eq!(jobs.get(&row.job.id).map_err(ctx("after refusals"))?, before);
         Ok(())
     }
 
